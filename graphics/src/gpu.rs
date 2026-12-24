@@ -4,10 +4,11 @@ mod benchmark;
 mod cloud_bench;
 mod crowns;
 mod flight_rays;
+mod pages;
+mod pages_plain;
+mod pages_trial;
 mod stream;
 mod surf;
-mod town;
-mod town_trial;
 mod traffic;
 use crate::world::survey::{self, FacadeVertex, MirrorFlags, SurveyVertex, SURVEY_STRIDE, FACADE_STRIDE};
 use crate::{
@@ -645,7 +646,7 @@ pub struct Renderer {
     sky_pipe: w::RenderPipeline,
     air_pipe: w::RenderPipeline,
     land_pipe: w::RenderPipeline,
-    city: town_trial::Slot,
+    city: pages_trial::Slot,
     ridge_pipe: w::RenderPipeline,
     mirror_ridge: MirrorPipelines,
     trees: w::RenderPipeline,
@@ -855,10 +856,6 @@ impl Renderer {
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Arc daylight"),
             source: w::ShaderSource::Wgsl(scene_source()),
-        });
-        let town = d.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("City materials"),
-            source: w::ShaderSource::Wgsl(town::source(&scene_source()).into()),
         });
         let (msaa, depth) = targets(gpu, size, samples);
         let shadow = view(&attachment(
@@ -1192,7 +1189,7 @@ impl Renderer {
                 })
             };
         let make = |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool, samples: u32| {
-            make_with(if town::owns(vs) { &town } else { &shader }, vs, fs, buffers, alpha, samples)
+            make_with(&shader, vs, fs, buffers, alpha, samples)
         };
         let pipe = |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool| {
             make(vs, fs, buffers, alpha, samples)
@@ -1205,10 +1202,9 @@ impl Renderer {
             }
         };
         let city_pipes = |vs: &str, depth_vs: &str, layout: &[w::VertexBufferLayout]| {
-            let [plain, clipped] = town::entries(vs);
-            let main = pipe(vs, plain, layout, false);
+            let main = pipe(vs, "land_fs", layout, false);
             CityPipelines {
-                mirror: mirrors(vs, plain, clipped, layout, &main),
+                mirror: mirrors(vs, "land_fs", "mirror_land_fs", layout, &main),
                 depth: pipe(depth_vs, "", layout, false),
                 main,
             }
@@ -1255,13 +1251,13 @@ impl Renderer {
                 pipe("sky_vs", "sky_fs", &[], false),
             )
         };
-        let city_pipelines = town_trial::extend(d, samples, &make_with, [&survey, &facade], city_pipelines);
         let ridge_pipe = pipe("ridge_vs", "ridge_fs", &survey, false);
         let mirror_ridge = mirrors("ridge_vs", "ridge_fs", "mirror_ridge_fs", &survey, &ridge_pipe);
         let shade_pipe = pipe("shadow_vs", "", &packed, false);
         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
         let plume_pipe = pipe("plume_vs", "plume_fs", &[], true);
+        let city_pipelines = pages_trial::extend(d, samples, &make_with, &facade, city_pipelines);
         Self {
             post: crate::post::Post::new(gpu, size),
                     #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -2122,7 +2118,6 @@ impl Renderer {
 fn shaders_are_valid_even_without_a_gpu() {
     for src in [
         scene_source().as_ref(),
-        town::source(&scene_source()).as_str(),
         include_str!("../shaders/post.wgsl"),
         include_str!("../shaders/hud.wgsl"),
     ] {
