@@ -1,14 +1,20 @@
 //! Apple client. The host only forwards events and lends its Metal layer.
 #![allow(unexpected_cfgs)]
 mod camera;
-mod scene;
-#[cfg(all(test,target_os="macos"))] mod review;
-mod geometry; mod effects; mod trace; mod frame; mod inputs; mod pipeline;
+mod effects;
+mod frame;
 mod fx;
+mod geometry;
 mod host;
+mod inputs;
 mod notes;
+mod pipeline;
 mod ray;
 pub(crate) mod render;
+#[cfg(all(test, target_os = "macos"))]
+mod review;
+mod scene;
+mod trace;
 mod ui;
 use crate::session::Session;
 use camera::Camera;
@@ -238,7 +244,12 @@ impl Client {
                 }
             }
             View => {
-                self.ui.view = match (self.ui.drone, self.ui.view) { (true,v) => (v+1)%2, (false,3) => 7, (false,7) => 0, (_,v) => v+1 };
+                self.ui.view = match (self.ui.drone, self.ui.view) {
+                    (true, v) => (v + 1) % 2,
+                    (false, 3) => 7,
+                    (false, 7) => 0,
+                    (_, v) => v + 1,
+                };
                 self.orbit = Vec2::ZERO;
             }
             Up | Down if self.ui.mode == 1 => {
@@ -395,7 +406,9 @@ impl Client {
             && cfg!(target_os = "macos")
             && id == 2
         {
-            if self.ui.view != 7 { self.ui.view = 1; }
+            if self.ui.view != 7 {
+                self.ui.view = 1;
+            }
             self.orbit += delta * 0.007;
             self.orbit.y = self.orbit.y.clamp(-1.4, 1.4);
         }
@@ -519,7 +532,10 @@ impl Client {
                 ZoomOut,
                 Period(0),
                 Start,
-                View, View, View, View,
+                View,
+                View,
+                View,
+                View,
                 Gear,
                 Pause,
                 Pause,
@@ -547,16 +563,17 @@ impl Client {
             && !self.ui.paused
             && (self.active || self.tour.is_some())
             && self.gpu.ready();
-        if !self.dirty && !self.redraw && !fly {
+        if !self.dirty && !self.redraw && !fly && !self.gpu.pump() {
             return;
         }
         let input = self.controls();
         let out = [w, h].map(|x| (x * scale).round().clamp(1., 8192.) as u32);
         let elapsed = self.start.elapsed().as_secs_f32();
         let mut v = View {
-            pose:crate::session::Sample::map(self.cam.eye,elapsed),camera:0,
+            pose: crate::session::Sample::map(self.cam.eye, elapsed),
+            camera: 0,
             vp: self.cam.local_vp(self.size),
-            eye:Vec3::ZERO,
+            eye: Vec3::ZERO,
             period: self.ui.period,
             quality: self.ui.quality,
             preview: self.preview.is_some(),
@@ -569,7 +586,11 @@ impl Client {
         if self.ui.mode == 0 {
             v.pose.p = Vec3::new(1150., 770., -890.);
             v.vp = Mat4::perspective_infinite_reverse_rh(54f32.to_radians(), w / h, 0.5)
-                * Mat4::look_to_rh(Vec3::ZERO, Vec3::new(2140., 120., -3240.)-v.pose.p, Vec3::Y);
+                * Mat4::look_to_rh(
+                    Vec3::ZERO,
+                    Vec3::new(2140., 120., -3240.) - v.pose.p,
+                    Vec3::Y,
+                );
         }
         if let Some(s) = &mut self.session {
             if fly {
@@ -584,10 +605,13 @@ impl Client {
             }
             let f = s.sample();
             let (eye, local) = camera::flight(&f, self.ui.view, self.orbit, w / h);
-            v.eye=eye; v.vp=local; v.pose=f; v.camera=self.ui.view;
+            v.eye = eye;
+            v.vp = local;
+            v.pose = f;
+            v.camera = self.ui.view;
             self.ui.alt = f.p.y.round() as i32;
             self.ui.speed = (f.v.length() * 3.6) as i32;
-            self.ui.gear = f.act[3]>0.1;
+            self.ui.gear = f.act[3] > 0.1;
             let dir = f.q * Vec3::NEG_Z;
             self.ui.heading = dir.x.atan2(-dir.z).to_degrees().rem_euclid(360.) as i32;
             self.ui.throttle = (s.cur().extra[0] * 100.) as i32;
@@ -608,7 +632,7 @@ impl Client {
             self.ui.count = self.notes.count();
             if v.map {
                 let project = |p: &[f32; 3]| {
-                    let clip = v.vp * (Vec3::from_array(*p)-v.pose.p).extend(1.);
+                    let clip = v.vp * (Vec3::from_array(*p) - v.pose.p).extend(1.);
                     if clip.w < 0.1 {
                         return None;
                     }
@@ -641,4 +665,14 @@ impl Client {
             self.frames += 1
         }
     }
+}
+
+/// Exercise the iOS scene budget and cloud sample count in host GPU tests.
+/// Production builds always use their compiled target.
+fn mobile_profile() -> bool {
+    #[cfg(test)]
+    if std::env::var_os("SKYARC_MOBILE_BUDGET").is_some() {
+        return true;
+    }
+    cfg!(target_os = "ios")
 }

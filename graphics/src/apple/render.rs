@@ -1,13 +1,20 @@
 //! Rust presentation on CAMetalLayer. All scene passes go directly to Metal.
-use super::{fx::Scaler,pipeline::{self,COLOR},scene::{Scene,Targets}};
-use crate::session::{Session,Sample};
+use super::{
+    fx::Scaler,
+    pipeline::{self, COLOR},
+    scene::{Scene, Targets},
+};
+use crate::session::{Sample, Session};
 use core_graphics_types::geometry::CGSize;
 use foreign_types::ForeignType;
-use glam::{Vec3,Mat4};
+use glam::{Mat4, Vec3};
 use metal::*;
 use objc::{msg_send, runtime::Object, sel, sel_impl};
-use std::sync::{Arc, Condvar, Mutex,mpsc::{self,Receiver}};
 use std::collections::VecDeque;
+use std::sync::{
+    mpsc::{self, Receiver},
+    Arc, Condvar, Mutex,
+};
 pub(super) type Gate = Arc<(Mutex<bool>, Condvar)>;
 pub(super) fn buffer(d: &DeviceRef, bytes: &[u8]) -> Option<Buffer> {
     if bytes.is_empty() {
@@ -25,12 +32,23 @@ pub(super) fn allocate_texture(d: &DeviceRef, td: &TextureDescriptorRef) -> Opti
     }
 }
 
-
-pub(super) struct View{
- pub vp:Mat4,pub eye:Vec3,pub pose:Sample,pub camera:u8,
- pub period:u8,pub quality:u8,pub preview:bool,pub map:bool,pub rays:bool
+pub(super) struct View {
+    pub vp: Mat4,
+    pub eye: Vec3,
+    pub pose: Sample,
+    pub camera: u8,
+    pub period: u8,
+    pub quality: u8,
+    pub preview: bool,
+    pub map: bool,
+    pub rays: bool,
 }
-pub(super) fn texture(d: &DeviceRef, size: [u32; 2], fmt: MTLPixelFormat, shared: bool) -> Option<Texture> {
+pub(super) fn texture(
+    d: &DeviceRef,
+    size: [u32; 2],
+    fmt: MTLPixelFormat,
+    shared: bool,
+) -> Option<Texture> {
     let t = TextureDescriptor::new();
     t.set_pixel_format(fmt);
     t.set_width(size[0] as u64);
@@ -42,7 +60,6 @@ pub(super) fn texture(d: &DeviceRef, size: [u32; 2], fmt: MTLPixelFormat, shared
     });
     t.set_usage(if shared {
         MTLTextureUsage::ShaderRead
-
     } else {
         MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead
     });
@@ -77,7 +94,7 @@ impl Renderer {
         eprintln!("SkyArc Apple • native Metal • {}", d.name());
         layer.set_device(&d);
         layer.set_pixel_format(COLOR);
-        let overlay=pipeline::compose(&d)?;
+        let overlay = pipeline::compose(&d)?;
         let (tx, pending) = mpsc::channel();
         let gate = Arc::new((Mutex::new(true), Condvar::new()));
         let init_gate = gate.clone();
@@ -86,9 +103,11 @@ impl Renderer {
             .name("SkyArc Metal scene".into())
             .spawn(move || {
                 objc::rc::autoreleasepool(|| {
-                    match Scene::build(&worker,&worker.new_command_queue(),init_gate){
-                        Ok(scene)=>{let _=tx.send(scene);},
-                        Err(e)=>eprintln!("A1 scene error: {e}"),
+                    match Scene::build(&worker, &worker.new_command_queue(), init_gate) {
+                        Ok(scene) => {
+                            let _ = tx.send(scene);
+                        }
+                        Err(e) => eprintln!("A1 scene error: {e}"),
                     }
                 })
             })
@@ -140,7 +159,9 @@ impl Renderer {
                         self.no_fx = true;
                         self.disable_rt = true;
                     }
-                    if let Some(scene)=&mut self.scene { scene.invalidate_shadows(); }
+                    if let Some(scene) = &mut self.scene {
+                        scene.invalidate_shadows();
+                    }
                     self.surface = None;
                     changed = true;
                 }
@@ -162,7 +183,10 @@ impl Renderer {
                 _ => {}
             }
         }
-        changed || self.scene.as_ref().is_some_and(Scene::pending)
+        changed
+    }
+    pub fn pump(&mut self) -> bool {
+        self.scene.as_mut().is_some_and(|scene| scene.pump(&self.d))
     }
     pub fn ready(&self) -> bool {
         self.scene.is_some()
@@ -185,7 +209,13 @@ impl Renderer {
         );
         self.ui = Some(tex);
     }
-    pub fn draw(&mut self, out: [u32; 2], mut v: View, session:Option<&Session>, verify: bool) -> bool {
+    pub fn draw(
+        &mut self,
+        out: [u32; 2],
+        mut v: View,
+        session: Option<&Session>,
+        verify: bool,
+    ) -> bool {
         if self.submitted.len() >= 3 {
             return false;
         }
@@ -216,7 +246,7 @@ impl Renderer {
                 out,
                 fx.is_some()
             );
-            let Some(targets) = Targets::new(&self.d,input) else {
+            let Some(targets) = Targets::new(&self.d, input) else {
                 eprintln!("Metal render target allocation failed {input:?}");
                 self.failed = true;
                 return false;
@@ -231,16 +261,20 @@ impl Renderer {
         }
         let s = self.surface.as_ref().unwrap();
 
-        let Some(drawable)=self.layer.next_drawable() else{return false;};
-        let cmd=self.q.new_command_buffer();
-        if let Some(scene)=&mut self.scene{
+        let Some(drawable) = self.layer.next_drawable() else {
+            return false;
+        };
+        let cmd = self.q.new_command_buffer();
+        if let Some(scene) = &mut self.scene {
             v.rays &= !self.disable_rt;
-            scene.encode(&self.d,cmd,&s.targets,&v,session,false);
-        }else{
-            let pass=RenderPassDescriptor::new();
-            let dst=pass.color_attachments().object_at(0).unwrap();
-            dst.set_texture(Some(&s.targets.color));dst.set_load_action(MTLLoadAction::Clear);
-            dst.set_store_action(MTLStoreAction::Store);dst.set_clear_color(MTLClearColor::new(0.012,0.034,0.052,1.));
+            scene.encode(&self.d, cmd, &s.targets, &v, session, false);
+        } else {
+            let pass = RenderPassDescriptor::new();
+            let dst = pass.color_attachments().object_at(0).unwrap();
+            dst.set_texture(Some(&s.targets.color));
+            dst.set_load_action(MTLLoadAction::Clear);
+            dst.set_store_action(MTLStoreAction::Store);
+            dst.set_clear_color(MTLClearColor::new(0.012, 0.034, 0.052, 1.));
             cmd.new_render_command_encoder(pass).end_encoding();
         }
         let fx =
@@ -274,4 +308,3 @@ impl Renderer {
         true
     }
 }
-

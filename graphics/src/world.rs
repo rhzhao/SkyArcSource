@@ -633,13 +633,13 @@ fn map_sites(instanced_trees:bool,bake:lighting::Bake,atlas:Option<u8>)->(Mesh,u
             let (sin, cos) = (n as f32 * std::f32::consts::TAU / 128.).sin_cos();
             Vec3::new(c * rx * cos + s * rz * sin, 0., c * rz * sin - s * rx * cos)
         };
-        if bake == lighting::Bake::Sunset {
+        if bake == lighting::Bake::Sunset || (cfg!(feature="apple-native") && bake == lighting::Bake::Survey && atlas.is_some()) {
             // Split the original perimeter without moving the bank. At low
             // sun the shadow can cross the lake several times along a radius.
             const RINGS: u32 = 80;
             const SECTORS: u32 = 256;
             let first = m.vertices.len() as u32;
-            let sun = bake.direction(false);
+            let sun = lighting::Bake::Sunset.direction(false);
             let vertex = |point: Vec3| Vertex {
                 p: point.to_array(),
                 n: Vec3::NEG_Y.to_array(),

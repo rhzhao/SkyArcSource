@@ -1,63 +1,138 @@
 //! Fixed in-engine capture, through the real command encoders, without HUD.
-use super::{render::View,scene::{Scene,Targets},pipeline::COLOR};
-use crate::session::{Sample,Session};
-use glam::{Vec3,Mat4,Quat};
+use super::{
+    pipeline::COLOR,
+    render::View,
+    scene::{Scene, Targets},
+};
+use crate::session::{Sample, Session};
+use glam::{Mat4, Quat, Vec3};
 use metal::*;
-use objc::{msg_send,sel,sel_impl};
-use std::{path::Path,sync::{Arc,Mutex,Condvar},time::Instant};
-fn capture(d:&DeviceRef,q:&CommandQueueRef,s:&mut Scene,dir:&Path){
- let targets=Targets::new(d,[1024,640]).unwrap();
- let td=TextureDescriptor::new();
- td.set_width(1024);td.set_height(640);td.set_pixel_format(COLOR);td.set_storage_mode(MTLStorageMode::Shared);td.set_usage(MTLTextureUsage::ShaderRead);
- let read=d.new_texture(&td);let mut data=vec![0u8;1024*640*4];
- let take=std::env::var("SKYARC_VIEWS").unwrap_or_default().split(',').filter_map(|s|s.parse::<u8>().ok()).collect::<Vec<_>>();
- let rays=std::env::var_os("SKYARC_RASTER").is_none();
- let economy=std::env::var_os("SKYARC_ECO").is_some();
- if rays&&!economy{assert!(s.supports_rt(),"hardware ray path required");}
- let flight=Session::new(0,true);
- for n in 1..=40u8 {
- if !take.is_empty()&&!take.contains(&n){continue;}
- objc::rc::autoreleasepool(||{
- let period=(n-1)/8%4;
- let mut v=View{eye:Vec3::ZERO,vp:Mat4::IDENTITY,pose:Sample::map(Vec3::ZERO,1.),camera:0,period,quality:if economy{0}else{1},preview:false,map:n<=32,rays:rays&&!economy};
- let mut session=None;
- if n<=32{
- let index=(n-1)%8;
- let a=include_str!("../../../reports/apple163/poses.txt").lines().nth(index as usize).unwrap().split_whitespace().map(|v|v.parse::<f32>().unwrap()).collect::<Vec<_>>();
- assert_eq!(index+1,a[0] as u8);v.pose.p=Vec3::new(a[1],a[2],a[3]);
- let rot=Quat::from_rotation_y(-a[4].to_radians())*Quat::from_rotation_x(a[5].to_radians());
- v.vp=Mat4::perspective_infinite_reverse_rh(60f32.to_radians(),1.6,0.15)*Mat4::from_quat(rot.conjugate());
- }else{
- session=Some(&flight);v.pose=flight.sample();v.camera=if n%2==1{0}else{7};v.period=(n-33)/2;
- (v.eye,v.vp)=super::camera::flight(&v.pose,v.camera,glam::Vec2::ZERO,1.6);
- }
- let start=Instant::now();
- let cmd=q.new_command_buffer();s.encode(d,cmd,&targets,&v,session,true);
- let blit=cmd.new_blit_command_encoder();let o=MTLOrigin{x:0,y:0,z:0};
- blit.copy_from_texture(&targets.color,0,0,o,MTLSize{width:1024,height:640,depth:1},&read,0,0,o);
- blit.end_encoding();cmd.commit();cmd.wait_until_completed();
- assert_eq!(cmd.status(),MTLCommandBufferStatus::Completed);
- read.get_bytes(data.as_mut_ptr().cast(),4096,MTLRegion::new_2d(0,0,1024,640),0);
- for c in data.chunks_exact_mut(4){c.swap(0,2);}
- let gpu_ms=unsafe {
- let start:f64=msg_send![cmd,GPUStartTime];
- let end:f64=msg_send![cmd,GPUEndTime];
- (end-start)*1000.
- };
- let mut png=png::Encoder::new(std::fs::File::create(dir.join(format!("{n:02}.png"))).unwrap(),1024,640);
- png.set_color(png::ColorType::Rgba);png.set_depth(png::BitDepth::Eight);png.write_header().unwrap().write_image_data(&data).unwrap();
- eprintln!("view {n:02} • RT={} period={} GPU+blit={gpu_ms:.3}ms total {:?} (including settle, copy + PNG)",v.rays,v.period,start.elapsed());
- });
- }
+use objc::{msg_send, sel, sel_impl};
+use std::{
+    path::Path,
+    sync::{Arc, Condvar, Mutex},
+    time::Instant,
+};
+fn capture(d: &DeviceRef, q: &CommandQueueRef, s: &mut Scene, dir: &Path) {
+    let targets = Targets::new(d, [1024, 640]).unwrap();
+    let td = TextureDescriptor::new();
+    td.set_width(1024);
+    td.set_height(640);
+    td.set_pixel_format(COLOR);
+    td.set_storage_mode(MTLStorageMode::Shared);
+    td.set_usage(MTLTextureUsage::ShaderRead);
+    let read = d.new_texture(&td);
+    let mut data = vec![0u8; 1024 * 640 * 4];
+    let take = std::env::var("SKYARC_VIEWS")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|s| s.parse::<u8>().ok())
+        .collect::<Vec<_>>();
+    let rays = std::env::var_os("SKYARC_RASTER").is_none();
+    let economy = std::env::var_os("SKYARC_ECO").is_some();
+    if rays && !economy {
+        assert!(s.supports_rt(), "hardware ray path required");
+    }
+    let flight = Session::new(0, true);
+    for n in 1..=40u8 {
+        if !take.is_empty() && !take.contains(&n) {
+            continue;
+        }
+        objc::rc::autoreleasepool(|| {
+            let period = (n - 1) / 8 % 4;
+            let mut v = View {
+                eye: Vec3::ZERO,
+                vp: Mat4::IDENTITY,
+                pose: Sample::map(Vec3::ZERO, 1.),
+                camera: 0,
+                period,
+                quality: if economy { 0 } else { 1 },
+                preview: false,
+                map: n <= 32,
+                rays: rays && !economy,
+            };
+            let mut session = None;
+            if n <= 32 {
+                let index = (n - 1) % 8;
+                let a = include_str!("../../../reports/apple163/poses.txt")
+                    .lines()
+                    .nth(index as usize)
+                    .unwrap()
+                    .split_whitespace()
+                    .map(|v| v.parse::<f32>().unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(index + 1, a[0] as u8);
+                v.pose.p = Vec3::new(a[1], a[2], a[3]);
+                let rot = Quat::from_rotation_y(-a[4].to_radians())
+                    * Quat::from_rotation_x(a[5].to_radians());
+                v.vp = Mat4::perspective_infinite_reverse_rh(60f32.to_radians(), 1.6, 0.15)
+                    * Mat4::from_quat(rot.conjugate());
+            } else {
+                session = Some(&flight);
+                v.pose = flight.sample();
+                v.camera = if n % 2 == 1 { 0 } else { 7 };
+                v.period = (n - 33) / 2;
+                (v.eye, v.vp) = super::camera::flight(&v.pose, v.camera, glam::Vec2::ZERO, 1.6);
+            }
+            let start = Instant::now();
+            let cmd = q.new_command_buffer();
+            s.encode(d, cmd, &targets, &v, session, true);
+            let blit = cmd.new_blit_command_encoder();
+            let o = MTLOrigin { x: 0, y: 0, z: 0 };
+            blit.copy_from_texture(
+                &targets.color,
+                0,
+                0,
+                o,
+                MTLSize {
+                    width: 1024,
+                    height: 640,
+                    depth: 1,
+                },
+                &read,
+                0,
+                0,
+                o,
+            );
+            blit.end_encoding();
+            cmd.commit();
+            cmd.wait_until_completed();
+            assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+            read.get_bytes(
+                data.as_mut_ptr().cast(),
+                4096,
+                MTLRegion::new_2d(0, 0, 1024, 640),
+                0,
+            );
+            for c in data.chunks_exact_mut(4) {
+                c.swap(0, 2);
+            }
+            let gpu_ms = unsafe {
+                let start: f64 = msg_send![cmd, GPUStartTime];
+                let end: f64 = msg_send![cmd, GPUEndTime];
+                (end - start) * 1000.
+            };
+            let mut png = png::Encoder::new(
+                std::fs::File::create(dir.join(format!("{n:02}.png"))).unwrap(),
+                1024,
+                640,
+            );
+            png.set_color(png::ColorType::Rgba);
+            png.set_depth(png::BitDepth::Eight);
+            png.write_header().unwrap().write_image_data(&data).unwrap();
+            eprintln!("view {n:02} • RT={} period={} GPU+blit={gpu_ms:.3}ms total {:?} (including settle, copy + PNG)",v.rays,v.period,start.elapsed());
+        });
+    }
 }
 #[test]
-#[ignore="fixed-camera image review on Mac Metal"]
-fn review_a1(){
- let dir=std::path::PathBuf::from(std::env::var("SKYARC_REVIEW").unwrap());
- std::fs::create_dir_all(&dir).unwrap();
- objc::rc::autoreleasepool(||{
- let d=Device::system_default().unwrap();let q=d.new_command_queue();
- let mut scene=Scene::build(&d,&q,Arc::new((Mutex::new(true),Condvar::new()))).unwrap();
- capture(&d,&q,&mut scene,&dir);
- });
+#[ignore = "fixed-camera image review on Mac Metal"]
+fn review_a1() {
+    let dir = std::path::PathBuf::from(std::env::var("SKYARC_REVIEW").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    objc::rc::autoreleasepool(|| {
+        let d = Device::system_default().unwrap();
+        let q = d.new_command_queue();
+        let mut scene = Scene::build(&d, &q, Arc::new((Mutex::new(true), Condvar::new()))).unwrap();
+        capture(&d, &q, &mut scene, &dir);
+    });
 }

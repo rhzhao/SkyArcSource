@@ -128,10 +128,12 @@ impl Geometry {
             u64::from(ix.start) * width,
         );
     }
-    pub fn shadow_grove(&self, enc:&RenderCommandEncoderRef){
-        if self.tail==0 {return;}
-        enc.set_vertex_buffer(0,Some(&self.v),u64::from(self.glass_start)*STRIDE);
-        enc.draw_primitives_instanced(MTLPrimitiveType::Triangle,0,12,self.tail.into());
+    pub fn shadow_grove(&self, enc: &RenderCommandEncoderRef) {
+        if self.tail == 0 {
+            return;
+        }
+        enc.set_vertex_buffer(0, Some(&self.v), u64::from(self.glass_start) * STRIDE);
+        enc.draw_primitives_instanced(MTLPrimitiveType::Triangle, 0, 12, self.tail.into());
     }
     /// Trees of a streamed tile. Vertex buffer 0 holds one 44 B `Vertex` per
     /// instance. `eye` is the absolute world position of the camera.
@@ -189,6 +191,7 @@ pub(super) struct Stream {
     request: SyncSender<usize>,
     complete: Receiver<(usize, Mesh)>,
     jobs: HashSet<usize>,
+    stopped: bool,
     costs: [Option<u64>; TILE_COUNT],
     pub active: HashMap<usize, Geometry>,
     bytes: u64,
@@ -198,7 +201,7 @@ impl Stream {
     pub fn new(bake: world::lighting::Bake) -> Self {
         let (request, rx) = sync_channel(5);
         let (tx, complete) = sync_channel(2);
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("skyarc-terrain".into())
             .spawn(move || {
                 while let Ok(id) = rx.recv() {
@@ -206,14 +209,17 @@ impl Stream {
                         break;
                     }
                 }
-            })
-            .expect("terrain worker");
+            });
+        if let Err(ref e) = worker {
+            eprintln!("Terrain worker unavailable, using base survey: {e}");
+        }
         Self {
             bake,
             candidates: Vec::with_capacity(SLOTS),
             request,
             complete,
             jobs: HashSet::new(),
+            stopped: worker.is_err(),
             costs: [None; TILE_COUNT],
             active: HashMap::new(),
             bytes: 0,
@@ -246,11 +252,20 @@ impl Stream {
     /// Plan residency around `p` moving at `v`, and take finished tiles.
     /// `settle` returns only once every tile that fits the budget is resident.
     pub fn advance(&mut self, d: &DeviceRef, tiles: &[Tile], p: Vec3, v: Vec3, settle: bool) {
+        if self.stopped {
+            return;
+        }
         self.step(d, tiles, p, v, settle);
         // Each further pass knows more tile costs, or has a smaller limit.
         while settle && self.pending() {
             self.step(d, tiles, p, v, true);
         }
+    }
+    fn stop(&mut self) {
+        eprintln!("Terrain worker disconnected, retaining the last tiles and base survey");
+        self.stopped = true;
+        self.jobs.clear();
+        self.candidates.clear();
     }
     fn step(&mut self, d: &DeviceRef, tiles: &[Tile], p: Vec3, v: Vec3, settle: bool) {
         let future = p + v.clamp_length_max(430.) * 1.15;
@@ -294,7 +309,7 @@ impl Stream {
             let (id, m) = match tile {
                 Ok(tile) => tile,
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => panic!("terrain worker stopped"),
+                Err(TryRecvError::Disconnected) => return self.stop(),
             };
             self.jobs.remove(&id);
             if keep[id] {
@@ -314,7 +329,7 @@ impl Stream {
                 match self.request.try_send(id) {
                     Ok(()) => {}
                     Err(TrySendError::Full(_)) => break,
-                    Err(TrySendError::Disconnected(_)) => panic!("terrain worker stopped"),
+                    Err(TrySendError::Disconnected(_)) => return self.stop(),
                 }
                 self.jobs.insert(id);
             }
@@ -324,6 +339,9 @@ impl Stream {
     /// Another `advance` would change residency. A rejected tile counts, as it
     /// alters the following plan even if the last job just finished.
     pub fn pending(&self) -> bool {
+        if self.stopped {
+            return false;
+        }
         !self.jobs.is_empty()
             || self
                 .candidates
@@ -401,6 +419,13 @@ mod tests {
                 assert!(charged == s.bytes && charged <= LIMIT && resident <= charged);
                 eprintln!("{} tiles, {resident} of {charged} B", s.active.len());
             }
+            // Losing a worker must leave a stable fallback, not an
+            // exception or a never-ending stream of redraw requests.
+            let last = s.active.len();
+            s.complete = sync_channel(1).1;
+            s.jobs.insert(0);
+            s.advance(&d, &tiles, Vec3::X * 9000., Vec3::ZERO, true);
+            assert!(s.stopped && !s.pending() && s.active.len() == last);
         });
     }
 }

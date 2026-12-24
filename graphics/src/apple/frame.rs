@@ -1,5 +1,5 @@
 //! Build159 frame uniforms without wgpu. Field order, packing and values
-//! follow `gpu.rs` (`Uniforms` / `draw_scene`) exactly so `scene.metal`
+//! follow `gpu.rs` (`Uniforms` / `draw_scene`) exactly so the generated MSL
 //! can read the same `Globals` block as `common.wgsl`.
 use crate::{
     period::TimeOfDay,
@@ -153,7 +153,7 @@ pub(super) fn make(
         optics: [
             // -1: economy, 0: manual RT off, 1: scene rays.
             quality as f32,
-            u8::from(cfg!(target_os = "ios")) as f32,
+            u8::from(super::mobile_profile()) as f32,
             session.map_or(0., |v| v.cloud_drift[0]),
             session.map_or(0., |v| v.cloud_drift[1]),
         ],

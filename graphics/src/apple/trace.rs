@@ -21,12 +21,10 @@ use objc::{msg_send, sel, sel_impl};
 
 /// Fragment buffer index of the per-triangle `float4` surface table.
 const SURFACE_INDEX: u64 = 3;
-/// Targets for trimming optional reflectors before device-specific trimming.
-const CAP: usize = if cfg!(target_os = "ios") { 3_500_000 } else { 10_000_000 };
-/// Base terrain is 32 m cells, 2048 triangles per *land* tile (sea tiles are
-/// culled by `terrain_for`). Estimated reserve until the real count arrives,
-/// so buildings never crowd the terrain out.
-const TERRAIN_RESERVE: usize = 1_200_000;
+/// These limits apply to reflection / shadow geometry only. Rasterization
+/// always draws the same detailed buildings and near terrain on both targets.
+const MOBILE_CAP: usize = 5_800_000;
+const DESKTOP_CAP: usize = 10_000_000;
 /// Detail classes, coarse first: always-visible shells, then Kovik detail
 /// tags 3 (10 km reach), 2 (5 km), 1 (2.5 km, finest). Finest goes first
 /// when over budget.
@@ -56,72 +54,93 @@ impl Store {
 
 pub(super) struct TraceBuilder {
     classes: [Store; CLASSES],
-    terrain: Vec<[f32;3]>,
+    terrain: Vec<[f32; 3]>,
     /// Number of building classes still accepted (finest dropped first).
     open: usize,
+    cap: usize,
 }
 
-impl Default for TraceBuilder {
-    fn default() -> Self {
+impl TraceBuilder {
+    pub fn new(d: &DeviceRef) -> Self {
         Self {
             classes: Default::default(),
             terrain: Vec::new(),
             open: CLASSES,
+            cap: device_cap(d),
         }
     }
 }
 
 pub(super) struct Trace {
-    rays:Rays,
-    terrain:Rays,
-    surfaces:Buffer,
-    aircraft:[Vehicle;2],
+    rays: Rays,
+    terrain: Rays,
+    surfaces: Buffer,
+    aircraft: [Vehicle; 2],
 }
 
 struct Vehicle {
-    rays:Rays,
-    paint:Buffer,
+    rays: Rays,
+    paint: Buffer,
 }
 impl Vehicle {
-    fn new(d:&DeviceRef,q:&metal::CommandQueueRef,m:&Mesh)->Result<Self,String>{
-        let mut store=Store::default();
-        for tri in m.indices.chunks_exact(3){
-            let Some(v)=corners(m,tri) else{continue;};
-            let Some(p)=solid(&v) else{continue;};
-            let part=v[0].part as usize;
-            let group=match part{
-                15=>1+usize::from(p[0].x>0.),
-                0..=2|9|14|20=>0,
-                3..=8=>part,
-                _=>continue,
+    fn new(d: &DeviceRef, q: &metal::CommandQueueRef, m: &Mesh) -> Result<Self, String> {
+        let mut store = Store::default();
+        for tri in m.indices.chunks_exact(3) {
+            let Some(v) = corners(m, tri) else {
+                continue;
+            };
+            let Some(p) = solid(&v) else {
+                continue;
+            };
+            let part = v[0].part as usize;
+            let group = match part {
+                15 => 1 + usize::from(p[0].x > 0.),
+                0..=2 | 9 | 14 | 20 => 0,
+                3..=8 => part,
+                _ => continue,
             };
             // Bound each local query to the enclosing sphere. Separating
             // rigid groups by 64 m keeps all nine in a single Metal BLAS.
-            let shift=Vec3::X*(group as f32*64.);
-            let rgb=if part==2{Vec3::new(0.034,0.096,0.155)}else{
-                (v.iter().map(|v|Vec3::from_slice(&v.paint)).sum::<Vec3>()/3.).max(Vec3::ZERO).powf(1.78)
+            let shift = Vec3::X * (group as f32 * 64.);
+            let rgb = if part == 2 {
+                Vec3::new(0.034, 0.096, 0.155)
+            } else {
+                (v.iter().map(|v| Vec3::from_slice(&v.paint)).sum::<Vec3>() / 3.)
+                    .max(Vec3::ZERO)
+                    .powf(1.78)
             };
-            let face=(p[1]-p[0]).cross(p[2]-p[0]);
-            store.push(p.map(|a|a+shift),rgb.extend(encode_face(face,0.)).to_array());
+            let face = (p[1] - p[0]).cross(p[2] - p[0]);
+            store.push(
+                p.map(|a| a + shift),
+                rgb.extend(encode_face(face, 0.)).to_array(),
+            );
         }
-        let rays=Rays::build(d,q,&store.points)?;
-        let paint=super::render::buffer(d,bytemuck::cast_slice(&store.surfaces)).ok_or("vehicle material allocation")?;
-        Ok(Self{rays,paint})
+        let rays = Rays::build(d, q, &store.points)?;
+        let paint = super::render::buffer(d, bytemuck::cast_slice(&store.surfaces))
+            .ok_or("vehicle material allocation")?;
+        Ok(Self { rays, paint })
     }
 }
 
 impl Trace {
-    pub fn bind(&self,enc:&RenderCommandEncoderRef,quad:bool){
-        self.rays.bind(enc,2);
-        enc.set_fragment_buffer(SURFACE_INDEX,Some(&self.surfaces),0);
-        self.terrain.bind(enc,5);
-        let plane=&self.aircraft[quad as usize];
-        plane.rays.bind(enc,6);
-        enc.set_fragment_buffer(7,Some(&plane.paint),0);
+    pub fn bind(&self, enc: &RenderCommandEncoderRef, quad: bool) {
+        self.rays.bind(enc, 2);
+        enc.set_fragment_buffer(SURFACE_INDEX, Some(&self.surfaces), 0);
+        self.terrain.bind(enc, 5);
+        let plane = &self.aircraft[quad as usize];
+        plane.rays.bind(enc, 6);
+        enc.set_fragment_buffer(7, Some(&plane.paint), 0);
     }
-    pub fn triangles(&self)->usize{self.rays.triangles()+self.terrain.triangles()}
-    pub fn sizes(&self,block_count:usize,quad:bool)->[u32;3]{
-        [block_count,self.rays.triangles(),self.aircraft[quad as usize].rays.triangles()].map(|n|n as u32*16)
+    pub fn triangles(&self) -> usize {
+        self.rays.triangles() + self.terrain.triangles()
+    }
+    pub fn sizes(&self, block_count: usize, quad: bool) -> [u32; 3] {
+        [
+            block_count,
+            self.rays.triangles(),
+            self.aircraft[quad as usize].rays.triangles(),
+        ]
+        .map(|n| n as u32 * 16)
     }
 }
 
@@ -134,7 +153,7 @@ impl TraceBuilder {
             self.add_terrain(m);
         } else {
             self.add_buildings(m);
-            self.fit(CAP);
+            self.fit(self.cap);
         }
     }
 
@@ -171,8 +190,16 @@ impl TraceBuilder {
     }
 
     fn add_terrain(&mut self, m: &Mesh) {
-        self.terrain.reserve(m.indices.len());
-        for tri in m.indices.chunks_exact(3) {
+        let first = if self.cap < 7_500_000 {
+            // Retain the actual surveyed heights, full detail on islands,
+            // and the western extension (indices after m.cut).
+            self.mobile_relief(crate::world::lighting::heights());
+            m.cut as usize
+        } else {
+            self.terrain.reserve(m.indices.len());
+            0
+        };
+        for tri in m.indices[first..].chunks_exact(3) {
             let Some(v) = corners(m, tri) else { continue };
             if v[0].part == 7. || v[0].part >= 9.5 && !rock(v[0].part) {
                 continue;
@@ -182,11 +209,98 @@ impl TraceBuilder {
             if p.iter().all(|q| q.y < -9.) {
                 continue;
             }
-            if rock(v[0].part) {self.classes[0].push(p,rock_surface(&v,p));}
-            else {self.terrain.extend(p.map(|a|a.to_array()));}
+            if rock(v[0].part) {
+                self.classes[0].push(p, rock_surface(&v, p));
+            } else {
+                self.terrain.extend(p.map(|a| a.to_array()));
+            }
         }
     }
 
+    // Spend mobile reflection triangles along the coast and in the
+    // playable city/fjord. A coarse cell on the far side of a 2:1 seam
+    // shares its midpoint with the fine cells so no bright slit appears.
+    fn mobile_relief(&mut self, h: &[f32]) {
+        use crate::world::{NODES, SPAN};
+        const W: usize = (NODES - 1) / 4;
+        let point = |x: usize, z: usize| {
+            [
+                x as f32 * 16. - SPAN,
+                h[z * NODES + x],
+                z as f32 * 16. - SPAN,
+            ]
+        };
+        let mut fine = vec![false; W * W];
+        for z in 0..W {
+            for x in 0..W {
+                let dx = x as f32 * 64. + 32. - SPAN;
+                let dz = z as f32 * 64. + 32. - SPAN;
+                let mut min = f32::INFINITY;
+                let mut max = f32::NEG_INFINITY;
+                for j in 0..=2 {
+                    for i in 0..=2 {
+                        let y = h[(4 * z + 2 * j) * NODES + 4 * x + 2 * i];
+                        min = min.min(y);
+                        max = max.max(y);
+                    }
+                }
+                fine[z * W + x] = dx * dx + dz * dz < 10240. * 10240. || (min < 3. && max >= -9.);
+            }
+        }
+        let mut push = |a: [f32; 3], b: [f32; 3], c: [f32; 3]| {
+            if a[1].max(b[1]).max(c[1]) >= -9. {
+                self.terrain.extend([a, b, c]);
+            }
+        };
+        for z in 0..W {
+            for x in 0..W {
+                let (u, v) = (x * 4, z * 4);
+                let k = z * W + x;
+                if fine[k] {
+                    for (a, b) in [(u, v), (u + 2, v), (u, v + 2), (u + 2, v + 2)] {
+                        let (l, r) = (point(a, b + 2), point(a + 2, b));
+                        push(point(a, b), l, r);
+                        push(r, l, point(a + 2, b + 2));
+                    }
+                } else {
+                    let split = [
+                        x > 0 && fine[k - 1],
+                        z + 1 < W && fine[k + W],
+                        x + 1 < W && fine[k + 1],
+                        z > 0 && fine[k - W],
+                    ];
+                    let corner = [
+                        point(u, v),
+                        point(u, v + 4),
+                        point(u + 4, v + 4),
+                        point(u + 4, v),
+                    ];
+                    let [a, b, c, d] = corner;
+                    if !split.contains(&true) {
+                        push(a, b, d);
+                        push(d, b, c);
+                        continue;
+                    }
+                    let mid = [
+                        point(u, v + 2),
+                        point(u + 2, v + 4),
+                        point(u + 4, v + 2),
+                        point(u + 2, v),
+                    ];
+                    let centre = point(u + 2, v + 2);
+                    for i in 0..4 {
+                        let (p, q) = (corner[i], corner[(i + 1) % 4]);
+                        if split[i] {
+                            push(p, mid[i], centre);
+                            push(mid[i], q, centre);
+                        } else {
+                            push(p, q, centre);
+                        }
+                    }
+                }
+            }
+        }
+    }
     fn buildings(&self) -> usize {
         self.classes.iter().map(Store::len).sum()
     }
@@ -194,9 +308,13 @@ impl TraceBuilder {
     /// Drops whole detail classes, finest first, until under `cap`.
     fn fit(&mut self, cap: usize) {
         let reserve = if !self.terrain.is_empty() {
-            self.terrain.len()/3
+            self.terrain.len() / 3
         } else {
-            TERRAIN_RESERVE
+            if self.cap < 7_500_000 {
+                2_000_000
+            } else {
+                3_920_000
+            }
         };
         while self.open > 1 && self.buildings() + reserve > cap {
             self.open -= 1;
@@ -207,17 +325,39 @@ impl TraceBuilder {
     /// Streams everything into shared Metal buffers (no intermediate CPU
     /// concatenation) and builds the hardware structure. Blocks; call from a
     /// worker. Errors are final: the caller renders without ray tracing.
-    pub fn finish(mut self, d: &metal::DeviceRef, q: &metal::CommandQueueRef,proxy:&Mesh,drone:&Mesh) -> Result<Trace, String> {
+    pub fn finish(
+        mut self,
+        d: &metal::DeviceRef,
+        q: &metal::CommandQueueRef,
+        proxy: &Mesh,
+        drone: &Mesh,
+    ) -> Result<Trace, String> {
         super::ray::support(d)?;
-        self.fit(device_cap(d));
-        let terrain=Rays::build(d,q,&self.terrain)?;
-        self.terrain=Vec::new();
+        self.fit(self.cap);
+        let count = self.terrain.len() / 3;
         let total = self.buildings();
-        eprintln!("A1 RT detail levels {:?} · relief {} · target {}",self.classes.each_ref().map(Store::len),terrain.triangles(),device_cap(d));
+        if count + total > self.cap {
+            return Err(format!(
+                "mandatory RT geometry {} exceeds budget {}",
+                count + total,
+                self.cap
+            ));
+        }
+        // Release the CPU staging vector before allocating the AS scratch.
+        let positions = super::render::buffer(d, bytemuck::cast_slice(&self.terrain))
+            .ok_or("relief buffer allocation")?;
+        drop(self.terrain);
+        let terrain = Rays::build_buffer(d, q, positions, count)?;
+        eprintln!(
+            "A1 RT detail levels {:?} · relief {} · target {}",
+            self.classes.each_ref().map(Store::len),
+            terrain.triangles(),
+            self.cap
+        );
         if total == 0 {
             return Err("trace: no static triangles".into());
         }
-        if total > (1<<24) {
+        if total > (1 << 24) {
             return Err(format!("trace: {total} triangles exceed Metal limits"));
         }
         let points = shared(d, (total * 36) as u64)?;
@@ -227,18 +367,31 @@ impl TraceBuilder {
         for store in stores {
             unsafe {
                 let src: &[u8] = bytemuck::cast_slice(&store.points);
-                std::ptr::copy_nonoverlapping(src.as_ptr(), (points.contents() as *mut u8).add(tp), src.len());
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr(),
+                    (points.contents() as *mut u8).add(tp),
+                    src.len(),
+                );
                 tp += src.len();
                 let src: &[u8] = bytemuck::cast_slice(&store.surfaces);
-                std::ptr::copy_nonoverlapping(src.as_ptr(), (surfaces.contents() as *mut u8).add(ts), src.len());
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr(),
+                    (surfaces.contents() as *mut u8).add(ts),
+                    src.len(),
+                );
                 ts += src.len();
             }
             store.clear();
         }
         debug_assert_eq!((tp, ts), (total * 36, total * 16));
         let rays = Rays::build_buffer(d, q, points, total)?;
-        let aircraft=[Vehicle::new(d,q,proxy)?,Vehicle::new(d,q,drone)?];
-        Ok(Trace { rays, terrain,surfaces,aircraft })
+        let aircraft = [Vehicle::new(d, q, proxy)?, Vehicle::new(d, q, drone)?];
+        Ok(Trace {
+            rays,
+            terrain,
+            surfaces,
+            aircraft,
+        })
     }
 }
 
@@ -256,16 +409,22 @@ fn shared(d: &DeviceRef, bytes: u64) -> Result<Buffer, String> {
 /// Triangle budget from the device's recommended working set (about a fifth
 /// of it for the static trace set), never above the compile-time cap.
 fn device_cap(d: &DeviceRef) -> usize {
+    let cap = if super::mobile_profile() {
+        MOBILE_CAP
+    } else {
+        DESKTOP_CAP
+    };
     let obj = d as *const DeviceRef as *mut Object;
-    let responds: BOOL = unsafe { msg_send![obj, respondsToSelector: sel!(recommendedMaxWorkingSetSize)] };
+    let responds: BOOL =
+        unsafe { msg_send![obj, respondsToSelector: sel!(recommendedMaxWorkingSetSize)] };
     if responds == NO {
-        return CAP / 2;
+        return cap;
     }
     let set: u64 = unsafe { msg_send![obj, recommendedMaxWorkingSetSize] };
     if set == 0 {
-        return CAP / 2;
+        return cap;
     }
-    ((set / 5 / BYTES_PER_TRIANGLE) as usize).clamp(TERRAIN_RESERVE + 500_000, CAP)
+    ((set / 5 / BYTES_PER_TRIANGLE) as usize).clamp(MOBILE_CAP, cap)
 }
 
 fn class_of(reach: f32) -> usize {
@@ -300,30 +459,35 @@ fn rock(part: f32) -> bool {
     part == 86. || part == 89.
 }
 
-fn rock_surface(v:&[Vertex;3],p:[Vec3;3])->[f32;4]{
-    if v[0].part==89. {
-        let [r,g,b,_]=v[0].paint;
-        [r,g,b,-1.]
-    } else { terrain_surface(v,p) }
+fn rock_surface(v: &[Vertex; 3], p: [Vec3; 3]) -> [f32; 4] {
+    if v[0].part == 89. {
+        let [r, g, b, _] = v[0].paint;
+        [r, g, b, -1.]
+    } else {
+        terrain_surface(v, p)
+    }
 }
 
 // Octahedral 8+8 bit normal and eight material bits fit exactly into the
 // integer precision of float32. Reserve zero for the elevation field.
-fn encode_face(normal:Vec3, finish:f32)->f32{
-    let v=normal/normal.abs().element_sum();
-    let mut q=v.truncate();
-    if v.z<0. {
-        q=glam::Vec2::new((1.-v.y.abs()).copysign(v.x),(1.-v.x.abs()).copysign(v.y));
+fn encode_face(normal: Vec3, finish: f32) -> f32 {
+    let v = normal / normal.abs().element_sum();
+    let mut q = v.truncate();
+    if v.z < 0. {
+        q = glam::Vec2::new(
+            (1. - v.y.abs()).copysign(v.x),
+            (1. - v.x.abs()).copysign(v.y),
+        );
     }
-    let b=((q+glam::Vec2::ONE)*127.5).round().as_uvec2();
-    let k=(finish.round().clamp(-1.,253.) as i32+2) as u32;
-    (b.x | (b.y<<8) | (k<<16)) as f32
+    let b = ((q + glam::Vec2::ONE) * 127.5).round().as_uvec2();
+    let k = (finish.round().clamp(-1., 253.) as i32 + 2) as u32;
+    (b.x | (b.y << 8) | (k << 16)) as f32
 }
 
 fn building_surface(v: &[Vertex; 3], p: [Vec3; 3]) -> Option<[f32; 4]> {
     let part = v[0].part;
     if rock(part) {
-        return Some(rock_surface(v,p));
+        return Some(rock_surface(v, p));
     }
     // Kovik district faces: paint = squared sRGB (linear), w = material id.
     // Cluster restores detail tags 3.51..3.53 to 3.5; accept both.
@@ -355,8 +519,13 @@ fn building_surface(v: &[Vertex; 3], p: [Vec3; 3]) -> Option<[f32; 4]> {
     if !c.is_finite() {
         return None;
     }
-    let face=(p[1]-p[0]).cross(p[2]-p[0]);
-    Some([c.x,c.y,c.z,encode_face(face,if district { k } else { -1. })])
+    let face = (p[1] - p[0]).cross(p[2] - p[0]);
+    Some([
+        c.x,
+        c.y,
+        c.z,
+        encode_face(face, if district { k } else { -1. }),
+    ])
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -367,7 +536,11 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
 /// Noise-free mean of Dev's `ridge_color` + snow + beach blend.
 fn terrain_surface(v: &[Vertex; 3], p: [Vec3; 3]) -> [f32; 4] {
     let centre = (p[0] + p[1] + p[2]) / 3.;
-    let mut n = v.iter().map(|a| Vec3::from(a.n)).sum::<Vec3>().normalize_or_zero();
+    let mut n = v
+        .iter()
+        .map(|a| Vec3::from(a.n))
+        .sum::<Vec3>()
+        .normalize_or_zero();
     if n == Vec3::ZERO || !n.is_finite() {
         n = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
     }
@@ -382,4 +555,31 @@ fn terrain_surface(v: &[Vertex; 3], p: [Vec3; 3]) -> [f32; 4] {
     c = c.lerp(Vec3::new(0.72, 0.75, 0.80), snow);
     c = Vec3::new(0.50, 0.376, 0.198).lerp(c, smoothstep(0.55, 5.8, centre.y));
     [c.x, c.y, c.z, 0.]
+}
+
+#[test]
+fn octahedral_normals_preserve_plane_and_finish() {
+    use glam::Vec2;
+    for face in [
+        Vec3::X,
+        Vec3::NEG_X,
+        Vec3::Y,
+        Vec3::NEG_Y,
+        Vec3::Z,
+        Vec3::NEG_Z,
+        Vec3::new(-0.6, 0.7, -0.4).normalize(),
+    ] {
+        for finish in [-1, 0, 1, 3, 32, 89, 253] {
+            let packed = encode_face(face, finish as f32) as u32;
+            assert_eq!((packed >> 16) as i32 - 2, finish);
+            let (x, y) = ((packed & 255) as f32, (packed >> 8 & 255) as f32);
+            let q = Vec2::new(x, y) * (2. / 255.) - Vec2::ONE;
+            let mut n = q.extend(1. - q.abs().element_sum());
+            if n.z < 0. {
+                n.x = (1. - q.y.abs()).copysign(q.x);
+                n.y = (1. - q.x.abs()).copysign(q.y);
+            }
+            assert!(n.normalize().dot(face) > 0.9998);
+        }
+    }
 }

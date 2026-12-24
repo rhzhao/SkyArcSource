@@ -106,7 +106,7 @@ impl Inputs {
     pub fn new(
         d: &DeviceRef,
         heights: &[f32],
-        ridge: &[[u8;4]],
+        ridge: &[[u8; 4]],
         blocks: &[[f32; 4]],
     ) -> Result<Self, String> {
         let n = NOISE_SIDE;
@@ -140,7 +140,14 @@ impl Inputs {
             include_bytes!("../../assets/grove.rgba8"),
         )?;
         let s = side("ridge mask", ridge.len())?;
-        let ridge_mask = upload(d,"ridge mask",[s,s],MTLPixelFormat::RGBA8Unorm,4,bytemuck::cast_slice(ridge))?;
+        let ridge_mask = upload(
+            d,
+            "ridge mask",
+            [s, s],
+            MTLPixelFormat::RGBA8Unorm,
+            4,
+            bytemuck::cast_slice(ridge),
+        )?;
         let zero = [[0f32; 4]];
         let cells = if blocks.is_empty() { &zero[..] } else { blocks };
         let blocks = buffer(d, bytemuck::cast_slice(cells))

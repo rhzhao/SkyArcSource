@@ -81,7 +81,7 @@ impl Rays {
         objc::rc::autoreleasepool(|| build_inner(d, q, vertices, triangles))
     }
 
-    pub(super) fn bind(&self, encoder: &RenderCommandEncoderRef,slot:u64) {
+    pub(super) fn bind(&self, encoder: &RenderCommandEncoderRef, slot: u64) {
         // setFragmentAccelerationStructure also makes it resident for the pass.
         encoder.set_fragment_acceleration_structure(slot, Some(&self.structure));
     }

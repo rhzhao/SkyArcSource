@@ -54,7 +54,9 @@ impl Camera {
             (forward * d.y / (-self.pitch.to_radians().sin()).max(0.38) - right * d.x) * scale;
         self.limit()
     }
-    pub fn vp(&self, size: Vec2) -> Mat4 {self.local_vp(size)*Mat4::from_translation(-self.eye)}
+    pub fn vp(&self, size: Vec2) -> Mat4 {
+        self.local_vp(size) * Mat4::from_translation(-self.eye)
+    }
     pub fn local_vp(&self, size: Vec2) -> Mat4 {
         let (s, c) = self.pitch.to_radians().sin_cos();
         Mat4::perspective_infinite_reverse_rh(
@@ -110,7 +112,12 @@ fn map_coordinates() {
 
 // Dev camera 7 is composed at the pilot's eye with the cockpit projection.
 // Sample::camera_at only knows about the exterior views.
-pub(super) fn flight(s: &crate::session::Sample, view: u8, orbit: Vec2, aspect: f32) -> (Vec3, Mat4) {
+pub(super) fn flight(
+    s: &crate::session::Sample,
+    view: u8,
+    orbit: Vec2,
+    aspect: f32,
+) -> (Vec3, Mat4) {
     if view == 7 {
         let head = Mat4::from_rotation_y(-orbit.x) * Mat4::from_rotation_x(orbit.y - 0.081);
         if let Some(c) = sky_view::Eye::desktop(aspect).compose(s.q, head) {
