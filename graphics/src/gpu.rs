@@ -6,8 +6,6 @@ mod cloud_bench;
 mod crowns;
 mod flight_rays;
 mod pages;
-mod pages_plain;
-mod pages_trial;
 mod stream;
 mod surf;
 mod traffic;
@@ -649,7 +647,7 @@ pub struct Renderer {
     sky_pipe: w::RenderPipeline,
     air_pipe: w::RenderPipeline,
     land_pipe: w::RenderPipeline,
-    city: pages_trial::Slot,
+    city: [CityPipelines; 2],
     ridge_pipe: w::RenderPipeline,
     mirror_ridge: MirrorPipelines,
     trees: w::RenderPipeline,
@@ -859,6 +857,13 @@ impl Renderer {
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Arc daylight"),
             source: w::ShaderSource::Wgsl(scene_source()),
+        });
+        // The night renderer, shared with twilight, keeps the scene module.
+        let city_pages = (!night_only).then(|| {
+            d.create_shader_module(w::ShaderModuleDescriptor {
+                label: Some("City pages"),
+                source: w::ShaderSource::Wgsl(pages::source(&scene_source()).into()),
+            })
         });
         let (msaa, depth) = targets(gpu, size, samples);
         let shadow = view(&attachment(
@@ -1114,8 +1119,8 @@ impl Renderer {
                 attributes: &w::vertex_attr_array![3=>Float32x4,4=>Float32x4,5=>Float32x4],
             },
         ];
-        let make_with =
-            |front: &w::ShaderModule, vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool, samples: u32| {
+        let make =
+            |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool, samples: u32| {
                 let shade = fs.is_empty() || fs == "solar_depth";
                 let sky_volume = fs == "cloud_fs";
                 let targets = [Some(w::ColorTargetState {
@@ -1158,7 +1163,10 @@ impl Renderer {
                         compilation_options: Default::default(),
                     },
                     fragment: (!fs.is_empty()).then_some(w::FragmentState {
-                        module: front,
+                        module: match &city_pages {
+                            Some(module) if pages::ENTRIES.contains(&fs) => module,
+                            _ => &shader,
+                        },
                         entry_point: Some(fs),
                         targets: if shade { &[] } else { &targets },
                         compilation_options: Default::default(),
@@ -1191,9 +1199,6 @@ impl Renderer {
                     cache: None,
                 })
             };
-        let make = |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool, samples: u32| {
-            make_with(&shader, vs, fs, buffers, alpha, samples)
-        };
         let pipe = |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool| {
             make(vs, fs, buffers, alpha, samples)
         };
@@ -1205,9 +1210,14 @@ impl Renderer {
             }
         };
         let city_pipes = |vs: &str, depth_vs: &str, layout: &[w::VertexBufferLayout]| {
-            let main = pipe(vs, "land_fs", layout, false);
+            let [plain, clipped] = if vs == "facade_vs" && !night_only {
+                pages::ENTRIES
+            } else {
+                ["land_fs", "mirror_land_fs"]
+            };
+            let main = pipe(vs, plain, layout, false);
             CityPipelines {
-                mirror: mirrors(vs, "land_fs", "mirror_land_fs", layout, &main),
+                mirror: mirrors(vs, plain, clipped, layout, &main),
                 depth: pipe(depth_vs, "", layout, false),
                 main,
             }
@@ -1260,7 +1270,6 @@ impl Renderer {
         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
         let plume_pipe = pipe("plume_vs", "plume_fs", &[], true);
-        let city_pipelines = pages_trial::extend(d, samples, &make_with, &facade, city_pipelines);
         Self {
             review_view:std::cell::Cell::new(None),
             post: crate::post::Post::new(gpu, size),
@@ -2130,6 +2139,7 @@ impl Renderer {
 fn shaders_are_valid_even_without_a_gpu() {
     for src in [
         scene_source().as_ref(),
+        pages::source(&scene_source()).as_str(),
         include_str!("../shaders/post.wgsl"),
         include_str!("../shaders/hud.wgsl"),
     ] {
