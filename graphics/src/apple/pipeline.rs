@@ -171,7 +171,7 @@ impl Programs {
         Self::compile(d, true, src)
     }
 
-    fn compile(d: &DeviceRef, rt: bool, src: &str) -> Result<Self, String> {
+    pub(super) fn compile(d: &DeviceRef, rt: bool, src: &str) -> Result<Self, String> {
         let opt = CompileOptions::new();
         let shader = d.new_library_with_source(src, &opt)?;
         let post =

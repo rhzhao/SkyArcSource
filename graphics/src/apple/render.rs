@@ -525,6 +525,7 @@ impl Renderer {
         if let Some(scene) = &mut self.scene {
             v.rays &= !self.disable_rt;
             let before = std::time::Instant::now();
+            scene.urban_arm = trial.as_ref().map_or(b'A', |t| t.iso);
             scene.mist_test = trial.as_ref().map(|t| t.mist_test).unwrap_or_default();
             scene.full_mirror = trial.as_ref().is_some_and(|t| t.full_mirror);
             scene.encode(
@@ -533,7 +534,9 @@ impl Renderer {
                 &s.targets,
                 &v,
                 session,
-                trial.as_ref().is_some_and(|t| t.photos || t.diagnostic),
+                trial
+                    .as_ref()
+                    .is_some_and(|t| t.photos || (t.diagnostic && !t.sweep) || (t.fixed && !t.moving)),
             );
             if let Some(t) = trial.as_mut() {
                 t.enc = before.elapsed().as_secs_f64() * 1e3;

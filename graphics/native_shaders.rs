@@ -341,5 +341,14 @@ pub(super) fn generate() {
     for (name, rt) in [("apple", false), ("hardware", true)] {
         fs::write(dir.join(format!("{name}.metal")), compile(&scene(rt), rt)).unwrap();
     }
+    let w=scene(true);
+    let is_night="fn at_night()->bool {return g.sun.w==0.;}";
+    assert_eq!(w.matches(is_night).count(),1);
+    let night=w.replace(is_night,"fn at_night()->bool {return true;}");
+    fs::write(dir.join("night.metal"), compile(&night,true)).unwrap();
+    let old="let ridge=mix(grass*trees,crags(p,scale)*(.65+.48*v+.31*c),rock);";
+    assert_eq!(w.matches(old).count(),1);
+    let crag=w.replace(old,"var ridge=grass*trees; if rock>0. {ridge=mix(ridge,crags(p,scale)*(.65+.48*v+.31*c),rock);}");
+    fs::write(dir.join("crag.metal"), compile(&crag,true)).unwrap();
     fs::write(dir.join("post.metal"), compile(&shader("post"), false)).unwrap();
 }

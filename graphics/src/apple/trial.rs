@@ -28,6 +28,15 @@ struct Row {
 }
 pub(super) struct Trial {
     pub photos: bool,
+    pub iso: u8,
+    pub fixed: bool,
+    pub moving: bool,
+    pub sweep: bool,
+    segment: f32,
+    seconds: f32,
+    samples: usize,
+    plan: Vec<(u8, u8, u8, usize)>, // pipeline, block, slot, sample pose
+
     pub diagnostic: bool,
     pub full_mirror: bool,
     pub mist_test: super::scene::MistTest,
@@ -68,6 +77,7 @@ impl Trial {
             return None;
         }
         let photos = mode == "photos";
+        let sweep=arg("--moving-counters").is_some() && mode=="stages";
         let mut order: Vec<_> = (0..4 * LEGS.len())
             .filter(|i| match mode {
                 "city" => matches!(i % LEGS.len(), 5 | 6),
@@ -88,6 +98,56 @@ impl Trial {
         {
             order.retain(|i| i + 1 == n);
         }
+        let mut plan = Vec::new();
+        let mut seconds = 2.15;
+        let mut samples = 11;
+        if let Some(arms) = arg("--isolate") {
+            let ids = arg("--shots")?
+                .split(',')
+                .map(|x| x.parse::<usize>().ok())
+                .collect::<Option<Vec<_>>>()?;
+            seconds = arg("--seconds")
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(seconds)
+                .clamp(1.8, 10.);
+            samples = arg("--samples")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(samples)
+                .clamp(6, 60);
+            let series = arg("--series")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1)
+                .clamp(1, 61);
+            if !matches!(mode, "stages" | "photos" | "timing")
+                || !arms.bytes().all(|v| b"ANVC".contains(&v))
+                || arms.len() > 24
+                || (!photos && series != 1)
+            {
+                return None;
+            }
+            order.clear();
+            for id in ids {
+                if !(1..=LEGS.len() * 4).contains(&id) {
+                    return None;
+                }
+                if photos {
+                    for (slot, x) in arms.bytes().enumerate() {
+                        for k in 0..series {
+                            order.push(id - 1);
+                            plan.push((x, x, slot as u8, k));
+                        }
+                    }
+                } else {
+                    for x in arms.bytes() {
+                        let abba = if arg("--reverse").is_some() {[x,b'A',b'A',x]} else {[b'A',x,x,b'A']};
+                        for (slot, v) in abba.into_iter().enumerate() {
+                            order.push(id - 1);
+                            plan.push((v, x, slot as u8, 0));
+                        }
+                    }
+                }
+            }
+        }
         if order.is_empty() {
             return None;
         }
@@ -107,7 +167,13 @@ impl Trial {
         }
         eprintln!("Duo start mode={mode} run={label} legs={}", order.len());
         Some(Self {
-            photos,
+            photos, sweep, moving:arg("--traverse").is_some(),
+            fixed: !plan.is_empty(),
+            plan,
+            iso: arg("--flight-arm").and_then(|s|s.bytes().next()).unwrap_or(b'A'),
+            seconds,
+            samples,
+            segment: 0.,
             diagnostic: mode == "stages",
             full_mirror: args.iter().any(|a| a == "--full-mirror"),
             mist_test: match arg("--mist-test") {
@@ -159,7 +225,29 @@ impl Trial {
             let elapsed = now
                 .duration_since(*self.epoch.get_or_insert(now))
                 .as_secs_f32();
-            let t = if self.photos || self.diagnostic {
+            self.segment = elapsed;
+            if self.fixed && !self.photos && !self.diagnostic && elapsed >= self.seconds {
+                self.cursor += 1;
+                self.epoch = None;
+                continue;
+            }
+            let t = if self.fixed {
+                let (v, arm, slot, index) = self.plan[self.cursor];
+                self.iso = v;
+                if self.repeat == 0
+                    && (self.photos || self.diagnostic || elapsed == 0.)
+                    && slot == 0
+                    && index == 0
+                {
+                    eprintln!(
+                        "ISO {:02} {} thermal={}",
+                        n + 1,
+                        arm as char,
+                        self.thermal.0
+                    );
+                }
+                if self.moving { l.photo - self.seconds*0.5 + elapsed } else {l.photo + (index as f32) / 45.}
+            } else if self.sweep { elapsed - warm } else if self.photos || self.diagnostic {
                 l.photo
             } else {
                 elapsed - warm
@@ -170,9 +258,9 @@ impl Trial {
                 continue;
             }
             let id = route::number(self.period as usize, i);
-            if self.id != id {
+            if (self.moving && elapsed == 0.) || self.id != id || (self.fixed && self.photos && self.plan[self.cursor].3 == 0) {
                 let cut = self.id + 1 != id || warm > 0. || self.id == 0;
-                if cut || self.photos || self.diagnostic {
+                if cut || self.photos || self.diagnostic || self.fixed {
                     *s = Session::new(10, true);
                 }
                 self.id = id;
@@ -184,10 +272,9 @@ impl Trial {
             route::fly(s, i, t);
             self.pose = route::at(i, t);
             self.local = t;
-            if self
-                .checked
-                .is_none_or(|prev| now.duration_since(prev).as_secs_f32() >= 0.5)
-            {
+            if self.checked.is_none_or(|prev| {
+                now.duration_since(prev).as_secs_f32() >= if self.fixed { 0.1 } else { 0.5 }
+            }) {
                 unsafe {
                     let info: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
                     self.thermal = (
@@ -277,6 +364,18 @@ impl Trial {
         self.cpu.elapsed().as_secs_f64()*1e3,self.hud,self.enc,self.wait,
         self.thermal.0,self.thermal.1,d.current_allocated_size(),stream as u8,std::mem::take(&mut self.rejected),
         v.quality,v.rays as u8,fx as u8,input[0],input[1],out[0],out[1]);
+        if self.fixed && !self.diagnostic && !self.photos && self.segment == 0. {
+            self.epoch = Some(Instant::now());
+        }
+        let (arm, block, slot, k) = self
+            .plan
+            .get(self.cursor)
+            .copied()
+            .unwrap_or((self.iso, self.iso, 0, 0));
+        let prefix = format!(
+            "{prefix},{},{},{},{},{},{},{:.6}",
+            self.cursor, arm as char, block as char, slot, self.repeat, k, self.segment
+        );
         self.frames.push(Row { prefix, stamp });
     }
     pub fn start_diagnostic(&mut self, d: &DeviceRef) {
@@ -291,10 +390,11 @@ impl Trial {
     pub fn diagnostic_finished(&mut self, cmd: &CommandBufferRef) {
         cmd.wait_until_completed();
         if cmd.status() == MTLCommandBufferStatus::Completed {
-            super::stages::finish(self.id, self.repeat);
+            super::stages::finish(if self.fixed { self.cursor } else { self.id }, self.repeat);
         }
         self.repeat += 1;
-        if self.repeat >= 9 {
+        if self.sweep{return}
+        if self.repeat >= if self.fixed { self.samples } else { 9 } {
             self.repeat = 0;
             self.cursor += 1;
         }
@@ -318,7 +418,12 @@ impl Trial {
         for c in bytes.chunks_exact_mut(4) {
             c.swap(0, 2)
         }
-        let dest = self.path.join(format!("{:02}.png", self.id));
+        let dest = self.path.join(if self.fixed {
+            let (arm, _, slot, k) = self.plan[self.cursor];
+            format!("{:02}-{:02}-{}-{:02}.png", self.id, slot, arm as char, k)
+        } else {
+            format!("{:02}.png", self.id)
+        });
         let mut png = png::Encoder::new(
             io::BufWriter::new(fs::File::create(&dest)?),
             w as u32,
@@ -348,7 +453,7 @@ impl Trial {
     }
     fn flush(&self) -> io::Result<()> {
         let mut out = io::BufWriter::new(fs::File::create(self.path.join("flight.csv"))?);
-        writeln!(out,"id,period,scene,city,t,x,y,z,speed,mach,bank,yaw,pitch,cpu_ms,hud_ms,encode_ms,drawable_ms,thermal,low_power,allocated_bytes,streaming,skips,quality,rt,fx,w,h,out_w,out_h,present_s,gpu_start_s,gpu_end_s,status,interrupted,mist_test,full_mirror")?;
+        writeln!(out,"id,period,scene,city,t,x,y,z,speed,mach,bank,yaw,pitch,cpu_ms,hud_ms,encode_ms,drawable_ms,thermal,low_power,allocated_bytes,streaming,skips,quality,rt,fx,w,h,out_w,out_h,step,variant,block,slot,rep,pose,segment_s,present_s,gpu_start_s,gpu_end_s,status,interrupted,mist_test,full_mirror")?;
         for r in &self.frames {
             let s = *r.stamp.lock().unwrap();
             let (a, b, code) = s.gpu.unwrap_or_default();
