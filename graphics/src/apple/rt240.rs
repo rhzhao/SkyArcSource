@@ -2,7 +2,7 @@
 use super::{phase242, pick240::Pick};
 use std::{cell::Cell, sync::{OnceLock, atomic::{AtomicBool, Ordering}}};
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Arm { A, S, M, SM, SR, K, KR, KM, KRM }
+enum Arm { A, S, M, SM, SR, K, KR, KM, KRM, Z, ZR, ZM }
 #[derive(Clone, Copy, Debug)]
 struct Config { name: &'static str, arm: Arm, library: Pick, phase: Option<u8>, route: u8, burst: u8, nora: bool }
 const OFF: Config = Config {name:"A", arm:Arm::A, library:Pick::A, phase:None, route:0, burst:0, nora:false};
@@ -23,6 +23,10 @@ const HELPER_ARMS: [(&str, Arm, Pick); 3] = [
 // 246g: standalone G (62/63) and GFM (72/73 + M4 mirror culling); no phase242.
 const TERRAIN_ARMS: [(&str, Arm, Pick); 2] = [
     ("G",Arm::A,Pick::G), ("GFM",Arm::M,Pick::Gf),
+];
+// 247: conservative sun-space scissor on Original A LeafKey (pure Rust; no phase242).
+const SCISSOR_ARMS: [(&str, Arm, Pick); 3] = [
+    ("Z",Arm::Z,Pick::A), ("ZR",Arm::ZR,Pick::A), ("ZFM",Arm::ZM,Pick::F),
 ];
 impl Config {
     /// The set to build beside A. None for ordinary launches and for A S M SM SR without a phase.
@@ -58,6 +62,17 @@ fn parse(args:&[String], trial:bool)->Option<Config>{
     }
     if let Some(&(name,arm,library))=TERRAIN_ARMS.iter().find(|a|a.0==wanted) {
         if arm==Arm::M && !mode.starts_with("nora"){return None}
+        let route=match value("--route240")? {"0"=>0,"1"=>1,"2"=>2,"3"=>3,_=>return None};
+        if route!=0 && !mode.starts_with("nora"){return None}
+        let burst=if args.iter().any(|s|s=="--burst240") {
+            if mode!="nora-photos" {return None}
+            match value("--burst240")? {"4"=>4,"8"=>8,_=>return None}
+        } else {0};
+        if args.iter().any(|s|s=="--phase242") {return None}
+        return Some(Config{name,arm,library,phase:None,route,burst,nora:mode.starts_with("nora")});
+    }
+    if let Some(&(name,arm,library))=SCISSOR_ARMS.iter().find(|a|a.0==wanted) {
+        if arm==Arm::ZM && !mode.starts_with("nora"){return None}
         let route=match value("--route240")? {"0"=>0,"1"=>1,"2"=>2,"3"=>3,_=>return None};
         if route!=0 && !mode.starts_with("nora"){return None}
         let burst=if args.iter().any(|s|s=="--burst240") {
@@ -118,7 +133,10 @@ pub(super) fn shared_low()->bool{matches!(cfg().arm,Arm::K|Arm::KR|Arm::KM|Arm::
 pub(super) fn shadow()->bool{matches!(cfg().arm,Arm::S|Arm::SR|Arm::SM)}
 pub(super) fn force()->bool{matches!(cfg().arm,Arm::SR|Arm::KR|Arm::KRM)}
 /// M4 tile culling is enabled only on the 4 Nora/Stress240 Arc07 test routes.
-pub(super) fn mirror()->bool{cfg().nora && matches!(cfg().arm,Arm::M|Arm::SM|Arm::KM|Arm::KRM)}
+/// Z / ZR / ZFM: conservative sun-space scissor on Original A's LeafKey (disjoint from S/K).
+pub(super) fn scissor()->bool{matches!(cfg().arm,Arm::Z|Arm::ZR|Arm::ZM)}
+pub(super) fn scissor_force()->bool{matches!(cfg().arm,Arm::ZR)}
+pub(super) fn mirror()->bool{cfg().nora && matches!(cfg().arm,Arm::M|Arm::SM|Arm::KM|Arm::KRM|Arm::ZM)}
 pub(super) fn route()->u8{cfg().route}
 pub(super) fn burst()->usize{cfg().burst as usize}
 pub(super) fn label(i:usize)->&'static str{
@@ -311,6 +329,43 @@ mod tests {
             }
         }
         for bad in ["g","gf","GF","gfm","GM","FG","FGM","SG","SGF","KG","KGFM","HG","HGFM","GD","GFD"] {
+            assert!(get(&format!("--duo nora-fixed --arm240 {bad} --route240 0"),true).is_none(),"{bad}");
+        }
+    }
+    #[test]fn scissor247_arms_are_isolated_and_forbid_phase_switch(){
+        for mode in ["nora","nora-fixed","nora-photos","nora-stages"] {
+            for route in 0..4 {
+                for (name,arm,library,want_force,want_mirror) in [
+                    ("Z",Arm::Z,Pick::A,false,false),
+                    ("ZR",Arm::ZR,Pick::A,true,false),
+                    ("ZFM",Arm::ZM,Pick::F,false,true),
+                ] {
+                    let c=get(&format!("--duo {mode} --arm240 {name} --route240 {route}"),true).unwrap();
+                    assert_eq!((c.name,c.arm,c.library,c.phase,c.nora),(name,arm,library,None,true));
+                    assert!(matches!(c.arm,Arm::Z|Arm::ZR|Arm::ZM));
+                    assert!(!matches!(c.arm,Arm::S|Arm::SR|Arm::SM|Arm::K|Arm::KR|Arm::KM|Arm::KRM));
+                    assert_eq!(matches!(c.arm,Arm::ZR),want_force);
+                    assert_eq!(c.nora && matches!(c.arm,Arm::ZM),want_mirror);
+                }
+            }
+        }
+        assert_eq!(get("--duo nora-photos --arm240 Z --route240 1 --burst240 4",true).unwrap().burst,4);
+        assert!(get("--duo nora-fixed --arm240 Z --route240 1 --burst240 4",true).is_none());
+        for mode in ["timing","photos","stages"] {
+            for (name,arm) in [("Z",Arm::Z),("ZR",Arm::ZR)] {
+                let c=get(&format!("--duo {mode} --arm240 {name} --route240 0"),true).unwrap();
+                assert_eq!((c.arm,c.library,c.phase,c.nora),(arm,Pick::A,None,false));
+                assert!(get(&format!("--duo {mode} --arm240 {name} --route240 1"),true).is_none());
+            }
+            assert!(get(&format!("--duo {mode} --arm240 ZFM --route240 0"),true).is_none());
+        }
+        for arm in ["Z","ZR","ZFM"] {
+            assert!(get(&format!("--duo nora-fixed --arm240 {arm} --route240 0"),false).is_none());
+            for bad in ["--phase242 0","--phase242 1","--rt-off","--arc49","--drone","--experiment218 C"] {
+                assert!(get(&format!("--duo nora-fixed --arm240 {arm} --route240 0 {bad}"),true).is_none(),"{arm} {bad}");
+            }
+        }
+        for bad in ["z","zr","zfm","ZF","ZM","ZRFM","SZ","KZ","ZH","ZG","FZ"] {
             assert!(get(&format!("--duo nora-fixed --arm240 {bad} --route240 0"),true).is_none(),"{bad}");
         }
     }

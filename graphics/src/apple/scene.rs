@@ -24,6 +24,8 @@ pub(super) mod leaf_hold;
 use leaf_hold::LeafHold;
 #[path = "leaf_shared.rs"]
 pub(super) mod leaf_shared;
+#[path = "leaf_scissor.rs"]
+pub(super) mod leaf_scissor;
 
 type Encoder = RenderCommandEncoderRef;
 const TRI: MTLPrimitiveType = MTLPrimitiveType::Triangle;
@@ -310,6 +312,8 @@ pub(super) struct Scene {
     // Saved before each measured frame so `cancel_uploads` keeps retry idempotence.
     prev_leaf_hold: Option<LeafHold>,
     prev_leaf_tiles: Option<LeafTiles>,
+    leaf_scissor: leaf_scissor::State,
+    prev_leaf_scissor: leaf_scissor::State,
     low_avenues: Option<[Vec3; 2]>,
     /// K-family arms only: low street plants and the two shared-hub pipelines.
     low_street: Vec<[f32; 4]>,
@@ -873,6 +877,8 @@ impl Scene {
             leaf_tiles: None,
             prev_leaf_hold: None,
             prev_leaf_tiles: None,
+            leaf_scissor: leaf_scissor::State::default(),
+            prev_leaf_scissor: leaf_scissor::State::default(),
             low_avenues,
             low_street,
             shared_low,
@@ -884,10 +890,12 @@ impl Scene {
         self.effects.cancel_uploads(cmd);
         self.leaf_hold = self.prev_leaf_hold;
         self.leaf_tiles = self.prev_leaf_tiles;
+        self.leaf_scissor = self.prev_leaf_scissor;
     }
     pub fn invalidate_shadows(&mut self) {
         self.cell = None;
         self.leaves = None;
+        self.leaf_scissor = leaf_scissor::State::default();
     }
     pub fn supports_rt(&self) -> bool {
         self.rt.is_some()
@@ -1130,6 +1138,7 @@ impl Scene {
         if measured {
             self.prev_leaf_hold = self.leaf_hold;
             self.prev_leaf_tiles = self.leaf_tiles;
+            self.prev_leaf_scissor = self.leaf_scissor;
         }
         let clear_day = use_shared_low(time, v, !map, hardware.is_some(), &u);
         let shadow_day = time == TimeOfDay::Day
@@ -1383,8 +1392,24 @@ impl Scene {
                     }
                 }
             }
+            let scissor_active = super::rt240::scissor() && hold.is_none();
+            if !scissor_active && self.leaf_scissor.valid.is_some() {
+                if self.leaf_scissor.valid != Some(leaf_scissor::Rect::FULL) {
+                    self.leaves = None;
+                }
+                self.leaf_scissor = leaf_scissor::State::default();
+            }
             if super::rt240::force() && hold.is_some() {self.leaves = None;}
-            if self.leaves.as_ref() != Some(&key) {
+            let scissor_draw = if scissor_active {
+                let need = leaf_scissor::required_rect(v.vp, eye, absolute, time.sun(), u.leaf_center);
+                let key_hit = self.leaves.as_ref() == Some(&key);
+                self.leaf_scissor.plan(need, key_hit, clear, super::rt240::scissor_force())
+            } else if self.leaves.as_ref() != Some(&key) {
+                Some(leaf_scissor::Rect::FULL)
+            } else {
+                None
+            };
+            if let Some(draw_rect) = scissor_draw {
                 let e = pass("Foliage sunlight", None, Some(&self.foliage));
                 if measured && super::rt240::enabled() {
                     super::rt240::redrawn();
@@ -1402,6 +1427,9 @@ impl Scene {
                     e.set_scissor_rect(MTLScissorRect { x: edge, y: edge, width: side, height: side });
                 } else {
                     send(e, &u);
+                    if scissor_active {
+                        e.set_scissor_rect(draw_rect.to_mtl());
+                    }
                 }
                 self.inputs.bind(e);
                 e.set_render_pipeline_state(match self.shared_low.as_ref().filter(|_| use_shared) {
@@ -1413,12 +1441,16 @@ impl Scene {
                     e.draw_primitives_instanced(TRI, 0, 12, a.length() / 44);
                 }
                 for tile in &self.land.tiles {
+                    // Keep every original caster, including refined shoreline and off-screen trees.
                     if key.contains(tile.id) {
                         self.stream.active[&tile.id].shadow_grove(e);
                     }
                 }
                 e.end_encoding();
                 self.leaves = Some(key);
+                if scissor_active {
+                    self.leaf_scissor.valid = Some(draw_rect);
+                }
             }
         }
         let mut sea =

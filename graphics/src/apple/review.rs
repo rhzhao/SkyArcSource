@@ -867,14 +867,15 @@ fn lab240(){
                 let u=rec.use242;
                 assert!(!u.refused, "refused frame {n} {u:?}");
                 assert_eq!(u.asked,rec.library);
-                let cand=phase.map_or(matches!(arm.as_str(),"F"|"FM"|"KFM"|"KFRM"|"SF"|"D"|"SD"|"FD"|"SFD"|"H"|"HF"|"HFM"|"G"|"GFM"),|j|((n/8)%2)^usize::from(j)==1);
+                let cand=phase.map_or(matches!(arm.as_str(),"F"|"FM"|"KFM"|"KFRM"|"SF"|"D"|"SD"|"FD"|"SFD"|"H"|"HF"|"HFM"|"G"|"GFM"|"ZFM"),|j|((n/8)%2)^usize::from(j)==1);
                 assert_eq!(cand,u.candidate);
-                let extra=if cand{match arm.as_str(){"F"|"FM"|"KFM"|"KFRM"|"SF"=>10,"D"|"SD"=>20,"FD"|"SFD"=>30,"H"=>40,"HF"|"HFM"=>50,"G"=>60,"GFM"=>70,_=>0}}else{0};
+                let extra=if cand{match arm.as_str(){"F"|"FM"|"KFM"|"KFRM"|"SF"|"ZFM"=>10,"D"|"SD"=>20,"FD"|"SFD"=>30,"H"=>40,"HF"|"HFM"=>50,"G"=>60,"GFM"=>70,_=>0}}else{0};
                 assert_eq!(rec.library,2+period+extra);
                 let want_k=period==0 && matches!(arm.as_str(),"K"|"KR"|"KM"|"KFM"|"KFRM");
                 assert_eq!(data.shared_k,want_k,"shared K mismatch frame {n}");
                 if want_k && matches!(arm.as_str(),"KR"|"KFRM") {assert_eq!(data.redraw,1,"forced redraw missed frame {n}");}
-                let want_m=matches!(arm.as_str(),"M"|"SM"|"FM"|"KM"|"KFM"|"KFRM"|"HFM"|"GFM");
+                if period<=1 && arm=="ZR" {assert_eq!(data.redraw,1,"forced scissor redraw missed frame {n}");}
+                let want_m=matches!(arm.as_str(),"M"|"SM"|"FM"|"KM"|"KFM"|"KFRM"|"HFM"|"GFM"|"ZFM");
                 assert!(data.skipped<=data.reflected && (!data.mirror_m || want_m) && (data.mirror_m || data.skipped==0),"mirror mismatch frame {n}");
                 if let Some(im)=picture{im.save();}
                 writeln!(file,"{n},{k},{time:.6},{period},{arm},{id},{x},{y},{z},{cx},{cy},{cz},{cpu:.5},{:.5},{},{},{},{},{},{count},{bytes},{},{},{},{},{}",
@@ -884,6 +885,6 @@ fn lab240(){
     });
     file.flush().unwrap();
     rt240::stop();
-    assert!(!rt240::mirror()&&!rt240::shadow()&&!rt240::shared_low()&&!rt240::force()&&rt240::route()==0);
+    assert!(!rt240::mirror()&&!rt240::shadow()&&!rt240::shared_low()&&!rt240::force()&&!rt240::scissor()&&!rt240::scissor_force()&&rt240::route()==0);
     eprintln!("Lab240 done Arc07 {arm} {id} {period}");
 }
