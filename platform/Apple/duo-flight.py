@@ -4,7 +4,9 @@
 Launch, export this run alone and check its completeness. Never install an app
 or read unrelated device files. Analysis of saved data needs no device.
 """
-import argparse
+import argparse, os
+ARM=int(os.environ["LAB_ARM"])
+assert ARM in range(4)
 import collections
 import csv
 import datetime
@@ -60,6 +62,7 @@ def validate(path, mode, ids, mist=None, full_mirror=False, weather=0, *, first=
     if list(dict.fromkeys(r['id'] for r in rows)) != ids:
         raise ValueError('Route incomplete or out of order')
     for r in rows:
+        if int(r['arm'])!=ARM or int(r['specialized'])!=int(weather==0): raise ValueError('Wrong D arm')
         if int(r.get('weather', 0)) != weather:
             raise ValueError('Wrong weather for capture')
         if int(r.get('mist_test', 0)) != (None, 'direct', 'clear').index(mist) or int(r.get('full_mirror', 0)) != int(full_mirror):
@@ -116,6 +119,7 @@ def record(device, output, run, opts):
     args = ['xcrun', 'devicectl', 'device', 'process', 'launch', '--device', device,
             '--terminate-existing', '--console', '--timeout', '1200', BUNDLE, '--',
             '--quality', '1', '--duo', opts.mode, '--run', run]
+    args+=['--flight-arm',str(ARM)]
     if opts.photo_weather:
         args += ['--photo-weather', str(opts.photo_weather)]
     if opts.full_mirror:
@@ -180,12 +184,13 @@ def main():
     installer = runpy.run_path(str(ROOT / 'install-duo.py'))
     device, _ = installer['duo']()
     build = int(installer['device_build'](device) or 0)
+    assert build==206 and opts.period==1
     if build < (198 if opts.photo_weather else 171 if opts.mist_test or opts.full_mirror else 170 if opts.mode == 'shock' else 167 if opts.mode == 'stages' else 166):
         ap.error('The installed app lacks this test mode')
     run = f'{opts.mode}-{build}-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S-') + secrets.token_hex(3)
     output = opts.output.resolve() / run
     output.mkdir(parents=True, exist_ok=False)
-    (output / 'run.json').write_text(json.dumps(dict(build=build, mode=opts.mode, ids=ids, run=run, mist_test=opts.mist_test, full_mirror=opts.full_mirror, weather=opts.photo_weather)))
+    (output / 'run.json').write_text(json.dumps(dict(arm=ARM,build=build, mode=opts.mode, ids=ids, run=run, mist_test=opts.mist_test, full_mirror=opts.full_mirror, weather=opts.photo_weather)))
     print('Saving', output, flush=True)
     record(device, output, run, opts)
     print('Validated rows', validate(output / 'data', opts.mode, ids, opts.mist_test, opts.full_mirror, opts.photo_weather))

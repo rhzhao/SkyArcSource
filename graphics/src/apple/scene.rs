@@ -137,6 +137,14 @@ fn night_town_requires_a_matching_main_flight_frame() {
     assert!(!use_night_town(night, 1, true, true, &frame));
 }
 
+pub(super) fn lab_arm() -> u8 {
+    static ARM: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ARM.get_or_init(|| {
+        let mut args = std::env::args().skip_while(|x| x != "--flight-arm");
+        args.nth(1).map_or(0,|x| x.parse::<u8>().unwrap())
+    })
+}
+pub(super) static OBS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 struct Cars {
     v: Buffer,
     i: Buffer,
@@ -389,7 +397,7 @@ impl Scene {
         data: &Uniforms,
     ) {
         let pipes = &self.raster;
-        for depth in [&self.shadow, &self.district, &self.foliage] {
+        for depth in [&self.shadow, &self.district, &self.foliage].into_iter().chain(self.landing_depth.iter()) {
             begin_pass(cmd, "Discarded depth", None, Some(depth), false).end_encoding();
         }
         for rgb in [&t.mirror, &t.cloud] {
@@ -902,7 +910,10 @@ impl Scene {
         let specialized = self.daylight.is_some() && use_daylight(time, v, !map, hardware.is_some(), &u);
         let pipes = self.daylight.as_ref().filter(|_| specialized).unwrap_or(pipes);
         let clear = self.clear_dusk.is_some() && use_clear_dusk(specialized, time, &u);
-        let pipes = self.clear_dusk.as_ref().filter(|_| clear).unwrap_or(pipes);
+        let arm = lab_arm();
+        OBS.store(u8::from(clear),std::sync::atomic::Ordering::Relaxed);
+        let pipes = self.clear_dusk.as_ref().filter(|_| clear && arm & 2 != 0).unwrap_or(pipes);
+        let clear = clear && arm & 1 != 0;
         if clear {
             // Still 1 m per texel. Even on the snap boundary all receivers
             // plus a filter margin fit in the light plane (60+620+2 < 768).
@@ -1027,6 +1038,7 @@ impl Scene {
                 }
             }
             if self.leaves.as_ref() != Some(&key) {
+                OBS.fetch_or(2,std::sync::atomic::Ordering::Relaxed);
                 let e = pass("Foliage sunlight", None, Some(&self.foliage));
                 e.set_depth_stencil_state(&self.shade);
                 send(e, &u);

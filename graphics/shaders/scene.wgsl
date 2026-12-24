@@ -465,7 +465,7 @@ fn field_light(q:vec2f,fp:f32)->vec3f {
 // Coordinates are aircraft-relative in both the main view and its mirror.
 fn gear_contact(local:vec3f)->f32{
  if g.canopy_origin.z>.5 || g.flap.w>.5 || g.controls.w<.9 || g.power.w>=9.
-    || dot(local,local)>196. {return 1.;}
+    || local.y>=0. || dot(local,local)>196. {return 1.;}
  let body=transpose(mat3x3f(g.body[0].xyz,g.body[1].xyz,g.body[2].xyz))*local;
  let d=body.xz/vec2f(2.65,7.5);
  let belly=.24*sq(1.-sat(dot(d,d)))*(1.-smoothstep(1.8,5.8,-body.y));
@@ -478,7 +478,7 @@ fn gear_contact(local:vec3f)->f32{
     let dz=local-(g.body*vec4f(hub,0.)).xyz;
     let gap=-dz.y-select(.40,.30,nose);
     let offset=body.xz-hub.xz;
-    let falloff=1.-smoothstep(.015,.46,gap);
+    let falloff=(1.-smoothstep(.015,.46,gap))*(1.-smoothstep(-.12,0.,dz.y));
     let q=offset/vec2f(.56,.76);
     tire=max(tire,.68*sq(1.-sat(dot(q,q)))*falloff);
  }
@@ -618,7 +618,7 @@ fn landscape(s:Surface)->vec4f{
  let nosun=no_direct_sun();
  var vis=0.;
  var jet=1.;
- let landing=airport && (base || (s.part==1. && n.y>.9)) && g.controls.w>.90 && g.power.w<12.;
+ let landing=airport && (base || (s.part==1. && n.y>.9)) && g.flap.w<.5 && g.controls.w>.90 && g.power.w<12.;
  if !nosun {
     let plane=flight_sun(s.p);
     if landing {jet=plane;}
