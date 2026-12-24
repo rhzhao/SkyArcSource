@@ -7,6 +7,7 @@ const liveries=[[navy,turquoise],[red,gold],[blue,white],[purple,orange],[aqua,n
 // engine clearance scale with the parked aircraft rather than the building.
 export function aircraft(kit,detail,nose,z,s,id,variant='jet'){
   const x=nose-21*s,y=24.065+4.05*s,[base,accent]=liveries[id]
+  detail.modules.record('aircraft',variant,x,z)
   const prop=variant==='prop',aft=variant==='regional'
   const at=([u,v,w])=>[x+s*u,y+s*v,z+s*w]
   const skin=(a,b,c,d,col,side=1)=>side>0
@@ -23,6 +24,7 @@ export function aircraft(kit,detail,nose,z,s,id,variant='jet'){
   // A gently curved aperture follows the cabin skin. Recess the dark pane
   // between a brushed surround and an inner rubber gasket.
   function cabinWindow(u,side){
+    detail.modules.place('cabinSurround',x+u*s,y,z,172,side===1?0:Math.PI,s)
     const ring=(radius,standOff,tint)=>Array.from({length:12},(_,i)=>{
       const angle=i*side*tau/12
       const v=.46+.264*radius*Math.sin(angle)
@@ -39,6 +41,7 @@ export function aircraft(kit,detail,nose,z,s,id,variant='jet'){
   }
   // Recessed wheel centres, two rounded shoulders, a distinct rim and hub.
   function wheel(u,v,w,r,width){
+    detail.modules.place('rimAndBrake',...at([u,v,w]),172,w>0?0:Math.PI,[s*r,s*r,s*width/.75])
     const section=[[-1,0],[-1,.71],[-.8,.93],[-.47,1],[.47,1],[.8,.93],
       [1,.71],[1,.58],[.72,.51],[.72,.23],[.91,.17],[.91,0]]
     const stations=section.map(([a,b])=>[s*a*width*.5*Math.sign(w),s*b*r])
@@ -134,6 +137,7 @@ export function aircraft(kit,detail,nose,z,s,id,variant='jet'){
     }else{
       const u=aft?-12.9:2.3,v=aft?1.1:-1.83,j=(aft?2.8:6.24)*side
       part(u-.65,v+.41,j,3.8,1.58,.5,steel)
+      detail.modules.place('compressor',...at([u,v,j]),245,0,s)
       // Rolled intake lip folds inward to a recessed fan and central spinner.
       barrel(u,v,j,[[-3.6,0],[-3.17,.65],[-2.21,.83],[-1.94,1.13],[1.91,1.32],
         [2.33,1.19],[2.27,1.04],[1.36,.91],[1.34,.29],[1.9,0]],
@@ -147,6 +151,7 @@ export function aircraft(kit,detail,nose,z,s,id,variant='jet'){
     // Paired tires and struts. The centre wheels sit on the same y as the
     // apron, including on the smallest turboprop.
     part(-2.4,-2.22,side*3.76,.29,2.54,.29,steel)
+    detail.modules.place('torqueLinks',...at([-2.4,-3.41,side*3.76]),172,0,s)
     for(const w of [3.46,4.06])wheel(-2.4,-3.41,side*w,.64,.48)
     wheel(15,-3.58,side*.24,.47,.38)
     detail.beam(at([-2.4,-3.1,3.76*side]),at([-.25,-1.46,1.21*side]),.18*s,.18*s,alum)
@@ -225,6 +230,7 @@ export function jetway(kit,detail,z,s,id){
 // Ground fleet. +Z is the back of each vehicle.
 export function vehicle(kit,x,z,kind,c=white){
   const b=(u,y,v,w,h,d,t,ry=0,rz=0)=>kit.box(x+u,24.04+y,z+v,w,h,d,t,ry,rz)
+  kit.modules.record('groundSupport',kind,x,z)
   const bus=kind==='bus',tug=kind==='tug',tank=kind==='fuel',rescue=kind==='rescue'
   const len=bus?12:tug?3.8:rescue?9.7:8.5,width=bus||rescue?2.95:2.46
   b(0,.88,0,width,.75,len,c)
@@ -289,6 +295,7 @@ export function vehicle(kit,x,z,kind,c=white){
 // opposite the glass bridge. The belt rises to match the local sill.
 export function beltLoader(kit,z,s){
   const x=1315-11.6*s,front=z+1.57*s,back=z+12.8
+  kit.modules.record('groundSupport','beltLoader',x,z+8)
   const point=(t,side=0,h=0)=>[x+side,24.86+(2.75*s-.86)*t+h,back+(front-back)*t]
   kit.beam(point(0),point(1),.32,1.37,ink)
   kit.box(x,24.62,back-4.77,1.86,.48,6.15,gold)

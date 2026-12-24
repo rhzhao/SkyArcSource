@@ -1,4 +1,5 @@
 import * as T from 'three'
+import {formations,facies,selectedRock,CloseRocks} from './scree.js'
 
 // The airport, harbour entrance, built waterfront and the full low-pass
 // corridor are kept clear, including the radius of the largest skerries.
@@ -25,39 +26,16 @@ function walk(ground,visit){
   }
 }
 
-// One section through each jointed basalt column. A recessed band at
-// wave height gives way to a chipped cornice and a split, sloping crown.
-function profile(small){
-  const shape=small?
-    [[-1,.88],[.18,1],[.77,.78],[1,.39]]:
-    [[-1,1.23],[0,1.08],[.13,.91],[.20,.975],[.63,.89],[.82,.84],[.94,.74],[1,.47]]
-  const sides=small?5:7,p=[]
-  for(let i=0;i<shape.length;i++)for(let k=0;k<sides;k++){
-    const [h,r]=shape[i],a=2*Math.PI*k/sides+.112*h+.10*Math.sin(4*k)
-    const w=r*(1+.084*Math.sin(k*23.2))
-    p.push(Math.sin(a)*w,h,Math.cos(a)*w)
-  }
-  function stitch(rows){
-    const indices=[]
-    for(let i=1;i<rows.length;i++)for(let k=0;k<sides;k++){
-      const n=rows[i-1]*sides+k,m=rows[i-1]*sides+(k+1)%sides
-      const d=(rows[i]-rows[i-1])*sides
-      indices.push(n,m,n+d,n+d,m,m+d)
-    }
-    const last=sides*(shape.length-1)
-    for(let k=1;k<sides-1;k++)indices.push(last,last+k,last+k+1)
-    return new T.Uint16BufferAttribute(indices,1)
-  }
-  return {position:new T.Float32BufferAttribute(p,3),
-          fine:stitch(shape.map((_,i)=>i)),coarse:stitch(small?[0,2,3]:[0,1,4,7])}
-}
-
-const vertex=`
+// Stacks and cobbles inherit the strata of the adjacent headland.
+const vertex=selectedRock+`
 attribute vec4 site,stone;
 uniform float uLow;
 varying vec3 vP,vData;
+varying float vStyle;
 void main(){
-  float seed=stone.w,h=position.y;
+  vStyle=floor(stone.w);
+  vec3 shape=formation(vStyle);
+  float seed=fract(stone.w),h=shape.y;
   float anchor=max(0.,site.y);
   float r=stone.x;
   #ifdef SHINGLE
@@ -68,13 +46,13 @@ void main(){
   float dist=distance(cameraPosition,vec3(site.x,anchor,site.z));
   float fade=smoothstep(range*.73,range,dist);
   vec2 axis=vec2(cos(stone.z),sin(stone.z));
-  float crack=sin(31.*seed+dot(position.xz,vec2(6.7,3.1)));
-  vec2 local=position.xz*(1.+.13*crack);
+  float crack=sin(31.*seed+dot(shape.xz,vec2(6.7,3.1)));
+  vec2 local=shape.xz*(1.+.049*crack);
   float top=h;
   if(h>0.){
-    top=h*(1.+.072*crack+.16*position.x+.093*position.z);
+    top=h*(1.+.047*crack+.115*shape.x+.08*shape.z);
     #ifndef SHINGLE
-      local+=h*vec2(.32*(seed-.5),.23*crack);
+      local+=h*vec2(.24*(seed-.5),.062*crack);
       local*=1.-h*.29*fract(seed*7.61);
     #endif
   }
@@ -83,10 +61,11 @@ void main(){
   vP.y=h<0.?site.y-2.6*r-.42:anchor+site.w*top-fade*(2.1*r+site.w*1.5);
   vData=vec3(seed,top,r);
   gl_Position=projectionMatrix*viewMatrix*vec4(vP,1.);
-  if(fade>=1.)gl_Position=vec4(2.,2.,2.,1.);
+  if(fade>=1.||distance(site.xyz,uCloseRock.xyz)<uCloseRock.w)gl_Position=vec4(2.,2.,2.,1.);
 }`
 const fragment=`
 varying vec3 vP,vData;
+varying float vStyle;
 void main(){
   vec3 n=normalize(cross(dFdx(vP),dFdy(vP)));
   vec2 q=vec2(vP.x+.69*vP.z,vP.y+.184*vP.x-.203*vP.z);
@@ -98,6 +77,10 @@ void main(){
     vec3 base=mix(vec3(.167,.172,.179),vec3(.71,.611,.476),seed);
     base=mix(base,vec3(.772,.743,.682),smoothstep(.82,.96,seed));
     base*=.93+.25*(chip.g-.41)+.14*(bed.r-.5);
+    float band=abs(fract(vData.y*1.69+.74*seed+.22*chip.r)-.5);
+    float ribbon=1.-smoothstep(.012,.076,band);
+    base+=vec3(.187,.183,.161)*ribbon*smoothstep(.54,.66,seed);
+    base*=mix(vec3(.99,.974,.916),vec3(.794,.867,.94),smoothstep(1.,4.,vStyle));
   #else
     float fissure=smoothstep(.54,.78,.67*bed.g+.33*chip.g);
     float flint=1.-smoothstep(.018,.065,abs(.75*bed.r+.25*chip.r-.68));
@@ -105,6 +88,31 @@ void main(){
     vec3 base=mix(vec3(.235,.264,.288),vec3(.41,.319,.242),iron);
     base*=.993+.41*(bed.r-.49)+.31*(chip.g-.42)-.34*fissure+.16*(chip.a-.5);
     base+=vec3(.122,.115,.104)*flint;
+    // Columnar basalt, soft tuff, blue slate, ferruginous sandstone,
+    // rounded granite and fractured chalk weather differently at sea.
+    float lift=smoothstep(.12,.69,bed.r+.13*chip.g);
+    float seam=abs(fract(.59*q.y+.38*bed.r+.27*chip.g)-.5);
+    float crack=1.-smoothstep(.021,.096,seam);
+    float salt=smoothstep(.52,.79,.29*bed.g+.71*chip.r);
+    if(vStyle<.5){
+      base*=vec3(.78,.893,.998);
+      base+=vec3(.102,.082,.053)*salt;
+    }else if(vStyle<1.5){
+      base=mix(base,vec3(.527,.399,.268),.64*lift);
+      base*=1.-.22*crack;
+    }else if(vStyle<2.5){
+      base=base*vec3(.78,.93,1.067)+vec3(.096,.104,.126)*lift;
+      base*=1.-.18*crack;
+    }else if(vStyle<3.5){
+      base=mix(base,vec3(.553,.325,.186),.48+.24*lift);
+      base*=.987+.139*cos(vData.y*22.)+.24*flint-.29*crack;
+    }else if(vStyle<4.5){
+      base+=vec3(.149,.14,.131)*(.52*chip.b+.48*salt);
+      base*=1.+.17*(bed.a-.5);
+    }else{
+      base=mix(base,vec3(.773,.724,.617),.3+.38*lift);
+      base*=1.-.24*fissure-.12*crack;
+    }
     // Salt-bleached caps, oxidised lichens and the dark algal tide line.
     float cap=smoothstep(.57,.89,vData.y)*smoothstep(.36,.82,n.y);
     float growth=smoothstep(.43,.64,.57*bed.r+.43*chip.r)*smoothstep(2.,6.,vP.y);
@@ -112,7 +120,11 @@ void main(){
     base+=cap*.22*smoothstep(.41,.69,chip.g+.18*seed);
     base=mix(base,vec3(.122,.183,.135),.56*damp*smoothstep(.30,.73,bed.r));
   #endif
-  float ao=.66+.34*smoothstep(-.17,.55,vData.y);
+  float ao=.59+.41*smoothstep(-.12,.58,vData.y);
+  // A rough barnacle belt catches light just above the splash zone.
+  float tide=vP.y+.63*(bed.g-.45)+.19*(chip.b-.5);
+  float belt=smoothstep(.12,.39,tide)*(1.-smoothstep(.67,1.32,tide));
+  base+=vec3(.192,.169,.127)*belt*smoothstep(.47,.71,chip.r+.22*(chip.a-.5));
   n=normalize(n+vec3(chip.rg-.47,bed.g-.45)*.31);
   float light=max(.0,dot(n,uSun));
   vec3 ambient=vec3(.476,.548,.645)*(.77+.21*uWarm.b+.16*n.y);
@@ -127,8 +139,9 @@ void main(){
 // The two meshes use immutable, spatially batched instance buffers. Only
 // the small coastal sectors inside the viewing radius become draw calls.
 function bank(scene,light,tiles,small){
-  const base=profile(small),groups=new Map(),step=small?640:1152
-  const mat=light.material(vertex,fragment)
+  const base=formations(small?'shingle':'stack'),groups=new Map(),step=small?640:1152
+  const close=new CloseRocks(scene,light,base,vertex,fragment,'stone',small?78:238,small)
+  const mat=light.material(vertex,fragment,{uCloseRock:close.center})
   if(small)mat.defines={SHINGLE:1}
   function add(x,z,h,height,r,depth,angle,seed){
     if(navigable(x,z))return
@@ -139,13 +152,13 @@ function bank(scene,light,tiles,small){
       groups.set(id,group)
     }
     group.sites.push(x,h,z,height)
-    group.sizes.push(r,depth,angle,seed)
+    group.sizes.push(r,depth,angle,facies(x,z,seed)+seed)
   }
   function finish(){
     for(const {sites,sizes} of groups.values()){
       const g=new T.InstancedBufferGeometry()
-      g.index=base.fine
-      g.setAttribute('position',base.position)
+      g.index=base.medium
+      g.attributes={...base.attributes}
       const site=new T.InstancedBufferAttribute(new Float32Array(sites.length),4)
       const stone=new T.InstancedBufferAttribute(new Float32Array(sizes.length),4)
       g.setAttribute('site',site)
@@ -172,7 +185,7 @@ function bank(scene,light,tiles,small){
       tiles.push({mesh,small,count,major,base})
     }
   }
-  return {add,finish}
+  return {add,finish,close,base}
 }
 
 export class Coast{
@@ -222,6 +235,7 @@ export class Coast{
       }
     })
     reefs.finish();beach.finish()
+    this.stacks=reefs.close;this.shingle=beach.close
   }
   update(eye,low){
     for(const {mesh,small,count,major,base} of this.tiles){
@@ -231,9 +245,11 @@ export class Coast{
       mesh.visible=d<(b.radius+range)**2
       if(!mesh.visible)continue
       // Both levels use the same footprint and silhouette vertices.
-      g.index=low||d>(b.radius+(small?188:835))**2?base.coarse:base.fine
+      g.index=low||d>(b.radius+(small?188:835))**2?base.coarse:base.medium
       g.instanceCount=low||(!small&&d>(b.radius+range*.63)**2)?major:count
     }
+    this.stacks.update(eye,low,this.tiles)
+    this.shingle.update(eye,low,this.tiles)
   }
 }
 
@@ -258,12 +274,22 @@ float tidalZone(vec3 p,vec3 n,vec4 region,vec4 a,vec4 b,vec4 c,vec4 grain,
   float wave=sin(phase)*fine*(1.-wet*.69);
   vec3 dune=mix(vec3(.64,.505,.344),vec3(.906,.813,.625),smoothstep(.24,.68,.63*region.r+.37*b.r));
   dune*=.966+.11*(grain.b-.49)+.114*(c.g-.41)+.035*wave+.068*(grain.a-.5);
-  dune*=1.-.087*shingle-.38*wet-.12*runup;
+  // Short scalloped runnels crop out where the retreating tide drains
+  // into the swash zone. The silt-rich back beach is a warmer colour.
+  float scallop=sin(2.41*wrack+.73*phase+4.8*b.g);
+  float track=1.-smoothstep(.09,.33,abs(scallop+.58*grain.g));
+  float darkMineral=smoothstep(.59,.81,.51*region.r+.32*a.g+.17*c.r);
+  dune=mix(dune,vec3(.324,.302,.285)*(.92+.24*c.r),darkMineral*.82);
+  dune*=1.-.087*shingle-.38*wet-.12*runup-.13*track*fine*wet;
+  dune+=vec3(.078,.054,.023)*smoothstep(6.,12.,shore)*b.r;
   dune=mix(dune,vec3(.259,.215,.143),runup*shingle*.58);
   vec3 bench=mix(stone,vec3(.312,.322,.294),.24);
   bench*=.93+.28*(grain.r-.45)-.43*wet;
   float fleck=smoothstep(.62,.75,grain.b+.16*(c.r-.5));
   bench+=vec3(.133,.134,.086)*fleck;
+  float slump=smoothstep(.34,.73,.45*b.g+.55*c.r);
+  vec3 oxide=vec3(.433,.245,.132)*(.76+.28*c.g+.2*grain.r);
+  bench=mix(bench,oxide,.48*slump*(1.-wet));
   base=mix(base,mix(bench,dune,sand),cover);
   bump=mix(bump,.104*c.r+.017*grain.g,cover*sand);
   return cover*wet*(.32+.68*sand);

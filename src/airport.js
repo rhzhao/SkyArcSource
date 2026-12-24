@@ -1,4 +1,9 @@
 import * as T from 'three'
+import {westFleet} from './apronWest.js'
+import {supportFleet} from './apronSupport.js'
+import {prepareArchitecture,frameSpan,structures} from './apronStructures.js'
+import {fittings} from './apronFittings.js'
+import {Modules} from './apronModules.js'
 import {Kit,tau,white,alum,steel,frame,navy,glass,ink,gold,red,aqua} from './apronKit.js'
 import {flyingClub} from './apronClub.js'
 import {signs} from './apronSigns.js'
@@ -20,6 +25,10 @@ function terminal(main,fine,south){
     const z=start+4+j
     m(1335.73,top*.5+15.9,z,.71,top-31.6,.26,alum)
     m(1406.25,top*.5+15.9,z,.71,top-31.6,.26,frame)
+    for(const dir of [-1,1])for(const side of [-1,1]){
+      main.modules.place('glassFin',side===1?1406.68:1335.16,32.48,z+dir*2,240,side===1?0:Math.PI,
+        [1,south?1.56:1.02,1])
+    }
     for(const side of [-1,1]){
       const fx=side===1?1406.61:1335.33
       // Exterior sun shades over the two-storey departure lounge.
@@ -72,6 +81,8 @@ function terminal(main,fine,south){
     }
     main.beam([a[0],a[1]-.48,a[2]],[r[0],r[1]-.48,r[2]],1.26,.84,white)
     main.beam(pt(0,j,-1.19),pt(0,j+1,-1.19),.36,.83,trim)
+    frameSpan(main.modules,pt(1,j,-1.12),pt(1,j+1,-1.12))
+    frameSpan(main.modules,pt(columns.length-1,j,-1.12),pt(columns.length-1,j+1,-1.12))
     // An open Warren truss is suspended just behind the canopy fascia.
     const chord=(t,dy)=>[a[0]+(r[0]-a[0])*t+1.09,a[1]+(r[1]-a[1])*t+dy,a[2]+(r[2]-a[2])*t]
     fine.beam(chord(0,-2.28),chord(1,-2.28),.23,.27,alum)
@@ -315,6 +326,11 @@ function fieldFurniture(main,fine,ground){
 
 export function buildAirport(scene,lightSource,mat,ground,random){
   const airport=new T.Group(),main=new Kit(),fine=new Kit(),fixtures=new Kit()
+  const modules=new Modules()
+  main.modules=fine.modules=fixtures.modules=modules
+  fittings(modules)
+  prepareArchitecture(modules)
+  westFleet(modules);supportFleet(modules)
   airport.name='Island airport'
   scene.add(airport)
   surface(airport,lightSource)
@@ -323,13 +339,15 @@ export function buildAirport(scene,lightSource,mat,ground,random){
   terminal(main,fine,false);terminal(main,fine,true)
   flyingClub(main,fine)
   controlTower(main,fine);maintenance(main,fine);freight(main,fine,random(516))
+  const westBlocks=[]
+  structures(modules,main,fine,westBlocks)
   // Keep the static-caster layer independent from near-detail visibility.
   main.draw(airport,mat)
   const ramp=[signs(airport,lightSource,fixtures),...fine.draw(airport,mat,false),...fixtures.draw(airport,mat,false)]
   // Ground-based collision volumes use the same [cx,cz,halfX,halfZ,top]
   // convention as the city. Split the tower at its setbacks and the two
   // departure halls along the roof crowns, keeping the taxi lane clear.
-  const airportBlocks=[
+  const airportBlocks=[...westBlocks,
     [1356,5285,45,45,44],[1355,5470,51,70,57],[1355,5470,51,41,65],
     [1368,5657,37,80,43],[1368,5935,36,160,48],
     [1297,6204,22,20,36],[1297,6204,11,11,104],[1297,6204,3,3,123],
@@ -338,5 +356,6 @@ export function buildAirport(scene,lightSource,mat,ground,random){
     [1364,6717,38,38,41],[1364,6807,38,38,41],
     [1356,6912,43,45,39],[1376,6910,21,32,47]
   ]
+  ramp.push(...modules.draw(airport,mat))
   return {airport,ramp,airportBlocks}
 }

@@ -5,6 +5,7 @@ import {alum,steel,frame,white,ink,gold,red,navy,aqua,tau} from './apronKit.js'
 // cowls, landing gear, wing sections, cabins and bracing.
 export function flyingClub(main,fine){
   function lightPlane(x,z,id,s){
+    main.modules.record('aircraft',['highWing','lightTwin','biplane'][id],x,z)
     const twin=id===1,classic=id===2,canopy=classic?.44:.73
     const body=classic?gold:white,stripe=[red,aqua,navy][id]
     const y=24.055+1.48*s

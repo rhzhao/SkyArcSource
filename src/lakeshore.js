@@ -1,6 +1,9 @@
+import {QuayKit} from './quayKit.js'
+import {emerald} from './quayEmerald.js'
+import {glacierCamp} from './quayGlacier.js'
 import * as T from 'three'
 
-// One coloured triangle batch per lake. Faces are intentionally unshared so
+// The original island and ice share a base mesh at each lake. Faces remain unshared so
 // an ice fracture, a roof seam and a plank can have independent materials.
 const vertex=`
 attribute vec3 albedo;
@@ -132,7 +135,7 @@ function archipelago(b,ground){
     box(x-14,738.8,4235+i*12,12,2,4.23,i%2?white:red)
     box(x-13,740.4,4235+i*12,5.7,1.24,3.14,glass)
   }
-  for(const [u,v,s,a,c] of [[-7420,4257,.86,1.51,amber],[-7491,4292,1.1,-.7,red],
+  for(const [u,v,s,a,c] of [[-7420,4257,.86,1.51,amber],[-7503,4281,1.1,-.7,red],
     [-7775,4551,1.31,.59,red],[-7849,4503,1.05,-.6,amber],[-8015,4492,.82,.49,white],
     [-6580,4551,1.37,.23,amber],[-5280,3955,1.18,-.8,red]])yacht(b,u,v,s,a,c)
 }
@@ -150,10 +153,22 @@ function ice(b,rng,x,z,w,h,d){
     base.push([x+px,1264-h*.43,z+pz])
     cap.push([x+px*.86,1264+h*(.86+.21*rng()+tilt*Math.cos(angle)),z+pz*.86])
   }
+  // Meltwater hollows a waist near the surface. Above it a compressed
+  // stripe of blue ice runs through the facets below a broken snow lip.
+  const ring=(scale,level)=>base.map(([u,,v],i)=>[
+    x+(u-x)*scale,1264+(cap[i][1]-1264)*level,z+(v-z)*scale])
+  const waist=ring(.923,.12),edge=ring(.945,.23)
+  const layer=ring(.918,.51),blue=ring(.9,.566),crown=ring(.875,.855)
   const crest=[x,1264+1.04*h,z]
   for(let i=0;i<n;i++){
     const j=(i+1)%n
-    quad(base[i],base[j],cap[j],cap[i],i%2?[.39,.782,.872]:[.591,.844,.925])
+    const seam=(a,b,c)=>quad(a[i],a[j],b[j],b[i],c)
+    seam(base,waist,[.17,.604,.713])
+    seam(waist,edge,[.448,.812,.849])
+    seam(edge,layer,i%2?[.39,.782,.872]:[.591,.844,.925])
+    seam(layer,blue,[.34,.67,.791])
+    seam(blue,crown,i%3?[.61,.839,.921]:[.81,.928,.966])
+    seam(crown,cap,[.782,.907,.946])
     tri(cap[i],cap[j],crest,i%3?snow:[.781,.893,.942])
   }
 }
@@ -177,6 +192,14 @@ function glacier(b,l,ground,rng){
     const x=l.x+u*l.c+v*l.s,z=l.z-u*l.s+v*l.c
     ice(b,rng,x,z,23+42*rng(),26+53*rng(),37+45*rng())
   }
+  // Detached brash ice is concentrated in streaks near the glacier.
+  for(let i=0;i<236;i++){
+    const u=1128+762*rng(),v=-510+416*Math.sin(.0065*u)+123*rng()
+    const x=l.x+u*l.c+v*l.s,z=l.z-u*l.s+v*l.c
+    if(ground(x,z)>l.y-1.5)continue
+    const w=1.7+10.1*rng()
+    ice(b,rng,x,z,w,.28+1.48*rng(),w*(.36+.4*rng()))
+  }
   // Bright red mountain refuge and radio mast on exposed rock.
   const x=8829,z=-7332,y=1319
   box(x,y-4.8,z,32,10,16,slate)
@@ -195,5 +218,22 @@ export function lakeshore(l,ground,rng,light){
   else archipelago(b,ground)
   const mesh=new T.Mesh(b.geometry(),light.material(vertex,fragment))
   mesh.matrixAutoUpdate=false
+  const kit=new QuayKit(ground,l.y)
+  const near=new T.Group()
+  mesh.name=l.cold?'Glacier plateau':'Emerald islands'
+  mesh.add(near)
+  const animate=l.cold?glacierCamp(kit,ground,light,mesh):null
+  if(!l.cold)emerald(kit,ground)
+  const boxes=kit.build(mesh,near,light)
+  const fixtures=kit.updateFixtures
+  const anchor=l.cold?new T.Vector3(8829,1319,-7332):new T.Vector3(-7430,756,4070)
+  const ice=new T.Vector3(8241,1321,-9881)
+  mesh.updateShore=(eye,low,time)=>{
+    const d=Math.min(anchor.distanceTo(eye),l.cold?ice.distanceTo(eye):Infinity)
+    near.visible=d<(low?790:1550)
+    boxes.count=d<(low?1490:2350)?boxes.instanceMatrix.count:boxes.userData.structural
+    if(near.visible)fixtures(eye,low)
+    if(animate)animate(time)
+  }
   return mesh
 }

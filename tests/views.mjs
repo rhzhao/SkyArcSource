@@ -14,17 +14,43 @@ const locations=[
   ['boulevard',[1948,47,-2565],[1954,26,-2622],2],
   ['tarmac',[1186,30,7612],[1154,24,7470],0],
   ['meadow',[3782.7,159.15,2998.3],[3789.5,158.17,3007.9],1],
-  ['alps',[4260,1720,-6340],[4870,1610,-5910],1],
+  ['alps',[4814,1890,-5856],[4848,1866,-5804],1],
   ['burner',[19,3.9,14],[0,.24,1],2],
   ['vapour',[21,11.8,7],[0,0,0],1],
   ['vapor-front',[2,2,-27],[0,0,0],1],
   ['vapor-side',[23,2,-6],[0,0,0],0],
   ['vapor-clear',[23,2,-6],[0,0,0],0]
 ]
-const cases=process.argv[2]?[[resolve(process.argv[2]),0],[process.cwd(),1]]:[[process.cwd(),1]]
+// Optional 0.6 survey uses the same renderer for both source trees.
+const flight=(name,steps,eye=[25,3.75,8],look=[0,0,1.6],style=0,sun=0)=>[name,eye,look,sun,steps,style]
+const pairs=[
+  ['city',[2600,3000,-930],[2500,0,-3000],1],
+  ['street',[1948,47,-2565],[1954,26,-2622],2],
+  ['apron',[1074,63,6328],[990,31,6238],1],
+  ['forest',[3782.7,159.15,2998.3],[3789.5,158.17,3007.9],1],
+  ['mountain',[4814,1890,-5856],[4848,1866,-5804],1],
+  ['harbour',[-1680,102,3905],[-1480,34,3760],1],
+  ['ocean',[-148,49,8536],[-53,12,8420],0],
+  ['shore',[3794,112,1050],[3715,11,1285],1],
+  flight('cabin',240,[0,1,0],[0,1,-150],0,1),
+  flight('airframe',266,[11,5.8,11.5],[0,.2,.3],0,1),
+  flight('hold',737),
+  ['viaduct',[286,182,-2060],[666,44,-2390],0],
+  ['sky',[1420,1940,2260],[4590,2440,-2750],1]
+]
+const extras=[
+  flight('early',537),flight('bloom',589),flight('breakup',636),flight('gone',701),
+  ...['amber','aurora','ember'].map((name,i)=>flight(name,242,[13,9,-14],[0,0,-.25],i,1)),
+  ['fjord',[9360,1590,-6630],[8920,1264,-7930],0]
+]
+const survey=process.argv.includes('--survey'),movie=process.argv.includes('--movie')
+const old=process.argv.slice(2).find(v=>!v.startsWith('--'))
+const cases=old?[[resolve(old),0],[process.cwd(),1]]:[[process.cwd(),1]]
+const subset=process.env.SHOTS?.split(',').map(Number)
 const browser=await openBrowser()
 const errors=[],rows=[]
-mkdirSync('.build/qa',{recursive:true})
+const dir=movie?'.build/movie':'.build/qa'
+mkdirSync(dir,{recursive:true})
 try{
   for(const [root,revision] of cases){
     const result=await build({stdin:{contents:`
@@ -37,8 +63,10 @@ try{
       import {Flight} from './src/physics.js'
       import {Atmospherics} from './src/vapour.js'
       import {Optics} from './src/optics.js'
+      import {Cockpit} from './src/cockpit.js'
+      ${survey&&revision?"import {streetChart} from './src/map.js'":''}
       const renderer=new T.WebGLRenderer({antialias:true,preserveDrawingBuffer:true})
-      renderer.setSize(1680,1008)
+      renderer.setSize(${movie?1440:1680},${movie?864:1008})
       const gl=renderer.getContext(),pixel=new Uint8Array(4)
       const light=new Lighting(),scene=new T.Scene(),camera=new T.PerspectiveCamera(49,5/3,.38,42000)
       const world=new World(scene,light),scenery=new Scenery(scene,light),shadow=new CityShadow(scenery,light)
@@ -48,26 +76,36 @@ try{
       light.u.uClouds.value=.86
       light.u.uTrace.value=1
       light.u.uTime.value=0
-      window.capture=([name,eye,aim,sun])=>{
+      ${survey&&revision?"streetChart(scenery.city.userData.roadSegments)":''}
+      let cockpit
+      window.capture=([name,eye,aim,sun,steps=0,style=0],moving=false)=>{
+        const cabin=name==='cabin' 
         light.set(sun)
-        const body=name==='burner'||name.startsWith('vap')
-        fx.reset()
-        f.reset(name.startsWith('vapor-')?12:5)
+        const body=steps>0||name==='burner'||name.startsWith('vap')
+        if(!moving||!f.time){
+          fx.reset()
+          f.reset(steps||name.startsWith('vapor-')?12:5)
+        }
+        if(plane.setStyle)plane.setStyle(style)
+        light.u.uTime.value=0
+        light.u.uClouds.value=.86
         if(body){
-          const n=name==='burner'?245:name.startsWith('vapor-')?589:580
-          for(let i=0;i<n;i++)f.step()
+          const n=steps|| (name==='burner'?245:name.startsWith('vapor-')?589:580)
+          const clear=name==='burner'||name==='vapor-clear'
+          for(let i=Math.round(f.time*120);i<n;i++){
+            f.step()
+            fx.update(f,1/120,false,0,clear?0:1,true,cabin)
+          }
           light.u.uTime.value=f.time
           camera.position.set(...eye).add(f.p)
           camera.lookAt(new T.Vector3(...aim).add(f.p))
-          const clear=name==='burner'||name==='vapor-clear'
-          for(let i=0;i<20;i++)fx.update(f,.04,false,0,clear?0:1,true,false)
           light.u.uClouds.value=clear?0:.86
         }else{
           camera.position.set(...eye);camera.lookAt(...aim)
         }
-        plane.root.visible=body;plane.pose(f,false)
+        plane.root.visible=body&&!cabin;plane.pose(f,false)
         light.u.uPlane.value.copy(body?f.p:new T.Vector3(0,-500,0))
-        camera.fov=body?48:49
+        camera.fov=cabin?63:body?48:49
         camera.updateProjectionMatrix();camera.updateMatrixWorld()
         let calls=0,triangles=0
         const render=renderer.render.bind(renderer)
@@ -88,22 +126,44 @@ try{
             optics.draw(renderer,scene,camera,false)
           }else renderer.render(scene,camera)
           if(body)fx.refract(renderer,camera)
+          if(cabin){
+            cockpit??=new Cockpit()
+            cockpit.paint(renderer,f,camera.aspect,light,false)
+          }
           gl.readPixels(840,504,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel)
         }
-        for(let i=0;i<4;i++)draw()
+        for(let i=0;i<(moving?1:4);i++)draw()
         renderer.render=render
-        return {name,calls,triangles,...(body?{mach:f.mach,lever:f.throttle,cone:fx.amount.x}:{}),error:gl.getError(),png:renderer.domElement.toDataURL('image/png')}
+        return {name,calls,triangles,...(body?{mach:f.mach,lever:f.throttle,cone:fx.amount.x,wake:fx.wake.geometry.instanceCount}:{}),error:gl.getError(),png:renderer.domElement.toDataURL(moving?'image/jpeg':'image/png',.96)}
       }
     `,resolveDir:root},loader:{'.bin':'binary','.mesh':'binary'},write:false,bundle:true,format:'iife'})
     const page=await browser.newPage()
     page.on('pageerror',e=>errors.push(String(e)))
     page.on('console',m=>{if(m.type()==='error')errors.push(m.text().slice(0,1600))})
     await page.addScriptTag({content:result.outputFiles[0].text})
-    for(const [i,loc] of locations.entries()){
-      if(i>=10&&!revision)continue
+    assert.deepEqual(errors,[])
+    if(movie){
+      // One captured game frame per 120 Hz physics step, no interpolated frames.
+      for(let i=0;i<300;i++){
+        const q=i/299,theta=.11+.30*q
+        const loc=flight('sweep',480+i,[26*Math.cos(theta),2.6+4*q,26*Math.sin(theta)])
+        const {png,...row}=await page.evaluate(loc=>window.capture(loc,true),loc)
+        assert.equal(row.error,0,errors.join('\n'))
+        writeFileSync(dir+'/146-'+String(i).padStart(3,'0')+'.jpg',Buffer.from(png.split(',')[1],'base64'))
+        rows.push({step:480+i,...row})
+      }
+    }else for(const [i,loc] of (survey?[...pairs,...extras]:locations).entries()){
+      if(i>=(survey?pairs.length:10)&&!revision)continue
+      const number=survey?(i<pairs.length?(i>=11?147+2*(i-11):114+2*i)+revision:136+i-pairs.length):(i>=10?100+i:81+2*i+revision)
+      if(subset&&!subset.includes(number))continue
+      if(survey&&revision&&loc[0]==='street'){
+        // Same city intersection, reoriented with the new road.
+        loc[1]=[1925.73,47,-2656.72];loc[2]=[1938.63,26,-2711.37]
+      }
       const {png,...row}=await page.evaluate(loc=>window.capture(loc),loc)
-      const id=i>=10?(100+i)+'-'+row.name:(81+2*i+revision)+'-'+row.name+'-'+(revision?'after':'before')
-      writeFileSync('.build/qa/'+id+'.png',Buffer.from(png.split(',')[1],'base64'))
+      const id=number+'-'+row.name+(i>=(survey?pairs.length:10)?'':revision?'-after':'-before')
+      writeFileSync(dir+'/'+id+'.png',Buffer.from(png.split(',')[1],'base64'))
+      assert.deepEqual(errors,[])
       assert.equal(row.error,0,errors.join('\n'))
       assert.ok(row.triangles>100)
       rows.push({id,...row})

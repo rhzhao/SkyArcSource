@@ -1,3 +1,4 @@
+import {installFixtures} from './quayDetails.js'
 import * as T from 'three'
 import {Batch} from './landmarks.js'
 
@@ -79,8 +80,8 @@ void main(){
 // Drape the soft contact shadows over densely sampled terrain.
 // On the water the second layer follows the ocean plane at zero elevation.
 class Contacts{
-  constructor(ground){
-    this.ground=ground;this.xyz=[];this.uv=[];this.index=[]
+  constructor(ground,water){
+    this.ground=ground;this.water=water;this.xyz=[];this.uv=[];this.index=[]
   }
   add(frame,x,z,w,d,opacity,sea){
     const {xyz,uv,index}=this,base=xyz.length/3
@@ -88,7 +89,7 @@ class Contacts{
     for(let j=0;j<=nz;j++)for(let i=0;i<=nx;i++){
       const u=i/nx-.5,v=j/nz-.5
       const [a,,b]=frame.at(x+w*u,0,z+d*v)
-      xyz.push(a,sea?.055:this.ground(a,b)+.15,b)
+      xyz.push(a,sea?this.water+.055:this.ground(a,b)+.15,b)
       uv.push(u*2,v*2,opacity)
       if(i&&j){
         const k=base+i+j*(nx+1)
@@ -97,6 +98,7 @@ class Contacts{
     }
   }
   draw(group,light){
+    if(!this.index.length)return
     const g=new T.BufferGeometry()
     g.setAttribute('position',new T.Float32BufferAttribute(this.xyz,3))
     g.setAttribute('falloff',new T.Float32BufferAttribute(this.uv,3))
@@ -190,17 +192,30 @@ class Frame{
       this.face(v,c,f)
     }
   }
+  prop(name,x,y,z,a=0,w=1,h=w,d=w){
+    const layout=this.kit.layout
+    if(!layout.has(name))layout.set(name,[])
+    layout.get(name).push([...this.at(x,y,z),this.a+a,this.s*w,this.s*h,this.s*d])
+  }
   shadow(x,z,w,d,amount=.55,sea=false){this.kit.contacts.add(this,x,z,w,d,amount,sea)}
 }
 export class QuayKit{
   main=new Layer();close=new Layer()
-  constructor(ground){this.contacts=new Contacts(ground)}
+  layout=new Map()
+  constructor(ground,water=0){this.contacts=new Contacts(ground,water)}
   frame(...args){return new Frame(this,...args)}
   build(group,detail,light){
     const mat=light.material(vertex,fragment)
     const boxes=this.main.draw(group,mat)
     this.close.draw(detail,mat)
     this.contacts.draw(detail,light)
+    this.updateFixtures=installFixtures(detail,light,this.layout)
+    // Movable landmarks retain their frame. Release authoring arrays after upload.
+    for(const layer of [this.main,this.close]){
+      layer.finishes.length=layer.xyz.length=layer.paint.length=layer.finish.length=layer.index.length=0
+    }
+    this.contacts.xyz.length=this.contacts.uv.length=this.contacts.index.length=0
+    this.layout.clear()
     return boxes
   }
 }

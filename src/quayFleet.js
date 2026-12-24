@@ -26,6 +26,7 @@ function hull(f,c){
   }
   const [l,r]=sections[0]
   for(let j=0;j<4;j++)f.face([l[j],r[j],r[j+1],l[j+1]],[ink,c,chalk,c][j])
+  for(const k of sides)f.prop('deckRig',k*3.71,2.29,-1.08,k<0?Math.PI:0)
   f.shadow(0,1,15,34,.61,true)
 }
 function trawler(f,color,rand){
@@ -49,6 +50,7 @@ function trawler(f,color,rand){
       f.box(3.64*s,2.26,j*4,.51,.26,.78,chalk)
     }
   }
+  for(const k of sides)f.prop('lifesaver',k*2.99,4.02,bridge+2.63,k*Math.PI/2,.82)
   // A crossed signal mast, radar, shrouds and two deck booms.
   const mast=aft?2.11:-3.42
   f.box(0,8.33,mast,.34,11.89,.37,iron)
@@ -83,8 +85,13 @@ function launch(f,color){
 }
 
 // Walkable timber landing, submerged piles, stringers, caps and bitts.
-function pier(f,x,z,w,d,bollards){
+export function pier(f,x,z,w,d,bollards){
   f.box(x,-.47,z,w,.94,d,weathered,deck)
+  if(bollards){
+    f.prop('lifesaver',x,1.27,z+d/2)
+    f.box(x,.76,z+d/2-.23,.221,2.45,.22,wood)
+    f.prop('lantern',x-1.1,0,z+d/2-1.17,0,.902)
+  }
   f.shadow(x+1,z+1,w+12,d+12,.58,true)
   const nx=Math.ceil(w/7),nz=Math.ceil(d/7)
   for(const side of sides){

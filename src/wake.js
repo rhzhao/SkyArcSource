@@ -2,6 +2,7 @@ import * as T from 'three'
 
 // Deposited in world space, independent of both camera movement and bank.
 // Resampling by distance prevents stretches or gaps on slower render frames.
+const sectors=[.33,-.52,1.07,-1.24]
 const SPACING=1.25, COUNT=144, LIFE=1.65
 const clamp=x=>Math.max(0,Math.min(1,x))
 function ramp(lo,hi,x){
@@ -9,7 +10,7 @@ function ramp(lo,hi,x){
   return u*u*(3-2*u)
 }
 function sample(){
-  return {p:new T.Vector3(),q:new T.Quaternion(),t:0,d:0,tip:0,root:0,cloud:0,lift:1}
+  return {p:new T.Vector3(),q:new T.Quaternion(),t:0,d:0,tip:0,root:0,cloud:0,shed:0,lift:1}
 }
 function interpolate(out,a,b,k,d){
   out.p.lerpVectors(a.p,b.p,k)
@@ -18,6 +19,7 @@ function interpolate(out,a,b,k,d){
   out.tip=a.tip+(b.tip-a.tip)*k
   out.root=a.root+(b.root-a.root)*k
   out.cloud=a.cloud+(b.cloud-a.cloud)*k
+  out.shed=a.shed+(b.shed-a.shed)*k
   out.lift=a.lift+(b.lift-a.lift)*k
 }
 
@@ -69,8 +71,9 @@ export class Wake{
     this.ring=Array.from({length:COUNT},sample)
     this.prev=sample();this.live=sample()
     this.point=new T.Vector3();this.last=new T.Vector3()
-    // Two tip cores, two entrained spirals, two shorter wing-root vortices.
-    const data=this.data=new T.InstancedInterleavedBuffer(new Float32Array(6*COUNT*8),8)
+    // Two tip cores, two entrained spirals, two shorter wing-root vortices,
+    // plus eight short, transient filaments peeled off the collar.
+    const data=this.data=new T.InstancedInterleavedBuffer(new Float32Array(14*COUNT*8),8)
     data.setUsage(T.DynamicDrawUsage)
     const g=this.geometry=new T.InstancedBufferGeometry()
     const box=new T.BoxGeometry(2,2,2)
@@ -88,9 +91,9 @@ export class Wake{
   reset(){
     this.mesh.visible=false;this.geometry.instanceCount=0
     this.count=this.head=0;this.next=0
-    this.prev.t=-1;this.prev.d=0;this.lastEmission=-Infinity
+    this.prev.t=-1;this.prev.d=0;this.lastShed=this.lastEmission=-Infinity
   }
-  update(f,dt,low,cloud,moisture,active){
+  update(f,dt,low,cloud,moisture,active,shed=0){
     if(!active){this.reset();return}
     const a=this.prev,b=this.live
     if(f.time<a.t)this.reset()
@@ -107,11 +110,12 @@ export class Wake{
     const high=Math.max(ramp(.048,.22,angle),ramp(1.12,4.8,load))
     const wet=flow*ramp(.005,.83,clamp(cloud))
     b.p.copy(f.p);b.q.copy(f.q);b.t=f.time;b.d=a.d+step
-    b.cloud=wet
+    b.cloud=wet;b.shed=shed
     b.tip=Math.max(wet,flow*high*(.03+.97*humid))
     b.root=Math.max(.58*wet,flow*(.03+.97*humid)*Math.max(ramp(.085,.29,angle),ramp(2.25,6,load)))
     b.lift=Math.tanh((f.load||0)*.9)
-    if(b.tip>.005||b.root>.005)this.lastEmission=b.t
+    if(shed>.004)this.lastShed=b.t
+    if(b.tip>.005||b.root>.005||shed>.004)this.lastEmission=b.t
     while(this.next<=b.d){
       const k=step>0?clamp((this.next-a.d)/step):1
       interpolate(this.ring[this.head],a,b,k,this.next)
@@ -125,6 +129,9 @@ export class Wake{
         this.strand(side,0,low?2:1)
         if(!low)this.strand(side,1,1)
         this.strand(side,2,1)
+        if(b.t-this.lastShed<.23){
+          for(let arm=0;arm<(low?2:4);arm++)this.peel(side,arm)
+        }
       }
     }
     const n=this.geometry.instanceCount
@@ -135,6 +142,39 @@ export class Wake{
       this.data.needsUpdate=true
     }
     this.live=a;this.prev=b
+  }
+  // Sheets lifted off the cone keep their emission pose in world space.
+  // Opposite curl directions, staggered origins and individual lifetimes
+  // produce separated, thinning rolls rather than persistent contrails.
+  peel(side,arm){
+    const {live,point,last}=this,buffer=this.data.array
+    let previous=0,width=0
+    for(let i=-1;i<this.count;i++){
+      const s=i<0?live:this.ring[(this.head-1-i+COUNT)%COUNT]
+      const age=live.t-s.t,d=live.d-s.d
+      if(age>.225||d>64)break
+      if(i>=0&&d<.06)continue
+      const frac=arm*.753+side*.66
+      const u=.144*s.d+frac*3.74
+      const roll=age*(33+arm*4)+.187*d+frac*2.3+.57*Math.sin(.079*s.d)
+      const open=ramp(.1,17,d)
+      const angle=sectors[arm]+.101*Math.sin(u*.61)+open*.135*Math.sin(roll)
+      const radial=(4.78+.76*Math.sin(frac*2.8)+.39*Math.cos(u))+
+        (1.14+Math.cos(roll)*.94)*open+.013*d
+      point.set(side*radial*Math.cos(angle),radial*Math.sin(angle)*.9-.019*d,2.12+arm*.18)
+      point.applyQuaternion(s.q).add(s.p)
+      point.x+=age*1.9
+      const phase=.54+.46*Math.sin(.205*s.d+frac*7.15)
+      const fade=(1-ramp(.018,.115+.021*arm,age))*(1-ramp(7,58,d))
+      const opacity=s.shed*(.12+.32*phase)*fade
+      const radius=.64+.33*Math.sin(u*.55)+.033*d
+      if(i>=0&&opacity+previous>.003&&last.distanceToSquared(point)>.0001){
+        const k=this.geometry.instanceCount++*8
+        buffer[k]=last.x;buffer[k+1]=last.y;buffer[k+2]=last.z;buffer[k+3]=(width+radius)*.5
+        buffer[k+4]=point.x;buffer[k+5]=point.y;buffer[k+6]=point.z;buffer[k+7]=(previous+opacity)*.34
+      }
+      previous=opacity;width=radius;last.copy(point)
+    }
   }
   strand(side,kind,stride){
     const {live,point,last}=this,root=kind===2,spiral=kind===1

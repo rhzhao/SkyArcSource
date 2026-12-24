@@ -1,3 +1,6 @@
+import {paintScheme,planeStyles} from './livery.js'
+export {planeStyles}
+import {addCraftsmanship} from './livery-detail.js'
 import {exhaust} from './plume.js'
 import {curvedSurface} from './livery-curves.js'
 import {fittings,lettering,wheels} from './airframe.js'
@@ -33,8 +36,13 @@ attribute vec4 paint;
 uniform vec3 uStick;
 varying vec3 vP,vN,vLocal;varying vec4 vC;
 void main(){
- vLocal=position;
  vec3 p=position,n=normal;
+ #ifdef USE_INSTANCING
+   p=(instanceMatrix*vec4(p,1.)).xyz;
+   mat3 frame=mat3(instanceMatrix);
+   n=frame*(n/vec3(dot(frame[0],frame[0]),dot(frame[1],frame[1]),dot(frame[2],frame[2])));
+ #endif
+ vLocal=p;
  float side=sign(p.x),w=abs(p.x);
  if(w>2.23&&abs(p.y)<.4){
    float edge=4.52-(w-1.33)*.17,hinge=edge-(1.-.112*(w-1.3))*1.97;
@@ -58,6 +66,7 @@ varying vec3 vP,vN,vLocal;
 varying vec4 vC;
 uniform float uHeat,uBoost,uFlash;
 uniform sampler2D uLetters;
+${paintScheme}
 vec3 label(vec3 base,vec2 uv,float row){
   if(min(uv.x,uv.y)<.0||max(uv.x,uv.y)>1.)return base;
   vec4 ink=texture2D(uLetters,vec2(uv.x,(1.-uv.y+row)*.25));
@@ -81,6 +90,7 @@ void main(){
   float metal=1.-step(.35,abs(vC.a-2.)),glass=1.-step(.35,abs(vC.a-3.));
   vec3 albedo=vC.rgb;
   if(vC.a<2.5&&albedo.r>.82&&albedo.g<.33)albedo=vec3(1.,.363,.042);
+  if(vC.a<1.5&&(albedo.r>.46||abs(albedo.r-.035)<.001))albedo=racingPaint(p,albedo);
   float seam=0.;
   if(vC.a<2.5){
     vec2 uv=vec2((s+p.y*.7)*1.54+.29,z*.76+.11);
@@ -103,7 +113,7 @@ void main(){
         }
         float pin=abs(z-leading-.102*(trailing-leading));
         float hairline=1.-smoothstep(.008,.012+fwidth(pin)*.6,pin);
-        albedo=mix(albedo,vec3(.984,.471,.108),hairline*.78*step(s,5.85));
+        albedo=mix(albedo,vec3(.984,.471,.108),hairline*.78*step(s,5.85)*(1.-step(.5,uStyle)));
       }
     }else if(s>1.88&&p.y>1.35){
       uv=vec2(p.y*1.82+.47,(z-.55*p.y)*1.053+.16);
@@ -178,7 +188,13 @@ void main(){
     vec3 coating=mix(vec3(.64,.861,.91),vec3(1.18,.797,.435),smoothstep(.065,.7,fres+.26*(R.y+.4)));
     float crown=smoothstep(.832,1.81,p.y);
     vec3 laminate=mix(vec3(.82,.937,1.13),vec3(1.05,.962,.883),crown);
-    colour=mix(tint,reflection*coating*laminate,.42+.54*fres);
+    // Layered windscreen coating and a second narrow reflection at the
+    // grazing angle. The raised frame has a matching dark perimeter seal.
+    vec3 iridescence=vec3(.86,.952,1.074)+vec3(.166,.057,-.127)*smoothstep(.11,.74,1.-nv);
+    float rail=1.-smoothstep(.009,.044,min(abs(z+3.5),abs(z+1.22)));
+    colour=mix(tint,reflection*coating*laminate*iridescence,.42+.54*fres);
+    colour+=vec3(.134,.206,.224)*exp(-abs(R.y-.046)*38.)*(.47+.53*crown);
+    colour=mix(colour,vec3(.027,.042,.051),.63*rail);
     colour+=lit*uWarm*(spec*.87+pow(sat(dot(R,L)),62.));
     colour+=vec3(.33,.163,.054)*pow(sat(1.-abs(R.y)),8.);
     colour+=vec3(.09,.14,.184)*noise(R.xy*.57)*smoothstep(.05,.22,R.y);
@@ -229,7 +245,7 @@ export class Plane {
   root=new T.Group()
   constructor(scene,light){
     const output={uHeat:{value:.5},uBoost:{value:0},uFlash:{value:0},uReach:{value:.82}}
-    const uniforms={...output,uStick:{value:new T.Vector3()},uLetters:{value:lettering()}}
+    const uniforms={...output,uStyle:{value:0},uStick:{value:new T.Vector3()},uLetters:{value:lettering()}}
     const m=this.material=light.material(vertex,fragment,uniforms)
     const hull=curvedSurface(convert(arc),true),window=splitGlass(hull)
     this.model=new T.Mesh(hull,m)
@@ -248,10 +264,20 @@ export class Plane {
     this.gear=wheels(convert(gear),m)
     this.lastTime=0
     this.root.add(this.model,this.gear)
+    this.finishLOD=addCraftsmanship(this,hull,light,vertex,uniforms)
     this.glows=exhaust(light,output)
     this.root.add(...this.glows)
     this.effectTime=0
     scene.add(this.root)
+  }
+  setStyle(index){
+    const u=this.material.uniforms
+    const next=Math.max(0,Math.min(planeStyles.length-1,Math.trunc(Number(index)||0)))
+    if(next!==u.uStyle.value){
+      lettering(next,u.uLetters.value)
+      u.uStyle.value=next
+    }
+    return next
   }
   pose(f,preview,blend=1){
     const obj=this.root

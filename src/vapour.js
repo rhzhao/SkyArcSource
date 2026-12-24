@@ -1,5 +1,6 @@
 import {field,vertex,fragment} from './condensation.js'
 import * as T from 'three'
+import {MistPulse} from './mistPulse.js'
 import {Wake} from './wake.js'
 import {clamp} from './physics.js'
 
@@ -88,6 +89,8 @@ export class Atmospherics{
   relative=new T.Vector3()
   tilt=new T.Quaternion()
   basis=new T.Matrix4()
+  pulse=new MistPulse()
+  surge=new T.Vector4()
   flow={};label='';amount=new T.Vector3()
   constructor(scene,light,root){
     this.u=light.u
@@ -98,7 +101,7 @@ export class Atmospherics{
     this.extents=new T.Vector3(10,9.85,6.98)
     this.fog=new T.Mesh(new T.BoxGeometry(2,2,2),light.material(vertex,fragment,{
       extents:{value:this.extents},amount:{value:this.amount},weather:{value:this.weather},
-      stream,polarity:{value:1},eddies:{value:field()}
+      surge:{value:this.surge},stream,polarity:{value:1},eddies:{value:field()}
     },options))
     this.fog.frustumCulled=false;this.fog.renderOrder=10
     root.add(this.fog)
@@ -114,7 +117,8 @@ export class Atmospherics{
   }
   reset(){
     this.release()
-    this.wake.reset()
+    this.wake.reset();this.pulse.reset()
+    this.surge.setScalar(0)
     this.weather.set(0,0,0,0)
     this.optics.stream.value.identity()
     this.cloudUntil=-1;this.amount.setScalar(0);this.label='';this.fog.visible=this.wave.visible=false
@@ -124,8 +128,13 @@ export class Atmospherics{
     if(!active){if(this.active)this.reset();this.active=false;return}
     this.active=true
     const flow=flowState(f,weather,cloud,this.flow)
+    const pulse=this.pulse
+    const advance=pulse.last<0?0:clamp(f.time-pulse.last,0,.125)
+    pulse.update(f,flow)
+    this.surge.set(Math.min(1.1,pulse.age),pulse.breakup,pulse.shed,pulse.phase)
+    // Drive the lip and the trailing shreds from the same clock as the wake.
     const e=1-Math.exp(-h*11)
-    this.amount.x+=(flow.cone-this.amount.x)*e
+    this.amount.x=pulse.strength
     this.amount.y+=(flow.wing-this.amount.y)*e
     // Suppress rapid HUD flicker through the small voids in the cloud.
     // Rendering still samples the instantaneous density.
@@ -138,7 +147,7 @@ export class Atmospherics{
     w.x=flow.moisture
     w.y=(.68+.43*w.x)*(1.05-.38*smooth(3800,10300,f.p.y))
     w.z=smooth(.89,1.12,f.mach)-.5
-    w.w+=h*(.36+.002*f.speed)
+    w.w+=advance*(.36+.002*f.speed)
     this.extents.y=this.amount.x>.004?9.85:3.2
     this.fog.visible=!cockpit&&(this.amount.x>.004||this.amount.y>.004)
     this.fog.material.uniforms.polarity.value=f.load<0?-1:1
@@ -156,7 +165,7 @@ export class Atmospherics{
     }
     if(low||!this.wave.visible)this.release()
     this.u.uFlow.value.set(-f.v.x,-f.v.y,-f.v.z,0).normalize().w=cloud
-    this.wake.update(f,h,low,cloud,flow.moisture,!cockpit)
+    this.wake.update(f,h,low,cloud,flow.moisture,!cockpit,pulse.shed)
   }
   refract(renderer,camera){
     if(!this.wave.visible)return

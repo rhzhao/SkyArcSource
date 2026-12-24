@@ -6,10 +6,11 @@ uniform vec3 uSun;
 uniform float uTime;
 uniform vec4 uForest;
 float crownRadius(float k){
-  return k<.5?${radii[0]}:k<1.5?${radii[1]}:k<2.5?${radii[2]}:${radii[3]};
+  const float radii[${radii.length}]=float[${radii.length}](${radii.join(',')});
+  return radii[int(k)];
 }
 vec2 tile(vec2 uv,float layer){
-  return (vec2(traits.x,3.-layer)+.012+.976*uv)*.25;
+  return (vec2(traits.x,3.-layer)+.012+.976*uv)*vec2(${1/radii.length},.25);
 }
 `
 const vertex=header+`
@@ -35,7 +36,7 @@ void main(){
     p.xz=right*p.x*radius;
     if(row>.5){
       p.xz+=look*radius*position.z;
-      p.y=k<.5?.47:k<1.5?.58:.68;
+      p.y=mod(k,4.)<.5?.47:mod(k,4.)<1.5?.58:.68;
       tip=p.y;
       n=vec3(p.x,.56,position.z);
       ao=1.13;
@@ -54,7 +55,7 @@ void main(){
     p.y+=exposed*.166*dot(p.xz,axis)*(.58+.42*twist);
     p.xz=rotate*(p.xz*breadth)*traits.y*reach;
     n.xz=rotate*n.xz;
-    if(row>4.5){
+    if(row>4.5&&row<5.5){
       if(traits.w<0.)p=vec3(0.);
       row=3.;
     }else ao*=.76+.42*tip;
@@ -69,8 +70,13 @@ void main(){
   else if(k<1.5)vColor=mix(vec3(.092,.183,.115),vec3(.277,.378,.153),t);
   else if(k<2.5)vColor=mix(mix(vec3(.104,.241,.109),vec3(.376,.447,.168),t),
       vec3(.686,.244,.072),smoothstep(.72,.99,t));
-  else vColor=mix(vec3(.164,.284,.123),vec3(.713,.562,.136),t*t);
-  if(surface.z>4.5)vColor=vec3(.144,.247,.081);
+  else if(k<3.5)vColor=mix(vec3(.164,.284,.123),vec3(.713,.562,.136),t*t);
+  else if(k<4.5)vColor=mix(vec3(.053,.142,.151),vec3(.213,.374,.321),t);
+  else if(k<5.5)vColor=mix(vec3(.254,.336,.108),vec3(.84,.493,.069),t);
+  else if(k<6.5)vColor=mix(vec3(.082,.202,.083),vec3(.462,.356,.081),t*t);
+  else vColor=mix(vec3(.132,.305,.164),vec3(.461,.545,.179),t);
+  if(surface.z>4.5&&surface.z<5.5)vColor=vec3(.144,.247,.081);
+  if(row>6.5)vColor=vec3(.341,.183,.068);
   vColor*=mix(vec3(.888,.944,1.036),vec3(1.115,1.046,.909),age);
   float sun=max(0.,dot(normalize(n),uSun));
   vLight=vec2(sun,ao);
@@ -87,12 +93,13 @@ varying vec4 vSample;
 varying vec2 vLight;
 uniform sampler2D uLeaves;
 void main(){
-  bool bark=vSample.z>3.5;
+  bool bark=vSample.z>3.5&&vSample.z<4.5;
   vec4 leaf=texture2D(uLeaves,vSample.xy);
   if(bark)leaf=vec4(.64,1.,0.,1.);
+  if(vSample.z>5.5)leaf=vec4(.66,0.,0.,1.);
   if(leaf.a<.21)discard;
   float shadow=shade(vP);
-  vec3 wood=vSample.w>2.5?vec3(.54,.50,.41):vec3(.212,.131,.071);
+  vec3 wood=vSample.w>2.5&&vSample.w<3.5?vec3(.54,.50,.41):vec3(.212,.131,.071);
   float grain=1.;
   #ifndef DISTANT
     vec2 q=vec2(vP.x+vP.z*.63,vP.y);

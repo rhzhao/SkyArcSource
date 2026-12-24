@@ -65,8 +65,35 @@ void main(){
  float dusk=1.-smoothstep(.1,.55,uSun.y);
  float flake=smoothstep(.66,.92,grit.g*.53+aggregate.b*.22+aggregate.a*.25);
  float chips=1.-closeUp*(.37*flake+.18*smoothstep(.78,.98,grit.b));
- bool strip=p.x<=1219.;
- if(strip){
+ bool strip=p.x>=1101.&&p.x<=1219.;
+ if(p.x<1101.){
+   float dx=p.x-1039.;
+   float d=p.y<6140.?repeatAt(p.y-5808.,36.):repeatAt(p.y-6180.,38.);
+   float lane=abs(p.y-6140.);
+   float t=length(vec2(dx-12.,lane-12.))-12.;
+   vec2 slab=vec2(repeatAt(p.x,5.8),repeatAt(p.y,5.8));
+   tar=max(line(slab.x,.041,edge.x),line(slab.y,.041,edge.y))*nearDetail;
+   float wear=textureLod(uNoise,floor((p+2.9)/5.8)*.091,0.).b;
+   c=mix(vec3(.376,.398,.41),vec3(.446,.443,.416),wear)*(.92+.17*grit.r);
+   c*=1.-.46*tar;
+   c*=1.-.39*max(line(dx,10.,edge.x),line(lane,13.,edge.y)*step(0.,dx));
+   rubber=.19*line(abs(dx)-3.04,1.1,edge.x);
+   yellow=max(line(dx,.27,edge.x),line(lane,.28,edge.y)*step(12.,dx));
+   yellow=max(yellow,line(t,.28,aa)*step(dx,12.)*step(0.,dx)*step(lane,12.));
+   paint=line(abs(dx)-9.,.17,edge.x)*step(13.,lane);
+   float pad=step(994.,p.x)*step(p.x,1025.)*step(16.,lane);
+   float bay=max(line(d,.21,edge.y)*step(1003.,p.x)*step(p.x,1038.),line(p.x-1003.,.29,edge.x)*line(d,3.,edge.y));
+   yellow=max(yellow,bay*step(16.,lane));
+   paint=max(paint,pad*line(abs(d)-14.25,.16,edge.y));
+   if(abs(p.y-5808.)<16.||abs(p.y-6096.)<16.||abs(p.y-6446.)<16.){
+     vec2 mark=vec2(p.x-1010.,d);
+     yellow*=smoothstep(12.1,12.7,length(mark));
+     float heli=line(length(mark)-11.7,.38,aa);
+     heli=max(heli,max(line(abs(mark.x)-3.2,.46,edge.x)*line(d,5.4,edge.y),
+       line(d,.46,edge.y)*line(mark.x,3.5,edge.x)));
+     paint=max(paint,heli);
+   }
+ }else if(strip){
    // Staggered asphalt lifts, repaired tar joints and a concrete shoulder.
    float jointX=repeatAt(q.x,8.46);
    float seam=repeatAt(q.y+floor((q.x+4.23)/8.46)*17.,57.);
@@ -86,7 +113,7 @@ void main(){
    float groove=line(repeatAt(q.y,.145),.013,edge.y)*(1.-smoothstep(.03,.086,pixel.y));
    c*=1.-.19*groove;
    paint=line(a.x-53.,.58,edge.x);
-   if(q.x>0.&&join<28.)paint=0.;
+   if((q.x>0.&&join<28.)||(q.x<0.&&abs(p.y-6140.)<13.))paint=0.;
    paint=max(paint,line(q.x,.96,edge.x)*line(repeatAt(q.y,54.),13.,edge.y)*step(a.y,1360.));
    float bars=line(repeatAt(a.x-5.,7.5),2.24,edge.x)*step(a.x,45.);
    paint=max(paint,bars*line(a.y-1520.,43.,edge.y));
@@ -99,6 +126,11 @@ void main(){
    paint=max(paint,max(parallel,dash*touch));
    yellow=line(join,.35,edge.y)*step(28.,q.x);
    yellow=max(yellow,line(length(vec2(q.x-28.,join-28.))-28.,.34,aa)*step(q.x,28.)*step(join,28.));
+   if(q.x<0.){
+     float west=abs(p.y-6140.);
+     yellow=max(line(west,.28,edge.y)*step(28.,-q.x),
+       line(length(vec2(q.x+28.,west-28.))-28.,.28,aa)*step(-28.,q.x)*step(west,28.));
+   }
    // A shallow chevron zone beyond the threshold.
    float chevron=line(a.y+.67*a.x-1627.,.93,aa)*line(a.x-23.,21.,edge.x);
    yellow=max(yellow,chevron);

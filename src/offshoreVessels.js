@@ -1,11 +1,13 @@
+import {shell,promenade,cargoDeck,container,rigging} from './offshoreDeck.js'
 import {Forge,sides,tau,white,ice,grey,iron,ink,navy,teal,gold,orange,red,green,glass,signal,light,wood,canvas} from './offshoreKit.js'
 
 // Longitudinal stations of the hull from transom to stem. Offset the
 // waterline abaft the stem and narrow the bilge below the boot stripe.
-function hull(f,len,beam,H,c,deck,trim){
+export function hull(f,len,beam,H,c,deck,trim){
   const stations=[[-.5,.744,1],[-.46,.886,.979],[-.387,.981,.952],[-.238,1,.949],
     [.18,1,.948],[.276,.972,.985],[.347,.862,1.05],[.402,.682,1.135],
     [.453,.409,1.228],[.486,.163,1.282],[.5,.007,1.305]]
+  if(f.close)return shell(f,len,beam,H,c,deck,trim,stations)
   let before
   for(const [u,r,h] of stations){
     const z=len*u,w=r*beam*.5,y=H*h
@@ -58,8 +60,9 @@ function bridge(f,w,y,z){
   }
 }
 
-export function ferry(){
+export function ferry(close=true){
   const f=new Forge()
+  f.close=close
   hull(f,132,24.6,8.61,navy,ice,teal)
   f.box(white,0,9.27,-5.3,23.93,3.52,102)
   for(let j=0;j<3;j++){
@@ -109,11 +112,13 @@ export function ferry(){
     f.pipe(white,side*6.563,23.28,5.81,1.87,2.15)
     f.ball(white,side*6.563,24.51,5.81,2.41)
   }
+  if(close)promenade(f)
   return f.geometry()
 }
 
-export function freighter(){
+export function freighter(close=true){
   const f=new Forge()
+  f.close=close
   hull(f,178,31.27,11.71,iron,grey,red)
   const colors=[red,navy,teal,ice,gold,[.503,.183,.1],[.274,.439,.607]]
   for(let i=0;i<8;i++)for(let j=-3;j<=3;j++){
@@ -121,8 +126,9 @@ export function freighter(){
     for(let k=0;k<levels;k++){
       const color=colors[Math.abs((i*11+j*13+k*3+i*j)%colors.length)]
       const x=j*3.843,z=-47.16+13.754*i,y=13.21+k*3.422
-      f.box([...color,5],x,y,z,3.784,3.251,13.53)
-      if(i===7||i===0)for(const s of sides)
+      f.box([...color,5],x,y,z,3.784,3.394,13.53)
+      if(close)container(f,x,y,z,i,j,k===levels-1,color)
+      else if(i===7||i===0)for(const s of sides)
         f.box(ice,x+s*1.239,y,z+(i===7?6.79:-6.79),.119,3.257,.12)
     }
   }
@@ -144,12 +150,14 @@ export function freighter(){
   f.pipe(white,0,21.13,71.83,.398,15.73)
   f.box(white,0,25.492,71.83,9.37,.234,.36)
   f.ball(signal,0,29.14,71.83,.437)
+  if(close)cargoDeck(f)
   return f.geometry()
 }
 
 // Cambered sails have a rounded belly and a progressively twisted leech.
-export function yacht(){
+export function yacht(close=true){
   const f=new Forge()
+  f.close=close
   hull(f,26.3,6.26,2.63,white,wood,navy)
   f.box(ice,0,2.94,-1.723,4.531,1.125,9.74)
   f.box(glass,0,3.832,-1.192,4.05,1.22,6.92)
@@ -180,6 +188,7 @@ export function yacht(){
     }
   }
   f.face(red,[0,34.03,1.95],[0,32.95,1.95],[3.36,33.39,.89])
+  if(close)rigging(f)
   return f.geometry()
 }
 

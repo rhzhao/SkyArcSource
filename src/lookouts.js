@@ -3,8 +3,8 @@
 import {ferryPose} from './maritime.js'
 export const lookouts=[
   {name:'临海航站',route:2,eye:[1215,58,6512],target:[1321,38,6415],light:1},
-  {name:'港城天际',route:1,eye:[1510,330,-2120],target:[2180,154,-2900],light:1},
-  {name:'落日街区',route:1,eye:[2025,195,-2310],target:[2250,93,-2940],light:2},
+  {name:'港城天际',route:1,eye:[1697,330,-1999],target:[2210,154,-2951],light:1},
+  {name:'落日街区',route:1,eye:[2004,195,-2424],target:[2289,93,-2965],light:2},
   {name:'林间山麓',route:4,eye:[3835,220,4010],target:[4130,216,3680],light:1},
   {name:'千层峭壁',route:0,eye:[4350,1700,-6260],target:[4810,1610,-5910],light:1},
   {name:'翡翠群岛',route:9,eye:[-8200,1260,4610],target:[-6550,749,4240],light:1},
@@ -18,10 +18,18 @@ export const lookouts=[
   {name:'海上风场',route:11,eye:[-646,124,8772],target:[-1040,94,8430],light:1},
   {name:'海峡渡轮',route:11,eye:[-148,49,8536],target:[-53,12,8420],light:0,follow:true},
   {name:'镜湾航标',route:8,eye:[-181,8,8512],target:[-158,6,8490],light:1},
-  {name:'暮色大道',route:1,eye:[1948,47,-2565],target:[1954,26,-2622],light:2},
+  {name:'暮色大道',route:1,eye:[1925.73,47,-2656.72],target:[1938.63,26,-2711.37],light:2},
   {name:'跑道印迹',route:2,eye:[1186,30,7612],target:[1154,24,7470],light:0},
   {name:'山花草甸',route:4,eye:[3782.7,159.15,2998.3],target:[3789.5,158.17,3007.9],light:1},
-  {name:'灯火航站',route:2,eye:[1210,48,6492],target:[1323,39,6470],light:2}
+  {name:'灯火航站',route:2,eye:[1210,48,6492],target:[1323,39,6470],light:2},
+  {name:'环城河湾',route:1,eye:[2600,2590,-920],target:[2500,0,-3000],light:1},
+  {name:'双塔海桥',route:13,eye:[286,182,-2060],target:[666,44,-2390],light:0},
+  {name:'西岸机坪',route:2,eye:[1074,63,6328],target:[990,31,6238],light:1},
+  {name:'雪松林径',route:4,eye:[4364,343.04,3788],target:[4368.97,344.24,3805.3],light:1},
+  {name:'山谷蒸轮',route:9,eye:[-7526,774,4398],target:[-7493,747,4230],light:1},
+  {name:'冰湖观测站',route:10,eye:[8382,1400,-9634],target:[8241,1336,-9870],light:1},
+  {name:'冰川缆车',route:10,eye:[8580,1436,-7485],target:[8400,1370,-7120],light:0},
+  {name:'近岸拖轮',route:8,eye:[-1015,19,4149],target:[-988,5,4176],light:1}
 ]
 const ferry={}
 export function compose(camera,orbit,floor,spot,time=0){

@@ -1,3 +1,4 @@
+import {surveyPoint} from './urbanPlan.js'
 import {F} from './urbanMaterial.js'
 import {roadX,roadZ} from './urbanTraffic.js'
 import {metal,steel,stone,pearl,ink,gold,aqua,wood,red,oxide} from './urbanSkyline.js'
@@ -31,9 +32,24 @@ export function roads({add:b,fine:s},lots){
     lot.street=[link(i,j,false),link(i,j,true),link(i+1,j,false),link(i,j+1,true)]
   }
   const height=22
-  let signals=0,lamps=0,shelters=0
+  let signals=0,lamps=0,shelters=0,bends=0,slanted=0,length=0
+  const roadSegments=[],boundary=[]
   for(const [id,{i,j,east,users}] of links){
     const x=roadX(i)+(east?72:0),z=roadZ(j)+(east?0:70)
+    const level=east&&(j===15||j===16)?2:(east?j:i)%4===0?1:0
+    let prev=surveyPoint(roadX(i),roadZ(j)),first,last
+    for(let l=1;l<=16;l++){
+      const p=surveyPoint(roadX(i)+(east?9*l:0),roadZ(j)+(east?0:8.75*l))
+      const dx=p.x-prev.x,dz=p.z-prev.z
+      length+=Math.hypot(dx,dz)
+      last=Math.atan2(east?dz:dx,east?dx:dz)
+      if(l===1)first=last
+      if(Math.abs(last)>.175)slanted++
+      if(users===1)boundary.push([prev.x,prev.z,p.x,p.z])
+      roadSegments.push([prev.x,prev.z,p.x,p.z,level])
+      prev=p
+    }
+    if(Math.abs(last-first)>.057)bends++
     const span=east?130:126
     const bridge=!east&&j===15&&i>=3&&i<=11
     // Local u follows the carriageway, v is the cross-section. On a
@@ -102,5 +118,8 @@ export function roads({add:b,fine:s},lots){
       signals++
     }
   }
-  return {parkable,stats:{links:links.size,junctions:nodes.size,signals,lamps,shelters}}
+  Object.defineProperty(roadSegments,'boundary',{value:boundary})
+  const corners=Array.from(nodes.values()).filter(n=>n.degree===2).map(n=>surveyPoint(roadX(n.i),roadZ(n.j)))
+  return {parkable,roadSegments,corners,stats:{links:links.size,junctions:nodes.size,signals,lamps,shelters,
+    length:Math.round(length),bends,slanted,sections:roadSegments.length}}
 }

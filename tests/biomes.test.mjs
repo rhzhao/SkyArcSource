@@ -1,6 +1,7 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
+import {treeSpecies} from '../src/forestModels.js'
 import {basins,waterLevel} from '../src/lakebeds.js'
 import {groundSource} from '../src/ground.js'
 import {Flight,routes} from '../src/physics.js'
@@ -9,8 +10,8 @@ import {setup,measure,lakeRuns} from './detail.mjs'
 
 const {ground,floor}=groundSource(readFileSync(new URL('../assets/terrain.bin',import.meta.url)))
 const {airport,airportBlocks,city,blocks,roofTiles,port,woodland}=setup()
-const inside=(blocks,x,y,z)=>blocks.some(([a,b,w,d,top,base=-Infinity])=>
-  Math.abs(a-x)<w+4&&Math.abs(b-z)<d+4&&y>base-3&&y<top+3)
+const inside=(blocks,x,y,z)=>blocks.some(([a,b,w,d,top,base=-Infinity,c=1,s=0])=>
+  Math.abs((a-x)*c-(b-z)*s)<w+4&&Math.abs((a-x)*s+(b-z)*c)<d+4&&y>base-3&&y<top+3)
 test('Island airport and stepped skyline have valid transforms, runway and bridge gaps stay open',()=>{
   assert.ok(measure(airport).triangles>=16576*10)
   assert.ok(measure([city,...roofTiles]).triangles>=206616*10)
@@ -23,7 +24,8 @@ test('Island airport and stepped skyline have valid transforms, runway and bridg
   assert.equal(inside(blocks,2314,212,-2820),true)
 })
 test('Trees avoid water, runway and the lighthouse precinct',()=>{
-  const counts=[0,0,0,0]
+  const counts=Array(treeSpecies.length).fill(0)
+  assert.ok(counts.length>=8)
   for(const {list} of woodland)for(let j=0;j<list.length;j+=8){
     const x=list[j],y=list[j+1],z=list[j+2],k=list[j+4]
     counts[k]++
@@ -52,8 +54,9 @@ test('Each high lake has a dry rim, a matching water contact and clear 30 s depa
     assert.ok(r.minimumClearance>55&&r.secondsOverWater>14)
   }
 })
-test('All 20 lookout cameras start above the ground and link to a valid departure',()=>{
-  assert.equal(new Set(lookouts.map(s=>s.name)).size,20)
+test('All lookout cameras start above the ground and link to a valid departure',()=>{
+  assert.ok(lookouts.length>=28)
+  assert.equal(new Set(lookouts.map(s=>s.name)).size,lookouts.length)
   for(const {route,eye:[x,y,z]} of lookouts){
     assert.ok(routes[route])
     assert.ok(floor(x,z)<y)

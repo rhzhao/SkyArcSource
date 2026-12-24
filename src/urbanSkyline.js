@@ -1,11 +1,14 @@
+import {faceDetail} from './urbanDetail.js'
 import {F} from './urbanMaterial.js'
 
 export const pearl=[.868,.875,.823],sand=[.69,.604,.47],stone=[.57,.599,.617],
   steel=[.266,.326,.369],metal=[.14,.195,.219],ink=[.047,.071,.092],gold=[.945,.542,.112],
   blue=[.112,.338,.469],aqua=[.067,.362,.383],pool=[.029,.368,.446],oxide=[.599,.199,.092],
   copper=[.553,.318,.181],green=[.156,.336,.157],wood=[.447,.313,.172],red=[.89,.085,.035]
+export const styles=['Curtain office','Balcony hotel','Brick loft','Deco tower','Round residence','Glass pavilion',
+  'Garden terraces','Twin lanterns','Timber exchange','Vaulted market','Copper lantern','Diagrid office']
 const sides=[-1,1],tau=2*Math.PI
-export function skyline({add:b,fine:s,fitting:fit,beam,blocks}){
+export function skyline({add:b,fine:s,fitting:fit,closeup:close,beam,blocks,styleCounts}){
   function roundHit(x,z,w,d,top,bottom=0){
     for(let j=-2;j<=2;j++)
       blocks.push([x,z+j*d*.2,w*.5*Math.sqrt(1-(j*.4)**2),d*.1,top,bottom])
@@ -24,6 +27,7 @@ export function skyline({add:b,fine:s,fitting:fit,beam,blocks}){
       s(x+k*(w*.5-.28),y+.57,z,.53,1.14,d-.99,curb)
     }
     const plant=x-w*.307
+    close(x-w*.13,y+1.15,z-d*.238,Math.min(4,w*.138),2.312,d*.215,stone,0,'plantRoom')
     b(plant,y+1.65,z,Math.min(8,w*.27),3.3,d*.62,steel,F.vent)
     for(let j=-1;j<=1;j++){
       s(plant,y+3.52,z+j*d*.194,4,.49,4,stone,0,'tank')
@@ -103,10 +107,109 @@ export function skyline({add:b,fine:s,fitting:fit,beam,blocks}){
       }
     }
   }
+  // Buildings in the newer quarters use separate footprints for every
+  // set-back. Split towers preserve an actual gap above the shared podium.
+  function signature(x,y,z,w,d,h,style,color,r){
+    function mass(u,v,width,depth,base,height,mat,mode){
+      b(u,base+height*.5,v,width,height,depth,mat,mode)
+      b(u,base+height,v,width+.79,.87,depth+.79,stone,F.slate)
+      faceDetail(close,u,base,v,width,depth,height,mode,mat)
+      blocks.push([u,v,width*.5,depth*.5,base+height+.56,base])
+    }
+    const top=y+h
+    if(style===6){
+      const count=h>65?4:3
+      for(let j=0;j<count;j++){
+        const depth=d*(1-.155*j),width=w*(1-.062*j),level=y+h*j/count,zz=z-(d-depth)*.39
+        mass(x,zz,width,depth,level,h/count,pearl,F.ribbon)
+        const border=zz+depth*.5
+        b(x,level+h/count+.71,border-d*.073,width*.9,.52,d*.115,green,F.lawn)
+        for(let k=-3;k<=3;k++){
+          s(x+k*width*.107,level+h/count+1.53,border-d*.072,width*.071,1.58,d*.068,k%2?green:[.108,.263,.117])
+        }
+        b(x,level+h/count+.26,border+.174,width+1.46,1.29,1.117,sand)
+      }
+      b(x,top+1.78,z-d*.243,w*.419,3.51,d*.173,steel,F.vent)
+      return
+    }
+    if(style===7){
+      const podium=Math.min(h*.27,16.6)
+      mass(x,z,w,d,y,podium,metal,F.glass)
+      for(const k of sides){
+        const xx=x+k*w*.268,width=w*.393,rise=(h-podium)*(k<0?.749:1)
+        mass(xx,z,width,d*.847,y+podium,rise,k<0?blue:aqua,F.curtain)
+        const cap=y+podium+rise
+        b(xx,cap+2.74,z,width*.8,5.47,d*.718,steel,F.glass)
+        b(xx,cap+5.65,z,width*.89,.624,d*.756,copper)
+        for(const j of sides)b(xx+j*width*.468,y+podium+rise*.5,z,1.11,rise+2.43,d*.163,pearl)
+        blocks.push([xx,z,width*.45,d*.38,cap+6,cap])
+      }
+      return
+    }
+    if(style===8){
+      // Limewash, crossed timber infill and a steep slate roof with a
+      // pair of chimney stacks. Ridge direction follows the longer wall.
+      mass(x,z,w,d,y,h*.81,sand,F.brick)
+      const level=y+h*.81,rise=Math.min(9.7,w*.226),angle=Math.atan(2*rise/w)
+      b(x,level+rise*.5,z,w,rise,d,pearl,0,'gable')
+      for(const k of sides){
+        b(x+k*w*.25,level+rise*.5+.18,z,(w*.5+1.48)/Math.cos(angle),.885,d+2.09,metal,F.shingle,'box',0,-angle*k)
+        const v=z+k*d*.5
+        for(let j=-2;j<=2;j++)b(x+w*.215*j,y+h*.405,v,.479,h*.81,.702,wood)
+        for(const side of sides)beam(x+side*w*.411,level+.34,v,x,level+rise,v,.645,wood)
+        b(x,level,v,w+.72,.992,.782,wood)
+        b(x+k*w*.243,level+rise*.79,z+k*d*.29,1.871,rise*.836,1.753,copper)
+        b(x+k*w*.243,level+rise*1.235,z+k*d*.29,2.215,.445,2.18,stone)
+      }
+      b(x,level+rise+.375,z,.852,.89,d+2.35,oxide)
+      blocks.push([x,z,w*.45,d*.5,level+rise+.7,level])
+      return
+    }
+    if(style===9){
+      const height=h*.71,level=y+height,rise=Math.min(11,w*.181)
+      mass(x,z,w,d,y,height,copper,F.brick)
+      for(const k of sides){
+        const xx=x+k*w*.243
+        b(xx,level,z,w*.484,2*rise,d,blue,F.glass,'vault')
+        for(let j=-4;j<=4;j++)b(xx,level,z+j*d*.122,w*.494,2*rise+1.21,.53,pearl,0,'vault')
+        b(x,level+.71,z+k*d*.511,w+.7,1.42,1.575,pearl)
+      }
+      blocks.push([x,z,w*.5,d*.5,level+rise,level])
+      return
+    }
+    if(style===10){
+      b(x,y+h*.425,z,w,h*.85,d,copper,F.deco,'octagon')
+      for(let j=0;j<8;j++){
+        const a=j*tau/8,xx=x+w*.494*Math.sin(a),zz=z+d*.494*Math.cos(a)
+        b(xx,y+h*.434,zz,1.26,h*.87,1.31,sand,0,'box',a)
+      }
+      b(x,y+h*.85,z,w+2,2,d+2,sand,0,'octagon')
+      b(x,y+h*.906,z,w*.783,h*.106,d*.783,aqua,F.curtain,'octagon')
+      b(x,y+h*.976,z,w*.832,h*.061,d*.832,copper,0,'taper')
+      b(x,top+.34,z,w*.571,1.14,d*.571,metal,F.slate,'octagon')
+      roundHit(x,z,w,d,top+.9)
+      if(h>71)mast(x,top+.91,z,12)
+      return
+    }
+    // Paired load paths form a diamond lattice on the glass envelope.
+    mass(x,z,w,d,y,h,blue,F.curtain)
+    const levels=Math.max(2,Math.round(h/26))
+    for(let j=0;j<levels;j++)for(const k of sides){
+      const base=y+h*j/levels,t=base+h/levels,v=z+k*d*.517
+      for(const side of sides){
+        beam(x+side*w*.456,base,v,x-side*w*.456,t,v,1.215,pearl)
+        beam(x+k*w*.515,base,z+side*d*.458,x+k*w*.515,t,z-side*d*.458,.917,steel)
+      }
+      b(x,(base+t)*.5,v,2.74,2.74,1.97,oxide)
+    }
+    roof(x,top+.53,z,w,d,r,false)
+  }
   // District office buildings, apartment terraces and masonry lofts. The
   // structural bays are full-height components. Near tiles carry recessed
   // balconies, shop canopies, rooftop plant and louvres.
   function building(x,y,z,w,d,h,style,color,r){
+    styleCounts[style]++
+    if(style>=6)return signature(x,y,z,w,d,h,style,color,r)
     const top=y+h,round=style===4,hotel=style===1,brick=style===2
     const mode=[F.curtain,F.ribbon,F.brick,F.deco,F.curtain,F.glass][style]
     const shape=round?'drum':'box'
@@ -115,6 +218,7 @@ export function skyline({add:b,fine:s,fitting:fit,beam,blocks}){
     b(x,y+2.68,z,w-1,5.36,d-1,metal,F.glass,shape)
     b(x,y+5.4,z,w+1.1,.88,d+1.1,brick?sand:pearl,F.plain,shape)
     b(x,y+(h+5.7)*.5,z,w,h-5.7,d,color,mode,shape)
+    if(!round)faceDetail(close,x,y+5.7,z,w,d,h-5.7,mode,color)
     const membrane=round?pearl:brick?metal:hotel?stone:h>96?steel:[.403,.416,.408]
     b(x,top+.45,z,w+1,.9,d+1,membrane,F.slate,shape)
     if(round){

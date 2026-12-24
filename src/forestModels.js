@@ -1,11 +1,16 @@
 import * as T from 'three'
+import {treeDetails} from './forestDetails.js'
 
-// Normalised height. Spruce, open-grown pine, spreading maple, upright aspen.
-export const radii=[.222,.286,.371,.188]
+// The first four slots preserve the original street and park species.
+export const treeSpecies=['spruce','pine','maple','aspen','cedar','larch','oak','willow']
+export const radii=[.222,.286,.371,.188,.324,.186,.432,.343]
 const tau=Math.PI*2
-export function crown(kind,fine,random){
-  const r=random(637+kind*357),radius=radii[kind],pine=kind<2
+export function crown(kind,level,random){
+  const r=random(637+kind*357),radius=radii[kind],pine=kind%4<2
+  const fine=level===true||level==='branch'
+  const cedar=kind===4,larch=kind===5,oak=kind===6,willow=kind===7
   const vertices=[],normal=[],surface=[],index=[]
+  const detail=level===true?treeDetails(kind,random,point,index,wood):null
   function point(x,y,z,nx,ny,nz,u,v,row,ao){
     normal.push(nx,ny,nz);surface.push(u,v,row,ao)
     return vertices.push(x,y,z)/3-1
@@ -13,7 +18,8 @@ export function crown(kind,fine,random){
   // Build tapered cylinders between arbitrary branch forks.
   function wood(x,y,z,u,v,w,base,tip,n){
     const axis=new T.Vector3(u-x,v-y,w-z).normalize()
-    const side=new T.Vector3().crossVectors(axis,new T.Vector3(1,0,0)).normalize()
+    const side=new T.Vector3().crossVectors(axis,Math.abs(axis.x)<.91?
+      new T.Vector3(1,0,0):new T.Vector3(0,1,0)).normalize()
     const up=new T.Vector3().crossVectors(axis,side)
     const start=vertices.length/3
     for(let i=0;i<n;i++){
@@ -39,6 +45,7 @@ export function crown(kind,fine,random){
     index.push(base,left,top,top,left,end,base,top,right,right,top,end)
   }
   function lobe(x,y,z,w,h,low=false){
+    if(!low)detail?.cluster(x,y,z,w,h)
     const n=fine&&!low?9:6,row=low?5:3
     const top=point(x+.09*w,y+h,z,0,1,0,.5,1,row,1.2)
     const bottom=point(x,y-h,z,0,-1,0,.5,0,row,.58)
@@ -81,20 +88,43 @@ export function crown(kind,fine,random){
       }
     }
   }
-  wood(0,-.09,0,0,pine?.975:.795,0,pine?.017:.022,.004,fine?8:5)
+  // Drooping willow shoots carry fringes on both sides of their twig.
+  // A second bend breaks up the long vertical silhouette of the curtain.
+  function pendant(x,y,z,a,len){
+    const c=Math.cos(a),s=Math.sin(a),w=fine?.023:.041
+    let previous
+    for(let j=0;j<=3;j++){
+      const t=j/3,d=.071*Math.sin(1.67*t),u=x+d*c,v=z+d*s
+      const k=point(u+s*w,y-t*len,v-c*w,c,.27,s,0,1-t,2,.92+t*.24)
+      point(u-s*w,y-t*len,v+c*w,c,.31,s,1,1-t,2,.85+t*.26)
+      if(j){
+        index.push(previous,k,previous+1,previous+1,k,k+1)
+        const delta=d-.071*Math.sin(1.67*(t-1/3))
+        if(detail)wood(u-delta*c,y-(t-1/3)*len,v-delta*s,u,y-t*len,v,
+          .0019-.0003*j,.0016-.0003*j,3)
+      }
+      previous=k
+    }
+  }
+  if(detail)detail.trunk()
+  else wood(0,-.09,0,0,pine?.975:.795,0,pine?.017:oak?.029:.022,.004,fine?8:5)
   if(pine){
-    const base=kind===0?.167:.294,levels=kind===0?(fine?15:11):(fine?11:8)
+    const base=kind===0?.167:cedar?.219:larch?.275:.294
+    const levels=kind===0?(fine?15:11):larch?(fine?14:10):(fine?11:8)
     for(let i=0;i<levels;i++){
       const t=i/levels,y=base+(.97-base)*t
       const n=fine?9:6
       for(let j=0;j<n;j++){
         const a=tau*j/n+i*2.29+.32*r(),height=y+.072*(r()-.41)
-        const d=radius*(.67+.46*r())*Math.pow(1-t,kind===0?.74:.55)
-        const dy=(kind===0?-.048:.006)+.070*(t+r()-.52)
-        bough(a,height,d,dy,d*(fine?.59:.77))
+        const d=radius*(.67+.46*r())*Math.pow(1-t,kind===0?.74:cedar?.42:.55)*
+          (cedar&&i%2?.74:1)
+        const dy=cedar?.033+.022*r():larch?.016+.041*r():
+          (kind===0?-.048:.006)+.070*(t+r()-.52)
+        bough(a,height,d,dy,d*(larch?.39:fine?.59:.77))
+        detail?.spray(a,height,d,dy)
         // Secondary whorls tilt down so that a low pass sees a dense
         // mass of needles instead of a stack of flat rings.
-        if(fine&&j%2===1)bough(a+.29,height+.009,d*.85,dy-.061,d*.35)
+        if(fine&&j%2===1)bough(a+.29,height+.009,d*.85,dy-(cedar?.032:.061),d*.35)
         if(fine&&i<4&&j%2===0){
           const x=Math.cos(a)*d,z=Math.sin(a)*d
           wood(0,height,0,x*.81,height+dy*.78,z*.81,.007,.002,3)
@@ -111,8 +141,9 @@ export function crown(kind,fine,random){
     const upright=kind===3
     for(let j=0;j<10;j++){
       const a=j*2.4,s=Math.sin(a),c=Math.cos(a),t=j/10
-      const d=radius*(.41+.23*r())*(1-.46*t*t)
-      const y=(upright?.343:.455)+(upright?.537:.375)*t
+      const d=radius*(.41+.23*r())*(1-.46*t*t)*(oak?1.14:willow?1.12:1)
+      const y=willow?.572+.256*t:oak?.378+.371*t:
+        (upright?.343:.455)+(upright?.537:.375)*t
       const x=d*c,z=d*s
       if(fine){
         const b=y-.143,w=.55*x,u=.55*z
@@ -120,9 +151,17 @@ export function crown(kind,fine,random){
         wood(w,y-.089,u,x,y,z,.007,.0025,3)
         wood(w,y-.089,u,x*.85-.051*s,y-.034,z*.85+.051*c,.005,.002,3)
       }
-      lobe(x,y,z,radius*(.4+.17*r()),upright?.136:.154)
+      lobe(x,y,z,radius*(.4+.17*r()),upright?.136:oak?.193:.154)
+      if(willow){
+        const fringe=fine?7:4
+        for(let l=0;l<fringe;l++){
+          const b=a+(l+.15*r())*2.48/fringe-1.24
+          pendant(x+Math.cos(b)*radius*.36,y,z+Math.sin(b)*radius*.36,b,
+            Math.min(y-.091,.296+.31*r()))
+        }
+      }
     }
-    lobe(0,.86,0,radius*.48,.14)
+    lobe(0,.86,0,radius*(oak?.62:.48),.14)
   }
   if(fine){
     // Buttress roots widen the foot of the trunk. Small broken branches

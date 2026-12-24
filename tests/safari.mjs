@@ -20,11 +20,11 @@ const script=`<script>
  await fetch('/instruments?d='+encodeURIComponent([document.body.className,el('scene').getContext('webgl2').getError(),document.body.dataset.trace].join(' / ')))
  const trace=async(n,label,name)=>{
    window.dispatchEvent(new KeyboardEvent('keydown',{code:'Digit'+n}))
-   el('cam').click()
+   if(n!==5)el('cam').click()
    const until=Date.now()+30000
    // Sample deep inside the cloud, not a momentary wisp at its edge.
    // Give WebKit two actual frames to present and recheck, even at low FPS.
-   const match=()=>el('flowState').textContent===label&&(n===6?
+   const match=()=>el('flowState').textContent===label&&(n===6||n===5?
      parseFloat(el('mach').textContent.slice(2))>=.99:
      parseInt(el('timer').textContent.slice(-2),10)>=7)
    while(Date.now()<until){
@@ -44,6 +44,13 @@ const script=`<script>
  await fetch('/boost?d='+encodeURIComponent([el('thrust').textContent,el('boost').getAttribute('aria-pressed'),el('scene').getContext('webgl2').getError()].join(' / ')))
  el('boost').click()
  if(el('thrust').textContent!=='100%')await fetch('/boost?d=invalid-exit')
+ window.dispatchEvent(new KeyboardEvent('keydown',{code:'Digit4'}))
+ await wait(2200)
+ await fetch('/bay?d='+encodeURIComponent([el('place').textContent,el('scene').getContext('webgl2').getError()].join(' / ')))
+ await trace(5,'凝结云','mist')
+ const limit=Date.now()+22000
+ while(Date.now()<limit&&parseFloat(el('mach').textContent.slice(2))<1.03)await wait(100)
+ await fetch('/cleared?d='+encodeURIComponent([el('flowState').textContent,el('scene').getContext('webgl2').getError()].join(' / ')))
  await trace(6,'凝结云','transonic')
  await trace(7,'穿云','cloud')
  const key=(code,type='keydown')=>window.dispatchEvent(new KeyboardEvent(type,{code}))
@@ -74,8 +81,10 @@ const script=`<script>
 </script>`
 const page=readFileSync('dist/index.html','utf8').replace('</body>',()=>script+'</body>')
 const timeout=setTimeout(()=>{console.log('Timed out');process.exit(1)},195000)
-const names={boost:'106-safari-afterburn',offshore:'107-safari-wind',flight:'13-safari-flight',instruments:'14-safari-cockpit',transonic:'35-safari-transonic',cloud:'36-safari-cloud',yaw:'42-safari-yaw',pitch:'49-safari-pitch',ground:'50-safari-ground',emerald:'73-safari-emerald',glacier:'74-safari-glacier'}
+const names={bay:'144-safari-city',mist:'145-safari-mist',boost:'106-safari-afterburn',offshore:'107-safari-wind',flight:'13-safari-flight',instruments:'14-safari-cockpit',transonic:'35-safari-transonic',cloud:'36-safari-cloud',yaw:'42-safari-yaw',pitch:'49-safari-pitch',ground:'50-safari-ground',emerald:'73-safari-emerald',glacier:'74-safari-glacier'}
 const expected={flight:/flight.*已放下/,instruments:/cockpit.* \/ 0 \/ [01]/,transonic:/凝结云.* \/ 0$/,cloud:/穿云.* \/ 0$/,yaw:/偏航 (?:3[6-9][0-9]|[4-9][0-9][0-9])° \/ 0$/}
+expected.bay=/海湾大桥 . 0$/
+expected.mist=/掠海凝结 . 凝结云 .* . 0$/
 expected.boost=/120% . true . 0$/
 expected.offshore=/镜湾风场 . 0$/
 expected.pitch=new RegExp(expected.yaw.source.replace('偏航','俯仰'))
@@ -85,6 +94,10 @@ expected.glacier=/冰川蓝湖 \/ [0-9]+ \/ 1 \/ 0$/
 const server=createServer((req,res)=>{
  if(req.url==='/'){res.writeHead(200,{'content-type':'text/html;charset=utf-8'});res.end(page);return}
  const key=req.url.split('?')[0].slice(1)
+ if(key==='cleared'){
+   if(!/超音速 . 0$/.test(decodeURIComponent(req.url)))process.exitCode=1
+   console.log(decodeURIComponent(req.url))
+ }
  if(Object.hasOwn(names,key)){
    const final=key==='glacier'
    const file=resolve('.build/qa/'+names[key]+'.png')

@@ -85,6 +85,7 @@ void main(){
 
 export class Lakes{
   constructor(scene,light,ground,random,mirror={}){
+    this.time=light.u.uTime
     this.sites=basins.map((l,i)=>{
       const disk=new T.CircleGeometry(1,80).rotateX(-Math.PI/2).scale(l.a,1,l.b)
       const surface=new T.Mesh(disk,light.material(vertex,mirrorShader+water,{...mirror,uIce:{value:+l.cold}},{side:T.FrontSide}))
@@ -101,6 +102,7 @@ export class Lakes{
       const d=Math.hypot(eye.x-l.x,eye.y-l.y,eye.z-l.z)
       surface.visible=d<17200
       detail.visible=d<(low?4350:6250)
+      if(detail.visible)detail.updateShore(eye,low,this.time.value)
     }
   }
 }

@@ -1,7 +1,11 @@
+import {joineryRange} from './urbanDetail.js'
+import {esplanade} from './esplanade.js'
+import {layout} from './urbanPlan.js'
+import {parkway} from './urbanPaving.js'
 import {roads} from './urbanRoads.js'
 import {traffic} from './urbanTraffic.js'
 import {F,fabric} from './urbanMaterial.js'
-import {skyline,pearl,sand,stone,steel,metal,ink,gold,blue,aqua,pool,oxide,copper,green,wood,red} from './urbanSkyline.js'
+import {skyline,styles,pearl,sand,stone,steel,metal,ink,gold,blue,aqua,pool,oxide,copper,green,wood,red} from './urbanSkyline.js'
 
 const sides=[-1,1],tau=Math.PI*2
 const asphalt=[.139,.162,.181],paved=[.421,.449,.445],tile=[.568,.538,.484]
@@ -23,7 +27,7 @@ function publicWorks({add:b,fine:s,blocks,urban},parked,parkable){
     const delivery=r()<.081
     const tint=delivery?(r()>.5?gold:aqua):pick(r,cars)
     const model=delivery?1:r()
-    if(eligible)parked.push({x,y,z,tint,type:model>.894?2:0,yaw:across?sign*Math.PI*.5:sign<0?Math.PI:0})
+    if(eligible)parked.push({x,y,z,tint,type:model>.894?2:[4,5,7,9,11,0,0][Math.floor(model*7)],yaw:across?sign*Math.PI*.5:sign<0?Math.PI:0})
   }
   function streets(x,h,z,r,canal,street){
     if(!canal)b(x,h+.322,z,130,.685,126,pick(r,[paved,tile,paved,stone]),F.paver)
@@ -33,9 +37,9 @@ function publicWorks({add:b,fine:s,blocks,urban},parked,parkable){
       const side=sign>0?2:0
       for(let l=-2;l<=2;l++){
         const a=r()
-        if(a<.4)parkCar(x+sign*66.82,h+.25,z+l*21+r()*5,r,false,sign,parkable.has(street[side])&&a<.18)
+        if(a<.4)parkCar(x+sign*66.82,h+.25,z+l*21+r()*5,r,false,sign,parkable.has(street[side])&&a<.37)
         const c=r()
-        if(c<.42)parkCar(x+l*21+r()*5,h+.25,z+sign*64.82,r,true,-sign,parkable.has(street[side+1])&&c<.199)
+        if(c<.42)parkCar(x+l*21+r()*5,h+.25,z+sign*64.82,r,true,-sign,parkable.has(street[side+1])&&c<.385)
       }
       for(let l=-48;l<=48;l+=16){
         if((!canal||Math.abs(l)>26)&&r()<.79)urban.push(x+sign*59,h+.64,z+l,9+r()*8)
@@ -174,17 +178,25 @@ function publicWorks({add:b,fine:s,blocks,urban},parked,parkable){
 
 export function buildCity(scene,lightSource,_material,blocks,ground,random){
   const urban=[]
-  const parts={...fabric(scene,lightSource),blocks,urban}
   const lots=[],parked=[]
+  const buffers=fabric(scene,lightSource)
+  const parts=layout(buffers,blocks,urban,parked)
+  const {site,close}=parts
   const b=parts.add
   for(let i=0;i<16;i++)for(let j=0;j<25;j++){
     const x=1450+144*i,z=-4640+140*j
     if(Math.hypot((x-2530)/1600,(z+3000)/2420)>.738)continue
     lots.push({i,j,x,z})
   }
-  const {parkable,stats}=roads(parts,lots)
-  const towers=skyline(parts),civic=publicWorks(parts,parked,parkable)
+  const {parkable,stats,roadSegments,corners}=roads(parts,lots)
+  Object.assign(stats,parkway(buffers,roadSegments,corners,blocks,urban,random))
+  const promenade=esplanade(buffers,roadSegments,blocks,urban,ground,random,stats)
+  const styleCounts=Array(styles.length).fill(0)
+  const anchorCounts={}
+  parts.styleCounts=styleCounts
+  const towers=skyline(parts),civic=publicWorks(parts,parts.parking,parkable)
   for(const {i,j,x,z,street} of lots){
+    close()
     // Independent streams keep a change to a single lot from reshuffling
     // every other neighbourhood or changing the street trees.
     const index=1+i*25+j,r=random((index*2654435761)>>>0)
@@ -192,12 +204,16 @@ export function buildCity(scene,lightSource,_material,blocks,ground,random){
     civic.streets(x,h,z,random((index*155111263)>>>0),canal,street)
     if(canal){civic.canal(x,h,z,i,r);continue}
     const anchor=anchors.get(i+'/'+j)
-    if(anchor){towers[anchor](x,y,z);continue}
+    if(anchor){
+      site(x,z,118,116)
+      towers[anchor](x,y,z);anchorCounts[anchor]=1
+      continue
+    }
     if(r()<.088||(j===14&&i===4)||(i===8&&j===12)){
-      civic.park(x,y,z,r);continue
+      site(x,z,116,115);civic.park(x,y,z,r);continue
     }
     if((i>=13&&j<14||j<=2)&&r()<.74){
-      civic.industry(x,y,z,r);continue
+      site(x,z,119,116);civic.industry(x,y,z,r);continue
     }
     const core=Math.exp(-((x-2226)**2+(z+3010)**2)/386000)
     const east=Math.exp(-((x-3080)**2+(z+3480)**2)/226000)
@@ -211,11 +227,14 @@ export function buildCity(scene,lightSource,_material,blocks,ground,random){
         const rise=14+Math.floor(r()*4)*3.51
         for(let l=0;l<n;l++){
           const xx=x+(l-(n-1)*.5)*106/n
-          towers.building(xx,y,z+k*33,106/n-3-r()*5,26+r()*11,rise+r()*3.1,2,pick(r,masonry),r)
+          const w=106/n-3-r()*5,d=26+r()*11
+          site(xx,z+k*33,w+2,d+7)
+          towers.building(xx,y,z+k*33,w,d,rise+r()*3.1,(index+l)%5===0?8:(index+l)%7===0?9:2,pick(r,masonry),r)
+          close()
         }
       }
       b(x,y+.093,z,105,.176,18,pick(r,gardens),F.lawn)
-      for(let k=-4;k<=4;k++)urban.push(x+k*11,y+.16,z+r()*5,10+r()*8)
+      for(let k=-4;k<=4;k++)parts.urban.push(x+k*11,y+.16,z+r()*5,10+r()*8)
       continue
     }
     let plots
@@ -234,14 +253,31 @@ export function buildCity(scene,lightSource,_material,blocks,ground,random){
     plots.forEach(([u,v,w,d],lot)=>{
       const height=18+Math.round(10*r()+density*(13+35*r())*(lot===0?1:.71))*3.85
       const family=r()
-      const style=height>66?(family<.34?0:family<.46?1:family<.66?3:family<.81?4:5):
+      let style=height>66?(family<.34?0:family<.46?1:family<.66?3:family<.81?4:5):
         (family<.41?1:family<.68?2:family<.81?3:family<.92?0:5)
+      const theme=(index*29+lot*13)%31
+      if(theme<13){
+        const quarter=height>60?[6,7,11,10,6,11,7]:[8,9,10,6,8,7,9]
+        style=quarter[(index+lot)%quarter.length]
+      }
       const cladding=style===2?masonry:style===1||style===3?home:glass
-      towers.building(x+u,y,z+v,w+r()*6-5,d+r()*5-4,height,style,pick(r,cladding),r)
+      const width=w+r()*6-5,depth=d+r()*5-4
+      site(x+u,z+v,width+3,depth+8)
+      towers.building(x+u,y,z+v,width,depth,height,style,pick(r,cladding),r)
+      close()
     })
   }
-  const {city,roofTiles}=parts.finish()
+  close()
+  const {city,roofTiles}=buffers.finish()
+  city.userData.roadSegments=roadSegments
+  city.userData.promenade=promenade
+  city.userData.architecture={styles,styleCounts,anchorCounts,plots:parts.poses.length,
+    minYaw:Math.min(...parts.poses.map(p=>p.yaw)),maxYaw:Math.max(...parts.poses.map(p=>p.yaw))}
   city.userData.roads=stats
-  const updateCity=traffic(city,lightSource,lots,parked,random)
+  const moveTraffic=traffic(city,lightSource,lots,parked,random),updateFrames=joineryRange(roofTiles)
+  function updateCity(eye,low){
+    moveTraffic(eye,low)
+    updateFrames(eye,low)
+  }
   return {city,roofTiles,urban,updateCity}
 }

@@ -1,6 +1,6 @@
 import * as T from 'three'
 import {waterLevel} from './ground.js'
-import {meadowModel} from './meadowModels.js'
+import {meadowModel,meadowSpecies,grassCount} from './meadowModels.js'
 
 // Both the terrain tint and the individual stems follow these long swathes
 // and smaller pockets of flowers. The shoreline fades to bare beach first.
@@ -10,10 +10,12 @@ vec3 meadowColour(vec3 base,vec3 p,float meadow,float stand,float dist){
   vec2 q=p.xz;
   vec2 airport=abs(q-vec2(1160.,6200.));
   vec2 port=abs(q-vec2(-1380.,3765.));
+  vec2 coastRoad=abs(q-vec2(1060.,-2980.));
   float mask=smoothstep(17.,31.,p.y)*(1.-smoothstep(690.,944.,p.y))
     *smoothstep(10.,19.,p.y-waterLevel(q))*(1.-smoothstep(1470.,2800.,dist));
   mask*=smoothstep(0.,66.,max(airport.x-480.,airport.y-2060.))
        *smoothstep(0.,35.,max(port.x-395.,port.y-253.))
+       *smoothstep(0.,19.,max(coastRoad.x-580.,coastRoad.y-1620.))
        *smoothstep(.86,.95,length((q-vec2(2530.,-3000.))/vec2(1600.,2420.)))
        *smoothstep(217.,245.,length(q-vec2(-7430.,4070.)));
   if(mask<.005)return base;
@@ -32,6 +34,9 @@ vec3 meadowColour(vec3 base,vec3 p,float meadow,float stand,float dist){
   float bloomPatch=.55+.29*sin(.163*q.x+.182*q.y+fold)+.25*cos(.35*q.y-.107*q.x);
   float bloom=smoothstep(.65,.9,bloomPatch)*smoothstep(.59,.83,seed.b+.16*(seed.g-.5));
   vec3 petals=hay>.65?vec3(1.,.68,.184):hay>.33?vec3(.99,.92,.724):vec3(.622,.478,.933);
+  float secondBloom=sin(q.x*.053-q.y*.037+fold);
+  vec3 second=hay>.65?vec3(.925,.209,.074):hay>.33?vec3(.96,.696,.721):vec3(.511,.34,.879);
+  petals=mix(petals,second,smoothstep(-.25,.35,secondBloom));
   tint=mix(tint,petals,bloom*.57*footprint);
   tint*=.94+.27*(seed.r-.31)*footprint;
   return mix(base,tint,.68*mask*meadow*(1.-.73*stand));
@@ -40,20 +45,21 @@ vec3 meadowColour(vec3 base,vec3 p,float meadow,float stand,float dist){
 
 const vertex=`
 attribute vec4 site,growth,surface;
+attribute vec3 pigment;
 uniform float uTime,uLow;
 uniform vec3 uSun,uWarm;
 varying vec3 vP,vTint;
 void main(){
   float distanceToEye=distance(cameraPosition,site.xyz);
-  float range=mix(61.,30.,uLow);
+  float range=mix(61.,30.,uLow)*(.61+.39*fract(growth.x*5.072));
   float fade=1.-smoothstep(range*.65,range,distanceToEye);
   float a=growth.x;
   mat2 turn=mat2(cos(a),sin(a),-sin(a),cos(a));
   vec2 root=turn*surface.xy;
   vec2 lean=turn*(position.xz-surface.xy);
   float tip=max(0.,position.y);
-  float breeze=.09+.111*sin(dot(site.xz,vec2(.247,.112))-uTime*2.3)
-                   +.059*sin(dot(site.zx,vec2(.38,-.77))+uTime*3.7);
+  float breeze=(.066+.103*sin(dot(site.xz,vec2(.247,.112))-uTime*2.3)
+                   +.048*sin(dot(site.zx,vec2(.38,-.77))+uTime*3.7))*site.w;
   vP=site.xyz;
   vP.xz+=root+fade*(lean+tip*tip*vec2(breeze,.34*breeze));
   vP.y+=dot(root,growth.zw)+site.w*position.y*fade-.018;
@@ -61,10 +67,7 @@ void main(){
   vec3 leaf=mix(vec3(.075,.213,.068),vec3(.501,.39,.154),dryness);
   leaf=mix(leaf,vec3(.576,.629,.186),.24*tip);
   if(surface.z>.5)leaf=mix(vec3(.454,.534,.201),vec3(.783,.627,.302),dryness);
-  if(surface.z>1.5){
-    leaf=dryness>.65?vec3(1.,.648,.075):dryness>.33?vec3(.993,.942,.837):vec3(.582,.392,.911);
-    if(surface.z>2.5)leaf=vec3(.886,.469,.074);
-  }
+  if(surface.z>1.5)leaf=pigment;
   float facing=.48+.38*abs(dot(vec2(sin(a),cos(a)),uSun.xz));
   vTint=surface.w*leaf*(vec3(.491,.58,.646)+uWarm*facing);
   gl_Position=projectionMatrix*viewMatrix*vec4(vP,1.);
@@ -80,7 +83,8 @@ void main(){
 
 // Match one whole 32 m terrain cell. Two planar slopes are sufficient, and
 // all four corner samples also bound the height for fast altitude rejection.
-const pitch=32,tufts=792,flowers=153
+const pitch=32,tufts=1060,flowers=218
+const scale=[.69,1.03,1.26,1,.83,1.13,.98,1.24,.91]
 function batch(scene,model,capacity,mat,bounds){
   const g=new T.InstancedBufferGeometry()
   const data=new T.InstancedInterleavedBuffer(new Float32Array(8*capacity),8)
@@ -92,26 +96,31 @@ function batch(scene,model,capacity,mat,bounds){
   const mesh=new T.Mesh(g,mat)
   mesh.matrixAutoUpdate=false;mesh.visible=false
   scene.add(mesh)
-  return {data,mesh,total:0}
+  return {data,mesh,total:0,bounds}
 }
 function reserved(x,z){
   return Math.abs(x-1160)<482&&Math.abs(z-6200)<2062||
     Math.abs(x+1380)<397&&Math.abs(z-3765)<255||
+    Math.abs(x-1060)<582&&Math.abs(z+2980)<1622||
+    (x-8241)**2+(z+9881)**2<132**2||(x-8829)**2+(z+7332)**2<147**2||
     ((x-2530)/1600)**2+((z+3000)/2420)**2<.863**2||
     (x+7430)**2+(z-4070)**2<219**2
 }
 const clamp=x=>Math.max(0,Math.min(1,x))
 export class Meadow{
-  cells=[]
+  cells=[];pools=[]
   constructor(scene,light,ground,random){
     this.ground=ground;this.random=random
-    const grass=meadowModel(false,random),flower=meadowModel(true,random)
     const mat=light.material(vertex,fragment,{})
     for(let i=0;i<25;i++){
-      const bounds=new T.Sphere()
-      const blades=batch(scene,grass,tufts,mat,bounds)
-      const buds=batch(scene,flower,flowers,mat,bounds)
-      this.cells.push({bounds,blades,buds})
+      this.cells.push({bounds:new T.Sphere(),sites:new Float32Array((tufts+flowers)*8),
+        kinds:new Uint8Array(tufts+flowers),total:0})
+    }
+    // A single draw for each species across all visible cells. Each output
+    // buffer even fits the extreme case of a single-species meadow.
+    for(let k=0;k<meadowSpecies.length;k++){
+      const capacity=(k<grassCount?tufts:flowers)*this.cells.length
+      this.pools.push(batch(scene,meadowModel(k,random),capacity,mat,new T.Sphere()))
     }
   }
   populate(cell,i,j){
@@ -120,11 +129,12 @@ export class Meadow{
     const a=ground(x0,z0),b=ground(x0+pitch,z0)
     const c=ground(x0,z0+pitch),d=ground(x0+pitch,z0+pitch)
     const lo=Math.min(a,b,c,d),hi=Math.max(a,b,c,d)
-    const {bounds,blades,buds}=cell
+    const {bounds}=cell
     cell.min=lo;cell.max=hi
     bounds.center.set(x0+pitch*.5,(lo+hi)*.5,z0+pitch*.5)
     bounds.radius=Math.hypot(24,(hi-lo)*.5+1.6)
-    blades.total=buds.total=0
+    cell.total=0
+    let blooms=0
     cell.i=i;cell.j=j
     if(lo>927||hi<17||Math.abs(x0)>15700||Math.abs(z0)>15700)return
     const r=this.random(Math.imul(i,1849219)^Math.imul(j,537029)^153391)
@@ -146,12 +156,16 @@ export class Meadow{
       const patch=.55+.29*Math.sin(.163*x+.182*z+fold)+.25*Math.cos(.35*z-.107*x)
       const dryness=clamp(hay+.18*(tuft-.5)+.23*(r()-.5))
       const height=(.27+.28*r()+.28*tuft)*(1-.17*dryness)
-      put(blades,x,y,z,height,r()*6.28,dryness,dx,dz)
-      if(buds.total<flowers&&patch>.612&&r()<.82*(patch-.49))
-        put(buds,x,y,z,height+.182+.151*r(),r()*6.28,clamp(hay+.14*(r()-.5)),dx,dz)
-    }
-    for(const {data,total} of [blades,buds])if(total){
-      data.clearUpdateRanges();data.addUpdateRange(0,8*total);data.needsUpdate=true
+      const swath=hay+.16*fold+.23*Math.cos(x*.11-z*.065)
+      const grass=swath<.38?0:swath<.699?1:2
+      put(cell,grass,x,y,z,height*scale[grass],r()*6.28,dryness,dx,dz)
+      if(blooms<flowers&&patch>.612&&r()<.82*(patch-.49)){
+        const alt=Math.sin(x*.053-z*.037+fold)>.05
+        const kind=hay>.65?(alt?5:4):hay>.33?(alt?8:3):(alt?7:6)
+        const h=(height+.182+.151*r())*scale[kind]
+        put(cell,kind,x,y,z,h,r()*6.28,clamp(hay+.14*(r()-.5)),dx,dz)
+        blooms++
+      }
     }
   }
   update(eye,low){
@@ -161,7 +175,10 @@ export class Meadow{
     if(this.i===i&&this.j===j&&this.range===range&&
       (this.x-eye.x)**2+(this.y-eye.y)**2+(this.z-eye.z)**2<5**2)return
     this.i=i;this.j=j;this.x=eye.x;this.y=eye.y;this.z=eye.z;this.range=range
-    for(const {blades,buds} of this.cells)blades.mesh.visible=buds.mesh.visible=false
+    for(const pool of this.pools){
+      pool.mesh.visible=false
+      pool.mesh.geometry.instanceCount=pool.total=0
+    }
     if(range===0)return
     for(let x=i-range;x<=i+range;x++)for(let z=j-range;z<=j+range;z++){
       const cell=this.cells[((x%5+5)%5)*5+(z%5+5)%5]
@@ -171,14 +188,25 @@ export class Meadow{
       const dz=Math.max(0,Math.abs(b.center.z-eye.z)-pitch*.5)
       const dy=Math.max(0,eye.y-cell.max,cell.min-eye.y)
       if(dx*dx+dz*dz+dy*dy>(limit+5)**2)continue
-      for(const {mesh,total} of [cell.blades,cell.buds]){
-        mesh.visible=total>0;mesh.geometry.instanceCount=low?Math.ceil(total*.63):total
+      const src=cell.sites
+      const n=low?Math.ceil(cell.total*.63):cell.total
+      for(let k=0;k<n;k++){
+        const p=8*k,seed=src[p+4]*5.072,r=limit*(.61+.39*(seed-Math.floor(seed)))+5
+        if((src[p]-eye.x)**2+(src[p+1]-eye.y)**2+(src[p+2]-eye.z)**2>r*r)continue
+        const target=this.pools[cell.kinds[k]],dst=target.data.array,off=target.total++*8
+        for(let j=0;j<8;j++)dst[off+j]=src[p+j]
       }
+    }
+    for(const {mesh,data,total,bounds} of this.pools)if(total){
+      mesh.visible=true;mesh.geometry.instanceCount=total
+      bounds.center.copy(eye);bounds.radius=limit+8
+      data.clearUpdateRanges();data.addUpdateRange(0,8*total);data.needsUpdate=true
     }
   }
 }
-function put(batch,x,y,z,h,a,t,dx,dz){
-  const off=batch.total++*8,data=batch.data.array
+function put(cell,kind,x,y,z,h,a,t,dx,dz){
+  cell.kinds[cell.total]=kind
+  const off=cell.total++*8,data=cell.sites
   data[off]=x;data[off+1]=y;data[off+2]=z;data[off+3]=h
   data[off+4]=a;data[off+5]=t;data[off+6]=dx;data[off+7]=dz
 }

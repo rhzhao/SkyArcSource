@@ -78,8 +78,9 @@ export class Scenery{
     const nearAirport=Math.abs(x-1300)<570&&Math.abs(z-6200)<1950&&y<220
     if(!f.ended&&(nearAirport||dist<3100&&y<780)){
       const footprints=nearAirport?this.airportBlocks:this.blocks
-      for(const [bx,bz,w,d,h,bottom=-Infinity] of footprints){
-        if(y>bottom-3&&y<h+3&&Math.abs(x-bx)<w+4&&Math.abs(z-bz)<d+4){f.ended='触及建筑';break}
+      for(const [bx,bz,w,d,h,bottom=-Infinity,c=1,s=0] of footprints){
+        const dx=x-bx,dz=z-bz
+        if(y>bottom-3&&y<h+3&&Math.abs(c*dx-s*dz)<w+4&&Math.abs(s*dx+c*dz)<d+4){f.ended='触及建筑';break}
       }
     }
     this.forest.update(f.p,low)

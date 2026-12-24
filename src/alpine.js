@@ -14,12 +14,12 @@ float bedHeight(vec3 p){
 `
 const terrainFrame=`
 varying vec3 vP,vN;
-varying vec2 vLand;
+varying vec3 vLand;
 uniform sampler2D uTerrain;
 vec4 nodeAt(vec2 xz){
   return texelFetch(uTerrain,clamp(ivec2(floor(xz/32.+512.5)),ivec2(0),ivec2(1024)),0);
 }
-// Curvature is a smooth lighting mask also sampled on the 4 m overlay.
+// Curvature is a smooth lighting mask also sampled between the original 32 m nodes.
 vec4 filteredNode(vec2 xz){
   return textureLod(uTerrain,(xz/32.+512.5)/1025.,0.);
 }
@@ -47,7 +47,7 @@ void main(){
   float h=elevation(raw);
   vP.y+=h;
   vN=unpackNormal(raw);
-  vLand=vec2(hollow(vP.xz,h),0.);
+  vLand=vec3(hollow(vP.xz,h),0.,0.);
   gl_Position=projectionMatrix*viewMatrix*vec4(vP,1.);
 }
 `
@@ -72,12 +72,16 @@ void main(){
   vN=w.x*unpackNormal(h0)+w.y*unpackNormal(h1)+w.z*unpackNormal(h2);
   float angle=normalize(vN).y;
   float valley=hollow(xz,h);
-  float mask=(1.-smoothstep(.65,.96,angle))*smoothstep(82.,245.,h);
-  mask*=smoothstep(7.,36.,h-waterLevel(xz));
+  float mask=(1.-smoothstep(.65,.96,angle))*smoothstep(51.,191.,h);
+  float water=waterLevel(xz);
+  mask*=smoothstep(7.,36.,h-water);
   vec2 field=abs(xz-vec2(1160.,6200.));
-  if((field.x<500.&&field.y<2020.)||
-     length((xz-vec2(2530.,-3000.))/vec2(1600.,2420.))<.94)mask=0.;
-  mask*=1.-smoothstep(.59,1.,distance(cameraPosition,vP)/uRockRange);
+  bool protectedSite=(field.x<500.&&field.y<2020.)||
+     length((xz-vec2(2530.,-3000.))/vec2(1600.,2420.))<.94||
+     (abs(xz.x+1380.)<522.&&abs(xz.y-3760.)<382.);
+  if(protectedSite)mask=0.;
+  float distanceToEye=distance(cameraPosition,vP);
+  mask*=1.-smoothstep(.59,1.,distanceToEye/uRockRange);
   // Broken beds outcrop as shelves on the downhill wall. Transverse
   // joints remove wedges of rock, leaving a fan of narrower buttresses.
   vec4 face=textureLod(uNoise,xz*vec2(.0061,.0021)+h*.00046,1.5);
@@ -87,18 +91,48 @@ void main(){
   vec2 flutes=vec2(xz.x-.48*xz.y+.26*h,xz.y+.28*xz.x-.16*h);
   vec4 joint=textureLod(uNoise,flutes*vec2(.0081,.0038)+face.gr*.035,1.);
   float rib=smoothstep(.13,.73,.57*joint.r+.43*face.g);
-  float relief=(.28+rib*(1.38+3.4*shelf)+1.42*joint.g)*mask;
+  // Alternate plunging slates, weathered domes and cross-jointed ribs.
+  // Use the same fracture coordinates on all LODs including tile edges.
+  vec4 region=textureLod(uNoise,xz*.000186+vec2(.34,.09),2.);
+  float granite=smoothstep(.23,.65,region.r-.24*region.g);
+  float shale=smoothstep(.35,.72,region.g+.12*face.r);
+  float block=.28+rib*(1.38+3.4*shelf)+1.42*joint.g;
+  float dome=3.71*smoothstep(.22,.71,.58*face.r+.42*joint.r);
+  float sheets=fract(.119*bed+.35*face.g);
+  float tooth=smoothstep(.0,.18,sheets)*(1.-smoothstep(.36,1.,sheets));
+  float relief=mix(block,1.23*face.g+dome,.78*granite);
+  float detail=1.-smoothstep(92.,306.,distanceToEye);
+  if(detail>0.){
+    vec4 seam=textureLod(uNoise,flutes*vec2(.023,.0095)+.021*joint.rg,1.);
+    float gouge=smoothstep(.42,.74,seam.g+.18*(face.g-.5));
+    float plate=.42*seam.b+(.45+.89*shale)*tooth*seam.r-.75*gouge;
+    relief+=detail*(plate+.64*(seam.r-.5));
+  }
+  relief=clamp(relief,.08,6.56)*mask;
+  // Low berms on the dry backshore. Do not displace the zero crossing,
+  // wet sand, harbour foundations, or freshwater margins.
+  if(!protectedSite&&water==0.&&h>2.1&&h<28.&&distanceToEye<224.){
+    float shore=smoothstep(2.1,4.2,h)*(1.-smoothstep(15.,28.,h));
+    shore*=1.-smoothstep(117.,224.,distanceToEye);
+    float ripples=.5+.5*sin(.83*h+.27*xz.x+.071*xz.y+2.5*face.g);
+    float berm=.23+.16*joint.g+.21*ripples;
+    float shelfEdge=.32+1.08*tooth*joint.r+.27*face.g;
+    relief+=shore*mix(shelfEdge,berm,smoothstep(.65,.94,angle));
+    mask+=shore*.66;
+  }
   // Sink through the parent triangle outside the blend. The base terrain,
   // including the shore, roads, and all collision tests, stays unchanged.
   vP.y+=relief-.18;
-  vLand=vec2(valley,mask);
+  // Keep the undisplaced height as a wet-edge guard even on a triangle
+  // whose dry corner is lifted above the parent mesh.
+  vLand=vec3(valley,mask,1.6-h);
   gl_Position=projectionMatrix*viewMatrix*vec4(vP,1.);
 }
 `
 
 export const rock=folds+waterLevelGLSL+meadowFloor+coastalSand+`
 varying vec3 vP,vN;
-varying vec2 vLand;
+varying vec3 vLand;
 
 // A band-limited seam between beds. Suppress subpixel seams rather than
 // letting a dense stack of horizontal lines shimmer in a fast pass.
@@ -110,12 +144,14 @@ float seam(float phase,float width){
 }
 void main(){
   if(vP.y<-.02)discard;
+  if(vLand.z>0.)discard;
   vec3 p=vP,N=normalize(vN);
   // Leave depth to the flat runways. At long distances the asphalt and
   // the ground can otherwise fall into the same depth-buffer bin.
   vec2 field=abs(p.xz-vec2(1160.,6200.));
   if((field.x<58.97&&field.y<1629.98)||
      (abs(p.x-1321.)<96.98&&abs(p.z-6140.)<929.98)
+     ||(abs(p.x-1002.)<50.98&&abs(p.z-6170.)<379.98)||(p.x>1052.96&&p.x<1101.04&&abs(p.z-6140.)<15.98)
      ||(p.x>1218.96&&p.x<1224.04&&min(abs(p.z-5300.),min(abs(p.z-6140.),abs(p.z-7000.)))<33.47))discard;
   float dist=distance(cameraPosition,p);
   float valley=vLand.x;
@@ -178,6 +214,26 @@ void main(){
   basalt*=.99+.35*(flute.g-.41)-.33*joint-.19*cut;
   stone=mix(stone,basalt,diabase*(.43+.44*exposed));
   stone+=vec3(.123,.062,.029)*ledge*deposit*(1.-diabase);
+
+  // Paired beds and their fracture planes break into flaky slate in
+  // folded belts. Oxidised sandstone, light chalk and massive diorite
+  // weather at different rates, leaving lighter caps on resistant beds.
+  float belt=sin(.00287*strike+.00144*p.z+2.68*region.r);
+  float ochre=smoothstep(.22,.94,belt)*smoothstep(.25,.69,a.r+.15*flute.g);
+  float chalk=smoothstep(.12,.92,-belt)*smoothstep(.22,.65,region.g);
+  float slate=smoothstep(.35,.72,region.g+.12*face.r);
+  float dipping=seam(.119*bed+.35*face.g,.12);
+  float crossBed=seam(.046*bed+.014*strike+.56*flute.g,.084);
+  float friable=smoothstep(.43,.74,face.g+.24*(flute.r-.46));
+  vec3 marl=mix(vec3(.432,.335,.264),vec3(.77,.646,.501),layers.r);
+  marl*=.94+.14*ledge-.32*crossBed-.17*cavity+.21*(face.r-.47);
+  vec3 schist=mix(vec3(.167,.205,.237),vec3(.435,.483,.487),face.r);
+  schist*=1.04-.25*dipping-.29*cut+.18*vein-.21*joint;
+  stone=mix(stone,marl,ochre*.77);
+  stone=mix(stone,marl*vec3(.984,1.09,1.21),chalk*.79);
+  stone=mix(stone,schist,.68*slate*(1.-ochre));
+  stone*=1.-.19*exposed*friable;
+  stone+=vec3(.142,.141,.133)*vein*crossBed;
   // Cushion plants and scree give way to grassy slopes, cool forest in
   // ravines, and warmer dry meadows on the exposed shoulders of valleys.
   float lee=dot(N.xz,vec2(.46,.88));
@@ -213,6 +269,13 @@ void main(){
   vec3 firn=mix(vec3(.896,.932,.97),vec3(.42,.719,.805),glacier*(.46+.54*crevasse));
   firn*=.97+.09*(b.r-.47)+.069*(layers.g-.49)-.094*cut-.23*crevasse-.14*moraineIce;
   firn+=vec3(.052,.046,.026)*driftLip*(1.-glacier);
+  // Blue ice shows through abraded windward snow. Dirt settles in
+  // transverse crevasses and forms arcuate bands on the valley floor.
+  float scoured=glacier*smoothstep(.27,.71,flute.g+.27*joint);
+  float dirt=smoothstep(.38,.76,flute.r)*glacier*crossBed;
+  firn=mix(firn,vec3(.283,.617,.752)*(.84+.29*face.r),.52*scoured);
+  firn=mix(firn,vec3(.31,.337,.344),.38*dirt);
+  firn*=1.+.068*(grain.r-.5)*closeUp;
   base=mix(base,firn,snow);
 
   float lake=waterLevel(p.xz);
@@ -238,6 +301,10 @@ void main(){
     vec4 grit=texture2D(uNoise,vec2(strike,p.y+.51*p.z-.31*p.x)*vec2(.081,.127)+chip.gr*.026);
     float flake=smoothstep(.53,.79,.62*chip.g+.38*grit.g);
     bump+=nearRock*(.156*chip.r+.039*grit.r-.083*flake);
+    bump+=closeUp*exposed*(.32*chip.g+.13*grit.g-.19*friable);
+    float chips=smoothstep(.41,.78,.52*chip.g+.48*grit.g);
+    base*=1.+closeUp*(1.-snow)*exposed*(.09-.24*chips);
+    base+=vec3(.064,.059,.046)*closeUp*chips*vein*(1.-snow);
     float textureMix=.38*(chip.r-.48)-.21*flake+.21*(grain.b-.5);
     textureMix+=closeUp*(.26*(grit.g-.45)+.13*(grit.a-.5)+.14*(grain.g-.46));
     base*=1.+textureMix*(1.-.82*snow)*nearRock;
@@ -301,23 +368,35 @@ void main(){
 }
 `
 
-// Each exposed parent triangle gets 64 triangles (16 in low mode). All
-// tiles share one vertex buffer, including the every-other-vertex LOD.
-// The same step on either side of a tile edge keeps the relief watertight.
-const pitch=256,segments=pitch/4,stride=segments+1
+// All full-quality LODs share a four-metre boundary. Interior vertices
+// connect to the nearest boundary sample. Degenerate triangles are omitted.
+// A cell has one of four spacings: 1 / 2 / 4 m at full, 8 m on low.
+const pitch=128,stride=pitch+1,ring=13
 function surfaces(){
   const position=new T.BufferAttribute(new Float32Array(stride*stride*3),3)
-  for(let j=0;j<=segments;j++)for(let i=0;i<=segments;i++){
-    position.setXYZ(j*stride+i,i*4,0,j*4)
-  }
-  return [1,2].map(step=>{
+  for(let j=0;j<=pitch;j++)for(let i=0;i<=pitch;i++)position.setXYZ(j*stride+i,i,0,j)
+  return [1,2,4,8].map(step=>{
     const g=new T.BufferGeometry(),index=[]
-    for(let j=0;j<segments;j+=step)for(let i=0;i<segments;i+=step){
-      const a=j*stride+i,b=a+step,c=a+step*stride
-      index.push(a,c,b,b,c,c+step)
+    function vertex(i,j){
+      if(step<4){
+        if(i===0||i===pitch)j=4*Math.round(j/4)
+        else if(j===0||j===pitch)i=4*Math.round(i/4)
+      }
+      return j*stride+i
+    }
+    function tri(a,b,c){
+      if(a!==b&&b!==c&&c!==a)index.push(a,b,c)
+    }
+    for(let j=0;j<pitch;j+=step)for(let i=0;i<pitch;i+=step){
+      const a=vertex(i,j),b=vertex(i+step,j),c=vertex(i,j+step),d=vertex(i+step,j+step)
+      // At the NW corner of the two-metre grid b,c,d would otherwise
+      // be collinear. Split the face through the interior point instead.
+      if(step===2&&i===0&&j===0){tri(a,c,d);tri(a,d,b)}
+      else{tri(a,c,b);tri(b,c,d)}
     }
     g.setAttribute('position',position)
     g.setIndex(index)
+    g.userData.spacing=step
     return g
   })
 }
@@ -330,7 +409,7 @@ export class Alpine{
     this.coast=new Coast(scene,light,ground,random)
     this.surfaces=surfaces()
     const material=light.material(faceVertex,rock,{uRockRange:this.limit})
-    for(let i=0;i<49;i++){
+    for(let i=0;i<ring*ring;i++){
       const mesh=new T.Mesh(this.surfaces[0],material)
       mesh.boundingSphere=new T.Sphere()
       mesh.matrixAutoUpdate=false
@@ -353,21 +432,21 @@ export class Alpine{
     }
     cell.min=min-1
     cell.max=max+8
-    cell.exposed=max>82&&max-min>7&&x>=-16384&&x<16384&&z>=-16384&&z<16384
+    cell.beach=min<28&&max>2.1&&max-min>2
+    cell.exposed=(cell.beach||max>51&&max-min>7)&&x>=-16384&&x<16384&&z>=-16384&&z<16384
     obj.boundingSphere.center.set(pitch/2,(min+max)*.5,pitch/2)
     obj.boundingSphere.radius=Math.hypot(pitch*.708,(max-min)*.5+8)
   }
   update(eye,low){
     this.coast.update(eye,low)
-    const range=low?2:3,limit=this.limit.value=low?394:690
+    const range=low?4:6,limit=this.limit.value=low?394:690
     const nearX=Math.floor(eye.x/pitch),nearZ=Math.floor(eye.z/pitch)
     if(this.x!==nearX||this.z!==nearZ||this.range!==range){
       this.x=nearX;this.z=nearZ;this.range=range
       for(const cell of this.cells)cell.active=cell.mesh.visible=false
       for(let i=nearX-range;i<=nearX+range;i++)for(let j=nearZ-range;j<=nearZ+range;j++){
-        const cell=this.cells[(i%7+7)%7*7+(j%7+7)%7]
+        const cell=this.cells[(i%ring+ring)%ring*ring+(j%ring+ring)%ring]
         if(cell.i!==i||cell.j!==j)this.sample(cell,i,j)
-        cell.mesh.geometry=this.surfaces[low?1:0]
         cell.active=cell.exposed
       }
     }
@@ -375,7 +454,9 @@ export class Alpine{
       const dx=Math.max(0,Math.abs(eye.x-(cell.i+.5)*pitch)-pitch/2)
       const dz=Math.max(0,Math.abs(eye.z-(cell.j+.5)*pitch)-pitch/2)
       const dy=Math.max(0,eye.y-cell.max,cell.min-eye.y)
-      cell.mesh.visible=dx*dx+dy*dy+dz*dz<limit*limit
+      const d2=dx*dx+dy*dy+dz*dz
+      cell.mesh.visible=d2<(cell.max<=59?224*224:limit*limit)
+      if(cell.mesh.visible)cell.mesh.geometry=this.surfaces[low?3:d2<132**2?0:d2<319**2?1:2]
     }
   }
 }

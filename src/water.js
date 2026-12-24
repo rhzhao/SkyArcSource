@@ -111,7 +111,19 @@ void main(){
   float swellLine=depth*.275+t*.244+.32*gust.r+.13*chop.b;
   float rim=abs(fract(swellLine)-.5);
   float wash=(1.-smoothstep(.022,.103+shoreWidth*.04,rim))*outer;
-  float foamCover=crest*spindrift*.65+wash*(.21+.6*spindrift);
+  // Re-evaluate the last two crests at back-traced positions. The
+  // residue stays in the water behind the peak instead of switching off
+  // with it. All history has world coordinates, including on camera cuts.
+  float lace=0.;
+  if(uLow<.5&&footprint<6.&&depth>1.45){
+    vec2 drift=wind*(vec2(.83,.035)+.75*gust.rg);
+    float crest1=seaHeight(q-.46*drift,t-.46)*amp;
+    float crest2=seaHeight(q-1.16*drift,t-1.16)*amp;
+    float thread=smoothstep(.20,.60,grain+.26+.26*chop.g);
+    lace=thread*(.34*smoothstep(.48,.8,crest1)+.20*smoothstep(.45,.82,crest2));
+    lace*=1.-smoothstep(1.4,6.,footprint);
+  }
+  float foamCover=crest*spindrift*.67+wash*(.21+.6*spindrift)+lace*(1.-crest);
   foamCover*=1.-smoothstep(.9,7.2,footprint);
   col=mix(col,vec3(.87,.95,.974)*(.53+.47*uWarm)*cloud,sat(foamCover));
   col*=1.-planeShadow(p);

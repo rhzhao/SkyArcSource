@@ -1,11 +1,12 @@
 import * as T from 'three'
+import {treeSpecies} from './forestModels.js'
 
 // Each column belongs to one species. Rows hold the side elevation, overhead
 // silhouette, a leafy spray and a denser patch for the interior of the crown.
 // Red stores local light, green marks bark. All colours are applied in the shader.
 export function forestAtlas(r){
   const canvas=document.createElement('canvas')
-  canvas.width=canvas.height=1024
+  canvas.width=treeSpecies.length*256;canvas.height=1024
   const c=canvas.getContext('2d')
   const branch=document.createElement('canvas')
   branch.width=branch.height=256
@@ -58,8 +59,8 @@ export function forestAtlas(r){
       }
     }
   }
-  for(let k=0;k<4;k++){
-    const conifer=k<2,poplar=k===3
+  for(let k=0;k<treeSpecies.length;k++){
+    const conifer=k%4<2,poplar=k===3,cedar=k===4,larch=k===5,willow=k===7
     c.save();c.translate(k*256,512)
     c.beginPath();c.rect(2,2,252,252);c.clip()
     if(conifer)feathers()
@@ -90,23 +91,30 @@ export function forestAtlas(r){
         line(128,251,128,187,7,107,255)
       }
       if(conifer){
-        const bottom=k===0?209:166
+        const bottom=k===0?209:cedar?201:larch?173:166
         for(let i=0;i<88;i++){
-          const f=1-i/92,a=i*2.4,length=(.73+.29*r())*Math.pow(f,k===0?.72:.46)
+          const f=1-i/92,a=i*2.4,length=(.73+.29*r())*Math.pow(f,k===0?.72:cedar?.39:.46)
           if(overhead)stamp(128,128,length*80,length*126,a,.88)
           else{
-            const y=18+f*(bottom-18),side=Math.cos(a)
-            stamp(128,y,10+37*length,9+Math.abs(side)*111*length,Math.sign(side)*(1.32+r()*.41),.92)
+            const y=18+(cedar?.1*Math.round(f*10):f)*(bottom-18),side=Math.cos(a)
+            stamp(128,y,10+(larch?21:37)*length,9+Math.abs(side)*111*length,
+              Math.sign(side)*(cedar?1.4+r()*.11:1.32+r()*.41),.92)
           }
         }
         if(!overhead)stamp(128,50,30,47,0,1)
       }else{
         for(let i=0;i<49;i++){
           const a=i*2.4,d=Math.sqrt(r())*85
-          const x=128+d*Math.cos(a),y=overhead?128+d*Math.sin(a):poplar?176-i*2.84:99+d*Math.sin(a)*.76
+          const x=128+d*Math.cos(a),y=overhead?128+d*Math.sin(a):
+            poplar?176-i*2.84:willow?82+d*Math.sin(a)*.54:99+d*Math.sin(a)*.76
           const u=poplar&&!overhead?128+(x-128)*(.67+.36*Math.sin(i*.067)):x
           if(!overhead&&i<10)line(128,190,u,y,3,116,255)
           stamp(u,y,67+r()*30,56+r()*38,a,.97)
+          if(willow&&!overhead){
+            const tail=67+r()*79
+            for(let j=0;j<5;j++)stamp(u+Math.cos(a)*.056*tail*j,y+j*tail*.201,
+              14+r()*13,41+r()*25,Math.sin(a)*.15,.91)
+          }
         }
       }
       c.restore()

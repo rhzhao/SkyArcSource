@@ -1,7 +1,7 @@
 import * as T from 'three'
 import {waterLevel} from './ground.js'
 import {forestAtlas} from './forestAtlas.js'
-import {crown} from './forestModels.js'
+import {crown,treeSpecies} from './forestModels.js'
 import {forestMaterials} from './forestShaders.js'
 import {Meadow} from './meadow.js'
 
@@ -35,18 +35,32 @@ function reserved(x,z){
     ((x-2530)/1600)**2+((z+3000)/2420)**2<.81**2||
     (x+7430)**2+(z-4070)**2<185**2
 }
-export function plant(ground,random,urban){
+export function plant(ground,random,urban=[]){
   const tiles=new Map(),r=random(38271),park=random(57209)
+  const type=random(930227)
   function place(x,y,z,h,k,tint,width,urbanTree=false){
     const rotation=urbanTree?-.01-6.27*park():.01+6.27*r()
     // The fishing village has hand-placed trees along its lanes. Leave its
     // footprint clear without changing any of the surrounding grove seeds.
     if(!urbanTree&&x>=-1730&&x<=-1030&&z>=3560&&z<=3970)return
-    if(!urbanTree&&y<17)return
+    if(!urbanTree&&(y<17||Math.abs(x)>15400||Math.abs(z)>15400))return
+    // Preserve the distribution of long-established groves. An independent
+    // seed introduces cold-adapted conifers and riparian broadleaf stands.
+    if(!urbanTree&&k<4&&h>6){
+      const v=type(),high=y-waterLevel(x,z)>345
+      if(k===0)k=v<.50?0:v<(high?.653:.82)?4:5
+      else if(k===1)k=v<.62?1:v<.87?4:5
+      else if(k===2)k=v<.52?2:v<.82||high?6:7
+      else if(v<.27)k=high?6:7
+    }
+    // The new coastal road and glacier landing sites cross existing stands.
+    // Apply exclusions after both random streams to preserve the other trees.
+    if(!urbanTree&&(x>480&&x<1640&&z> -4600&&z< -1360||
+      (x-8241)**2+(z+9881)**2<130**2||(x-8829)**2+(z+7332)**2<145**2))return
     const i=Math.floor(x/pitch),j=Math.floor(z/pitch),id=100*i+j
     let tile=tiles.get(id)
     if(!tile){
-      tile={i,j,lo:Infinity,hi:-Infinity,list:[],count:[0,0,0,0]}
+      tile={i,j,lo:Infinity,hi:-Infinity,list:[],count:treeSpecies.map(()=>0)}
       tiles.set(id,tile)
     }
     tile.lo=Math.min(tile.lo,y);tile.hi=Math.max(tile.hi,y+h)
@@ -55,9 +69,11 @@ export function plant(ground,random,urban){
   }
   for(let j=0;j<urban.length;j+=4){
     const [x,y,z,h]=urban.slice(j,j+4)
-    const street=Math.abs((x-1450)/144-Math.round((x-1450)/144))*144>56||
-      Math.abs((z+4640)/140-Math.round((z+4640)/140))*140>56
-    const k=street?(Math.sin(x*.035)>.12?3:2):park()<.16?1:park()<.57?2:3
+    // The street plan curves around the canal. Identify kerb and bank
+    // planting by their planting-bed heights rather than the old grid.
+    const grade=y-ground(x,z),street=Math.abs(grade-.64)<.034
+    const k=street?(Math.sin(x*.035+z*.021)>.12?3:2):
+      Math.abs(grade-1)<.035?7:[1,2,3,4,6][Math.floor(park()*5)]
     place(x,y,z,h,k,.13+.81*park(),(street?.78:.9)+park()*.24,true)
   }
   for(let i=-9;i<10;i++)for(let j=-10;j<9;j++){
@@ -103,15 +119,52 @@ export function plant(ground,random,urban){
     const kind=island()<.67?0:island()<.6?3:2
     place(u,y,v,8+island()*16,kind,.13+island()*.8,.82+island()*.31)
   }
+  // Smaller coastal copses and the outer valleys beyond the original grid.
+  // Probe each tile first so we do not sample dense stands on open sea.
+  const seed=random(81179)
+  for(let i=-13;i<=12;i++)for(let j=-13;j<=12;j++){
+    const outer=Math.abs(i+.5)>5.5||j< -10||j>=9
+    const ceiling=outer?900:510
+    let viable=false
+    for(let a=0;a<25&&!viable;a++){
+      const u=(i+.1+.2*(a%5))*pitch,v=(j+.1+.2*Math.floor(a/5))*pitch
+      const h=ground(u,v)-waterLevel(u,v)
+      viable=h>14&&h<ceiling
+    }
+    if(!viable)continue
+    for(let n=0;n<(outer?176:82);n++){
+      const u=(i+seed())*pitch,v=(j+seed())*pitch
+      const cohort=seed(),warm=seed(),spread=46+seed()*91
+      for(let s=0;s<45;s++){
+        const x=u+(seed()+seed()-1)*spread,z=v+(seed()+seed()-1)*spread
+        if(reserved(x,z)||(x-3782.7)**2+(z-2998.3)**2<14**2)continue
+        const y=ground(x,z),level=waterLevel(x,z),height=y-level
+        if(height<12||height>ceiling||y>945)continue
+        const dx=ground(x+6,z)-ground(x-6,z),dz=ground(x,z+6)-ground(x,z-6)
+        if(dx*dx+dz*dz>48)continue
+        const choice=seed()<.73?cohort:seed()
+        const k=height<194?(choice<.55?7:choice<.81?6:3):
+          height<510?(choice<.56?6:choice<.82?3:4):
+          height<690&&choice<.16?6:choice<.48?5:choice<.83?4:0
+        const h=(k===7?7:10)+seed()*(k===4?19:14)
+        place(x,y,z,h,k,.58*warm+.42*seed(),.79+.38*seed())
+      }
+    }
+  }
   return [...tiles.values()]
 }
 
+function addTree(pool,a,i){
+  const offset=pool.n++*8
+  for(let j=0;j<8;j++)pool.data.array[offset+j]=a[i+j]
+}
+const maxClose=16
 export class Forest{
   tiles=[];pools=[];focus=new T.Vector4()
-  constructor(scene,light,ground,random,urban=[]){
+  constructor(scene,light,ground,random,urban=[],atlas=forestAtlas(random(113))){
     this.meadow=new Meadow(scene,light,ground,random)
     const r=random(961)
-    const mats=forestMaterials(light,forestAtlas(random(113)),this.focus)
+    const mats=forestMaterials(light,atlas,this.focus)
     const shape=silhouettes(),patch=new T.PlaneGeometry(2,2,3,3)
     const tiles=plant(ground,random,urban)
     for(const {i,j,lo,hi,list} of tiles){
@@ -128,24 +181,25 @@ export class Forest{
       this.tiles.push({bounds,data,mesh:batch(scene,shape,mats.far,data,bounds)})
     }
     // Even the tallest tree switches to 3D inside half a tile. Four tiles
-    // bound the total population of each species in both moving buffers.
-    for(let k=0;k<4;k++){
+    // bound the total population of each species in the moving buffers.
+    for(let k=0;k<treeSpecies.length;k++){
       const capacity=tiles.map(t=>t.count[k]).sort((a,b)=>b-a).slice(0,4).reduce((a,b)=>a+b,0)
-      for(const fine of [false,true]){
-        const data=new T.InstancedInterleavedBuffer(new Float32Array(capacity*8),8)
+      for(const level of [false,'branch',true]){
+        const data=new T.InstancedInterleavedBuffer(new Float32Array((level===true?maxClose:capacity)*8),8)
         data.setUsage(T.DynamicDrawUsage)
         const bounds=new T.Sphere()
-        const mesh=batch(scene,crown(k,fine,random),mats.near,data,bounds)
+        const mesh=batch(scene,crown(k,level,random),mats.near,data,bounds)
         const shadow=batch(scene,patch,mats.shadow,data,bounds)
-        this.pools.push({mesh,shadow,bounds,data,fine,n:0})
+        this.pools.push({mesh,shadow,bounds,data,level,kind:k,n:0})
       }
     }
   }
   update(eye,low){
     this.meadow.update(eye,low)
     const focus=this.focus,limit=low?213:reach,far=low?3400:5600
-    if(focus.w===limit&&(focus.x-eye.x)**2+(focus.y-eye.y)**2+(focus.z-eye.z)**2<14**2)return
+    if(focus.w===limit&&(focus.x-eye.x)**2+(focus.y-eye.y)**2+(focus.z-eye.z)**2<4**2)return
     focus.set(eye.x,eye.y,eye.z,limit)
+    const close=[]
     for(const pool of this.pools)pool.n=0
     for(const {bounds,data,mesh} of this.tiles){
       const d=bounds.center.distanceTo(eye)
@@ -158,16 +212,27 @@ export class Forest{
         const dist2=(a[i]-eye.x)**2+(a[i+1]-eye.y)**2+(a[i+2]-eye.z)**2
         const radius=limit*(.63+.017*a[i+3])
         if(dist2>=radius*radius)continue
-        const pool=this.pools[2*a[i+4]+(dist2<radius*radius*.17?1:0)]
-        const offset=pool.n++*8
-        for(let j=0;j<8;j++)pool.data.array[offset+j]=a[i+j]
+        const kind=a[i+4],height=a[i+3]
+        // Measure against the tree's vertical extent so a pass over the
+        // crown gets just as much detail as a view from beside the trunk.
+        const dy=Math.max(0,eye.y-a[i+1]-height,a[i+1]-eye.y)
+        const surface2=(a[i]-eye.x)**2+dy*dy+(a[i+2]-eye.z)**2
+        if(surface2<((low?9:16)+height*(low?.4:.79))**2){
+          close.push({a,i,kind,surface2})
+        }else addTree(this.pools[3*kind+(dist2<radius*radius*.17?1:0)],a,i)
       }
     }
-    for(const {mesh,shadow,bounds,data,fine,n} of this.pools){
+    // The cap is shared across all species. Overflow retains full branch
+    // detail and all trees remain visible even in the densest stands.
+    close.sort((a,b)=>a.surface2-b.surface2)
+    for(const [j,{a,i,kind}] of close.entries()){
+      addTree(this.pools[3*kind+(j<(low?5:maxClose)?2:1)],a,i)
+    }
+    for(const {mesh,shadow,bounds,data,level,n} of this.pools){
       mesh.visible=shadow.visible=n>0
-      if(!n)continue
-      bounds.center.copy(eye);bounds.radius=limit*(fine?.53:1.25)+40
       mesh.geometry.instanceCount=shadow.geometry.instanceCount=n
+      if(!n)continue
+      bounds.center.copy(eye);bounds.radius=level===true?98:limit*(level?.53:1.25)+40
       data.clearUpdateRanges();data.addUpdateRange(0,n*8);data.needsUpdate=true
     }
   }

@@ -56,6 +56,9 @@ const tube=new T.CylinderGeometry(1,1,1,12)
 const ball=new T.SphereGeometry(1,12,8)
 const ring=new T.TorusGeometry(1,.079,6,20)
 const axis=new T.Vector3(0,1,0)
+const round=new T.CylinderGeometry(1,1,1,8,1,true)
+const circles=new Map()
+
 const p=new T.Vector3(),q=new T.Vector3(),r=new T.Vector3()
 const position=new T.Matrix4(),rotation=new T.Quaternion(),normal=new T.Matrix3()
 const euler=new T.Euler()
@@ -92,7 +95,7 @@ export class Forge{
     if(e)this.index.push(start,start+2,start+3)
   }
   box(...args){this.add(unit,...args)}
-  pipe(c,x,y,z,r,h,rx=0){this.add(tube,c,x,y,z,r,h,r,rx)}
+  pipe(c,x,y,z,r,h,rx=0,rz=0){this.add(tube,c,x,y,z,r,h,r,rx,0,rz)}
   ball(c,x,y,z,w,h=w,d=w){this.add(ball,c,x,y,z,w,h,d)}
   hoop(c,x,y,z,r,a=Math.PI/2){this.add(ring,c,x,y,z,r,r,r,a)}
   rod(c,a,b,w,d=w){
@@ -101,6 +104,45 @@ export class Forge{
     p.addScaledVector(q,.5)
     position.compose(p,rotation.setFromUnitVectors(axis,q.normalize()),r.set(w,length,d))
     this.append(unit,c)
+  }
+  // Open-ended pipe sections meet under the adjoining fittings. A single
+  // normal transform handles railings, shrouds and inclined deck machinery.
+  tube(c,a,b,radius){
+    p.fromArray(a);q.fromArray(b).sub(p)
+    const length=q.length()
+    if(length<.00001)return
+    p.addScaledVector(q,.5)
+    position.compose(p,rotation.setFromUnitVectors(axis,q.normalize()),r.set(radius,length,radius))
+    this.append(round,c)
+  }
+  wire(c,a,b,radius,sag=.17,steps=6){
+    let prev=a
+    for(let i=1;i<=steps;i++){
+      const t=i/steps,pt=a.map((v,k)=>v+(b[k]-v)*t)
+      pt[1]-=sag*4*t*(1-t)
+      this.tube(c,prev,pt,radius)
+      prev=pt
+    }
+  }
+  torus(c,x,y,z,radius,section,rx=0,ry=0){
+    const k=section/radius
+    if(!circles.has(k))circles.set(k,new T.TorusGeometry(1,k,8,24))
+    this.add(circles.get(k),c,x,y,z,radius,radius,radius,rx,ry)
+  }
+  rail(c,a,b,h=1.18,pitch=2.2,radius=.047){
+    const n=Math.ceil(Math.hypot(a[0]-b[0],a[2]-b[2])/pitch)
+    if(!n)return
+    for(let i=0;i<=n;i++){
+      const t=i/n,x=a[0]+(b[0]-a[0])*t,y=a[1]+(b[1]-a[1])*t,z=a[2]+(b[2]-a[2])*t
+      this.tube(c,[x,y,z],[x,y+h,z],radius)
+    }
+    for(const k of [.36,.68,1]){
+      this.tube(c,[a[0],a[1]+k*h,a[2]],[b[0],b[1]+k*h,b[2]],k===1?radius:radius*.66)
+    }
+  }
+  ladder(c,x,y,z,h,w,spacing=.36){
+    for(const s of sides)this.pipe(c,x+s*w/2,y+h/2,z,.054,h)
+    for(let j=spacing/2;j<h;j+=spacing)this.tube(c,[x-w/2,y+j,z],[x+w/2,y+j,z],.042)
   }
   cone(c,y0,r0,y1,r1,n=18){
     const g=new T.CylinderGeometry(r1,r0,y1-y0,n)

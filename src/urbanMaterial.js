@@ -1,4 +1,6 @@
 import * as T from 'three'
+import {pavement,pavingVertex} from './urbanPaving.js'
+import {joinery} from './urbanDetail.js'
 import {fittings} from './urbanJoinery.js'
 
 // A finish describes the physical surface, independent of the building's shape.
@@ -33,15 +35,24 @@ void main(){
   st=uv;
   #ifdef SMALL
     float d=distance(instanceMatrix[3].xyz,cameraPosition);
-    #ifdef FITTINGS
+    #ifdef CLOSEUP
+      float limit=mix(245.,105.,uLow);
+    #elif defined(FITTINGS)
       float limit=mix(735.,310.,uLow);
     #else
       float limit=mix(1520.,470.,uLow);
     #endif
     float fade=smoothstep(.82*limit,limit,d);
-    P=mix(P,instanceMatrix[3].xyz,fade);
+    #ifdef CLOSEUP
+      P-=instanceMatrix[2].xyz*fade*1.215;
+    #else
+      P=mix(P,instanceMatrix[3].xyz,fade);
+    #endif
   #endif
   gl_Position=projectionMatrix*viewMatrix*vec4(P,1.);
+  #ifdef CLOSEUP
+    if(fade>=1.)gl_Position=vec4(2.,2.,2.,1.);
+  #endif
 }
 `
 const fragment=`
@@ -124,7 +135,7 @@ void main(){
     // bridge decks and intersection polygons. The sign of side*along
     // identifies incoming traffic in the right-hand through lane.
     vec2 pitch=vec2(144.,140.);
-    vec2 g=mod(P.xz-vec2(1378.,-4710.)+.5*pitch,pitch)-.5*pitch;
+    vec2 g=mod(st-vec2(1378.,-4710.)+.5*pitch,pitch)-.5*pitch;
     bool east=abs(g.x)>abs(g.y);
     vec2 e=east?g:vec2(g.y,-g.x);
     float a=abs(e.y),b=abs(e.x),incoming=step(e.x*e.y,0.);
@@ -206,7 +217,16 @@ void main(){
     float stripe=lineAt(m.y-.097,.042,.013)*lineAt(m.x,.28,.012);
     c=mix(c,vec3(.92,.913,.839),max(stripe,border));
   }
-  if(mode>22.5){
+  if(mode>23.5){
+    float a=abs(st.y);
+    float edge=lineAt(a-(span.x*.5-.7),.172,aa);
+    float centre=lineAt(a-.223,.091,aa);
+    float dash=lineAt(a-4.42,.111,aa)*lineAt(mod(st.x,9.)-4.5,2.32,aa)*step(17.,span.x);
+    c*=.91+.16*noise(P.xz*.064);
+    c+=detail*(vec3(.694,.701,.681)*(edge+dash)+vec3(.835,.626,.139)*centre);
+    glow+=vec3(.39,.218,.079)*dusk*exp(-.019*pow(abs(mod(st.x,46.)-23.),2.))*smoothstep(3.,8.,a);
+  }
+  if(mode>22.5&&mode<23.5){
     float strip=step(.46,fract(st.x*11.));
     c=mix(c,vec3(.897,.829,.688),strip*.84);
     glow+=dusk*c*.12;
@@ -226,7 +246,9 @@ gable.setAttribute('position',new T.Float32BufferAttribute([
 gable.setAttribute('uv',new T.Float32BufferAttribute([0,0,1,0,.5,1,0,0,1,0,.5,1],2))
 gable.setIndex([0,1,2,3,4,5]);gable.computeVertexNormals()
 const shapes={
-  box,gable,...fittings,
+  box,gable,...fittings,...joinery,
+  octagon:new T.CylinderGeometry(.5,.5,1,8),
+  vault:new T.CylinderGeometry(.5,.5,1,18,1,false,Math.PI/2,Math.PI).rotateX(Math.PI/2),
   drum:new T.CylinderGeometry(.5,.5,1,20),
   tank:new T.CylinderGeometry(.5,.5,1,10),
   taper:new T.CylinderGeometry(.34,.5,1,16),
@@ -243,30 +265,32 @@ export function fabric(scene,light){
   const city=new T.Group(),roofTiles=[]
   city.name='Harbour City'
   scene.add(city)
-  const materials=[{}, {SMALL:1},{SMALL:1,FITTINGS:1}].map(defines=>light.material(vertex,fragment,{}, {defines,side:T.FrontSide}))
+  const materials=[{}, {SMALL:1},{SMALL:1,FITTINGS:1},{SMALL:1,FITTINGS:1,CLOSEUP:1}].map(defines=>light.material(vertex,fragment,{}, {defines,side:T.FrontSide}))
+  const paving=pavement()
   const batches=new Map()
   function record(tile){
     return function(x,y,z,w,h,d,color,mode=0,kind='box',yaw=0,roll=0,pitch=0){
-      const stride=tile===2?600:480
+      const stride=tile===3?240:tile===2?600:480
       const key=tile?tile+':'+Math.floor(x/stride)+','+Math.floor(z/(stride-10))+kind:kind
       let batch=batches.get(key)
       if(!batch)batches.set(key,batch={kind,tile,parts:[]})
       batch.parts.push([x,y,z,w,h,d,color,mode,yaw,roll,pitch])
     }
   }
-  const add=record(0),fine=record(1),fitting=record(2)
+  const add=record(0),fine=record(1),fitting=record(2),closeup=record(3)
   function beam(x,y,z,x2,y2,z2,width,color,mode=0){
     const dx=x2-x,dy=y2-y,dz=z2-z
     add(.5*(x+x2),.5*(y+y2),.5*(z+z2),width,Math.hypot(dx,dy,dz),width,color,mode,'box',[dx,dy,dz])
   }
   function finish(){
+    paving.draw(city,light.material(pavingVertex,fragment,{}, {side:T.DoubleSide}))
     for(const {kind,tile,parts} of batches.values()){
       const shape=shapes[kind],g=new T.BufferGeometry()
       g.index=shape.index;g.attributes={...shape.attributes}
       const channel=new T.InstancedBufferAttribute(new Float32Array(parts.length*2),2)
       g.setAttribute('cladding',channel)
       const mesh=new T.InstancedMesh(g,materials[+tile],parts.length)
-      const radial=kind==='box'||kind==='gable'||tile===2?0:1
+      const radial=kind==='box'||kind==='gable'||tile>=2?0:1
       parts.forEach(([x,y,z,w,h,d,color,mode,yaw,roll,pitch],i)=>{
         tmp.position.set(x,y,z);tmp.scale.set(w,h,d)
         if(Array.isArray(yaw))tmp.quaternion.setFromUnitVectors(up,axis.fromArray(yaw).normalize())
@@ -280,7 +304,11 @@ export function fabric(scene,light){
       mesh.computeBoundingSphere()
       mesh.matrixAutoUpdate=false
       if(tile){
-        if(tile===2){
+        if(tile===3){
+          mesh.userData.lowRange=153
+          mesh.userData.range=305
+          mesh.userData.joinery=true
+        }else if(tile===2){
           mesh.userData.lowRange=345
           mesh.userData.range=795
         }
@@ -293,5 +321,5 @@ export function fabric(scene,light){
     batches.clear()
     return {city,roofTiles}
   }
-  return {add,fine,fitting,beam,finish}
+  return {add,fine,fitting,closeup,beam,finish,...paving}
 }

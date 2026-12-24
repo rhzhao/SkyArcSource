@@ -1,7 +1,29 @@
 import {waterLevel} from './lakebeds.js'
 import {ground} from './world.js'
 import {gates} from './physics.js'
-let chart
+let chart,roads=[]
+// Bind the same world-space samples used by the streets and traffic.
+// The cockpit and the full-screen chart subsequently share one raster.
+export function streetChart(segments){
+  roads=segments||[]
+  chart=null
+}
+function drawStreets(c){
+  c.save()
+  c.lineJoin='round'
+  c.lineCap='round'
+  for(let rank=0;rank<3;rank++){
+    c.beginPath()
+    for(const [x,z,u,v,kind] of roads)if(kind===rank){
+      c.moveTo(256+x/64,256+z/64)
+      c.lineTo(256+u/64,256+v/64)
+    }
+    c.strokeStyle=['#9db5b6','#d4e0d9','#f1dab0'][rank]
+    c.lineWidth=[.6,.94,1.24][rank]
+    c.stroke()
+  }
+  c.restore()
+}
 export function compassMap(){
   if(chart)return chart
   const map=document.createElement('canvas')
@@ -25,10 +47,7 @@ export function compassMap(){
     }
   }
   c.fillStyle='#e5eaec';c.fillRect(273,327,2.4,51)
-  c.fillStyle='#adb7bd'
-  for(let j=-6;j<7;j++)for(let i=-4;i<5;i++){
-    if(Math.hypot(i/5,j/7)<1)c.fillRect(295+i*3.6,209+j*3.9,2.7,3)
-  }
+  if(roads.length)drawStreets(c)
   chart=map
   return map
 }
@@ -52,6 +71,7 @@ export function mapView(canvas,flight,history){
   for(const [name,x,y] of [['雪岭海湾',310,471],['港湾新城',640,432],['海岛机场',570,723],['峡湾航道',326,658],['云杉溪谷',678,632],['翡翠群岛',193,724],['冰川蓝湖',701,171],['灯塔渔港',363,621]])ctx.fillText(name,x,y)
   ctx.font='600 23px system-ui'
   ctx.fillStyle='#ade8e2';ctx.fillText('镜湾风场',346,787)
+  ctx.fillText('海湾大桥',418,452)
   for(const [x,z] of [[-1257,7699],[2272,9734],[-2430,5721]]){
     ctx.save();ctx.translate(512+x/32,512+z/32)
     ctx.strokeStyle='#ade8e2';ctx.lineWidth=4;ctx.lineCap='round'

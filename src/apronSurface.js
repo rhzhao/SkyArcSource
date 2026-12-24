@@ -17,6 +17,7 @@ export function surface(group,light){
     const a=[x1,24.032,z1],b=[x1,24.032,z2],c=[x2,24.032,z2],d=[x2,24.032,z1]
     triangles.push(...a,...b,...c,...a,...c,...d)
   }
+  rect(951,5790,1053,6550);rect(1053,6124,1101,6156)
   rect(1101,4570,1219,7830);rect(1224,5210,1418,7070)
   for(const z of [5300,6140,7000])rect(1219,z-33.5,1224,z+33.5)
   const shape=new T.BufferGeometry()
@@ -81,10 +82,12 @@ export function fieldLights(group,light,kit,ground){
   for(const s of [-1,1]){
     for(let i=0;i<=108;i++){
       const z=4580+i*30,x=1160+s*57
+      if(s<0&&Math.abs(z-6140)<16)continue
       if(s>0&&exits.some(k=>Math.abs(k-z)<31))continue
-      b(x,24.31,z,.19,.52,.19,gold)
+      kit.modules.place('runwayOptic',x,24,z,172)
+      b(x,24.31,z,.139,.52,.139,gold)
       b(x,24.1,z,.66,.14,.66,frame)
-      b(x,24.61,z,.41,.18,.41,white)
+      b(x,24.61,z,.182,.139,.182,white)
       lamp(x,24.76,z,i<18||i>90?gold:warm)
     }
     // Flush, two-colour threshold fixtures and touchdown zone lights.
@@ -136,6 +139,11 @@ export function fieldLights(group,light,kit,ground){
     const warn=ahead>1330||ahead>760&&z%60===0
     lamp(1160,24.109,z,warm,.44,warn?5:0,Math.sign(z-6200))
   }
+  for(let z=5800;z<6540;z+=20){
+    lamp(1039,24.125,z,green,.44)
+    for(const x of [1028,1050])if(Math.abs(z-6140)>14)lamp(x,24.31,z,blue,.45)
+  }
+  for(let x=1051;x<1131;x+=10)lamp(x,24.13,6140,green,.48)
   for(let z=5240;z<=7040;z+=15)lamp(1245,24.124,z,green,.51)
   for(const z of exits){
     for(let x=1192;x<1230;x+=7.5)lamp(x,24.13,z,green,.54)
@@ -148,6 +156,7 @@ export function fieldLights(group,light,kit,ground){
     }
   }
   for(const z of [5374,5540,5764,5855,6015,6105,6290,6380,6560,6650,6830,6960]){
+    kit.modules.place('lampAccess',1318,24,z,310)
     b(1318,34.4,z,.42,21,.42,frame)
     b(1318,45,z,1.1,1.48,5,frame)
     for(const s of [-1,0,1]){

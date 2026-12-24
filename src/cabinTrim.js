@@ -1,5 +1,6 @@
 import * as T from 'three'
 import {RoundedBoxGeometry} from 'three/addons/geometries/RoundedBoxGeometry.js'
+import {precision,piping,controls} from './cabinRelief.js'
 import {finishes} from './cabin.js'
 
 // Repeated fine parts share vertex/index buffers. The simple sockets and
@@ -13,10 +14,10 @@ function repeat(parent,material,geometry,index,poses){
   geometry.setAttribute('finish',new T.BufferAttribute(tint,4))
   const mesh=new T.InstancedMesh(geometry,material,poses.length)
   const transform=new T.Object3D()
-  for(const [i,[x,y,z,w=1,h=1,d=1,a=0]] of poses.entries()){
+  for(const [i,[x,y,z,w=1,h=1,d=1,a=0,rx=0,ry=0]] of poses.entries()){
     transform.position.set(x,y,z)
     transform.scale.set(w,h,d)
-    transform.rotation.z=a
+    transform.rotation.set(rx,ry,a,'ZXY')
     transform.updateMatrix()
     mesh.setMatrixAt(i,transform.matrix)
   }
@@ -85,7 +86,7 @@ export function trim(cabin,material,fasteners){
   const lower=(...args)=>repeat(consoleTrim,material,...args)
   const sides=[-1,1],faces=[],knobs=[],toggle=[],vents=[],buttons=[],keys=[],dots=[],pillows=[],studs=[]
   const eyelet=[[1,0],[1,.14],[.94,.27],[.83,.33],[.74,.29],[.67,.18],[.65,0]]
-  for(const [group,layer] of [[cabin.dash,base],[cabin.scene,bow],[cabin.lower,consoleTrim]]){
+  for(const [group,layer] of [[cabin.dash,base],[cabin.scene,bow],[cabin.lower,consoleTrim],...cabin.pedals.map(p=>[p,p.tread])]){
     const list=fasteners.filter(p=>p[3]===group).map(([x,y,z])=>[x,y,z+.0002,.0076,.0076,.0055])
     repeat(layer,material,turned(eyelet,24),2,list)
   }
@@ -113,16 +114,16 @@ export function trim(cabin,material,fasteners){
   for(const s of sides){
     for(let i=0;i<2;i++){
       knobs.push([s*(.283+i*.05),-.198,-.971,.018,.018])
-      knobs.push([s*.962,-.306-.108*i,-1.006,.03,.03])
+      if(i===1)knobs.push([s*.962,-.414,-1.006,.03,.03])
     }
     for(let i=0;i<5;i++)toggle.push([s*(.722+i*.038),-.21+i*.009,-.937])
     for(let i=0;i<6;i++){
       const x=s*(.72+i*.05)
       lenses.push([x,-.501,-.965])
     }
-    for(let i=0;i<20;i++){
-      const x=.396+i*.014
-      vents.push([s*(x-.001),-.191+(x-.55)*.092,-.967,.0014,.020,.0019,s*.092])
+    for(const mid of [.424,.634])for(let i=-3;i<=3;i++){
+      const x=mid+i*.0128
+      vents.push([s*(x-.001),-.191+(x-.55)*.092,-.963,.0014,.019,.0019,s*.092])
     }
     // Staggered perforations on the speaker rails. The dark recessed sheet
     // below each rim is shared with the simple tier's slotted grille.
@@ -149,7 +150,7 @@ export function trim(cabin,material,fasteners){
   deck(turned([[.007,.001],[.0075,.002],[.007,.003],[.006,.0035],[.0066,.004],[.006,.005],[.005,.0054],[.0055,.0065],[.004,.007]],32),6,toggle)
   deck(new T.SphereGeometry(1,12,8),2,vents)
   deck(gasket(.007,.001,.002,.0011),2,lenses)
-  deck(gasket(.138,.015,.010,.002),2,sides.map(s=>[s*.529,-.193,-.974,1,1,1,s*.092]))
+  deck(gasket(.040,.017,.007,.0015),2,sides.flatMap(s=>[.424,.634].map(x=>[s*x,-.191+(x-.55)*.092,-.974,1,1,1,s*.092])))
   deck(turned(eyelet,12),1,dots)
   const dials=sides.map(s=>[s*.79,-.35,-.988])
   deck(turned([[.096,-.013],[.097,-.011],[.096,-.009],[.094,-.007],[.092,-.0065],[.09,-.0065],[.088,-.008]],128),1,dials)
@@ -168,5 +169,8 @@ export function trim(cabin,material,fasteners){
   repeat(throttle,material,new RoundedBoxGeometry(.051,.004,.008,2,.0019),6,leverGrips)
   repeat(stick,material,turned(eyelet,32),7,[[-.038,.253,.047,.014,.014,.006]])
   repeat(stick,material,turned(relief,96,16),0,[[-.038,.253,.028,.010,.010,.84]])
-  return [base,consoleTrim,bow,stick,throttle]
+  precision(cabin,material,deck,lower,repeat,turned,gasket)
+  piping(cabin,material,bow,lower,repeat)
+  controls(cabin,material,deck,lower,repeat,turned,gasket)
+  return [base,consoleTrim,bow,stick,throttle,...cabin.pedals.map(p=>p.tread)]
 }

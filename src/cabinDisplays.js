@@ -50,7 +50,21 @@ function navigation(c,f,map){
   c.setLineDash([7,7])
   for(const r of [71.4,142.8])arc(c,0,0,r,'#c7eff1ab',2)
   c.setLineDash([])
+  // Keep the strip and gate route fixed to the chart, independent of yaw.
+  const rx=(1160-f.p.x)/dx,rz=(6200-f.p.z)/dz
+  if(Math.abs(rx)<256&&Math.abs(rz)<232){
+    const half=1630/dz
+    c.fillStyle='#092333';c.fillRect(rx-6,rz-half-1,12,2*half+2)
+    c.strokeStyle=mint;c.lineWidth=2;c.strokeRect(rx-5,rz-half,10,2*half)
+    c.setLineDash([6,5]);line(c,rx,rz-half,rx,rz+half,white,2);c.setLineDash([])
+  }
   if(f.route===3){
+    c.setLineDash([5,5])
+    for(let i=1;i<gates.length;i++){
+      const [x,,z]=gates[i-1],[u,,v]=gates[i]
+      line(c,(x-f.p.x)/dx,(z-f.p.z)/dz,(u-f.p.x)/dx,(v-f.p.z)/dz,i<f.gate?mint:amber,2)
+    }
+    c.setLineDash([])
     for(const [i,[x,,z]] of gates.entries()){
       const color=i<f.gate?mint:amber
       arc(c,(x-f.p.x)/dx,(z-f.p.z)/dz,i===f.gate?10:6,color,3)
@@ -62,13 +76,21 @@ function navigation(c,f,map){
   }
   for(const side of [-1,1])words(c,side*177,7,side>0?'E':'W',21)
   c.rotate(f.heading)
-  line(c,0,-15,0,-143,amber,3)
-  c.beginPath();c.moveTo(0,-25);c.lineTo(-15,17);c.lineTo(0,10);c.lineTo(15,17);c.closePath()
-  c.strokeStyle='#031422';c.lineWidth=5;c.stroke()
+  line(c,0,-20,0,-138,amber,3)
+  c.beginPath();c.moveTo(-7,-148);c.lineTo(7,-148);c.lineTo(0,-136)
+  c.closePath();c.fillStyle=amber;c.fill()
+  c.beginPath();c.moveTo(0,-27)
+  for(const [x,y] of [[4,-16],[4,-6],[22,7],[22,11],[4,7],[3,16],[10,21],[10,24],
+    [0,21],[-10,24],[-10,21],[-3,16],[-4,7],[-22,11],[-22,7],[-4,-6],[-4,-16]])c.lineTo(x,y)
+  c.closePath();c.strokeStyle='#031422';c.lineWidth=5;c.stroke()
   c.fillStyle=amber;c.fill();c.restore()
   c.fillStyle='#081824f2';c.fillRect(0,0,512,42);c.fillRect(0,310,512,42)
   words(c,69,30,'MAP',25);words(c,256,30,'N ↑',23,mint);words(c,449,30,'5 KM',22,ice)
-  words(c,256,340,'E '+(f.p.x/1000).toFixed(2)+'   N '+(-f.p.z/1000).toFixed(2),24,ice)
+  const goal=f.route===3?gates[f.gate]:null
+  const dist=goal?Math.hypot(goal[0]-f.p.x,goal[2]-f.p.z):0
+  const label=goal?'GATE '+(f.gate+1)+' / '+gates.length+'   '+Math.round(dist)+' M':
+    'E '+(f.p.x/1000).toFixed(2)+'   N '+(-f.p.z/1000).toFixed(2)
+  words(c,256,340,label,24,goal?amber:ice,486)
 }
 function attitude(c,f){
   c.save();c.translate(256,176);c.rotate(-f.bank)
@@ -91,6 +113,7 @@ function attitude(c,f){
     line(c,-14,y+22.25,14,y+22.25,'#e0f7ffba')
   }
   c.restore()
+  arc(c,0,0,126,'#1231438c',6,-Math.PI*5/6,-Math.PI/6)
   for(const d of [-60,-45,-30,-20,-10,0,10,20,30,45,60]){
     c.save();c.rotate(d*degree)
     line(c,0,-125,0,d%30?-116:-108,white,d%30?2.5:4)
@@ -107,7 +130,8 @@ function attitude(c,f){
       const y=176+i*51+(n/d-step)*51
       if(y<50||y>330||side<0&&step<i)continue
       line(c,x-side*49,y,x-side*37,y,ice,3)
-      words(c,x+side*4,y+7,(step-i)*d,21,white,72)
+      if(y+25.5<338&&(side>0||step>i))line(c,x-side*49,y+25.5,x-side*42,y+25.5,ice,2)
+      words(c,x+side*4,y+7,(step-i)*d,22,white,72)
     }
     c.fillStyle='#05111f';c.fillRect(x-57,143,114,66)
     c.strokeStyle='#a2dcca';c.lineWidth=2;c.strokeRect(x-56,144,112,64)
@@ -120,6 +144,14 @@ function attitude(c,f){
     }
   }
   c.fillStyle='#ffbe33';c.fillRect(251,171,10,10)
+  // Lateral slip is in aircraft-body radians. The cursor stays horizontal
+  // as the attitude card turns beneath it.
+  const slip=Math.max(-1,Math.min(1,(f.slip||0)/(12*degree)))
+  c.fillStyle='#091b2add';c.fillRect(189,278,134,24)
+  line(c,195,290,317,290,'#4e6a78',3)
+  for(const s of [-1,1])line(c,256+12*s,282,256+12*s,298,ice,2)
+  c.fillStyle=Math.abs(slip)>.8?amber:mint
+  c.beginPath();c.arc(256+slip*53,290,7,0,2*Math.PI);c.fill()
   c.fillStyle='#081824ed';c.fillRect(181,0,150,45);c.fillRect(150,307,212,45)
   words(c,256,34,String((Math.round(f.heading/degree)+360)%360).padStart(3,'0')+'°',32)
   words(c,256,339,'AGL '+Math.round(f.agl)+' M',24,mint,199)
@@ -165,14 +197,22 @@ function engines(c,f,boost){
   c.fillStyle=lit?'#382719':'#0c1e2a';c.fillRect(124,4,264,40)
   words(c,166,34,'加力',26,lit?amber:ice,66)
   boostTape(c,210,15,166,18,boost)
-  for(let i of [0,1])dial(c,133+246*i,157,77,f.power,'PWR '+(i+1))
+  // The simulator has a shared engine state. Show the two distinct signals.
+  dial(c,133,157,77,f.spool??f.power,'SPOOL')
+  dial(c,379,157,77,f.power,'PWR')
   line(c,256,59,256,282,'#304855',2)
   if(boost.active){
     c.fillStyle=gold;c.fillRect(18,243,224,45)
     words(c,130,277,'THR '+boost.percent,31,dark,212)
   }else words(c,130,277,'THR '+boost.percent,28,ice)
   words(c,381,277,'M '+f.mach.toFixed(2),28,ice)
-  words(c,128,332,'GEAR '+(f.gear<.04?'UP':f.gear>.96?'DOWN':' ...'),25,f.gear>.04?amber:mint)
+  const gear=f.gear<.04?'UP':f.gear>.96?'DOWN':f.gearCmd?'↓':'↑'
+  const gearTint=f.gear<.04?ice:f.gear>.96?mint:amber
+  words(c,148,332,'GEAR '+gear,25,gearTint,174)
+  for(const [x,y] of [[37,313],[27,332],[47,332]]){
+    arc(c,x,y,6,gearTint,3)
+    if(f.gear>.96){c.fillStyle=gearTint;c.fill()}
+  }
   words(c,381,332,'VS '+Math.round(f.v.y)+' M/S',23,white,225)
 }
 

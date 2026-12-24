@@ -5,8 +5,8 @@ import {Atmospherics} from './vapour.js'
 import {Controls,connectTouch,preferences} from './controls.js'
 import * as T from 'three'
 import {Lighting,skies} from './lighting.js'
-import {mapView} from './map.js'
-import {Plane} from './model.js'
+import {mapView,streetChart} from './map.js'
+import {Plane,planeStyles} from './model.js'
 import {World,floor} from './world.js'
 import {Flight,routes,clamp,gates} from './physics.js'
 import {Scenery} from './scenery.js'
@@ -27,6 +27,8 @@ const observer={p:camera.position,route:-1,ended:'观景'}
 let sight=-1,origin=0,oldSky=0
 const orbit={angle:0,elevation:0,distance:1}
 const prefs=preferences(),controls=new Controls(prefs),keys=controls.keys,mouse=new Map()
+plane.setStyle(prefs.livery)
+streetChart(scenery.city.userData.roadSegments)
 connectTouch(controls,f)
 const isAgy=()=>!prefs.profile
 const coarse=matchMedia('(pointer:coarse)').matches
@@ -147,6 +149,8 @@ function state(hangar){
     }
     else if(route===2)toast(isAgy()?(touchUI()?'油门推至顶部 · '+(prefs.reverse?'上推抬头':'下拉抬头'):'按住 Shift 加油 · Z 加力 · S 抬头'):'保持油门 · 下方向键抬头')
     else if(route===3)toast('依次飞过 8 个光环')
+    else if(route===13)toast('海湾大桥 · 飞越双塔和山腰街区')
+    else if(route===1)toast('港湾新城 · 沿河弯道和环城公路')
     else if(route===11)toast('镜湾风场 · 沿风机间的开阔水道巡航')
     else if(route===5)toast('加力试飞 · 观察翼身凝结云 · Z 切回常规')
     else if(route===6)toast('向前穿云 · 环绕视角可观察尾涡')
@@ -216,7 +220,7 @@ function openDialog(type){
       (isAgy()?row('低头 / 抬头','W ↑','S ↓')+row('左倾 / 右倾','A ←','D →')+row('增加 / 减少油门','Shift 或 =','Ctrl 或 −')+
       row('减速板 / 轮刹','X','B 或空格')+row('起落架 / 增稳 / 力向量','G','F','V')+row('视角 / 地图 / 暂停','C','Tab','Esc')+row('跑道 / 巡航 / 低空','1','2','3'):
       row('俯仰 / 滚转','↑ ↓','← →')+row('增加 / 减少油门','W','S')+row('满推 / 怠速 / 制动','=','−','B')+row('收轮 / 放轮 / 自动','U','J','A')+row('视角 / 地图 / 暂停','C','G','Esc'))+
-      row('掠海凝结 / 高空破音','5','6')+row('加力 120% / 常规 100%','Z')+'<p>按住加油键越过 100% 卡点，或把触屏油门推入橙色区。松开保持当前档位。手柄可按下左摇杆切换。</p>'+row('翡翠群岛 / 冰川蓝湖','0','L')+row('镜湾风场 / 选景页巡览','O','P')+row('左舵 / 右舵','Q','E')+row('破音 / 穿云 / 进近 / 掠海','6','7','8','9')+
+      row('海湾大桥 / 滨海航线','4')+row('掠海凝结 / 高空破音','5','6')+row('加力 120% / 常规 100%','Z')+'<p>按住加油键越过 100% 卡点，或把触屏油门推入橙色区。松开保持当前档位。手柄可按下左摇杆切换。</p>'+row('翡翠群岛 / 冰川蓝湖','0','L')+row('镜湾风场 / 选景页巡览','O','P')+row('左舵 / 右舵','Q','E')+row('破音 / 穿云 / 进近 / 掠海','6','7','8','9')+
       '<p>默认支持三轴连续 360°。轻推微调，深拉或深推可加快俯仰。持续满舵可转满一圈。可在高空用环绕视角观察，注意预留高度。</p>'+btn('ok','知道了',true)
     el('ok').onclick=close
   }else if(type==='settings'){
@@ -225,7 +229,7 @@ function openDialog(type){
     const tabs=['画面','操纵','触屏摇杆']
     const pages=[
       ()=>options('时段','light',skies.map(s=>s.name),light.index)+options('云量','weather',cloudOptions,weather)+
-        pick('渲染质量','quality',['自动','流畅','极致'])+pick('局部光追反射','trace',['自动','关闭','开启'])+'<p>极致画质开启近景遮蔽、阳光散射和高精度反射。自动模式会根据设备和帧耗时调节反射、分辨率和远景。</p>',
+        pick('机身涂装','livery',planeStyles)+pick('渲染质量','quality',['自动','流畅','极致'])+pick('局部光追反射','trace',['自动','关闭','开启'])+'<p>极致画质开启近景遮蔽、阳光散射和高精度反射。自动模式会根据设备和帧耗时调节反射、分辨率和远景。</p>',
       ()=>pick('操纵预设','profile',['agy · RaptorAero','SkyArc 经典'])+
         (isAgy()?row('低头 / 抬头','W','S')+row('左倾 / 右倾','A','D')+row('加油 / 减油','Shift','Ctrl')+row('起落架 / 增稳','G','F')+row('减速板 / 轮刹','X','空格')+row('视角 / 地图','C','Tab')+row('加力 / 常规满推','Z'):
         row('俯仰 / 滚转','↑ ↓','← →')+row('加油 / 减油','W','S')+row('视角 / 地图','C','G'))+
@@ -250,6 +254,7 @@ function openDialog(type){
         else {
           if(name==='profile'&&prefs.profile!==v)Object.assign(prefs,{stick:v,hand:v,gain:1,reverse:0})
           prefs[name]=v
+          if(name==='livery')plane.setStyle(v)
           if(name==='quality'){quality=v;adapt=1}
           if(name==='quality'||name==='trace')resize()
           else layout()
@@ -321,6 +326,7 @@ window.addEventListener('keydown',e=>{
   if(k.startsWith('Arrow')||k==='Space'||!menu&&isAgy()&&k==='Tab')e.preventDefault()
   if(e.repeat)return
   keys.add(k)
+  if(k==='Digit4'){select(13);state(false);return}
   if(k==='Digit5'){select(12);state(false);return}
   if(k==='KeyO'){select(11);state(false);return}
   if(k==='Digit0'||k==='KeyL'){select(k==='Digit0'?9:10);state(false);return}

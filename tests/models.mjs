@@ -51,14 +51,14 @@ async function measure(root,id){
 try{
   const original=process.argv[2]?await measure(resolve(process.argv[2]),'previous'):
     Object.fromEntries(Object.entries(JSON.parse(readFileSync(
-      new URL('../docs/v0.4.0/models.json',import.meta.url),'utf8'
+      new URL('../docs/v0.5.0/models.json',import.meta.url),'utf8'
     ))).map(([kind,entry])=>[kind,entry.after]))
   const current=await measure(process.cwd(),'current')
   const values={}
   for(const [id,before] of Object.entries(original)){
     const after=current[id]
     values[id]={before,after,ratio:+(after/before).toFixed(3)}
-    if(!process.argv[2])assert.ok(after>=before,id)
+    if(!process.argv[2])assert.ok(after>=10*before,id)
   }
   console.log(JSON.stringify(values,null,2))
 }finally{rmdirSync(dir)}

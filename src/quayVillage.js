@@ -12,6 +12,8 @@ const masonry=[.431,.394,.357], whitewash=[.735,.69,.571]
 function sash(f,x,y,z,w,h,a,lit){
   const u=Math.sin(a),v=Math.cos(a)
   const pane=(out,dy,b,t,d,c,k=0)=>f.box(x+out*u,y+dy,z+out*v,b,t,d,c,k,a)
+  f.prop('casement',x+.159*u,y,z+.159*v,a,w,h,1)
+  if(Math.cos(x*5+y*3+z)<-.24)f.prop('flowers',x+.51*u,y-h/2-.034,z+.51*v,a,w*.423)
   pane(.09,0,w+.35,h+.36,.24,chalk)
   pane(.25,0,w,h,.113,lit?lamp:glass,lit?luminous:windowGlass)
   f.detail()
@@ -23,7 +25,7 @@ function sash(f,x,y,z,w,h,a,lit){
 
 // Level the floor with the uphill corners. The long downhill side rests
 // on braced trestles below a short, mortared cellar.
-function footing(f,w,d,ground){
+export function footing(f,w,d,ground){
   const samples=[]
   for(const x of [-w/2,0,w/2])for(const z of [-d/2,0,d/2]){
     const [a,,b]=f.at(x,0,z)
@@ -91,7 +93,14 @@ export function cabin(f,w,d,h,color,rand,shop=false){
       if(h>7.9)sash(f,face*w/2,h-2.16,s*d*.253,2,1.93,face*Math.PI/2,lit())
     }
   }
-  if(!shop){
+  if(shop){
+    f.prop('sign',w*.38,5.57,d/2,0,1.36)
+    for(const k of sides){
+      f.prop('crabPot',w*.42*k,.012,d/2+1.4,0,.87)
+      f.box(w*.42*k,4.17,d/2+.32,.43,.97,.49,lamp,luminous)
+      f.box(w*.42*k,4.73,d/2+.32,.61,.18,.69,ink)
+    }
+  }else{
     const x=w*.18*(rand()<.5?-1:1),y=h+rise*.61
     f.box(x,y+.95,-d*.23,1.49,4.32,1.56,masonry,stone)
     f.box(x,y+3.23,-d*.23,1.85,.43,1.89,ink)
@@ -114,6 +123,7 @@ export function cabin(f,w,d,h,color,rand,shop=false){
 // Keep the terraces relative to the actual coastline, not a straight row.
 // Small gaps between the clusters form paths down to the warehouses.
 export function village(kit,ground,rand){
+  const plots=[]
   const rows=[
     [18,[-1544,-1517,-1494,-1469,-1444,-1419,-1381,-1356,-1332,-1306,-1278,-1252,-1228,-1181,-1155,-1128,-1103,-1078]],
     [46,[-1572,-1547,-1523,-1497,-1476,-1448,-1425,-1401,-1379,-1357,-1328,-1295,-1267,-1243,-1213,-1187,-1148,-1114,-1090]],
@@ -133,6 +143,8 @@ export function village(kit,ground,rand){
       const f=kit.frame(x,0,z,a)
       footing(f,w,d,ground)
       cabin(f,w,d,rand()<.59?8.9+rand()*1.6:5.5+rand(),Math.floor(rand()**1.42*paints.length),rand)
+      plots.push([x,z])
+      if(x%3===0)f.prop('lantern',-w*.44,0,d/2+2.82,0,.83)
       points.push([x,z+d/2+5.57])
     }
     // Narrow footpaths step over the ledges below each row.
@@ -150,6 +162,7 @@ export function village(kit,ground,rand){
       }
     }
   }
+  return plots
 }
 
 const radial=(r,y,a)=>[r*Math.sin(a),y,r*Math.cos(a)]

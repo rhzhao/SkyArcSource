@@ -3,15 +3,24 @@ import * as T from 'three'
 // Independent, periodic channels give a rolling contour and softer filaments.
 // Filtering happens in object space. No frame noise or screen-space grain.
 export function field(){
-  const n=32,values=new Uint8Array(n**3*2)
+  const n=32,values=new Uint8Array(n**3*4)
   let seed=928234
   for(let i=0;i<values.length;i++){
     seed^=seed<<13;seed^=seed>>>17;seed^=seed<<5
     values[i]=seed&255
   }
+  // Rotated gradient of one smooth periodic potential per slice.
+  // Its two transverse derivatives cancel in the discrete divergence.
+  const point=(x,y,z)=>4*((x&31)+n*((y&31)+n*(z&31)))
+  const potential=(x,y,z)=>values[point(x,y,z)]+values[point(x,y,z+1)]
+  for(let z=0;z<n;z++)for(let y=0;y<n;y++)for(let x=0;x<n;x++){
+    const i=point(x,y,z)
+    values[i+2]=128+.249*(potential(x,y+1,z)-potential(x,y-1,z))
+    values[i+3]=128-.249*(potential(x+1,y,z)-potential(x-1,y,z))
+  }
   const t=new T.Data3DTexture(values,n,n,n)
   t.wrapS=t.wrapT=t.wrapR=T.RepeatWrapping
-  t.format=T.RGFormat;t.magFilter=t.minFilter=T.LinearFilter;t.needsUpdate=true
+  t.format=T.RGBAFormat;t.magFilter=t.minFilter=T.LinearFilter;t.needsUpdate=true
   return t
 }
 
@@ -27,7 +36,7 @@ void main(){
 
 export const fragment=`
 uniform vec3 extents,amount;
-uniform vec4 weather;
+uniform vec4 weather,surge;
 uniform mat3 stream;
 uniform float polarity;
 uniform highp sampler3D eddies;
@@ -100,7 +109,11 @@ void main(){
   // The shoulder stays attached to the canopy. The broad outer skirt
   // tilts with the relative wind, bounded during a tumble or a rapid skid.
   float tilt=min(.92,.20/max(.01,length(stream[2].xy)));
-  float radiusLimit=4.79+2.28*amount.x+.7*weather.x;
+  float unfold=smoothstep(.0,.29,surge.x);
+  float tear=surge.y;
+  float radiusLimit=3.28+3.56*unfold+.7*weather.x+.69*tear;
+  float spin=surge.x*14.5+surge.w;
+  float sweep=1.42*tear-.29*(1.-unfold);
   for(int i=0;i<32;i++){
     if(float(i)>=steps||trans<.018)break;
     vec3 p=pos;
@@ -116,29 +129,46 @@ void main(){
       // bell at the rear half of the wing. The aft fringe breaks up first.
       float upper=smoothstep(-1.3,1.65,q.y);
       float flare=smoothstep(1.6,7.9,radius);
-      float front=-2.94+.72*radius+.004*radius*radius+.34*weather.z;
+      // Advect the outer fold into paired rolls. The envelope drifts
+      // downstream while the filaments roll up along the detached lip.
+      vec2 a=q.xy/max(.18,radius);
+      float theta=spin+.59*q.z-1.82*radius+.87*a.x;
+      float twist=.53*sin(theta+1.75*a.y)+.32*sin(.65*theta+3.7*a.x-1.25*a.y);
+      float billow=twist*(.21+.81*flare+tear*.48);
+      float front=-3.11+.734*radius+.004*radius*radius+.34*weather.z
+        +sweep+(.23+.54*tear)*billow;
       front+=.17-.33*upper;
-      float back=2.16+1.98*flare+.34*upper;
-      vec3 uv=q*vec3(.025,.025,.021)-vec3(.006,-.003,.082)*weather.w;
-      vec2 roll=textureLod(eddies,uv,0.).rg-.5;
+      float back=1.54+2.05*flare+.54*upper+.42*billow+.41*unfold;
+      vec3 curved=q;
+      curved.xy+=a*billow*1.05+vec2(-a.y,a.x)*.69*sin(theta*.81);
+      curved.z+=.7*billow;
+      vec3 uv=curved*vec3(.029,.029,.021)-vec3(.009,-.009,.153)*weather.w;
+      // Two non-aligned scales, with a faster downstream flow away from
+      // the axis. A collapsing cone erodes into individual patches.
+      uv.z-=surge.x*(.052+.083*flare);
+      vec4 sampleFlow=textureLod(eddies,uv,0.)-.5;
+      vec2 roll=sampleFlow.rg;
+      uv.xy-=sampleFlow.ba*(.047+.142*tear+.057*flare);
       vec2 fine=vec2(0.);
       if(uLow<.5)fine=textureLod(eddies,uv*2.49+vec3(.106,.32,.069*weather.w),0.).rg-.5;
-      float cut=1.63*roll.x+.81*fine.y;
+      float cut=1.74*roll.x+1.18*fine.y+.83*dot(sampleFlow.ba,a)+.45*billow;
+      float holes=smoothstep(-.63+tear*.86,.04+tear*.57,
+          .27*roll.x+.8*roll.y+.68*fine.x+.43*twist+.16);
       float feather=smoothstep(.08,1.,(q.z-front)/max(.3,back-front));
       float edge=q.z-front+.24*roll.y+.11*fine.x;
       float rear=back-q.z+cut*(.55+.68*flare);
       float lead=smoothstep(-.38,.25,edge);
       lip=lead*(1.-smoothstep(.02,1.24,edge));
-      float skirt=(1.-smoothstep(radiusLimit-1.09,radiusLimit+.36,radius-.62*cut))
+      float skirt=(1.-smoothstep(radiusLimit-1.09,radiusLimit+.36,radius-.96*cut-.49*billow))
          *smoothstep(.99,1.81,radius);
       float fade=smoothstep(-.52,1.08,rear)*(1.-smoothstep(3.73,4.79,z));
       float body=lead*(.55-.35*feather)+.78*lip;
       float erosion=1.+(.33+.85*feather)*roll.y+(.15+.38*feather)*fine.x;
       float ribbons=.71+.45*smoothstep(-.46,.49,roll.x+.62*fine.y);
-      sheet=amount.x*body*skirt*fade*max(.12,erosion)*(.79+.34*upper)*ribbons;
+      sheet=amount.x*body*skirt*fade*max(.06,erosion)*(.82+.34*upper)*ribbons*mix(1.,holes,.43+.57*tear);
       // Wisps join the swept shoulders to the main envelope.
-      float seam=z+4.30-.86*(x-1.04);
-      float arch=.58-.048*x+.18*seam;
+      float seam=z+4.30-.86*(x-1.04)-sweep;
+      float arch=.58-.048*x+.18*seam+.19*twist;
       float crest=1.-smoothstep(.08,.71,abs(p.y-arch));
       sheet+=.55*amount.x*crest*smoothstep(1.25,2.1,x)*(1.-smoothstep(5.9,7.96,x))
          *smoothstep(-.12,.5,seam)*(1.-smoothstep(.79,2.46,seam))*(1.+roll.y);

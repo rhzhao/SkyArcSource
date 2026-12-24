@@ -4,7 +4,7 @@ import * as T from 'three'
 // The x channel of the otherwise unused UVs carries each part's reflectance.
 // This lets the guardrails, fans, columns and ribs share their vertex buffers
 // across the whole city without allocating one matrix for every small fitting.
-function kit(draw){
+export function kit(draw){
   const position=[],normal=[],uv=[],index=[]
   const unit=new T.BoxGeometry(),drum=new T.CylinderGeometry(.5,.5,1,10)
   const m=new T.Matrix4(),normalMatrix=new T.Matrix3(),point=new T.Vector3()

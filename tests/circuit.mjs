@@ -25,7 +25,7 @@ try{
  })
  const shot=async(name)=>{
    const dat=await p.evaluate(()=>next(2))
-   console.log(name,...dat)
+   console.log(name||'-',...dat)
    assert.equal(dat[1],0)
    if(name)await p.screenshot({path:'.build/qa/'+name+'.png'})
    assert.deepEqual(errors,[])
@@ -33,7 +33,7 @@ try{
  await shot(null)
  await p.evaluate(()=>document.querySelector('#sights').click())
  for(let i=0;i<await p.evaluate(()=>parseInt(document.getElementById('total').innerText.split('/')[1]));i++){
-   await shot(['75-terminal-close',null,'76-city-dusk',null,null,null,null,'109-runway-night','79-village','77-evergreen-close','78-shore-close',null,null,null,null,null,null,null,null,'108-docks'][i])
+   await shot(({18:'154-spring',22:'155-runway',25:'153-glacier'})[i]||['75-terminal-close',null,'76-city-dusk',null,null,null,null,'109-runway-night','79-village','77-evergreen-close','78-shore-close',null,null,null,null,null,null,null,null,'108-docks'][i])
    await p.keyboard.press('ArrowRight')
  }
  await p.keyboard.press('Escape')

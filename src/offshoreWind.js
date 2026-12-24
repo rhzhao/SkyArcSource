@@ -2,10 +2,12 @@ import * as T from 'three'
 import {Forge,tau,sides,white,ice,grey,iron,ink,red,signal,gold,teal,instances,visible} from './offshoreKit.js'
 import {swellGLSL} from './swells.js'
 
+import {serviceDeck,stationStyle,hubGear} from './offshoreStation.js'
+
 const hub=128,bladeLength=79,yaw=.486
 const point=(r,y,a)=>[r*Math.sin(a),y,r*Math.cos(a)]
 
-function turbine(distant=false){
+function turbine(distant=false,close=false){
   const f=new Forge()
   if(distant){
     f.cone(gold,-3,6.3,16,5.78,8)
@@ -15,13 +17,13 @@ function turbine(distant=false){
     f.box(signal,0,hub+4.71,-8.91,1.46,1.46,1.46)
     return f.geometry()
   }
-  f.cone(iron,-5,6.23,1.7,6.19)
-  f.cone(gold,1.7,6.19,13.8,5.79)
+  f.cone(iron,-5,6.23,1.7,6.19,close?48:18)
+  f.cone(gold,1.7,6.19,13.8,5.79,close?48:18)
   f.cone(ink,5.8,6.083,6.49,6.069)
-  f.cone(gold,13.8,5.79,16,7.98)
+  f.cone(gold,13.8,5.79,16,7.98,close?48:18)
   f.pipe(iron,0,16.19,0,8.25,.47)
   f.cone(ice,16.4,5.26,19.86,5.26)
-  f.cone(white,19.86,5.26,126.6,2.95,24)
+  f.cone(white,19.86,5.26,126.6,2.95,close?64:24)
   for(const h of [20,46,74,102,123])
     f.pipe(ice,0,h,0,5.39-(h-20)*.02165,.335)
   for(let i=0;i<18;i++){
@@ -56,6 +58,7 @@ function turbine(distant=false){
   f.pipe(iron,0,hub+5.39,-7.49,.14,3.41)
   f.box(iron,0,hub+6.95,-7.49,2.63,.132,.15)
   f.pipe(ice,0,hub,5.89,3.53,3.31,Math.PI/2)
+  if(close)serviceDeck(f)
   return f.geometry()
 }
 
@@ -67,7 +70,7 @@ const stations=[
   [65,1.77,.93,.368],[69,1.56,1.259,.322],[73,1.291,1.645,.273],
   [77.5,.867,2.17,.162],[bladeLength,.172,2.52,.076]
 ]
-function rotor(distant=false){
+function rotor(distant=false,close=false){
   const f=new Forge()
   if(distant){
     f.pipe(white,0,0,1,3.82,7.79,Math.PI/2)
@@ -85,19 +88,26 @@ function rotor(distant=false){
   }
   f.ball(white,0,0,1.05,3.85,3.85,5.2)
   f.pipe(ice,0,0,-.48,3.86,.618,Math.PI/2)
+  const profile=[],segments=close?24:8
+  for(let i=0;i<stations.length;i++){
+    const end=stations[i],start=stations[i-1]
+    if(i&&close)for(const t of [.25,.5,.75])profile.push(start.map((v,k)=>v+(end[k]-v)*t))
+    profile.push(end)
+  }
+  if(close)hubGear(f)
   for(let b=0;b<3;b++){
     const a=tau*b/3,c=Math.cos(a),s=Math.sin(a)
     let last
-    for(const [y,w,u,h] of stations){
+    for(const [y,w,u,h] of profile){
       const path=[]
-      for(let j=0;j<8;j++){
-        const angle=tau*j/8,dx=Math.cos(angle),x=u+dx*w
+      for(let j=0;j<segments;j++){
+        const angle=tau*j/segments,dx=Math.cos(angle),x=u+dx*w
         const z=Math.sin(angle)*h*(1-.33*dx)+dx*h*.476+2.39*(y/bladeLength)**2
         path.push([x*c-y*s,y*c+x*s,z])
       }
       if(last){
-        const col=(y===69||y>73)?red:y===6.7?ice:white
-        for(let j=0;j<8;j++)f.face(col,last[j],path[j],path[(j+1)%8],last[(j+1)%8])
+        const col=((y>65&&y<=69)||y>73)?red:y<=6.7?ice:white
+        for(let j=0;j<segments;j++)f.face(col,last[j],path[j],path[(j+1)%segments],last[(j+1)%segments])
       }
       last=path
     }
@@ -158,20 +168,24 @@ export class WindFarms{
   sites=[]
   constructor(scene,light,ground,random,mat){
     const rand=random(17653)
-    for(const [x,z,cols,rows,dx,dz] of [
-      [-855,8490,3,4,-448,-475],[1820,9360,3,3,421,453],[-2690,5280,2,3,457,480]
+    for(const [x,z,cols,rows,dx,dz,style] of [
+      [-855,8490,3,4,-448,-475,0],[1820,9360,3,3,421,453,1],[-2690,5280,2,3,457,480,2]
     ])for(let i=0;i<cols;i++)for(let j=0;j<rows;j++){
       const u=x+i*dx+j*31,v=z+j*dz-i*79
       if(ground(u,v)>-18)continue
       const base=new T.Matrix4().makeRotationY(yaw)
       base.setPosition(u,0,v)
       const axle=base.clone().multiply(new T.Matrix4().makeTranslation(0,hub,8.31))
-      this.sites.push({x:u,z:v,phase:rand()*tau,rate:.766+rand()*.119,base,axle})
+      this.sites.push({x:u,z:v,style,phase:rand()*tau,rate:.766+rand()*.119,base,axle})
     }
     const n=this.sites.length
     this.towers=this.sites.map(({x,z})=>[x,z,8.3,hub+bladeLength])
-    this.stems=instances(scene,turbine(),mat,n,'Offshore turbine towers')
-    this.rotors=instances(scene,rotor(),mat,n,'Twisted turbine blades')
+    this.styles=[0,1,2].map(i=>instances(scene,stationStyle(i),mat,n,'Wind park service equipment'))
+    this.styleCount=[0,0,0]
+    this.midTower=instances(scene,turbine(),mat,n,'Turbine towers mid range')
+    this.midBlade=instances(scene,rotor(),mat,n,'Turbine rotors mid range')
+    this.stems=instances(scene,turbine(false,true),mat,n,'Offshore turbine towers')
+    this.rotors=instances(scene,rotor(false,true),mat,n,'Twisted turbine blades')
     this.horizon=instances(scene,turbine(true),mat,n,'Distant towers')
     this.blades=instances(scene,rotor(true),mat,n,'Distant blades')
     this.towerShade=shadow(scene,light,false,n)
@@ -179,20 +193,26 @@ export class WindFarms{
     this.spin=new T.Matrix4()
   }
   update(eye,low,t){
-    let total=0,near=0,far=0
+    let total=0,near=0,far=0,mid=0
+    this.styleCount.fill(0)
     for(const s of this.sites){
       const d=Math.hypot(eye.x-s.x,eye.y-hub,eye.z-s.z)
       if(d>(low?5600:10900))continue
       const rotation=this.spin.makeRotationZ(s.phase+t*s.rate).premultiply(s.axle)
       if(d>(low?1030:1950)){
         this.horizon.setMatrixAt(far,s.base);this.blades.setMatrixAt(far++,rotation)
+      }else if(d>(low?215:485)){
+        this.midTower.setMatrixAt(mid,s.base);this.midBlade.setMatrixAt(mid++,rotation)
       }else{
+        this.styles[s.style].setMatrixAt(this.styleCount[s.style]++,s.base)
         this.stems.setMatrixAt(total,s.base);this.rotors.setMatrixAt(total++,rotation)
       }
       if(d<(low?1570:3670)){
         this.towerShade.setMatrixAt(near,s.base);this.rotorShade.setMatrixAt(near++,rotation)
       }
     }
+    for(let i=0;i<3;i++)visible(this.styles[i],this.styleCount[i])
+    visible(this.midTower,mid);visible(this.midBlade,mid)
     visible(this.horizon,far);visible(this.blades,far)
     visible(this.stems,total);visible(this.rotors,total)
     visible(this.towerShade,near);visible(this.rotorShade,near)

@@ -18,7 +18,8 @@ export const routes=[
   {name:'翡翠群岛',type:'高湖巡航',at:[-8500,1002,4820],speed:148,yaw:-1.36,light:1,angle:.54,throttle:.32},
   {name:'冰川蓝湖',type:'雪山巡航',at:[9630,1545,-6780],speed:164,yaw:.735,light:0,angle:-.415,throttle:.37},
   {name:'镜湾风场',type:'海岛巡航',at:[-1048,168,9460],speed:152,yaw:0,light:1,angle:.74,throttle:.27},
-  {name:'掠海凝结',type:'海上试飞',at:[-460,116,10900],speed:298,yaw:0,light:1,angle:1.21,throttle:1.2}
+  {name:'掠海凝结',type:'海上试飞',at:[-460,116,10900],speed:298,yaw:0,light:1,angle:1.21,throttle:1.2},
+  {name:'海湾大桥',type:'滨海航线',at:[70,320,-1450],speed:153,yaw:-.55,light:0,angle:.78,throttle:.30}
 ]
 export const gates=[[180,510,3450],[180,510,2550],[65,545,1640],[-135,570,670],[-260,575,-280],[-190,540,-1210],[30,530,-2220],[200,560,-3250]]
 export const runway=(x,z)=>Math.abs(x-1160)<=59 && Math.abs(z-6200)<=1630

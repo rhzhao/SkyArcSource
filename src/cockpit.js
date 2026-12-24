@@ -3,7 +3,8 @@ import {RoundedBoxGeometry} from 'three/addons/geometries/RoundedBoxGeometry.js'
 import {compassMap} from './map.js'
 import {trim} from './cabinTrim.js'
 import {refresh,boostState} from './cabinDisplays.js'
-import {finishes,boostLenses,surface,standby,optics,placard} from './cabin.js'
+import {instruments,gauge,crystals} from './cabinInstruments.js'
+import {finishes,boostLenses,statusLenses,surface,optics,placard} from './cabin.js'
 
 function display(w,h){
   const c=document.createElement('canvas')
@@ -67,6 +68,7 @@ export class Cockpit{
       m.scale.set(r,d,r);m.rotation.x=Math.PI/2;m.position.set(x,y,z);dash.add(m)
       return m
     }
+    this.bowPaths=[]
     const fasteners=[]
     function screw(x,y,z,parent=dash){
       fasteners.push([x,y,z,parent])
@@ -92,7 +94,8 @@ export class Cockpit{
       mesh.position.set(x,y,z);dash.add(mesh);return mesh
     }
     for(const side of [-1,1]){
-      const path=new T.CatmullRomCurve3([new T.Vector3(side*.85,-.42,-.84),new T.Vector3(side*.982,.052,-1.02),new T.Vector3(side*.885,.442,-1.03),new T.Vector3(side*.57,.699,-1.05),new T.Vector3(0,.80,-1.1)])
+      const path=new T.CatmullRomCurve3([new T.Vector3(side*.957,-.42,-.84),new T.Vector3(side*1.021,.052,-1.02),new T.Vector3(side*.885,.442,-1.03),new T.Vector3(side*.57,.699,-1.05),new T.Vector3(0,.80,-1.1)])
+      this.bowPaths.push(path)
       for(const [r,j,dy] of [[.042,0,0],[.010,2,-.036],[.006,5,.041]]){
         const rim=new T.Mesh(new T.TubeGeometry(path,80,r,r>.02?24:12,false),mats[j]);rim.position.y=dy;s.add(rim)
       }
@@ -123,16 +126,17 @@ export class Cockpit{
         piece.rotation.z=side*.092;return piece
       }
       wing(.529,-.193,-1.064,.331,.088,.15,6,.015)
-      wing(.529,-.191,-.991,.317,.067,.022,1,.008)
-      wing(.529,-.191,-.979,.291,.049,.009,3,.004)
-      for(let j=0;j<20;j++){
-        const x=.396+j*.014
-        const vane=wing(x,-.191,-.973,.0045,.041,.013,1)
-        vane.rotation.y=side*.48
+      for(const x of [.424,.634]){
+        wing(x,-.191,-.991,.102,.066,.022,1,.008)
+        wing(x,-.191,-.979,.094,.048,.009,3,.004)
+        for(let j=-3;j<=3;j++){
+          const vane=wing(x+j*.0128,-.191,-.968,.004,.039,.010,1)
+          vane.rotation.y=side*.48
+        }
+        wing(x,-.192,-.961,.094,.003,.004,2)
+        wing(x,-.192,-.957,.027,.012,.008,6,.003)
+        wing(x,-.192,-.952,.017,.003,.002,7)
       }
-      wing(.529,-.192,-.965,.29,.004,.004,2)
-      wing(.568,-.192,-.959,.057,.017,.012,6,.004)
-      wing(.568,-.192,-.952,.041,.003,.002,7)
       // Each toggle seats in its own collar. The end guards stand proud.
       box(.799*side,-.196,-1.018,.225,.071,.107,1,.011).rotation.z=side*.24
       for(let j=0;j<5;j++){
@@ -212,13 +216,17 @@ export class Cockpit{
       m.position.set(x,y,z+.056);dash.add(m);this.displays.push(sc)
     }
     placard(dash,box,screw)
-    this.standby=[]
     for(const side of [-1,1]){
-      this.standby.push(standby(dash,side,box,disc,screw))
+      box(side*.526,-.574,-1.033,.273,.064,.062,0,.01)
+      box(side*.526,-.574,-.999,.242,.041,.009,3,.003)
+      for(const s of [-1,1])screw(side*.526+s*.128,-.574,-1.000)
+    }
+    this.standby=instruments.map(spec=>gauge(dash,spec,box,disc,screw))
+    for(const side of [-1,1]){
       box(.961*side,-.359,-1.043,.114,.236,.075,0,.017)
-      for(let j=0;j<2;j++){
-        const y=-.306-.108*j
-        knob(.962*side,y,-1.006,.03,side*(1-j*1.9))
+      {
+        const y=-.414
+        knob(.962*side,y,-1.006,.03,-side*.9)
         for(let k=-6;k<=6;k++){
           const a=.382*k
           box(.962*side+.047*Math.sin(a),y+.047*Math.cos(a),-1.003,.0025,k%3?.004:.008,.003,k===6?4:5).rotation.z=-a
@@ -229,7 +237,7 @@ export class Cockpit{
         const x=side*(.72+j*.05)
         box(x,-.52,-.993,.041,.061,.026,3,.003)
         box(x,-.518,-.98,.032,.05,.018,0,.003).rotation.x=j%3?.19:-.19
-        box(x,-.501,-.966,.017,.005,.004,j===2?10:9)
+        box(x,-.501,-.966,.017,.005,.004,j<4?statusLenses[j]:j===4?2:9)
         for(let h=0;h<3;h++)box(x,-.528-h*.004,-.967,.021,.001,.004,2)
       }
     }
@@ -266,9 +274,24 @@ export class Cockpit{
       }
       for(let j=0;j<4;j++)screw(.462*side,-.626-j*.071,-.978,lower)
     }
+    // Padded sidewalls, twin footwells, inset tread plates and heel stops.
+    panel(0,-1.246,-1.106,.645,.618,.132,6,.04)
+    this.pedals=[]
+    for(const side of [-1,1]){
+      panel(side*.402,-1.134,-.981,.215,.44,.1,0,.025)
+      const foot=new T.Group()
+      foot.side=side;foot.tread=new T.Group();foot.add(foot.tread)
+      this.pedals.push(foot);lower.add(foot)
+      foot.add(panel(side*.146,-1.191,-.961,.206,.373,.114,1,.027))
+      foot.add(panel(side*.146,-1.19,-.895,.173,.262,.013,3,.006))
+      foot.add(panel(side*.146,-1.343,-.878,.203,.024,.094,2,.009))
+      foot.add(panel(side*.146,-1.33,-.839,.189,.018,.019,6,.005))
+      for(const sign of [-1,1])screw(side*.146+sign*.072,-1.037,-.902,foot)
+    }
     const finish=this.finish=surface(sun)
+    crystals(this,finish)
     for(const {needle} of this.standby)batch(needle,mats,finish)
-    for(const group of [s,dash,lower])batch(group,mats,finish)
+    for(const group of [s,dash,lower,...this.pedals])batch(group,mats,finish)
     // The lower console enters the field of view in portrait and wide touch
     // layouts. The real 3D levers use the same input state as the flight model.
     const handle=this.handle=new T.Group(),lever=this.lever=new T.Group()
@@ -321,10 +344,13 @@ export class Cockpit{
     const sun=this.sun
     sun.position.copy(light.u.uSun.value).applyQuaternion(f.inverse)
     sun.color.setRGB(light.u.uWarm.value.x,light.u.uWarm.value.y,light.u.uWarm.value.z)
-    this.standby[0].point(f.load)
-    this.standby[1].point(f.v.y)
+    for(const dial of this.standby)dial.point(f)
     const portrait=aspect<.87,boost=boostState(f)
-    this.finish.uniforms.boost.value=boost.level
+    const lamps=this.finish.uniforms
+    lamps.boost.value=boost.level
+    lamps.up.value.set(0,1,0).applyQuaternion(f.inverse)
+    lamps.veil.value=light.u.uMist?.value??0
+    lamps.state.value.set(+!!f.sas,+(f.gear>.96),+!!(f.ground?f.wheelBrake:f.airbrake),+(f.gear>.04&&f.gear<.96))
     // Switch badges immediately across the detent, keeping the normal 20 Hz
     // texture budget for gauge animation and small lever movements.
     if(Math.abs(f.time-this.last)>.049||this.portrait!==portrait||this.touch!==touch||this.ab!==boost.active){
@@ -336,8 +362,17 @@ export class Cockpit{
     // Recess the dashboard on touch layouts so that controls do not cover the displays.
     this.dash.position.z=this.lower.position.z=1-1/scale
     this.lower.visible=scale<1
-    for(const layer of this.trim)layer.visible=!light.u.uLow?.value
+    const detailed=!light.u.uLow?.value
+    for(const layer of this.trim)layer.visible=detailed
+    // Drop individual yarns when the projected cloth is below sample size.
+    for(const layer of this.weave)layer.visible=detailed&&(renderer.domElement?.height??Infinity)>=1100
     this.handle.rotation.set(f.stickPitch*.26,0,-f.stickRoll*.26)
+    // Linear rudder slides, with a separate toe rotation about each heel.
+    if(this.lower.visible)for(const foot of this.pedals){
+      const a=f.wheelBrake&&f.ground?-.085:0,s=Math.sin(a),d=1-Math.cos(a)
+      foot.rotation.x=a
+      foot.position.set(0,-1.343*d-.878*s,-.878*d+1.343*s-foot.side*(f.pedal||0)*.033)
+    }
     // The last 20% has its own travel and a gentle lift over the detent.
     this.lever.rotation.x=.43-.8*Math.min(1,boost.command)-.24*boost.requested
     this.lever.position.y=-.883+.014*T.MathUtils.smoothstep(boost.requested,0,.25)
