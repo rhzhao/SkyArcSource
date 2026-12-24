@@ -750,10 +750,14 @@ impl ApplicationHandler<Notice> for Host {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut game = Game::new(&args);
                     frame_scope(|| game.open(window, gpu, dim, start));
-                    if !game.gpu_stalled && output.send_event(Notice::Show).is_ok() {
-                        game.run(&rx, &output);
-                    }
-                    frame_scope(|| {
+                    // Complete GPU shutdown outside stack unwinding, even if a
+                    // surface or the render loop failed. Preserve the failure.
+                    let flight = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if !game.gpu_stalled && output.send_event(Notice::Show).is_ok() {
+                            game.run(&rx, &output);
+                        }
+                    }));
+                    let clean = frame_scope(|| {
                         let d = game.d.as_ref().unwrap();
                         let ok = !game.gpu_stalled
                             && flight_limit::drain(&d.gpu, "shutdown", game.smoke)
@@ -772,7 +776,11 @@ impl ApplicationHandler<Notice> for Host {
                         // is propagated by the outer catch, never a double panic.
                         drop(game);
                         ok
-                    })
+                    });
+                    if let Err(payload) = flight {
+                        std::panic::resume_unwind(payload);
+                    }
+                    clean
                 }));
                 let _ = output.send_event(Notice::Finished(result));
             })
