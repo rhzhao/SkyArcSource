@@ -104,6 +104,44 @@ fn sampler(d: &DeviceRef, repeat: bool) -> SamplerState {
     d.new_sampler(&sd)
 }
 
+// Reflection, ship and tree headers and the paving tail are addressed
+// directly in the Metal libraries. Block offsets must fit exactly in f32.
+// Only the CPU survey writer constructs the variable cell lists.
+fn valid_grid_layout(blocks: &[[f32; 4]]) -> bool {
+    const FLEET: usize = 768 * 768;
+    const TAIL: usize = 2 * 4 + 128 * 128;
+    if !(FLEET + 1 + TAIL..1 << 24).contains(&blocks.len()) {
+        return false;
+    }
+    let [count, columns, grid, _] = blocks[FLEET];
+    if count == 0. {
+        return true;
+    }
+    let n = count as usize;
+    n > 0 && n < blocks.len() && n as f32 == count
+        && columns == (n as f64).sqrt().ceil() as f32
+        && grid == (FLEET + 1 + n) as f32
+        && FLEET + 1 + n + 192 * 192 + TAIL <= blocks.len()
+}
+
+#[test]
+fn grid_layout_covers_ship_cells_and_fixed_tail() {
+    const FLEET: usize = 768 * 768;
+    let mut grid = vec![[0.; 4]; FLEET + 1 + 8 + 128 * 128];
+    assert!(!valid_grid_layout(&[]));
+    assert!(!valid_grid_layout(&grid[..grid.len() - 1]));
+    assert!(valid_grid_layout(&grid));
+    grid[FLEET] = [2., 2., (FLEET + 3) as f32, 0.];
+    assert!(!valid_grid_layout(&grid));
+    grid.resize(grid.len() + 2 + 192 * 192, [0.; 4]);
+    assert!(valid_grid_layout(&grid));
+    assert!(!valid_grid_layout(&grid[..grid.len() - 1]));
+    grid[FLEET][2] += 1.;
+    assert!(!valid_grid_layout(&grid));
+    grid[FLEET][0] = f32::NAN;
+    assert!(!valid_grid_layout(&grid));
+}
+
 impl Inputs {
     pub fn new(
         d: &DeviceRef,
@@ -111,6 +149,9 @@ impl Inputs {
         ridge: &[[u8; 4]],
         blocks: &[[f32; 4]],
     ) -> Result<Self, String> {
+        if !valid_grid_layout(blocks) {
+            return Err(format!("incomplete city and vessel grid: {} rows", blocks.len()));
+        }
         let n = NOISE_SIDE;
         let noise = upload(d, "noise", [n, n], MTLPixelFormat::RG8Unorm, 2, &noise())?;
         let hs = crate::world::NODES as u32;
@@ -154,9 +195,7 @@ impl Inputs {
             d, "Map-fixed twilight clouds", [crate::world::lighting::CLOUD_SIDE;2],
             MTLPixelFormat::RG8Unorm, 2, crate::world::lighting::CLOUDS,
         )?;
-        let zero = [[0f32; 4]];
-        let cells = if blocks.is_empty() { &zero[..] } else { blocks };
-        let blocks = buffer(d, bytemuck::cast_slice(cells))
+        let blocks = buffer(d, bytemuck::cast_slice(blocks))
             .ok_or_else(|| "blocks: allocation failed".to_string())?;
         blocks.set_label("City reflection grid");
         Ok(Self {

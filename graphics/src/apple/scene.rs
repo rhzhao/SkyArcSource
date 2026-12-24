@@ -5,6 +5,7 @@ use super::{
     frame::{self, Uniforms},
     geometry::{self, Geometry, Stream},
     inputs::Inputs,
+    mixsets,
     pipeline::{Programs, CLOUD, COLOR, DEPTH},
     ray,
     render::{buffer, texture, Gate, View},
@@ -312,26 +313,59 @@ fn send(e: &Encoder, u: &Uniforms) {
     e.set_vertex_bytes(1, data.len() as u64, data.as_ptr().cast());
     e.set_fragment_bytes(1, data.len() as u64, data.as_ptr().cast());
 }
-fn subset<'a>(
-    m: &Geometry,
-    e: &Encoder,
+pub(super) fn runs<'a>(
     tiles: &'a [Tile],
-    mut visible: impl FnMut(&'a Tile) -> bool,
+    mut accept: impl FnMut(&'a Tile) -> bool,
+    mut draw: impl FnMut(Range<u32>),
 ) {
     let mut ix: Range<u32> = 0..0;
-    for t in tiles.iter().filter(|t| visible(t)) {
+    for t in tiles.iter().filter(|t| accept(t)) {
         if ix.end != t.far.start {
-            m.draw(e, ix);
+            if !ix.is_empty() {
+                draw(ix);
+            }
             ix = t.far.clone()
         } else {
             ix.end = t.far.end;
         }
     }
-    m.draw(e, ix);
+    if !ix.is_empty() {
+        draw(ix);
+    }
+}
+fn subset<'a>(
+    m: &Geometry,
+    e: &Encoder,
+    tiles: &'a [Tile],
+    visible: impl FnMut(&'a Tile) -> bool,
+) {
+    runs(tiles, visible, |ix| m.draw(e, ix));
+}
+// The ranges and order of `subset` on a mixed city page. A run takes the
+// fixed 3.5 pipeline only if every tile already merged into it qualifies.
+fn mixed_subset<'a>(
+    m: &'a Geometry,
+    e: &Encoder,
+    town: &RenderPipelineStateRef,
+    fixed: &RenderPipelineStateRef,
+    visible: impl FnMut(&'a Tile) -> bool,
+) {
+    e.set_render_pipeline_state(town);
+    let mut bound = false;
+    mixsets::runs(&m.scenery, &m.pure35, visible, |pure, ix| {
+        if pure != bound {
+            e.set_render_pipeline_state(if pure { fixed } else { town });
+            bound = pure;
+        }
+        #[cfg(all(test, target_os = "macos"))]
+        FIXED_RUNS[0].fetch_add(u32::from(pure), std::sync::atomic::Ordering::Relaxed);
+        m.draw(e, ix);
+    });
 }
 // Same uniforms, material functions, depth state and triangle order as
 // the clipped pass. Only use the no-discard entry when every primitive
 // in the run has been proved to survive both mirror clip conditions.
+// `fixed` holds the same two entries for part 3.5, on mixed city pages only.
 fn reflected_runs(
     m: &Geometry,
     e: &Encoder,
@@ -339,14 +373,20 @@ fn reflected_runs(
     flags: &[bool],
     opaque: &RenderPipelineStateRef,
     clipped: &RenderPipelineStateRef,
+    fixed: Option<[&RenderPipelineStateRef; 2]>,
     visible: impl FnMut(&Tile) -> bool,
 ) {
     let mut mode = None;
-    crate::world::survey::mirror_runs(tiles, flags, visible, |dry, ix| {
-        if mode != Some(dry) {
+    // Without a pair this is exactly `survey::mirror_runs`.
+    let pure35: &[bool] = if fixed.is_some() { &m.pure35 } else { &[] };
+    mixsets::mirror_runs(tiles, flags, pure35, visible, |dry, pure, ix| {
+        if mode != Some((dry, pure)) {
+            let [opaque, clipped] = fixed.filter(|_| pure).unwrap_or([opaque, clipped]);
             e.set_render_pipeline_state(if dry { opaque } else { clipped });
-            mode = Some(dry);
+            mode = Some((dry, pure));
         }
+        #[cfg(all(test, target_os = "macos"))]
+        FIXED_RUNS[1].fetch_add(u32::from(pure), std::sync::atomic::Ordering::Relaxed);
         m.draw(e, ix);
     });
 }
@@ -493,6 +533,15 @@ impl Scene {
         std::mem::swap(&mut self.night_town, &mut other.1);
         self.invalidate_shadows();
     }
+    // Take the fixed 3.5 pairs out, or put them back. Shadows do not use them.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn swap_pure35(&mut self, held: &mut [Option<super::pipeline::Pure35>; 2]) {
+        for (set, held) in [&mut self.daylight, &mut self.clear_dusk].into_iter().zip(held) {
+            if let Some(p) = set {
+                std::mem::swap(&mut p.pure35, held);
+            }
+        }
+    }
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn swap_experiment(&mut self, programs: &mut Programs) {
         std::mem::swap(&mut self.rt.as_mut().expect("hardware RT").0, programs);
@@ -521,7 +570,7 @@ impl Scene {
         let block_count = blocks.len();
         let vessels = std::mem::take(&mut city.vessels);
         let vessel_side = world::vessels::side(vessels.len());
-        pages.insert(0, Geometry::upload(d, city)?);
+        pages.insert(0, Geometry::city_base(d, city)?);
         let (terrain, heights) = world::terrain_for(bake);
         if let Some(b) = builder.as_mut() {
             b.add(&terrain, true);
@@ -751,7 +800,7 @@ impl Scene {
         let mut sizes = [self.block_count as u32 * 16, 0, 0];
         if let Some((_, accel)) = self.rt.as_ref().filter(|_| u.optics[0] > 0.5) {
             let quad = u.flap[3] > 0.5;
-            let arc49 = u.seat[2] < -5.0;
+            let arc49 = false;
             accel.bind_for(e, quad, arc49);
             sizes = accel.sizes_for(self.block_count, quad, arc49);
         }
@@ -1166,6 +1215,11 @@ impl Scene {
                     &m.above_water.scenery,
                     opaque,
                     clipped,
+                    pipes
+                        .pure35
+                        .as_ref()
+                        .filter(|_| !m.facade)
+                        .map(|p| [&*p.main, &*p.mirror]),
                     |t| visible(&sides, t) && range(t, 0.18),
                 );
             }
@@ -1181,6 +1235,7 @@ impl Scene {
                     flags,
                     &pipes.ridge,
                     &pipes.mirror_ridge,
+                    None,
                     |t| visible(&sides, t),
                 );
             }
@@ -1260,8 +1315,13 @@ impl Scene {
             }
         }
         for m in &self.city {
+            let shown = |t: &Tile| visible(&clip, t) && range(t, detail);
+            if let Some(p) = pipes.pure35.as_ref().filter(|_| !m.facade) {
+                mixed_subset(m, e, town, &p.main, shown);
+                continue;
+            }
             e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
-            subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
+            subset(m, e, &m.scenery, shown);
         }
         let traffic = if map {
             None
@@ -1378,6 +1438,150 @@ impl Scene {
         e.end_encoding();
     }
 }
+// Whole runs drawn with the fixed 3.5 pair: main image, planar reflection.
+#[cfg(all(test, target_os = "macos"))]
+static FIXED_RUNS: [std::sync::atomic::AtomicU32; 2] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+
+// Raw main image and reflection, before edge AA. Off, off again, on. Needs
+// entries that keep the interpolated part for position and normal. Compact
+// facade pages are the same on both sides and are not judged here.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "requires a Metal device with hardware RT"]
+fn mixed_city_runs_keep_the_picture() {
+    use super::route;
+    use std::sync::atomic::Ordering::Relaxed;
+    // Alarm for these fixed shots at 1536 x 1081 only, per image. The clear
+    // groups measured at most 2 pixels, all one step apart, on 2026-12-24.
+    // It is no general picture rule: look at the frame before raising it.
+    const MAX_PIXELS: usize = 16;
+    const MAX_STEP: u8 = 1;
+    fn copy(d: &DeviceRef, cmd: &CommandBufferRef, tex: &TextureRef) -> Buffer {
+        let (w, h) = (tex.width(), tex.height());
+        let out = super::render::shared(d, w * h * 4).unwrap();
+        let blit = cmd.new_blit_command_encoder();
+        blit.copy_from_texture_to_buffer(
+            tex,
+            0,
+            0,
+            MTLOrigin { x: 0, y: 0, z: 0 },
+            MTLSize { width: w, height: h, depth: 1 },
+            &out,
+            0,
+            w * 4,
+            w * h * 4,
+            MTLBlitOption::None,
+        );
+        blit.end_encoding();
+        out
+    }
+    fn bytes(b: &Buffer) -> &[u8] {
+        // SAFETY: shared storage, and its command buffer has completed.
+        unsafe { std::slice::from_raw_parts(b.contents().cast::<u8>(), b.length() as usize) }
+    }
+    // Differing pixels and the largest channel difference.
+    fn compare(a: &Buffer, b: &Buffer) -> (usize, u8) {
+        let mut result = (0, 0);
+        for (a, b) in bytes(a).chunks_exact(4).zip(bytes(b).chunks_exact(4)) {
+            let peak = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            result.0 += usize::from(peak > 0);
+            result.1 = result.1.max(peak);
+        }
+        result
+    }
+    objc::rc::autoreleasepool(|| {
+        let d = Device::system_default().unwrap();
+        let q = d.new_command_queue();
+        let mut scene = Scene::build(&d, &q, Default::default()).unwrap();
+        for p in [&scene.daylight, &scene.clear_dusk] {
+            assert!(p.as_ref().unwrap().pure35.is_some());
+        }
+        let t = Targets::new(&d, [1536, 1081]).unwrap();
+        let mut failed = Vec::new();
+        // Weather, visibility and whether the clear dusk library is loaded.
+        // Real sea fog and haze must leave it by themselves. The last group
+        // stands for a clear dusk whose library failed to load.
+        for (group, period, library, weather, visibility, loaded) in [
+            ("day", 0, 2, 0, 0, true),
+            ("clear dusk", 1, 3, 0, 0, true),
+            ("foggy dusk", 1, 2, 1, 2, true),
+            ("dusk fallback", 1, 2, 0, 0, false),
+        ] {
+            if !loaded {
+                scene.clear_dusk = None;
+            }
+            assert_eq!(scene.clear_dusk.is_some(), loaded);
+            let mut drawn = [0; 2];
+            for leg in [1, 2, 3, 4, 5, 6, 11, 12] {
+                let local = route::LEGS[leg].photo;
+                let mut flight = Session::new(10, true);
+                flight.set_weather(weather);
+                flight.visibility = visibility;
+                route::fly(&mut flight, leg, local);
+                let (eye, vp) = route::at(leg, local).camera(1536. / 1081.);
+                let v = View {
+                    eye,
+                    vp,
+                    pose: flight.sample(),
+                    camera: 0,
+                    period,
+                    quality: 1,
+                    preview: false,
+                    map: false,
+                    rays: true,
+                };
+                let frame = |scene: &mut Scene| {
+                    objc::rc::autoreleasepool(|| {
+                        let cmd = q.new_command_buffer();
+                        scene.encode(&d, cmd, &t, &v, Some(&flight), true);
+                        let read = [&t.image, &t.mirror].map(|tex| copy(&d, cmd, tex));
+                        cmd.commit();
+                        cmd.wait_until_completed();
+                        assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+                        assert_eq!(scene.experiment218.library, library);
+                        read
+                    })
+                };
+                let count = || [0, 1].map(|i| FIXED_RUNS[i].swap(0, Relaxed));
+                let mut held = [None, None];
+                scene.swap_pure35(&mut held);
+                frame(&mut scene);
+                let off = frame(&mut scene);
+                let again = frame(&mut scene);
+                assert_eq!(count(), [0; 2]);
+                scene.swap_pure35(&mut held);
+                let on = frame(&mut scene);
+                let runs = count();
+                for (i, name) in ["main", "mirror"].into_iter().enumerate() {
+                    // Without the pass the target still holds an older shot.
+                    if i == 1 && !scene.planar_encoded {
+                        assert_eq!(runs[1], 0);
+                        eprintln!("{group} leg={leg} mirror not encoded, not counted");
+                        continue;
+                    }
+                    let noise = compare(&off[i], &again[i]);
+                    let change = compare(&off[i], &on[i]);
+                    eprintln!(
+                        "{group} library={library} leg={leg} {name} runs={} repeat={noise:?} change={change:?}",
+                        runs[i]
+                    );
+                    assert_eq!(noise.0, 0, "the reference itself is not repeatable");
+                    drawn[i] += runs[i];
+                    if change.0 > MAX_PIXELS || change.1 > MAX_STEP {
+                        failed.push(format!("{group} leg={leg} {name} {change:?}"));
+                    }
+                }
+            }
+            eprintln!("{group} fixed runs main={} mirror={}", drawn[0], drawn[1]);
+            if drawn.contains(&0) {
+                failed.push(format!("{group} compared nothing: {drawn:?}"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    });
+}
+
 // Map the main scissor to ceil-half dimensions, rounding outward even
 // for odd input heights (1081 -> 541). Reserve two texels for filtering.
 fn layer_crop([x, y, w, h]: [u32; 4], size: [u32; 2]) -> [u32; 4] {

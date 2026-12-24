@@ -9,6 +9,12 @@ mod host;
 mod inputs;
 mod instruments;
 mod mirror_crop;
+// One source with Dev. It has no wgpu types, and its tests expect the
+// renderer's plain `runs` in the parent module.
+#[path = "../gpu/mixsets.rs"]
+mod mixsets;
+#[cfg(test)]
+use scene::runs;
 mod notes;
 mod lab218;
 mod pipeline;

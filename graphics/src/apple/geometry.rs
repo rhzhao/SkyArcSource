@@ -76,21 +76,34 @@ pub(super) struct Geometry {
     pub tiles: Vec<Tile>,
     pub scenery: Vec<Tile>,
     pub above_water: MirrorFlags,
+    /// Per scenery tile of a mixed page: every indexed vertex has part 3.5.
+    pub pure35: Box<[bool]>,
     pub facade: bool,
     /// Bounds of this immutable page, allocated only for a city experiment.
     pub occ: Vec<[f32; 6]>,
 }
 impl Geometry {
     pub fn upload(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
-        Self::page(d, m, false)
+        Self::page(d, m, false, false)
     }
     pub fn district(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
         let compact = FacadeVertex::supports(&m);
-        Self::page(d, m, compact)
+        Self::page(d, m, compact, true)
     }
-    fn page(d: &DeviceRef, m: Mesh, facade: bool) -> Result<Self, String> {
+    /// The city base page also carries roads and vessels and cannot use the compact layout.
+    pub fn city_base(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
+        Self::page(d, m, false, true)
+    }
+    fn page(d: &DeviceRef, m: Mesh, facade: bool, city: bool) -> Result<Self, String> {
         let count = m.vertices.len();
+        let small = small_indices(&m);
         let above_water = MirrorFlags::new(&m, facade);
+        // Only the source vertices still tell 3.5 from its neighbours.
+        let pure35 = if facade || !city {
+            Default::default()
+        } else {
+            super::mixsets::classify_scenery(&m)
+        };
         let occ = super::lab218::tile_boxes(&m.vertices, &m.indices, &m.scenery, facade);
         let v = if facade {
             pack(d, &m.vertices, FacadeVertex::encode)?
@@ -100,7 +113,7 @@ impl Geometry {
             store(d, &m.vertices)?
         };
         drop(m.vertices);
-        let (i, index_type) = if count <= 65536 {
+        let (i, index_type) = if small {
             (pack(d, &m.indices, |&i| i as u16)?, MTLIndexType::UInt16)
         } else {
             (store(d, &m.indices)?, MTLIndexType::UInt32)
@@ -117,6 +130,7 @@ impl Geometry {
             tiles: m.tiles,
             scenery: m.scenery,
             above_water,
+            pure35,
             facade,
             occ,
         })
@@ -189,18 +203,78 @@ impl Geometry {
     }
 }
 
-/// Budget charge of a streamed tile. Dev also keeps a 16 B sun-ray record per
+/// Index 65535 restarts a primitive in Metal's 16-bit format, so a page that
+/// uses it needs wide indices. Same rule as Dev.
+fn small_indices(m: &Mesh) -> bool {
+    m.vertices.len() < 65536 || (m.vertices.len() == 65536 && m.indices.iter().all(|&i| i < 65535))
+}
+
+/// Budget charge of a streamed tile, taken before unused vertices are dropped
+/// so that residency never depends on the compaction.
+/// Dev also keeps a 16 B sun-ray record per
 /// tree. The hardware path has none, but charging for it keeps the same tiles
 /// resident in both renderers whenever the budget is the limit.
 fn cost(m: &Mesh) -> u64 {
     if m.indices.is_empty() {
         return 0;
     }
-    let width = if m.vertices.len() <= 65536 { 2 } else { 4 };
+    let width = if small_indices(m) { 2 } else { 4 };
     let trees = m.vertices.len().saturating_sub(m.glass_start as usize) as u64;
     trees * 16
         + m.vertices.len() as u64 * STRIDE
         + (m.indices.len() as u64 * width).next_multiple_of(4)
+}
+// The 16 m corners every tile starts with, and its indices without shore or sea.
+const LATTICE: usize = 65 * 65;
+const PLAIN: usize = 64 * 64 * 6;
+// A tile and its charge as surveyed.
+fn near_tile(id: usize, bake: world::lighting::Bake, remap: &mut Vec<u32>) -> (u64, Mesh) {
+    let mut m = world::detailed_map(id, bake, ATLAS);
+    let size = cost(&m);
+    drop_unused(&mut m, remap);
+    (size, m)
+}
+// Drop ground vertices no triangle references (sea bed, lattice nodes under a
+// 2 m shore patch, midpoints of transition fans). Never merges vertices: keeps
+// survey vertex order, triangle order, and the tree tail intact, in place.
+fn drop_unused(m: &mut Mesh, remap: &mut Vec<u32>) {
+    let ground = m.glass_start as usize;
+    if m.indices.is_empty() || (ground == LATTICE && m.indices.len() == PLAIN) {
+        return;
+    }
+    if ground > m.vertices.len() || m.indices.iter().any(|&i| i as usize >= ground) {
+        return;
+    }
+    remap.clear();
+    remap.resize(ground, 0);
+    let mut kept = 0usize;
+    for &i in &m.indices {
+        let slot = &mut remap[i as usize];
+        if *slot == 0 {
+            *slot = 1;
+            kept += 1;
+        }
+    }
+    if kept == ground {
+        return;
+    }
+    let mut write = 0usize;
+    for old in 0..ground {
+        if remap[old] != 0 {
+            remap[old] = write as u32;
+            if write != old {
+                m.vertices[write] = m.vertices[old];
+            }
+            write += 1;
+        }
+    }
+    let trees = m.vertices.len() - ground;
+    m.vertices.copy_within(ground.., kept);
+    m.vertices.truncate(kept + trees);
+    for i in &mut m.indices {
+        *i = remap[*i as usize];
+    }
+    m.glass_start = kept as u32;
 }
 // Geometry cost is deterministic per survey tile. Upon discovering an
 // oversized tile, replan in distance order on the next frame. Do not
@@ -221,7 +295,7 @@ pub(super) struct Stream {
     bake: world::lighting::Bake,
     candidates: Vec<(usize, f32)>,
     request: SyncSender<usize>,
-    complete: Receiver<(usize, Mesh)>,
+    complete: Receiver<(usize, u64, Mesh)>,
     jobs: HashSet<usize>,
     stopped: bool,
     costs: [Option<u64>; TILE_COUNT],
@@ -237,8 +311,10 @@ impl Stream {
         let worker = std::thread::Builder::new()
             .name("skyarc-terrain".into())
             .spawn(move || {
+                let mut remap = Vec::new();
                 while let Ok(id) = rx.recv() {
-                    if tx.send((id, world::detailed_map(id, bake, ATLAS))).is_err() {
+                    let (size, m) = near_tile(id, bake, &mut remap);
+                    if tx.send((id, size, m)).is_err() {
                         break;
                     }
                 }
@@ -260,8 +336,7 @@ impl Stream {
             limit: LIMIT,
         }
     }
-    fn upload(&mut self, d: &DeviceRef, id: usize, m: Mesh) {
-        let size = cost(&m);
+    fn upload(&mut self, d: &DeviceRef, id: usize, size: u64, m: Mesh) {
         self.costs[id] = Some(size);
         if size == 0
             || self.active.contains_key(&id)
@@ -343,25 +418,27 @@ impl Stream {
             } else {
                 self.complete.try_recv()
             };
-            let (id, m) = match tile {
+            let (id, size, m) = match tile {
                 Ok(tile) => tile,
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return self.stop(),
             };
             self.jobs.remove(&id);
             if keep[id] {
-                self.upload(d, id, m);
+                self.upload(d, id, size, m);
                 if !self.active.contains_key(&id) {
                     rejected.insert(id);
                 }
             }
         }
+        let mut remap = Vec::new();
         for &(id, _) in &wanted {
             if self.active.contains_key(&id) || rejected.contains(&id) {
                 continue;
             }
             if settle {
-                self.upload(d, id, world::detailed_map(id, self.bake, ATLAS));
+                let (size, m) = near_tile(id, self.bake, &mut remap);
+                self.upload(d, id, size, m);
             } else if !self.jobs.contains(&id) {
                 match self.request.try_send(id) {
                     Ok(()) => {}
@@ -404,6 +481,93 @@ mod tests {
         let mut moved = vec![(4, 1.), (1, 2.), (3, 3.)];
         plan(&mut moved, &costs, 11);
         assert_eq!(moved, [(4, 1.), (1, 2.)]);
+    }
+
+    fn vertex(x: f32) -> Vertex {
+        Vertex {
+            p: [x, x * 0.5, -x],
+            n: [0., 1., 0.],
+            paint: [x; 4],
+            part: 0.,
+        }
+    }
+    // Every corner the GPU fetches, in draw order.
+    fn corners(m: &Mesh) -> Vec<Vertex> {
+        m.indices.iter().map(|&i| m.vertices[i as usize]).collect()
+    }
+    fn raw(v: &[Vertex]) -> &[u8] {
+        bytemuck::cast_slice(v)
+    }
+
+    #[test]
+    fn dropping_unused_ground_keeps_triangles_and_tree_tail() {
+        let mut m = Mesh::default();
+        m.vertices = (0..9).map(|i| vertex(i as f32)).collect();
+        m.indices = vec![5, 1, 3, 3, 1, 6];
+        (m.glass_start, m.cut, m.casters) = (7, 6, 1..2);
+        let before = corners(&m);
+        // Stale scratch from a larger tile must not leak into this one.
+        let mut remap = vec![9; 40];
+        drop_unused(&mut m, &mut remap);
+        assert_eq!(raw(&corners(&m)), raw(&before));
+        let kept: Vec<_> = [1., 3., 5., 6., 7., 8.].map(vertex).into();
+        assert_eq!(raw(&m.vertices), raw(&kept));
+        assert_eq!(m.indices, [2, 0, 1, 1, 0, 3]);
+        assert_eq!((m.glass_start, m.cut, m.casters.clone()), (4, 6, 1..2));
+        drop_unused(&mut m, &mut remap);
+        assert_eq!(raw(&m.vertices), raw(&kept));
+    }
+
+    #[test]
+    fn unexpected_layouts_are_left_alone() {
+        // No triangles, an index into the tree tail, a tail past the end.
+        for (indices, ground) in [(vec![], 3), (vec![0, 1, 4], 4), (vec![0, 1, 2], 9)] {
+            let mut m = Mesh::default();
+            m.vertices = (0..5).map(|i| vertex(i as f32)).collect();
+            m.indices = indices.clone();
+            m.glass_start = ground;
+            let before = m.vertices.clone();
+            drop_unused(&mut m, &mut Vec::new());
+            assert_eq!(raw(&m.vertices), raw(&before));
+            assert_eq!((m.indices, m.glass_start), (indices, ground));
+        }
+    }
+
+    #[test]
+    fn restart_index_never_reaches_a_narrow_buffer() {
+        let mut m = Mesh::default();
+        for (count, last, small) in [
+            (65535, 65534, true),
+            (65536, 65534, true),
+            (65536, 65535, false),
+            (65537, 0, false),
+        ] {
+            m.vertices = vec![vertex(0.); count];
+            m.indices = vec![0, 1, last];
+            assert_eq!(small_indices(&m), small, "{count} {last}");
+        }
+    }
+
+    #[test]
+    fn surveyed_tiles_draw_the_same_and_keep_their_charge() {
+        let mut remap = Vec::new();
+        let mut dropped = 0;
+        for id in (0..TILE_COUNT).step_by(7) {
+            let old = world::detailed_map(id, Default::default(), ATLAS);
+            let (size, new) = near_tile(id, Default::default(), &mut remap);
+            assert_eq!(size, cost(&old), "{id}");
+            assert!(cost(&new) <= size, "{id}");
+            assert_eq!(raw(&corners(&new)), raw(&corners(&old)), "{id}");
+            assert_eq!(
+                raw(&new.vertices[new.glass_start as usize..]),
+                raw(&old.vertices[old.glass_start as usize..]),
+                "{id}"
+            );
+            assert_eq!((new.cut, &new.casters), (old.cut, &old.casters), "{id}");
+            assert!(new.tiles.is_empty() && new.scenery.is_empty(), "{id}");
+            dropped += old.vertices.len() - new.vertices.len();
+        }
+        assert!(dropped > 0);
     }
 
     #[test]
