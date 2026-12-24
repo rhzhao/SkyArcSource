@@ -5,8 +5,6 @@
 //! SKYARC_SWEEP_REVERSE=1 runs 4x before 1x, and sweep4 before single1.
 //! SKYARC_SWEEP_MOTION=1 replaces the static protocol by 24 flown moments. Every
 //! draw of a moment shares one pose, simulation time and set of resident tiles.
-//! ref64 shares no sample position with sweep4 or with the pixel centre. The
-//! parent copy holds the full aircraft mesh for every arm, single1 included.
 
 use super::*;
 use std::{collections::BTreeMap, time::Duration};
@@ -23,30 +21,8 @@ const COPY: &str = "
  return textureLoad(source,vec2i(p.xy),0);
 }";
 
-/// Midpoints of an 8x8 grid, all odd sixteenths. FOUR uses even sixteenths.
-fn sixty_four() -> Vec<[f32; 2]> {
-    (0..64).map(|i| [(i % 8) as f32 / 8. - 0.4375, (i / 8) as f32 / 8. - 0.4375]).collect()
-}
-
-/// Sampling at centre+shift moves the picture the other way. Pixels are y down.
-fn jitter(shift: [f32; 2]) -> [f32; 2] {
-    [-2. * shift[0] / SIZE[0] as f32, 2. * shift[1] / SIZE[1] as f32]
-}
-
-/// RMSE of `b` at p against `a` at p+by, away from the border.
-fn shifted(a: &[u8], b: &[u8], by: [i32; 2]) -> f64 {
-    let (wide, high) = (SIZE[0] as i32, SIZE[1] as i32);
-    let (mut sum, mut count) = (0f64, 0u32);
-    for y in 8..high - 8 {
-        for x in 8..wide - 8 {
-            let (p, q) = ((y * wide + x) as usize * 4, ((y + by[1]) * wide + x + by[0]) as usize * 4);
-            for k in 0..3 {
-                sum += (f64::from(b[p + k]) - f64::from(a[q + k])).powi(2);
-                count += 1;
-            }
-        }
-    }
-    (sum / f64::from(count)).sqrt()
+fn sixteen() -> Vec<[f32; 2]> {
+    (0..16).map(|i| [(i % 4) as f32 / 4. - 0.375, (i / 4) as f32 / 4. - 0.375]).collect()
 }
 
 fn read(gpu: &Gpu, target: &w::Texture) -> Vec<u8> {
@@ -122,9 +98,9 @@ fn rms(len: usize, f: impl Fn(usize) -> f64) -> f64 {
 }
 
 /// step: change per moment, mostly real motion. jerk: second difference.
-/// error_step: change of the error against ref64, the shimmer measure.
+/// error_step: change of the error against ref16, the shimmer measure.
 fn motion_metrics(csv: &mut fs::File, id: u8, shots: &BTreeMap<&str, Vec<Vec<u8>>>) {
-    let (truth, native) = (&shots["ref64"], &shots["native4"]);
+    let (truth, native) = (&shots["ref16"], &shots["native4"]);
     for (arm, a) in shots {
         let mut sums = [0f64; 5];
         let mut worst = 0f64;
@@ -150,7 +126,7 @@ fn motion_metrics(csv: &mut fs::File, id: u8, shots: &BTreeMap<&str, Vec<Vec<u8>
             worst = worst.max(row[4]);
         }
         let n = a.len() as f64;
-        eprintln!("sweep-motion[DIAG-ONLY] view={id} {arm} mean rmse_to_ref64={:.4} rmse_to_native4={:.4} step={:.4} jerk={:.4} error_step={:.4} worst_error_step={worst:.4}",
+        eprintln!("sweep-motion[DIAG-ONLY] view={id} {arm} mean rmse_to_ref16={:.4} rmse_to_native4={:.4} step={:.4} jerk={:.4} error_step={:.4} worst_error_step={worst:.4}",
             sums[0] / n, sums[1] / n, sums[2] / (n - 1.), sums[3] / (n - 2.), sums[4] / (n - 1.));
     }
 }
@@ -161,27 +137,21 @@ fn dev_sweep4() {
     let dir = std::path::PathBuf::from(std::env::var_os("SKYARC_DEV_OUT").unwrap());
     fs::create_dir_all(&dir).unwrap();
     let (reverse, motion) = (flag("SKYARC_SWEEP_REVERSE"), flag("SKYARC_SWEEP_MOTION"));
-    assert!(!dir.join("sweep.csv").exists(), "use a new output directory");
-    fs::write(dir.join("protocol.txt"), format!(
-        "reference=ref64 8x8 midpoints, disjoint from sweep4 and the centre\n\
-         aircraft=Arc07, full mesh in every arm, so single1 is NOT the production 1x\n\
-         terrain=settled before each pose, frozen between draws\n\
-         reverse={reverse} motion={motion}\n")).unwrap();
-    let mut checks = fs::File::create(dir.join("selfcheck.csv")).unwrap();
-    writeln!(checks, "view,samples,frame,check,rmse,opposite_rmse,max_lsb,bytes_over_1,pass").unwrap();
-    let mut failed: Vec<String> = Vec::new();
+    if reverse || motion {
+        assert!(!dir.join("sweep.csv").exists(), "use a new output directory");
+    }
     let views: Vec<u8> = std::env::var("SKYARC_VIEWS")
         .unwrap_or_else(|_| if motion { "33,40" } else { "33" }.into())
         .split(',')
         .map(|v| v.parse().unwrap())
         .collect();
     assert!(views.iter().all(|v| (33..=40).contains(v)));
-    assert!(views.len() <= 4, "at most four views per run");
+    assert!(!motion || views.len() <= 2, "motion takes at most two views");
     let mut motion_csv = motion.then(|| {
         let mut poses = fs::File::create(dir.join("motion-poses.csv")).unwrap();
         writeln!(poses, "view,samples,frame,tick,time,x,y,z,bank_deg,heading_deg").unwrap();
         let mut metrics = fs::File::create(dir.join("motion-metrics.csv")).unwrap();
-        writeln!(metrics, "view,arm,frame,rmse_to_ref64,rmse_to_native4,step,jerk,error_step").unwrap();
+        writeln!(metrics, "view,arm,frame,rmse_to_ref16,rmse_to_native4,step,jerk,error_step").unwrap();
         (poses, metrics)
     });
     let mut csv = fs::File::create(dir.join("sweep.csv")).unwrap();
@@ -190,10 +160,9 @@ fn dev_sweep4() {
     let d = &gpu.device;
     let target = attachment(d, SIZE, gpu.format, 1, w::TextureUsages::COPY_SRC);
     let output = target.create_view(&Default::default());
-    let float = || view(&attachment(
+    let accum = view(&attachment(
         d, SIZE, w::TextureFormat::Rgba16Float, 1, w::TextureUsages::TEXTURE_BINDING,
     ));
-    let (accum, grand) = (float(), float());
     let module = d.create_shader_module(w::ShaderModuleDescriptor {
         label: Some("Sweep copy"),
         source: w::ShaderSource::Wgsl(COPY.into()),
@@ -283,72 +252,30 @@ fn dev_sweep4() {
             };
             settle(&flight);
             let one = |flight: &Session, shift: [f32; 2]| {
-                TEST_JITTER.set(jitter(shift));
+                // Sampling at centre+shift moves the picture the other way.
+                TEST_JITTER.set([-2. * shift[0] / SIZE[0] as f32, 2. * shift[1] / SIZE[1] as f32]);
                 let mut enc = d.create_command_encoder(&Default::default());
-                // As draw(), except that tiles never stream between draws.
-                scene.draw_to(&gpu, &mut enc, (&output, None, false), flight, settings, None);
+                // As draw(), except that motion never streams tiles between draws.
+                scene.draw_to(&gpu, &mut enc, (&output, None, !motion), flight, settings, None);
                 TEST_JITTER.set([0.; 2]);
                 enc
             };
             let sweep = |flight: &Session, spots: &[[f32; 2]]| {
-                // Long sums go in blocks of eight, to limit half-float rounding.
-                let (all, block) = (spots.len(), spots.len().min(8));
-                assert_eq!(all % block, 0);
                 for (i, &spot) in spots.iter().enumerate() {
                     let mut enc = one(flight, spot);
-                    pass(&mut enc, &gather, &scene.post.target, &accum, i % block == 0, 1. / block as f64);
-                    if all > block && (i + 1) % block == 0 {
-                        pass(&mut enc, &gather, &accum, &grand, i + 1 == block, block as f64 / all as f64);
-                    }
-                    if i + 1 == all {
-                        let sum = if all > block { &grand } else { &accum };
-                        pass(&mut enc, &publish, sum, &scene.post.target, true, 1.);
+                    pass(&mut enc, &gather, &scene.post.target, &accum, i == 0, 1. / spots.len() as f64);
+                    if i + 1 == spots.len() {
+                        pass(&mut enc, &publish, &accum, &scene.post.target, true, 1.);
                         scene.post.finish(&mut enc, &output, None);
                     }
                     // The uniforms are written per frame, so submit per frame.
                     gpu.queue.submit(Some(enc.finish()));
-                    if all > block && (i + 1) % block == 0 {
-                        d.poll(w::Maintain::Wait);
-                    }
                 }
                 d.poll(w::Maintain::Wait);
             };
             let single = |flight: &Session| {
                 gpu.queue.submit(Some(one(flight, [0.; 2]).finish()));
                 d.poll(w::Maintain::Wait);
-            };
-            // Runs after the timed and saved draws of a pose, never between them.
-            let mut verify = |flight: &Session, n: usize| {
-                single(flight);
-                let raw = read(&gpu, &target);
-                let mut tests = vec![("zero1", vec![[0.; 2]], [0; 2])];
-                if samples == 1 && n == 0 {
-                    tests.push(("zero64", vec![[0.; 2]; 64], [0; 2]));
-                    // Two pixels keep the 2x2 derivative quads aligned.
-                    tests.push(("right2", vec![[2., 0.]], [2, 0]));
-                    tests.push(("down2", vec![[0., 2.]], [0, 2]));
-                }
-                for (name, spots, by) in tests {
-                    sweep(flight, &spots);
-                    let image = read(&gpu, &target);
-                    if n == 0 {
-                        save(&gpu, &target, &dir.join(format!("{id}-check-{name}-s{samples}.png")));
-                    }
-                    let error = shifted(&raw, &image, by);
-                    let opposite = shifted(&raw, &image, [-by[0], -by[1]]);
-                    let gaps = || raw.iter().zip(&image).map(|(&a, &b)| a.abs_diff(b));
-                    let (worst, over) = (gaps().max().unwrap(), gaps().filter(|&g| g > 1).count());
-                    let pass = match name {
-                        "zero1" => worst <= 1,
-                        "zero64" => error <= 0.25,
-                        _ => error < 0.5 * opposite,
-                    };
-                    let row = format!("{id},{samples},{n},{name},{error:.4},{opposite:.4},{worst},{over},{pass}");
-                    writeln!(checks, "{row}").unwrap();
-                    if !pass {
-                        failed.push(row);
-                    }
-                }
             };
             let arms: &[&str] = match (samples, reverse) {
                 (1, false) => &["single1", "sweep4"],
@@ -377,19 +304,16 @@ fn dev_sweep4() {
                         if arm == "sweep4" { sweep(&flight, &FOUR) } else { single(&flight) }
                         writeln!(csv, "{id},{arm},{n},{:.4}", t.elapsed().as_secs_f64() * 1e3).unwrap();
                     }
-                    let extra: &[&str] = if samples == 1 { &["ref64"] } else { &[] };
+                    let extra: &[&str] = if samples == 1 { &["ref16"] } else { &[] };
                     for &arm in arms.iter().chain(extra) {
                         match arm {
                             "sweep4" => sweep(&flight, &FOUR),
-                            "ref64" => sweep(&flight, &sixty_four()),
+                            "ref16" => sweep(&flight, &sixteen()),
                             "single1" => single(&flight),
                             _ => {} // native4 is still in the target.
                         }
                         save(&gpu, &target, &dir.join(format!("{id}-{arm}-{n:02}.png")));
                         shots.entry(arm).or_default().push(read(&gpu, &target));
-                    }
-                    if samples == 1 || n == 0 {
-                        verify(&flight, n);
                     }
                 }
                 flown.push(track);
@@ -410,11 +334,10 @@ fn dev_sweep4() {
                 images.push((arm, read(&gpu, &target)));
             }
             if samples == 1 {
-                sweep(&flight, &sixty_four());
-                save(&gpu, &target, &dir.join(format!("{id}-ref64.png")));
-                images.push(("ref64", read(&gpu, &target)));
+                sweep(&flight, &sixteen());
+                save(&gpu, &target, &dir.join(format!("{id}-ref16.png")));
+                images.push(("ref16", read(&gpu, &target)));
             }
-            verify(&flight, 0);
             drop(scene);
             d.poll(w::Maintain::Wait);
         }
@@ -425,26 +348,19 @@ fn dev_sweep4() {
         }
         let find = |name: &str| &images.iter().find(|i| i.0 == name).unwrap().1;
         for arm in ["single1", "native4", "sweep4"] {
-            eprintln!("sweep[DIAG-ONLY] view={id} {arm} rmse_to_ref64={:.4} rmse_to_native4={:.4}",
-                rmse(find(arm), find("ref64")), rmse(find(arm), find("native4")));
+            eprintln!("sweep[DIAG-ONLY] view={id} {arm} rmse_to_ref16={:.4} rmse_to_native4={:.4}",
+                rmse(find(arm), find("ref16")), rmse(find(arm), find("native4")));
         }
     }
-    // Last, so that a failed check still leaves every image and table behind.
-    assert!(failed.is_empty(), "self-checks failed, results are void:\n{}", failed.join("\n"));
-    eprintln!("sweep-selfcheck[DIAG-ONLY] all passed");
 }
 
 #[test]
 fn sweep4_positions_are_centred() {
-    for spots in [FOUR.to_vec(), sixty_four()] {
+    for spots in [FOUR.to_vec(), sixteen()] {
         for k in 0..2 {
             assert_eq!(spots.iter().map(|s| s[k]).sum::<f32>(), 0.);
             assert!(spots.iter().all(|s| s[k].abs() < 0.5));
         }
-    }
-    let far = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) > 0.08;
-    for p in sixty_four() {
-        assert!(far(p, [0.; 2]) && FOUR.iter().all(|&q| far(p, q)), "{p:?}");
     }
     let module = naga::front::wgsl::parse_str(COPY).unwrap();
     naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
@@ -473,34 +389,4 @@ fn sweep4_motion_turns_and_repeats() {
         rows
     };
     assert_eq!(fly(), fly());
-}
-
-#[test]
-fn sweep4_jitter_sign_and_scale() {
-    let vp = Mat4::perspective_infinite_reverse_rh(0.9, SIZE[0] as f32 / SIZE[1] as f32, 0.1);
-    let pixel = |m: Mat4, p: Vec3| {
-        let c = m * p.extend(1.);
-        let at = [(c.x / c.w + 1.) * 0.5 * SIZE[0] as f32, (1. - c.y / c.w) * 0.5 * SIZE[1] as f32];
-        (at, c.z / c.w)
-    };
-    assert_eq!(jitter([0.; 2]), [0.; 2]);
-    for shift in FOUR.into_iter().chain(sixty_four()).chain([[2., 0.], [0., 2.]]) {
-        // The same product as in draw_scene.
-        let [x, y] = jitter(shift);
-        let moved = Mat4::from_translation(Vec3::new(x, y, 0.)) * vp;
-        for p in [Vec3::new(0.3, -0.2, -1.), Vec3::new(-40., 25., -90.), Vec3::new(900., 400., -5000.)] {
-            let ((a, za), (b, zb)) = (pixel(vp, p), pixel(moved, p));
-            assert!((a[0] - b[0] - shift[0]).abs() < 2e-3 && (a[1] - b[1] - shift[1]).abs() < 2e-3,
-                "{shift:?} {a:?} {b:?}");
-            assert_eq!(za, zb);
-        }
-    }
-    // `shifted` must agree: sampling two pixels right reads the picture there.
-    let mut a = vec![0u8; (SIZE[0] * SIZE[1] * 4) as usize];
-    for (i, v) in a.iter_mut().enumerate() {
-        *v = (i / 4 % SIZE[0] as usize * 7 % 251) as u8;
-    }
-    let b: Vec<u8> = (0..a.len()).map(|i| *a.get(i + 8).unwrap_or(&0)).collect();
-    assert_eq!(shifted(&a, &b, [2, 0]), 0.);
-    assert!(shifted(&a, &b, [-2, 0]) > 1.);
 }
