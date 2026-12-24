@@ -254,7 +254,7 @@ fn apple_pipelines() {
             Programs::night_town(&d).unwrap();
             Programs::nocturnal(&d).unwrap();
             use super::pick240::{load, Pick};
-            for pick in [Pick::A, Pick::F, Pick::D, Pick::Fd, Pick::H, Pick::Hf] {
+            for pick in [Pick::A, Pick::F, Pick::D, Pick::Fd, Pick::H, Pick::Hf, Pick::G, Pick::Gf] {
                 for dusk in [false, true] {
                     assert_eq!(load(&d, pick, dusk).unwrap().1, pick);
                 }

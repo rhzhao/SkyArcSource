@@ -14,6 +14,9 @@ fn section<'a>(s: &'a str, start: &str, end: &str) -> &'a str {
     &tail[..tail.find(end).unwrap_or_else(|| panic!("missing {end}"))]
 }
 fn scene(rt: bool) -> String {
+    scene_with(rt, None)
+}
+fn scene_with(rt: bool, scene_wgsl: Option<&str>) -> String {
     let city = shader("city_rays");
     let sun = shader("sun");
     let reflections = shader("reflections");
@@ -94,6 +97,12 @@ fn scene(rt: bool) -> String {
     for name in [
         "district", "vapour", "air", "scene", "traffic", "spray", "deck",
     ] {
+        if name == "scene" {
+            if let Some(custom) = scene_wgsl {
+                source.push_str(custom);
+                continue;
+            }
+        }
         source.push_str(&shader(name));
     }
     source.push_str(&shader("facade"));
@@ -609,6 +618,18 @@ pub(super) fn generate() {
                 fs::write(dir.join(format!("daylight_{tag}.metal")), format!("{label}{day_h}")).unwrap();
                 let clear_h = clear_dusk240(&day_h);
                 fs::write(dir.join(format!("clear_dusk_{tag}.metal")), format!("{label}{clear_h}")).unwrap();
+            }
+            // 246g: G (terrain04 candidate) and GF (terrain04 + F facade split).
+            // Official shaders/scene.wgsl and all existing libraries stay untouched.
+            println!("cargo:rerun-if-changed=src/apple/terrain246.wgsl");
+            let source_g = scene_with(true, Some(include_str!("src/apple/terrain246.wgsl")));
+            for (tag, split) in [("g", false), ("gf", true)] {
+                let wgsl = if split { source240(&source_g, true, false) } else { source_g.clone() };
+                let day_g = period_library(compile(&wgsl, true), false);
+                let label = format!("// pick240 {}\n", tag.to_uppercase());
+                fs::write(dir.join(format!("daylight_{tag}.metal")), format!("{label}{day_g}")).unwrap();
+                let clear_g = clear_dusk240(&day_g);
+                fs::write(dir.join(format!("clear_dusk_{tag}.metal")), format!("{label}{clear_g}")).unwrap();
             }
             // Build from the same hardware source. The runtime guard mirrors this
             // exact predicate, so a change to the WGSL must be reviewed here.

@@ -20,6 +20,10 @@ const ARMS: [(&str, Arm, Pick); 17] = [
 const HELPER_ARMS: [(&str, Arm, Pick); 3] = [
     ("H",Arm::A,Pick::H), ("HF",Arm::A,Pick::Hf), ("HFM",Arm::M,Pick::Hf),
 ];
+// 246g: standalone G (62/63) and GFM (72/73 + M4 mirror culling); no phase242.
+const TERRAIN_ARMS: [(&str, Arm, Pick); 2] = [
+    ("G",Arm::A,Pick::G), ("GFM",Arm::M,Pick::Gf),
+];
 impl Config {
     /// The set to build beside A. None for ordinary launches and for A S M SM SR without a phase.
     fn second(self)->Option<Pick> {(self.library!=Pick::A || self.phase.is_some()).then_some(self.library)}
@@ -42,6 +46,17 @@ fn parse(args:&[String], trial:bool)->Option<Config>{
     if !matches!(mode,"nora"|"nora-fixed"|"nora-photos"|"nora-stages"|"timing"|"photos"|"stages"){return None}
     let wanted=value("--arm240")?;
     if let Some(&(name,arm,library))=HELPER_ARMS.iter().find(|a|a.0==wanted) {
+        if arm==Arm::M && !mode.starts_with("nora"){return None}
+        let route=match value("--route240")? {"0"=>0,"1"=>1,"2"=>2,"3"=>3,_=>return None};
+        if route!=0 && !mode.starts_with("nora"){return None}
+        let burst=if args.iter().any(|s|s=="--burst240") {
+            if mode!="nora-photos" {return None}
+            match value("--burst240")? {"4"=>4,"8"=>8,_=>return None}
+        } else {0};
+        if args.iter().any(|s|s=="--phase242") {return None}
+        return Some(Config{name,arm,library,phase:None,route,burst,nora:mode.starts_with("nora")});
+    }
+    if let Some(&(name,arm,library))=TERRAIN_ARMS.iter().find(|a|a.0==wanted) {
         if arm==Arm::M && !mode.starts_with("nora"){return None}
         let route=match value("--route240")? {"0"=>0,"1"=>1,"2"=>2,"3"=>3,_=>return None};
         if route!=0 && !mode.starts_with("nora"){return None}
@@ -261,6 +276,41 @@ mod tests {
             }
         }
         for bad in ["h","hf","hfm","FH","FHM","HM","SH","SHF","HD","HFD","KH","KHF","KHFM"] {
+            assert!(get(&format!("--duo nora-fixed --arm240 {bad} --route240 0"),true).is_none(),"{bad}");
+        }
+    }
+    #[test]fn terrain246_arms_are_isolated_and_forbid_phase_switch(){
+        for mode in ["nora","nora-fixed","nora-photos","nora-stages"] {
+            for route in 0..4 {
+                for (name,arm,library,want_mirror) in [
+                    ("G",Arm::A,Pick::G,false),
+                    ("GFM",Arm::M,Pick::Gf,true),
+                ] {
+                    let c=get(&format!("--duo {mode} --arm240 {name} --route240 {route}"),true).unwrap();
+                    assert_eq!((c.name,c.arm,c.library,c.phase,c.nora),(name,arm,library,None,true));
+                    assert_eq!(c.second(),Some(library));
+                    assert_eq!((c.drawn(false),c.drawn(true)),(true,true));
+                    assert!(!matches!(c.arm,Arm::S|Arm::SR|Arm::SM|Arm::K|Arm::KR|Arm::KM|Arm::KRM));
+                    assert_eq!(c.nora && matches!(c.arm,Arm::M|Arm::SM|Arm::KM|Arm::KRM),want_mirror);
+                }
+            }
+        }
+        assert_eq!(get("--duo nora-photos --arm240 G --route240 1 --burst240 4",true).unwrap().burst,4);
+        assert!(get("--duo nora-fixed --arm240 G --route240 1 --burst240 4",true).is_none());
+        // G works on non-nora route 0 (same as F/H); GFM rejects non-nora so M4 is never silently dropped.
+        for mode in ["timing","photos","stages"] {
+            let c=get(&format!("--duo {mode} --arm240 G --route240 0"),true).unwrap();
+            assert_eq!((c.arm,c.library,c.phase,c.nora),(Arm::A,Pick::G,None,false));
+            assert!(get(&format!("--duo {mode} --arm240 G --route240 1"),true).is_none());
+            assert!(get(&format!("--duo {mode} --arm240 GFM --route240 0"),true).is_none());
+        }
+        for arm in ["G","GFM"] {
+            assert!(get(&format!("--duo nora-fixed --arm240 {arm} --route240 0"),false).is_none());
+            for bad in ["--phase242 0","--phase242 1","--rt-off","--arc49","--drone","--experiment218 C"] {
+                assert!(get(&format!("--duo nora-fixed --arm240 {arm} --route240 0 {bad}"),true).is_none(),"{arm} {bad}");
+            }
+        }
+        for bad in ["g","gf","GF","gfm","GM","FG","FGM","SG","SGF","KG","KGFM","HG","HGFM","GD","GFD"] {
             assert!(get(&format!("--duo nora-fixed --arm240 {bad} --route240 0"),true).is_none(),"{bad}");
         }
     }

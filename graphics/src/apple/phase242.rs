@@ -84,7 +84,7 @@ impl<P> Rival<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const ALL: [Pick; 6] = [Pick::A, Pick::F, Pick::D, Pick::Fd, Pick::H, Pick::Hf];
+    const ALL: [Pick; 8] = [Pick::A, Pick::F, Pick::D, Pick::Fd, Pick::H, Pick::Hf, Pick::G, Pick::Gf];
 
     #[test]
     fn blocks_of_eight_and_mirrored_phases() {
@@ -104,8 +104,8 @@ mod tests {
 
     #[test]
     fn numbers_match_the_csv_of_frag2() {
-        assert_eq!(ALL.map(|p| number(p, false)), [2, 12, 22, 32, 42, 52]);
-        assert_eq!(ALL.map(|p| number(p, true)), [3, 13, 23, 33, 43, 53]);
+        assert_eq!(ALL.map(|p| number(p, false)), [2, 12, 22, 32, 42, 52, 62, 72]);
+        assert_eq!(ALL.map(|p| number(p, true)), [3, 13, 23, 33, 43, 53, 63, 73]);
     }
 
     #[test]
@@ -144,6 +144,14 @@ mod tests {
         assert!(Use::new(Some(13), 0, true, false).refused);
         // 246: H (42/43) and HF (52/53) accept exact matches and strictly reject A/F/D/generic fallback.
         for (asked, fallback) in [(42, 2), (43, 3), (52, 2), (53, 3), (52, 12), (53, 13), (42, 22), (43, 23)] {
+            assert!(!Use::new(Some(asked), asked, true, true).refused);
+            assert!(Use::new(Some(asked), fallback, true, false).refused);
+            assert!(Use::new(Some(asked), fallback, true, true).refused);
+            assert!(Use::new(Some(asked), 1, true, false).refused);
+            assert!(Use::new(Some(asked), 0, true, false).refused);
+        }
+        // 246g: G (62/63) and GF (72/73) accept exact matches and strictly reject fallback to A/F/G/generic.
+        for (asked, fallback) in [(62, 2), (63, 3), (72, 2), (73, 3), (72, 12), (73, 13), (72, 62), (73, 63)] {
             assert!(!Use::new(Some(asked), asked, true, true).refused);
             assert!(Use::new(Some(asked), fallback, true, false).refused);
             assert!(Use::new(Some(asked), fallback, true, true).refused);

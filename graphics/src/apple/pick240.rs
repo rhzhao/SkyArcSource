@@ -12,6 +12,8 @@ pub(super) enum Pick {
     Fd,
     H,
     Hf,
+    G,
+    Gf,
 }
 
 macro_rules! text {
@@ -24,7 +26,7 @@ impl Pick {
     /// `None` for anything else. The caller must refuse the run, not fall back to A.
     #[allow(dead_code)]
     pub(super) fn parse(s: &str) -> Option<Self> {
-        [Self::A, Self::F, Self::D, Self::Fd, Self::H, Self::Hf].into_iter().find(|p| p.name() == s)
+        [Self::A, Self::F, Self::D, Self::Fd, Self::H, Self::Hf, Self::G, Self::Gf].into_iter().find(|p| p.name() == s)
     }
 
     pub(super) fn name(self) -> &'static str {
@@ -35,6 +37,8 @@ impl Pick {
             Self::Fd => "FD",
             Self::H => "H",
             Self::Hf => "HF",
+            Self::G => "G",
+            Self::Gf => "GF",
         }
     }
 
@@ -51,12 +55,16 @@ impl Pick {
             (Self::Fd, false) => text!("daylight_fd"),
             (Self::H, false) => text!("daylight_h"),
             (Self::Hf, false) => text!("daylight_hf"),
+            (Self::G, false) => text!("daylight_g"),
+            (Self::Gf, false) => text!("daylight_gf"),
             (Self::A, true) => text!("clear_dusk"),
             (Self::F, true) => text!("clear_dusk_f"),
             (Self::D, true) => text!("clear_dusk_d"),
             (Self::Fd, true) => text!("clear_dusk_fd"),
             (Self::H, true) => text!("clear_dusk_h"),
             (Self::Hf, true) => text!("clear_dusk_hf"),
+            (Self::G, true) => text!("clear_dusk_g"),
+            (Self::Gf, true) => text!("clear_dusk_gf"),
         }
     }
 
@@ -100,18 +108,18 @@ fn choose<T>(
 mod tests {
     use super::*;
     use std::cell::RefCell;
-    const ALL: [Pick; 6] = [Pick::A, Pick::F, Pick::D, Pick::Fd, Pick::H, Pick::Hf];
+    const ALL: [Pick; 8] = [Pick::A, Pick::F, Pick::D, Pick::Fd, Pick::H, Pick::Hf, Pick::G, Pick::Gf];
 
     #[test]
     fn names_are_closed() {
         for p in ALL {
             assert_eq!(Pick::parse(p.name()), Some(p));
         }
-        for s in ["", "a", "f", "h", "hf", "DF", "Fd", "Hf", "FH", "H2", "HFM", "HD", "SH", "A ", "FD2"] {
+        for s in ["", "a", "f", "h", "hf", "g", "gf", "DF", "Fd", "Hf", "Gf", "FH", "FG", "H2", "G2", "HFM", "GFM", "HD", "SH", "SG", "KG", "GH", "A ", "FD2"] {
             assert_eq!(Pick::parse(s), None, "{s}");
         }
         assert_eq!(Pick::default(), Pick::A);
-        assert_eq!(ALL.map(Pick::code), [0, 10, 20, 30, 40, 50]);
+        assert_eq!(ALL.map(Pick::code), [0, 10, 20, 30, 40, 50, 60, 70]);
     }
 
     #[test]
@@ -147,7 +155,7 @@ mod tests {
             for p in ALL {
                 let text = p.source(dusk);
                 assert_eq!(Pick::of(text), p);
-                assert_eq!(text.contains("facade_landscape("), matches!(p, Pick::F | Pick::Fd | Pick::Hf));
+                assert_eq!(text.contains("facade_landscape("), matches!(p, Pick::F | Pick::Fd | Pick::Hf | Pick::Gf));
                 assert_eq!(text.contains("detail_clear("), matches!(p, Pick::D | Pick::Fd));
                 let helpers = if matches!(p, Pick::H | Pick::Hf) { 4 } else { 0 };
                 assert_eq!(text.matches("simd_is_helper_thread()").count(), helpers, "{}", p.name());
@@ -213,6 +221,44 @@ mod tests {
                 assert!(!body_of(text, "nativeHit").contains("simd_is_helper_thread"), "{} nativeHit touched", pick.name());
                 let want = orig.strip_prefix(base_header).unwrap();
                 assert_eq!(strip_helper(text, header), want, "{} non-helper drift", pick.name());
+            }
+        }
+    }
+
+    #[test]
+    fn terrain246_keeps_rt_entries_and_isolates_terrain_changes() {
+        let body_of = |src: &str, name: &str| -> String {
+            let pat = format!(" {name}(\n");
+            assert_eq!(src.matches(&pat).count(), 1, "expected unique {name}");
+            let start = src.find(&pat).unwrap();
+            let open = start + src[start..].find('{').unwrap();
+            let end = open + src[open..].find("\n}\n").unwrap();
+            src[open..end].to_string()
+        };
+        for dusk in [false, true] {
+            for p in ALL {
+                let text = p.source(dusk);
+                let is_g = matches!(p, Pick::G | Pick::Gf);
+                for sym in ["crag_field(", "relief_umbra(", "ridge_shared("] {
+                    assert_eq!(text.contains(sym), is_g, "{} {sym}", p.name());
+                }
+            }
+            for p in [Pick::G, Pick::Gf] {
+                let text = p.source(dusk);
+                assert_eq!(text.matches("simd_is_helper_thread()").count(), 0, "{}", p.name());
+                assert!(!body_of(text, "hills_lit").contains("fwidth("), "{} hills_lit derivative", p.name());
+                assert!(body_of(text, "hills").contains("fwidth("), "{} hills derivative", p.name());
+                for (q, hit_op) in [
+                    ("nativeAny", "tracer.intersect("),
+                    ("nativeHit", "tracer.intersect("),
+                    ("reflectedHit", "opaque.intersect("),
+                    ("reliefHit", "tracer.intersect("),
+                    ("airHit", "tracer.intersect("),
+                ] {
+                    let b = body_of(text, q);
+                    assert!(b.contains(hit_op) && b.contains("intersection_type::none"), "{} {q}", p.name());
+                    assert!(!b.contains("simd_is_helper_thread"), "{} {q}", p.name());
+                }
             }
         }
     }
