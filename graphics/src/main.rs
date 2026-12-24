@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use sky_arc::{capture, gpu, hud, session};
 mod window_test;
-use gpu::{Gpu, Renderer, Settings};
+use gpu::{FlightRenderer, Gpu, Settings};
 use session::Session;
 use sky_sim::{Event, PilotInput, Profile};
 use std::{collections::HashSet, sync::Arc, time::Instant};
@@ -32,7 +32,50 @@ struct Host {
     input: Option<Sender<WindowEvent>>,
     visible: bool,
 }
+// A drawable can be returned before the 4x MSAA work retires. Keep at
+// most two frames submitted and sample flight input after any backpressure.
+// A completion mark releases a slot. It never certifies successful rendering.
+#[derive(Default)]
+struct FrameLimit {
+    issued: u64,
+    retired: Arc<std::sync::atomic::AtomicU64>,
+}
+impl FrameLimit {
+    fn pending(&self) -> u64 {
+        self.issued.saturating_sub(self.retired.load(std::sync::atomic::Ordering::Acquire))
+    }
+    fn mark(&mut self) -> impl FnOnce() + Send + 'static {
+        self.issued += 1;
+        let id = self.issued;
+        let retired = self.retired.clone();
+        move || {
+            retired.fetch_max(id, std::sync::atomic::Ordering::Release);
+        }
+    }
+    fn before_draw(&self, device: &wgpu::Device) {
+        if self.pending() >= 2 {
+            wait_for_gpu(|| {
+                let _ = device.poll(wgpu::Maintain::Poll);
+                self.pending() < 2
+            });
+        }
+    }
+}
+
+// Poll retirement explicitly. A timeout must fail a smoke run as well.
+fn wait_for_gpu(mut ready: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ready() {
+        assert!(start.elapsed().as_secs() < 60, "flight GPU queue stalled");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+fn drain_flight(device: &wgpu::Device) {
+    wait_for_gpu(|| device.poll(wgpu::Maintain::Poll).is_queue_empty());
+}
+
 struct Display {
+    limit: FrameLimit,
     dirty: bool,
     destination: Option<(usize, u8)>,
     hidden: bool,
@@ -40,7 +83,7 @@ struct Display {
     #[cfg(not(target_os = "macos"))]
     window: Arc<Window>,
     gpu: Gpu,
-    renderer: Option<Renderer>,
+    renderer: Option<FlightRenderer>,
     period: gpu::TimeOfDay,
     hud: hud::Hud,
     dim: [u32; 2],
@@ -337,16 +380,22 @@ impl Game {
         output: &EventLoopProxy<Notice>,
     ) -> bool {
         let d = self.d.as_mut().unwrap();
+        if !self.fast {
+            d.limit.before_draw(&d.gpu.device);
+        }
         if d.period != self.opt.time_of_day {
+            drain_flight(&d.gpu.device);
             drop(d.renderer.take());
-            let _ = d.gpu.device.poll(wgpu::Maintain::Wait);
             d.period = self.opt.time_of_day;
             d.destination = None;
-            let renderer = Renderer::for_vehicle(&d.gpu, d.dim, if self.fast { 1 } else { 4 }, d.period, self.s.is_quad());
+            let renderer = FlightRenderer::new(&d.gpu, d.dim, if self.fast { 1 } else { 4 }, d.period, self.s.is_quad());
             d.renderer = Some(renderer);
             d.last = Instant::now();
         }
         if d.dim != d.wanted {
+            if !self.fast {
+                drain_flight(&d.gpu.device);
+            }
             d.dim = d.wanted;
             d.gpu.resize(d.dim);
             d.renderer.as_mut().unwrap().resize(&d.gpu, d.dim);
@@ -405,6 +454,9 @@ impl Game {
         d.renderer.as_ref().unwrap()
             .draw(&d.gpu, &mut e, &view, &self.s, self.opt, overlay);
         d.gpu.queue.submit(Some(e.finish()));
+        if !self.fast {
+            d.gpu.queue.on_submitted_work_done(d.limit.mark());
+        }
         let submitted = Instant::now();
         // On macOS winit 0.30 synchronously dispatches even the empty
         // pre-present hook to AppKit. Only other backends need this hook.
@@ -474,7 +526,7 @@ impl Game {
         true
     }
     fn open(&mut self, _window: Arc<Window>, gpu: Gpu, dim: [u32; 2], start: Instant) {
-        let renderer = Renderer::for_vehicle(&gpu, dim, if self.fast { 1 } else { 4 }, self.opt.time_of_day, self.s.is_quad());
+        let renderer = FlightRenderer::new(&gpu, dim, if self.fast { 1 } else { 4 }, self.opt.time_of_day, self.s.is_quad());
         renderer.prime_view(&gpu, &self.s, self.opt.camera);
         let hud = hud::Hud::new(&gpu);
         {
@@ -490,13 +542,14 @@ impl Game {
             let overlay = Some(hud.prepare(&gpu, &self.s, self.opt, (dim, 0)));
             renderer.draw(&gpu, &mut e, &view, &self.s, self.opt, overlay);
             gpu.queue.submit(Some(e.finish()));
-            let _ = gpu.device.poll(wgpu::Maintain::Wait);
+            drain_flight(&gpu.device);
         }
         eprintln!(
             "hidden initialization + offscreen warmup {:.2} ms",
             start.elapsed().as_secs_f64() * 1000.
         );
         self.d = Some(Display {
+            limit: FrameLimit::default(),
             dirty: true,
             destination: Some((self.s.demo, if self.opt.camera >= 8 { self.opt.camera } else { 0 })),
             hidden: false,
@@ -684,6 +737,14 @@ impl ApplicationHandler<Notice> for Host {
                     if output.send_event(Notice::Show).is_ok() {
                         game.run(&rx, &output);
                     }
+                    if let Some(d) = &game.d {
+                        let start = Instant::now();
+                        drain_flight(&d.gpu.device);
+                        assert_eq!(d.limit.pending(), 0, "incomplete flight submissions");
+                        if game.smoke {
+                            eprintln!("Flight queue drained in {:.2} ms, pending=0", start.elapsed().as_secs_f64() * 1000.);
+                        }
+                    }
                 }));
                 let _ = output.send_event(Notice::Finished(result));
             })
@@ -713,7 +774,11 @@ impl ApplicationHandler<Notice> for Host {
             if event.state == ElementState::Pressed && !event.repeat {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     if key == Key::Escape {
-                        el.exit();
+                        if let Some(tx) = self.input.take() {
+                            let _ = tx.send(WindowEvent::CloseRequested);
+                        } else if self.window.is_none() {
+                            el.exit();
+                        }
                         return;
                     }
                     if key == Key::F11 {
@@ -817,6 +882,21 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn frame_limit_counts_oldest_and_ignores_late_completions() {
+        let mut limit = FrameLimit::default();
+        let first = limit.mark();
+        let second = limit.mark();
+        assert_eq!(limit.pending(), 2);
+        first();
+        assert_eq!(limit.pending(), 1);
+        let third = limit.mark();
+        assert_eq!(limit.pending(), 2);
+        third();
+        second();
+        assert_eq!(limit.pending(), 0);
+    }
+
     #[test]
     fn aircraft_flags_keep_the_numbered_capture_command() {
         let shots = ["--shots", "out", "1280", "--fjord", "--only", "299"].map(String::from);

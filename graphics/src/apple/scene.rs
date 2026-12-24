@@ -19,10 +19,6 @@ use glam::{Mat4, Vec3, Vec4};
 use metal::*;
 use std::{ops::Range, time::Instant};
 
-#[path = "leaf_hold.rs"]
-pub(super) mod leaf_hold;
-use leaf_hold::LeafHold;
-
 type Encoder = RenderCommandEncoderRef;
 const TRI: MTLPrimitiveType = MTLPrimitiveType::Triangle;
 
@@ -151,8 +147,6 @@ struct Cars {
 #[derive(PartialEq)]
 struct LeafKey {
     center: [f32; 4],
-    // Day flight thins low plants from here instead of the centre.
-    hub: Option<Vec3>,
     specialized: bool,
     clear: bool,
     time: TimeOfDay,
@@ -173,23 +167,13 @@ pub(super) struct Scene {
     pub(super) experiment218: super::lab218::Stats,
     pub(super) planar_encoded: bool,
     cover: super::mirror_crop::Cover,
-    /// 239, only if the switch was on at load.
-    banks: Option<super::mirror_crop::Cover>,
     rects: Vec<[f32; 4]>,
     leaves: Option<LeafKey>,
-    // Outlives `leaves`: a forced redraw must reproduce the same map.
-    // None after any frame that did not use it.
-    leaf_hold: Option<LeafHold>,
-    low_avenues: Option<[Vec3; 2]>,
     // Held only until the first draw. iOS uses its presentation queue.
     first_city: Option<CommandQueue>,
     raster: Programs,
     rt: Option<(Programs, Trace)>,
     daylight: Option<Programs>,
-    // What was compiled for day and clear dusk, not what was asked for.
-    picks: [super::pick240::Pick; 2],
-    // Second set of a trial beside the two A libraries, None otherwise.
-    rival: Option<super::phase242::Rival>,
     clear_dusk: Option<Programs>,
     #[cfg(any(target_os = "ios", test))]
     nocturnal: Option<Programs>,
@@ -518,9 +502,6 @@ impl Scene {
         let start = Instant::now();
         let bake = Bake::Survey;
         let can_trace = ray::supported(d);
-        // Always A. Another arm is built beside it, see phase242.rs.
-        let asked = super::pick240::Pick::A;
-        let mut picks = [super::pick240::Pick::A; 2];
         let mut builder = can_trace.then(|| TraceBuilder::new(d));
         let mut city = world::map_settlements(true, bake, Some(127));
         let mut pages = vec![];
@@ -536,7 +517,6 @@ impl Scene {
         }
         let beacons = buffer(d, bytemuck::cast_slice(&city.lights));
         let avenues = buffer(d, bytemuck::cast_slice(&city.street_trees));
-        let low_avenues = leaf_hold::low_bounds(&city.street_trees);
         let mut blocks = city.reflection_grid();
         let block_count = blocks.len();
         let vessels = std::mem::take(&mut city.vessels);
@@ -621,10 +601,9 @@ impl Scene {
         let daylight = rt.as_ref().and_then(|_| {
             let start = Instant::now();
             let before = d.current_allocated_size();
-            let result = objc::rc::autoreleasepool(|| super::pick240::load(d, asked, false));
+            let result = objc::rc::autoreleasepool(|| Programs::daylight(d));
             match result {
-                Ok((library, got)) => {
-                    picks[0] = got;
+                Ok(library) => {
                     eprintln!("SkyArc daylight D ready in {:?} (+{} bytes)", start.elapsed(),
                         d.current_allocated_size().saturating_sub(before));
                     Some(library)
@@ -638,9 +617,8 @@ impl Scene {
         let clear_dusk = daylight.as_ref().and_then(|_| {
             let start = Instant::now();
             let before = d.current_allocated_size();
-            match objc::rc::autoreleasepool(|| super::pick240::load(d, asked, true)) {
-                Ok((programs, got)) => {
-                    picks[1] = got;
+            match objc::rc::autoreleasepool(|| Programs::clear_dusk(d)) {
+                Ok(programs) => {
                     eprintln!("SkyArc clear dusk ready in {:?} (+{} bytes)", start.elapsed(),
                         d.current_allocated_size().saturating_sub(before));
                     Some(programs)
@@ -651,10 +629,6 @@ impl Scene {
                 }
             }
         });
-        // Both sets live as long as the scene. Nothing compiles during the flight, and
-        // ordinary launches build no second set.
-        let rival = daylight.as_ref().and(clear_dusk.as_ref()).and_then(|_| super::rt240::second())
-            .and_then(|asked| super::phase242::Rival::build(d, asked));
         let sampler = SamplerDescriptor::new();
         sampler.set_min_filter(MTLSamplerMinMagFilter::Linear);
         sampler.set_mag_filter(MTLSamplerMinMagFilter::Linear);
@@ -672,13 +646,10 @@ impl Scene {
             experiment218: Default::default(),
             planar_encoded: false,
             cover: super::mirror_crop::Cover::new(heights),
-            banks: super::rt240::mirror().then(|| super::mirror_crop::Cover::banks(heights)),
             rects: Vec::new(),
             raster,
             rt,
             daylight,
-            picks,
-            rival,
             clear_dusk,
             #[cfg(any(target_os = "ios", test))]
             nocturnal,
@@ -718,8 +689,6 @@ impl Scene {
             vessel_depth: texture(d, [vessel_side; 2], DEPTH, false).ok_or("vessel depth")?,
             cell: None,
             leaves: None,
-            leaf_hold: None,
-            low_avenues,
             first_city: Some(q.to_owned()),
         })
     }
@@ -782,7 +751,7 @@ impl Scene {
         let mut sizes = [self.block_count as u32 * 16, 0, 0];
         if let Some((_, accel)) = self.rt.as_ref().filter(|_| u.optics[0] > 0.5) {
             let quad = u.flap[3] > 0.5;
-            let arc49 = false;
+            let arc49 = u.seat[2] < -5.0;
             accel.bind_for(e, quad, arc49);
             sizes = accel.sizes_for(self.block_count, quad, arc49);
         }
@@ -914,7 +883,6 @@ impl Scene {
                 eprintln!("Scene initialization failed, rebuilding shadows");
             }
         }
-        if super::rt240::enabled() {super::rt240::clear();}
         self.encode_snapshot(d, cmd, t, v, session, true);
     }
 
@@ -966,38 +934,10 @@ impl Scene {
         let pipes = self.daylight.as_ref().filter(|_| specialized).unwrap_or(pipes);
         let clear = self.clear_dusk.is_some() && use_clear_dusk(specialized, time, &u);
         let pipes = self.clear_dusk.as_ref().filter(|_| clear).unwrap_or(pipes);
-        // `specialized` and `clear` do not depend on the library. The uniforms, LeafHold and the
-        // foliage key below are therefore the same for both, and a swap redraws nothing.
-        let wanted242 = super::rt240::candidate();
-        let pipes = self.rival.as_ref().filter(|_| specialized && wanted242)
-            .map_or(pipes, |r| r.pipes(clear));
-        let asked242 = matches!(time, TimeOfDay::Day | TimeOfDay::Dusk).then(||
-            super::phase242::number(super::rt240::asked(), use_clear_dusk(true, time, &u)));
         if clear {
             // Still 1 m per texel. Even on the snap boundary all receivers
             // plus a filter margin fit in the light plane (60+1240+2 < 1536).
             u.leaf_center = frame::leaf_center(time.sun(), absolute, 120.);
-        }
-        let hold = (super::rt240::shadow()
-            && time == TimeOfDay::Day
-            && direct
-            && quality >= 0
-            && !map
-            && !v.map
-            && Vec3::from_slice(&u.sun) == time.sun())
-            .then(|| {
-                LeafHold::follow(self.leaf_hold, time.sun(), absolute, |hub| {
-                    self.low_avenues
-                        .iter()
-                        .chain(self.stream.active.values().filter_map(|g| g.low.as_ref()))
-                        .all(|b| leaf_hold::unaffected(b, absolute, hub))
-                })
-            });
-        // Also with None: the switch, map, preview or another period end the
-        // history, so a later run at this place starts like the first one.
-        self.leaf_hold = hold;
-        if let Some(h) = &hold {
-            u.leaf_center = h.uniform();
         }
         // Select once for every encoder. A night frame never creates a
         // foliage or district sunlight cache, so the daylight key stays valid.
@@ -1129,43 +1069,22 @@ impl Scene {
         if direct && quality >= 0 {
             let mut key = LeafKey {
                 center: u.leaf_center,
-                hub: hold.as_ref().map(|h| h.hub),
                 specialized,
                 clear,
                 time,
                 tiles: [0; world::TILE_COUNT.div_ceil(64)],
             };
             for tile in &self.land.tiles {
-                if hold.as_ref().map_or_else(
-                    || tile.center.distance_squared(absolute) <= (tile.radius + 2060.).powi(2),
-                    |h| h.reaches(tile.center, tile.radius),
-                )
-                    && self.stream.active.get(&tile.id)
-                        .is_some_and(|g| (!clear && hold.is_none()) || g.has_trees())
+                if tile.center.distance_squared(absolute) <= (tile.radius + 2060.).powi(2)
+                    && self.stream.active.get(&tile.id).is_some_and(|g| !clear || g.has_trees())
                 {
                     key.mark(tile.id);
                 }
             }
-            if super::rt240::force() && hold.is_some() {self.leaves = None;}
             if self.leaves.as_ref() != Some(&key) {
                 let e = pass("Foliage sunlight", None, Some(&self.foliage));
-                if measured && super::rt240::enabled() {
-                    super::rt240::redrawn();
-                }
                 e.set_depth_stencil_state(&self.shade);
-                if let Some(h) = &hold {
-                    // leaf_vs alone reads this copy. Receivers keep `u`.
-                    let mut cast = u;
-                    cast.leaf_center[3] = 1.;
-                    cast.eye = h.hub.extend(u.eye[3]).to_array();
-                    send(e, &cast);
-                    // No receiver looks beyond this square, see leaf_hold.rs.
-                    let edge = u64::from(leaf_hold::SIDE / 2 - leaf_hold::HALF);
-                    let side = u64::from(2 * leaf_hold::HALF);
-                    e.set_scissor_rect(MTLScissorRect { x: edge, y: edge, width: side, height: side });
-                } else {
-                    send(e, &u);
-                }
+                send(e, &u);
                 self.inputs.bind(e);
                 e.set_render_pipeline_state(&pipes.foliage);
                 if let Some(a) = &self.avenues {
@@ -1187,14 +1106,10 @@ impl Scene {
         // Match the tested 217 SEA guard. Never infer lake visibility from the planar pass.
         self.experiment218 = super::lab218::Stats::default();
         self.experiment218.library = if self.rt.as_ref().is_some_and(|(p,_)|std::ptr::eq(p,pipes)) {1}
-            else if self.daylight.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) {2+self.picks[0].code()}
-            else if self.clear_dusk.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) {3+self.picks[1].code()} else {0};
+            else if self.daylight.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) {2}
+            else if self.clear_dusk.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) {3} else {0};
         #[cfg(any(target_os = "ios", test))]
         if self.nocturnal.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) { self.experiment218.library=4; }
-        let rival242 = self.rival.as_ref().and_then(|r| r.number(pipes));
-        if let Some(n) = rival242 { self.experiment218.library = n; }
-        self.experiment218.use242 = super::phase242::Use::new(
-            asked242, self.experiment218.library, wanted242, rival242.is_some());
         self.experiment218.hidden_sea = self.proof218.is_some()
             && !self.full_mirror
             && !map && !v.map && !v.preview && !quad && !cabin && v.camera == 0
@@ -1213,13 +1128,8 @@ impl Scene {
             );
             self.bind(e, &rev, t);
             e.set_depth_stencil_state(&self.opaque);
-            // 239: None keeps build 236's survey, mask and draws.
-            let banks = self
-                .banks
-                .as_ref()
-                .filter(|_| super::rt240::mirror() && !map && !v.map && !v.preview);
             if !self.full_mirror && !map && absolute.y >= 64. {
-                banks.unwrap_or(&self.cover).mask(
+                self.cover.mask(
                     v.vp,
                     eye,
                     absolute,
@@ -1236,21 +1146,6 @@ impl Scene {
                     e.draw_primitives_instanced(TRI, 0, 6, group.len() as u64);
                 }
             }
-            // 239: skip static city tiles that no visible sea pixel can read in
-            // this frame. The mask above, all states and the order stay.
-            let mut taps = banks.filter(|_| !self.full_mirror).and_then(|c| {
-                c.taps(
-                    v.vp,
-                    eye,
-                    absolute,
-                    Mat4::from_cols_array(&rev.vp),
-                    s.p,
-                    night,
-                    time.look().strong_waves,
-                    mirror_size(t.size),
-                    cutoff,
-                )
-            });
             // In daylight the ray hit already supplies the articulated reflection.
             // Night still needs the planar pass for the navigation lights.
             if !map && (hardware.is_none() || night) && sides.iter().all(|p| p.w >= -15.) {
@@ -1264,7 +1159,6 @@ impl Scene {
                 } else {
                     (&pipes.town, &pipes.mirror_land)
                 };
-                let (mut total240,mut skipped240) = (0u64,0u64);
                 reflected_runs(
                     m,
                     e,
@@ -1272,16 +1166,8 @@ impl Scene {
                     &m.above_water.scenery,
                     opaque,
                     clipped,
-                    |t| {
-                        if !visible(&sides,t) || !range(t,0.18) {return false;}
-                        let count=t.far.len() as u64 / 3;
-                        total240+=count;
-                        let cut=taps.as_mut().is_some_and(|k|m.static_box(t).is_some_and(|b| k.unread(b)));
-                        if cut {skipped240+=count;}
-                        !cut
-                    },
+                    |t| visible(&sides, t) && range(t, 0.18),
                 );
-                if measured && super::rt240::enabled() {super::rt240::reflect(total240,skipped240);}
             }
 
             for (tiles, flags) in [
@@ -1375,13 +1261,7 @@ impl Scene {
         }
         for m in &self.city {
             e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
-            let mut main240=0u64;
-            subset(m,e,&m.scenery,|t|{
-                let take=visible(&clip,t)&&range(t,detail);
-                if take {main240+=t.far.len() as u64/3;}
-                take
-            });
-            if measured && super::rt240::enabled() {super::rt240::main_pass(main240);}
+            subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
         }
         let traffic = if map {
             None

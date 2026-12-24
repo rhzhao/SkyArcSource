@@ -63,14 +63,6 @@ fn pack<S, T: Pod>(
     Ok(dst)
 }
 
-/// Index of a tile borrowed from this very slice. `id` and `far.start` can
-/// repeat between lists, the address cannot.
-pub(super) fn slot(tiles: &[Tile], tile: &Tile) -> Option<usize> {
-    let offset = (tile as *const Tile as usize).checked_sub(tiles.as_ptr() as usize)?;
-    let size = std::mem::size_of::<Tile>();
-    (offset % size == 0 && offset / size < tiles.len()).then_some(offset / size)
-}
-
 pub(super) struct Geometry {
     pub v: Buffer,
     i: Buffer,
@@ -87,8 +79,6 @@ pub(super) struct Geometry {
     pub facade: bool,
     /// Bounds of this immutable page, allocated only for a city experiment.
     pub occ: Vec<[f32; 6]>,
-    /// Bounds of the plants below 4 m in a streamed tile.
-    pub low: Option<[Vec3; 2]>,
 }
 impl Geometry {
     pub fn upload(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
@@ -101,12 +91,7 @@ impl Geometry {
     fn page(d: &DeviceRef, m: Mesh, facade: bool) -> Result<Self, String> {
         let count = m.vertices.len();
         let above_water = MirrorFlags::new(&m, facade);
-        // 239 needs the city's static bounds, never the terrain's.
-        let occ = if super::rt240::mirror() && m.tiles.is_empty() {
-            super::lab218::boxes_for(&m.vertices, &m.indices, &m.scenery, facade)
-        } else {
-            super::lab218::tile_boxes(&m.vertices, &m.indices, &m.scenery, facade)
-        };
+        let occ = super::lab218::tile_boxes(&m.vertices, &m.indices, &m.scenery, facade);
         let v = if facade {
             pack(d, &m.vertices, FacadeVertex::encode)?
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
@@ -134,17 +119,7 @@ impl Geometry {
             above_water,
             facade,
             occ,
-            low: None,
         })
-    }
-    /// Exact bounds of one of this page's own `scenery` ranges. None if a
-    /// vertex can move in the shader, or if no bounds were built.
-    pub fn static_box(&self, tile: &Tile) -> Option<&[f32; 6]> {
-        if self.occ.len() != self.scenery.len() {
-            return None;
-        }
-        let bounds = &self.occ[slot(&self.scenery, tile)?];
-        bounds.iter().all(|v| v.is_finite()).then_some(bounds)
     }
     pub fn draw(&self, enc: &RenderCommandEncoderRef, ix: Range<u32>) {
         if ix.is_empty() {
@@ -295,12 +270,8 @@ impl Stream {
         {
             return;
         }
-        let low = super::scene::leaf_hold::low_bounds(
-            m.vertices.get(m.glass_start as usize..).unwrap_or(&[]),
-        );
         match Geometry::upload(d, m) {
-            Ok(mut g) => {
-                g.low = low;
+            Ok(g) => {
                 self.bytes += size;
                 self.active.insert(id, g);
                 self.uploaded.0 += 1;
