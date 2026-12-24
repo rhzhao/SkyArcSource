@@ -1,0 +1,29 @@
+#!/bin/bash
+set -euo pipefail
+export U218="$D/duo-now" CARGO_NET_OFFLINE=true
+s=$U218/src218
+export SKYARC_NATIVE_OUT="$U218/build" CARGO_TARGET_DIR="$U218/target"
+id=$1
+test -f "$U218/$id.sha256"
+python3 -B DUO218/freeze.py "$id" verify
+python3 -B "$U218/check-package.py" MacOSX iPhoneOS > "$U218/logs/pkg-$id.txt"
+cat "$U218/logs/pkg-$id.txt"|grep -E '^(MacOSX|iPhoneOS|Embedded)'
+for mode in native flight; do
+ (cd "$s"; export CARGO_TARGET_DIR="$U218/target/native-$(pwd -P | shasum -a 256 | cut -c1-20)"
+  . ./tools/rust-env.sh
+  if [[ $mode == native ]];then
+    cargo test --locked --offline --release -p sky-arc --no-default-features --features apple-native --lib
+  else
+    cargo test --locked --offline --release -p sky-sim -p sky-aero -p sky-view -p sky-replay --features sky-sim/arc49,sky-view/arc49
+  fi
+ ) > "$U218/logs/test-$mode-$id.txt" 2>&1 || { tail -20 "$U218/logs/test-$mode-$id.txt"; exit 1; }
+ grep 'test result:' "$U218/logs/test-$mode-$id.txt"|grep -v ' 0 passed'|tail -3
+done
+python3 -B DUO218/freeze.py "$id" verify
+test -e "$U218/maccheck.py"
+caffeinate -di python3 -B "$U218/maccheck.py" "tour:1:${id}tour:A" "nora-photos:1:${id}a:A" "nora-photos:1:${id}b:B" "nora-photos:1:${id}c:C" "nora-photos:1:${id}d:A"
+python3 -Bu DUO218/sea.py "$id"
+python3 -B DUO218/macgate.py "$id"
+if [[ -f "$U218/proceed-$id" ]];then
+ caffeinate -di bash DUO218/install-first.sh "$id" > "$U218/install-and-first-$id.txt" 2>&1
+fi

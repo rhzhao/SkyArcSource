@@ -1,0 +1,10 @@
+[package]
+name = "sky-frames218"
+edition = "2021"
+version = "0.1.0"
+publish = false
+[workspace]
+
+[dependencies]
+objc={path="../../../../vendor/objc-0.2.7"}
+png="=0.17.16"

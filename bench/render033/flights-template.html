@@ -1,0 +1,137 @@
+<main id="duo225">
+  <style>
+    #duo225 {color:var(--foreground,CanvasText);font:14px/1.48 var(--font-sans,system-ui);font-variant-numeric:tabular-nums;--a:var(--chart-1, LinkText);--b:var(--chart-2, CanvasText);--fine:var(--border, color-mix(in srgb, currentColor 16%, transparent));--sub:var(--muted-foreground, GrayText);--down:color-mix(in srgb,var(--destructive,MarkText) 83%,var(--foreground,CanvasText));container:duo/inline-size}
+    #duo225 * {box-sizing:border-box}
+    #duo225 .caption {margin:0 0 12px;font-weight:600;font-size:15px}
+    #duo225 .k {font-weight:400;color:var(--sub);font-size:12px}
+    #duo225 .options {display:flex;flex-wrap:wrap;justify-content:space-between;gap:9px 18px;align-items:center;margin:0 0 15px}
+    #duo225 .options button, #duo225 select {font:inherit;color:inherit;background:transparent;min-height:33px;border:1px solid var(--fine);padding:4px 11px;border-radius:calc(var(--radius,8px)*.8)}
+    #duo225 select {max-width:100%;font-size:14px;padding-inline:8px}
+    #duo225 option {background:var(--background,Canvas);color:var(--foreground,CanvasText)}
+    #duo225 [role=group] {display:flex;gap:4px}
+    #duo225 button[aria-pressed=true] {border-color:color-mix(in srgb,var(--a) 50%,transparent);background:color-mix(in srgb,var(--a) 12%,transparent);font-weight:600}
+    #duo225 button:hover {background:var(--muted,ButtonFace)}
+    #duo225 .key {display:flex;align-items:center;flex-wrap:wrap;gap:7px 15px;font-size:13px}
+    #duo225 .name {font-weight:500}
+    #duo225 .head,#duo225 .sample {display:grid;grid-template-columns:88px minmax(145px,1fr) 82px 76px;gap:0 12px;align-items:center}
+    #duo225 .head {color:var(--sub);font-size:12px;padding:10px 0 5px;text-align:right}
+    #duo225 .head :first-child {text-align:left}
+    #duo225 .sample {border-top:1px solid var(--fine);min-height:65px}
+    #duo225 .sample.n {min-height:66px}
+    #duo225 .series {position:relative;font-size:12px;height:53px}
+    #duo225 .line {position:absolute;top:26px;height:2px;background:var(--sub)}
+    #duo225 .mark {display:inline-block;width:10px;height:10px;border-radius:50%;vertical-align:0;margin-right:4px;flex:none}
+    #duo225 .old {background:var(--background,Canvas);box-shadow:inset 0 0 0 2px var(--a)}
+    #duo225 .on {background:var(--b)}
+    #duo225 .series .mark {position:absolute;top:22px;transform:translateX(-50%);margin:0}
+    #duo225 .series .old {width:12px;height:12px;top:20px}
+    #duo225 .series .on {width:8px;height:8px;top:24px}
+    #duo225 .v {position:absolute;transform:translateX(-50%);font-size:13px;line-height:18px;font-weight:550}
+    #duo225 .a {top:0}
+    #duo225 .b {bottom:0}
+    #duo225 .delta,#duo225 .ctrl {text-align:right}
+    #duo225 .delta {font-weight:600}
+    #duo225 .delta.neg {color:var(--down)}
+    #duo225 .delta.pos {color:var(--success,CanvasText)}
+    #duo225 .guide {position:absolute;top:0;bottom:0;width:1px;background:var(--fine)}
+    #duo225 .scale {height:16px;margin-inline:100px 182px;position:relative}
+    #duo225 .tick {position:absolute;transform:translateX(-50%);font-size:11px;color:var(--sub)}
+    #duo225 .foot {color:var(--sub);font-size:12px;margin-top:9px}
+    #duo225 .subline {display:block;font-size:11px;color:var(--sub);font-weight:400}
+    #duo225 .result {font-size:13px;font-weight:500}
+    #duo225 .key-item {white-space:nowrap}
+    #duo225 .fine {font-size:12px;color:var(--sub)}
+    @media(pointer:coarse){#duo225 .options button,#duo225 select{min-height:44px;font-size:16px}}
+    @container duo (max-width:495px) {
+      #duo225 .head,#duo225 .sample {grid-template-columns:45px minmax(100px,1fr) 57px 51px;gap:0 7px}
+      #duo225 .scale {margin-inline:52px 122px}
+      #duo225 .name span {display:block}
+      #duo225 .sample {font-size:13px}
+      #duo225 .options button {padding-inline:9px}
+      #duo225 .key {gap:5px 11px}
+      #duo225 .ctrl {font-size:12px}
+      #duo225 .head {font-size:11px}
+      #duo225 .series .v {font-size:12px}
+      #duo225 .k {display:block;margin-top:2px}
+    }
+  </style>
+  <h3 class="caption">iPhone Duo 飞行实测　<span class="k">Build 225 · 太阳阴影 · 21 秒航程</span></h3>
+  <div class="options">
+    <div role="group" aria-label="正式航程计入范围">
+      <button class="cursor-interaction" type="button" data-cut="0" aria-pressed="false">全程</button>
+      <button class="cursor-interaction" type="button" data-cut="500" aria-pressed="false">0.5 秒后</button>
+      <button class="cursor-interaction" type="button" data-cut="1000" aria-pressed="true">1 秒后</button>
+      <button class="cursor-interaction" type="button" data-cut="2000" aria-pressed="false">2 秒后</button>
+    </div>
+    <select class="cursor-interaction" aria-label="性能指标">
+      <option value="fps">实际上屏 FPS</option>
+      <option value="p99_ms">P99 帧时 · 毫秒</option>
+      <option value="p95_ms">P95 帧时 · 毫秒</option>
+      <option value="worst">最慢一秒 · 帧</option>
+    </select>
+  </div>
+  <div class="key"><span class="key-item"><span class="mark old"></span>原路径 A</span><span class="key-item"><span class="mark on"></span>07 查表</span><span class="fine" id="d225-unit"></span></div>
+  <div class="head"><span>画质</span><span></span><span>07 − A</span><span>A/A 波动</span></div>
+  <div id="d225-rows" aria-live="polite"></div>
+  <div id="d225-axis" class="scale" aria-hidden="true"></div>
+  <div class="foot" id="d225-key"></div>
+  <script type="application/json" id="d225-data">@@RESULTS@@</script>
+  <script>
+  (function () {
+    'use strict';
+    const root = document.getElementById('duo225');
+    const dataset = JSON.parse(root.querySelector('#d225-data').textContent);
+    const sel=root.querySelector('select'),buttons=Array.from(root.querySelectorAll('[data-cut]'));
+    const rows=root.querySelector('#d225-rows'), axis=root.querySelector('#d225-axis');
+    const units={fps:'FPS',worst:'帧',p95_ms:'毫秒',p99_ms:'毫秒'};
+    let cut=1000;
+    const create=(p,cl,t)=>{const x=document.createElement('span');x.className=cl;if(t!==undefined)x.textContent=t;p.append(x);return x};
+    const number=(v,d=2)=>Number(v).toFixed(d);
+    const signed=(n,d=2)=>(n<0?'−':n>0?'+':'')+number(Math.abs(n),d);
+    function draw(){
+      const key=sel.value,high=key==='fps'||key==='worst';
+      const data=dataset.filter(r=>r.cut===cut);
+      const upper=key==='fps'?50:key==='worst'?40:100;
+      const min=0,max=Math.max(upper,5*Math.ceil(Math.max(...dataset.flatMap(r=>r[key].slice(0,2)))/5));
+      const loc=n=>(8+84*(n-min)/(max-min))+'%';
+      const ticks=[0,max/2,max];
+      root.querySelector('#d225-unit').textContent=units[key]+(high?' 越高越好':' 越低越好');
+      buttons.forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.cut)===cut)));
+      rows.replaceChildren();axis.replaceChildren();
+      for(const t of ticks)create(axis,'tick',String(t)).style.left=loc(t);
+      for(const r of data){
+        const row=document.createElement('div');row.className='sample';
+        const [a,b,noise]=r[key],d=b-a;
+        const name=create(row,'name',r.q===1?'均衡':'原生');
+        create(name,'',r.p===0?' 白天':' 黄昏');
+        if(r.variant) create(name,'subline',r.variant);
+        const vis=create(row,'series');
+        vis.setAttribute('role','img');
+        vis.setAttribute('aria-label','原路径 '+number(a)+'，07 查表 '+number(b)+' '+units[key]);
+        for (const t of ticks)create(vis,'guide').style.left=loc(t);
+        const line=create(vis,'line');line.style.left=loc(Math.min(a,b));line.style.width=(84*Math.abs(a-b)/(max-min))+'%';
+        for (const [value,c,t] of [[a,'old','a'],[b,'on','b']]){
+          create(vis,'mark '+c).style.left=loc(value);
+          create(vis,'v '+t,number(value)).style.left=loc(value);
+        }
+        const delta=create(row,'delta '+(Math.abs(d)<.005?'':d*(high?1:-1)<0?'neg':'pos'),Math.abs(d)<.005?'0.00':signed(d));
+        if(key==='fps')create(delta,'subline',signed(100*d/a,1)+'%');
+        create(row,'ctrl',noise===null?'待核':number(noise));
+        rows.append(row);
+      }
+      const counts=new Set(data.map(r=>r.tests+' 组对比、'+r.nulls+' 组同码'));
+      root.querySelector('#d225-key').textContent=(counts.size===1?'每项 '+data[0].tests+' 组对比、'+data[0].nulls+' 组同码。':'按同热同电分组。')+'波动取同码组差值绝对值的最大值。'+(data.some(r=>r.warnings)?'保留标尺漂移告警。':'');
+    }
+    function persist(){if(window.openai?.setWidgetState)window.openai.setWidgetState({modelContent:{cut,metric:sel.value},privateContent:null}).catch(()=>{})}
+    function sync(state){
+      const s=state?.modelContent;
+      if(s&&buttons.some(b=>Number(b.dataset.cut)===s.cut)&&Object.hasOwn(units,s.metric)){cut=s.cut;sel.value=s.metric}
+      draw();
+    }
+    for(const b of buttons)b.addEventListener('click',()=>{cut=Number(b.dataset.cut);draw();persist()});
+    sel.addEventListener('change',()=>{draw();persist()});
+    window.addEventListener('openai:set_globals',e=>sync(e.detail?.globals?.widgetState));
+    sync(window.openai?.widgetState);
+  })();
+  </script>
+</main>

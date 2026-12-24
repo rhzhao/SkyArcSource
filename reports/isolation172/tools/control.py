@@ -1,0 +1,27 @@
+"""172-only whole ray switch control. No installation or changes to the product."""
+import runpy, inspect, secrets, sys, argparse, json, csv
+from pathlib import Path
+if __name__!='__main__': raise RuntimeError("Run directly")
+p=argparse.ArgumentParser()
+p.add_argument('--run-authorized-172-control',action='store_true',required=True)
+p.add_argument('out',type=Path)
+cfg=p.parse_args()
+src=Path('platform/Apple')
+duo=runpy.run_path(str(src/'duo-flight.py'))
+inst=runpy.run_path(str(src/'install-duo.py'))
+d,_=inst['duo']()
+for n,rt in enumerate([1,0,0,1]):
+    if inst['device_build'](d)!='172': raise SystemExit("Expected 172")
+    root=cfg.out/('control%d'%n)
+    root.mkdir(parents=True,exist_ok=False)
+    loc=duo.copy()
+    text=inspect.getsource(loc['record'])
+    if rt==0: text=text.replace('if opts.full_mirror:',"args.append('--rt-off')\n    if opts.full_mirror:")
+    exec(text,loc)
+    name="ctrl-172-"+secrets.token_hex(6)
+    (root/'run.json').write_text(json.dumps(dict(build=172,run=name,rt=rt,mode='stages',order=n)))
+    loc['record'](d,root,name,argparse.Namespace(mode='stages',shot=None,period=None,full_mirror=False,mist_test=None))
+    rows=list(csv.DictReader((root/'data/flight.csv').open()))
+    assert len(rows)==504 and all(r['status']=='4' and r['rt']==str(rt) and r['quality']==r['fx']=='1' and r['interrupted']==r['low_power']=='0' for r in rows)
+    loc['stages'](root/'data',loc['expected']('stages'))
+    print('verified',n,rt,len(rows),flush=True)

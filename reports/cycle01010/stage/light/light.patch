@@ -1,0 +1,365 @@
+diff --git a/graphics/src/gpu.rs b/graphics/src/gpu.rs
+index 4e42990..8fe748c 100644
+--- a/graphics/src/gpu.rs
++++ b/graphics/src/gpu.rs
+@@ -31,25 +31,21 @@ const SCENE: &str = concat!(
+     include_str!("../shaders/spray.wgsl"),
+     include_str!("../shaders/deck.wgsl")
+ );
+-fn mirror_weight(height: f32, night: bool, rays: bool) -> f32 {
+-    // Day rays already resolve local geometry. Night and fallback keep
+-    // the planar texture longer because it carries the city lights.
+-    let (start, end) = if night {
+-        (540., 1050.)
+-    } else if rays {
+-        (105., 200.)
+-    } else {
+-        (1180., 1900.)
+-    };
+-    let a = ((end - height) / (end - start)).clamp(0., 1.);
+-    a * a * (3. - 2. * a)
++// Planar sea reflection by eye height. Ranges live in the period table:
++// one 540→1050 m fade for every period with scene rays (Build157), and
++// the Build156 RT-off flight ranges otherwise. Economy and map drag pass 0.
++fn mirror_weight(height: f32, time: TimeOfDay, rays: bool) -> f32 {
++    let look = time.look();
++    (if rays { look.mirror_with_rays } else { look.mirror_fallback }).weight(height)
+ }
+ 
+ #[test]
+ fn mirror_fades_before_the_pass_stops() {
+-    for night in [true, false] {
++    for time in [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset, TimeOfDay::Night] {
++        assert_eq!(mirror_weight(800., time, true), mirror_weight(800., TimeOfDay::Night, true));
++        assert!(mirror_weight(1051., time, true) == 0. && mirror_weight(539., time, true) == 1.);
+         for rays in [true, false] {
+-            let w = |h| mirror_weight(h, night, rays);
++            let w = |h| mirror_weight(h, time, rays);
+             assert_eq!(w(0.), 1.);
+             assert_eq!(w(2171.), 0.);
+             for h in 0..2200 {
+@@ -525,24 +521,18 @@ impl TimeOfDay {
+     pub fn daylight(self) -> bool {
+         self == Self::Day
+     }
++    /// Central per-period look (world/lighting/period.rs).
++    pub(crate) fn look(self) -> world::lighting::period::Look {
++        world::lighting::period::look(self)
++    }
+     fn bake(self) -> world::lighting::Bake {
+-        use world::lighting::Bake;
+-        match self {
+-            Self::Night => Bake::Night,
+-            Self::Sunset => Bake::Sunset,
+-            _ => Bake::Sun(self.daylight()),
+-        }
++        self.look().ridges
+     }
+     fn sun(self) -> Vec3 {
+         self.bake().direction(self.daylight())
+     }
+     fn intensity(self) -> f32 {
+-        match self {
+-            Self::Day => 1.,
+-            Self::Dusk => 0.24,
+-            Self::Sunset => 0.12,
+-            Self::Night => 0.,
+-        }
++        self.look().intensity
+     }
+ }
+ impl From<bool> for TimeOfDay {
+@@ -1321,7 +1311,12 @@ impl Renderer {
+         let map = session.is_none();
+         let preview = map && !settings.fx;
+         let rays = session.is_none_or(|v| v.rays) && !settings.economy && !preview;
+-        let district_shadows = map || !rays;
++        // Build157: the settled map lights the ground exactly like balanced
++        // flight (scene rays, no raster district cache). Economy and drag
++        // keep the shared raster path, as economy flight does.
++        let district_shadows = !rays;
++        // Shader flag (canopy_origin.z): raster district cache, no aircraft.
++        let map_raster = map && !rays;
+         // Freeze tile residency across a stereo pair and any companion display.
+         let (focus, drift) = s.streaming_focus(settings.camera, eye);
+         if advance_terrain {
+@@ -1370,7 +1365,7 @@ impl Renderer {
+         let main_planes = planes(vp);
+         // The normal non-RT fallback draws a second scene out to 1.9 km.
+         // Economy uses the analytic water shading without a mirror pass.
+-        let mirror_mix = if settings.economy || preview { 0. } else { mirror_weight(s.p.y + eye.y, night, rays) };
++        let mirror_mix = if settings.economy || preview { 0. } else { mirror_weight(s.p.y + eye.y, settings.time_of_day, rays) };
+         #[cfg(all(target_os = "ios", target_abi = "sim"))]
+         let mirror_mix = if std::env::args().any(|a| a == "--profile-simulator")
+             && std::env::args().any(|a| a == "--skip-mirror")
+@@ -1382,6 +1377,7 @@ impl Renderer {
+         let empty=sky_sim::Frame{tick:0,side_g:0.,state:[0.;76],extra:[0.;20],end:sky_sim::End::Flying};
+         let f = session.map_or(&empty,Session::cur);
+         let quad=session.is_some_and(Session::is_quad);
++        let look = settings.time_of_day.look();
+         let sun = settings.time_of_day.sun();
+         let light = Mat4::orthographic_rh(-12., 12., -12., 12., 0.01, 2250.)
+             * Mat4::look_at_rh(sun * 32., Vec3::ZERO, Vec3::Y);
+@@ -1393,7 +1389,7 @@ impl Renderer {
+             (focus.z / 192.).round() as i32,
+             settings.time_of_day,
+         );
+-        // Map mode shares a detailed raster shadow across quality modes and gestures.
++        // Economy and map drag share the detailed raster shadow cache.
+         let changed = self
+             .shadow_cell
+             .replace((district_shadows && !night).then_some(cell))
+@@ -1438,7 +1434,7 @@ impl Renderer {
+             ],
+             atmosphere: [
+                 visibility,
+-                u8::from(settings.time_of_day == TimeOfDay::Sunset) as f32,
++                look.purple_sky,
+                 if night || settings.economy || preview { 0. } else { world::lighting::eclipse(s.p, sun) },
+                 mirror_mix,
+             ],
+@@ -1477,8 +1473,8 @@ impl Renderer {
+             district: district.to_cols_array(),
+             eye: eye.extend(s.time).to_array(),
+             origin: s.p.extend(0.).to_array(),
+-            canopy_origin: [crown_origin.x, crown_origin.y, u8::from(map) as f32, 0.],
+-            sun: sun.extend(settings.time_of_day.intensity()).to_array(),
++            canopy_origin: [crown_origin.x, crown_origin.y, u8::from(map_raster) as f32, look.bits() as f32],
++            sun: sun.extend(look.intensity).to_array(),
+             controls: s.act,
+             flap: [s.flap[0], s.flap[1], 0., u8::from(quad) as f32],
+             tail: [s.tail[0], s.tail[1], -0.012, 5.52],
+@@ -1526,7 +1522,7 @@ impl Renderer {
+             count += 1;
+         }
+         let mut spray_count = count;
+-        if settings.fx && settings.time_of_day == TimeOfDay::Sunset {
++        if settings.fx && look.coast_spray {
+             spray_count += self.coast.borrow_mut().gather(
+                 s.p + eye,
+                 s.p,
+@@ -1586,7 +1582,7 @@ impl Renderer {
+             (false, &self.shadow, &self.shade_pipe),
+             (true, &self.district, &self.district_pipe),
+         ] {
+-            if night || (is_scene && (!district_shadows || !changed)) || (!is_scene && map) {
++            if night || (is_scene && (!district_shadows || !changed)) || (!is_scene && map_raster) {
+                 continue;
+             }
+             let mut p = encoder.begin_render_pass(&w::RenderPassDescriptor {
+@@ -1600,6 +1596,11 @@ impl Renderer {
+                 timestamp_writes: None,
+                 occlusion_query_set: None,
+             });
++            // The settled map has no aircraft: the cleared depth keeps
++            // flight_sun unshadowed while it shares the flight shader path.
++            if !is_scene && map {
++                continue;
++            }
+             if rays && !is_scene {
+                 p.set_pipeline(&self.solar_pipe);
+                 p.set_bind_group(0, &self.group, &[]);
+diff --git a/graphics/src/world/lighting.rs b/graphics/src/world/lighting.rs
+index 66d13a0..e298d6f 100644
+--- a/graphics/src/world/lighting.rs
++++ b/graphics/src/world/lighting.rs
+@@ -5,15 +5,12 @@ use super::NODES;
+ #[cfg(test)]
+ use super::SPAN;
+ use glam::Vec3;
++/// Build157 per-period look table (sun vectors, late-light switches, mirror fades).
++pub(crate) mod period;
+ const RADIUS: f32 = (NODES / 2) as f32;
+ 
+ pub fn light(day: bool) -> Vec3 {
+-    if day {
+-        Vec3::new(0.63, 0.92, 0.42)
+-    } else {
+-        Vec3::new(-0.46, 0.162, -1.)
+-    }
+-    .normalize()
++    Vec3::from_array(if day { period::DAY_SUN } else { period::LOW_SUN }).normalize()
+ }
+ 
+ pub fn heights() -> &'static [f32] {
+@@ -69,7 +66,7 @@ impl Bake {
+     // vector drives terrain, skyline bounds, canopy bins and visible sun.
+     pub fn direction(self, day: bool) -> Vec3 {
+         if self == Self::Sunset && !day {
+-            Vec3::new(-0.285, 0.086, -1.).normalize()
++            Vec3::from_array(period::SUNSET_SUN).normalize()
+         } else {
+             light(day)
+         }
+diff --git a/graphics/shaders/common.wgsl b/graphics/shaders/common.wgsl
+index bfd83e1..db0f042 100644
+--- a/graphics/shaders/common.wgsl
++++ b/graphics/shaders/common.wgsl
+@@ -65,6 +65,13 @@ fn tonemap(c:vec3f)->vec4f{
+ // g.sun.w is the time channel. Keep the basis finite for projection math.
+ // The last light uses the existing low-sun buffers and cloud march.
+ fn sunset()->bool{return g.atmosphere.y>.5;}
++// Build157 period switches, packed by world/lighting/period.rs (Look::bits)
++// into canopy_origin.w. sunset() above stays the live gate for now.
++const PERIOD_PURPLE_SKY=1u;
++const PERIOD_LIT_WATER=2u;
++const PERIOD_COAST_SPRAY=4u;
++const PERIOD_SUNSET_RIDGES=8u;
++fn period_has(bit:u32)->bool{return (u32(g.canopy_origin.w)&bit)!=0u;}
+ fn late_fill()->vec3f{
+  return mix(vec3f(1.),vec3f(.81,.66,1.08),g.atmosphere.y*(1.-.40*sat(g.climate.x)));
+ }
+diff --git a/graphics/src/world/lighting/period.rs b/graphics/src/world/lighting/period.rs
+new file mode 100644
+index 0000000..e60e0c7
+--- /dev/null
++++ b/graphics/src/world/lighting/period.rs
+@@ -0,0 +1,148 @@
++//! Build157 period look table: the one place to tune daylight, dusk,
++//! sunset and night. Values reproduce Build156 exactly unless a field's
++//! comment says otherwise. Renderer code asks `look(time)` and never
++//! matches on the period for these switches again.
++use super::Bake;
++use crate::gpu::TimeOfDay;
++
++/// High sun, also used for every daylight bake channel.
++pub(crate) const DAY_SUN: [f32; 3] = [0.63, 0.92, 0.42];
++/// Low sun of the dusk channel. Night keeps this vector with zero intensity.
++pub(crate) const LOW_SUN: [f32; 3] = [-0.46, 0.162, -1.];
++/// Last light. Drives its own terrain, skyline, canopy and ridge masks.
++pub(crate) const SUNSET_SUN: [f32; 3] = [-0.285, 0.086, -1.];
++
++/// Smoothstep fade by eye height above the sea, 1 at `start`, 0 at `end`.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) struct Fade {
++    pub start: f32,
++    pub end: f32,
++}
++impl Fade {
++    pub fn weight(self, height: f32) -> f32 {
++        let a = ((self.end - height) / (self.end - self.start)).clamp(0., 1.);
++        a * a * (3. - 2. * a)
++    }
++}
++/// Build157: one planar sea reflection range for all periods while scene
++/// rays are on (balanced/native flight and the settled map).
++pub(crate) const MIRROR_WITH_RAYS: Fade = Fade { start: 540., end: 1050. };
++/// Manual RT-off flight keeps its Build156 ranges. Night stays shorter
++/// because the planar texture carries the city lights there.
++pub(crate) const MIRROR_FALLBACK: Fade = Fade { start: 1180., end: 1900. };
++pub(crate) const MIRROR_FALLBACK_NIGHT: Fade = Fade { start: 540., end: 1050. };
++
++/// Bits mirrored into `canopy_origin.w` for shader queries (`period_has`
++/// in common.wgsl). Shaders still read `sunset()` today; these let the
++/// water and sky code move to per-feature switches without a layout change.
++pub(crate) mod bits {
++    pub const PURPLE_SKY: u32 = 1;
++    pub const LIT_WATER: u32 = 2;
++    pub const COAST_SPRAY: u32 = 4;
++    pub const SUNSET_RIDGES: u32 = 8;
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) struct Look {
++    /// Sun direction before normalisation.
++    pub sun: [f32; 3],
++    /// `g.sun.w`. Exactly 0 means night (`at_night()` compares with ==).
++    pub intensity: f32,
++    /// Baked terrain/ridge channel. Sunset owns a separate low-sun mask.
++    pub ridges: Bake,
++    /// `g.atmosphere.y`: purple sunset sky, late fill and `sunset()` gate.
++    pub purple_sky: f32,
++    /// Sunset exposure curve for lit water (`water_light`).
++    pub lit_water: bool,
++    /// Gather coastline surf into the spray draw.
++    pub coast_spray: bool,
++    /// Planar sea reflection while scene rays are on.
++    pub mirror_with_rays: Fade,
++    /// Planar sea reflection for manual RT-off flight.
++    pub mirror_fallback: Fade,
++}
++impl Look {
++    pub fn bits(&self) -> u32 {
++        let mut b = 0;
++        if self.purple_sky > 0.5 { b |= bits::PURPLE_SKY; }
++        if self.lit_water { b |= bits::LIT_WATER; }
++        if self.coast_spray { b |= bits::COAST_SPRAY; }
++        if self.ridges == Bake::Sunset { b |= bits::SUNSET_RIDGES; }
++        b
++    }
++}
++
++pub(crate) const fn look(time: TimeOfDay) -> Look {
++    match time {
++        TimeOfDay::Day => Look {
++            sun: DAY_SUN,
++            intensity: 1.,
++            ridges: Bake::Sun(true),
++            purple_sky: 0.,
++            lit_water: false,
++            coast_spray: false,
++            mirror_with_rays: MIRROR_WITH_RAYS,
++            mirror_fallback: MIRROR_FALLBACK,
++        },
++        TimeOfDay::Dusk => Look {
++            sun: LOW_SUN,
++            intensity: 0.24,
++            ridges: Bake::Sun(false),
++            purple_sky: 0.,
++            lit_water: false,
++            coast_spray: false,
++            mirror_with_rays: MIRROR_WITH_RAYS,
++            mirror_fallback: MIRROR_FALLBACK,
++        },
++        TimeOfDay::Sunset => Look {
++            sun: SUNSET_SUN,
++            intensity: 0.12,
++            ridges: Bake::Sunset,
++            purple_sky: 1.,
++            lit_water: true,
++            coast_spray: true,
++            mirror_with_rays: MIRROR_WITH_RAYS,
++            mirror_fallback: MIRROR_FALLBACK,
++        },
++        TimeOfDay::Night => Look {
++            sun: LOW_SUN,
++            intensity: 0.,
++            ridges: Bake::Night,
++            purple_sky: 0.,
++            lit_water: false,
++            coast_spray: false,
++            mirror_with_rays: MIRROR_WITH_RAYS,
++            mirror_fallback: MIRROR_FALLBACK_NIGHT,
++        },
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    const ALL: [TimeOfDay; 4] = [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset, TimeOfDay::Night];
++
++    #[test]
++    fn rays_share_one_mirror_range_and_fallback_keeps_build156() {
++        for t in ALL {
++            let l = look(t);
++            assert_eq!(l.mirror_with_rays, MIRROR_WITH_RAYS);
++            let fallback = if t == TimeOfDay::Night { (540., 1050.) } else { (1180., 1900.) };
++            assert_eq!((l.mirror_fallback.start, l.mirror_fallback.end), fallback);
++        }
++        assert_eq!(MIRROR_WITH_RAYS.weight(540.), 1.);
++        assert_eq!(MIRROR_WITH_RAYS.weight(1050.), 0.);
++    }
++
++    #[test]
++    fn only_sunset_carries_the_late_light_switches() {
++        for t in ALL {
++            let l = look(t);
++            let sunset = t == TimeOfDay::Sunset;
++            assert_eq!(l.bits() != 0, sunset);
++            assert_eq!(l.purple_sky == 1., sunset);
++            assert_eq!(l.intensity == 0., t == TimeOfDay::Night);
++        }
++        assert_eq!(look(TimeOfDay::Sunset).bits(), 15);
++    }
++}

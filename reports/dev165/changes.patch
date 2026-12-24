@@ -1,0 +1,2143 @@
+diff --git a/Architecture/DevelopmentCycle.md b/Architecture/DevelopmentCycle.md
+--- a/Architecture/DevelopmentCycle.md
++++ b/Architecture/DevelopmentCycle.md
+@@ -1,6 +1,8 @@
+ # SkyArc 开发目标、流程与人员分工
+ 
+-执行版 6 · Dev 主线与 0.10.12 Build 163 原生 A1 · 承接《SkyArc 纯 Rust 开发者版与 Apple 画质、渲染性能优化流程》修订版 3
++执行版 7 · 0.10.12 · Dev Build 165 · 已交付 Apple A1 Build 164 · 承接《SkyArc 纯 Rust 开发者版与 Apple 画质、渲染性能优化流程》修订版 3
++
++**优化回移**　[优化记录与取舍](RenderOptimizations.md) 区分通用算法、平台实现、已撤回试验和待验证项。[Apple 164](../reports/apple164/README.md) 经过三轮调优。[Dev 165](../reports/dev165/README.md) 在同一轮架构节点验证可共享部分，保留两套后端分别计时。已发布的 Mac 与 iPhone 原生包维持同号。后续 Apple 发包时再统一更新两端。
+ 
+ **所有平台的自研客户端代码统一用 Rust。macOS 与 iOS 的原生版也要求零 Swift，从应用启动到最后一帧都由 Rust 控制。** 旧 Swift 代码只作迁移期间的行为参照和历史归档。最终构建、启动、运行及正式验收流程都不能依赖它。
+ 
+diff --git a/Architecture/RenderOptimizations.md b/Architecture/RenderOptimizations.md
+new file mode 100644
+--- /dev/null
++++ b/Architecture/RenderOptimizations.md
+@@ -0,0 +1,39 @@
++# SkyArc 渲染优化记录
++
++更新于 2026-12-17。日常用 Dev 验证共享算法。Apple A1 保留直接控制 Metal 的部分。每项收益只归到实际测过的后端和场景。
++
++## 已进入两条渲染路径的改动
++
++| 项目 | 适用范围和保留条件 | 证据 |
++|---|---|---|
++| 静态物体的平面倒影 | 上传时检查范围内的所有索引。顶点都高于海平面 1 m 且属于静态白名单时，省去逐像素水线裁剪。混合场景页中有距离上限的共面细节仍裁剪。仅合并相邻、同状态的连续范围，保持深度相等时的绘制次序。倒影固定 1× 采样，主画面可以 4×。 | [共享判定与测试](../graphics/src/world/survey.rs) · [Apple 三轮记录](../reports/apple164/README.md) · [Dev 分项对照](../reports/dev165/README.md) |
++| 没有可绘制海面时跳过倒影 | 海面是该纹理唯一的采样者。两条路径都用主画面将要提交的海面范围判断，空时跳过镜像矩阵、上传与绘制。强浪包围盒垂向留 3.5 m。陆地挡住海面但海面仍在视锥内时，保留倒影。 | [海面范围](../graphics/src/world/water.rs) · Dev 49 仰视、50 落日贴水 |
++| 24 字节建筑顶点 | 整页都是 Kovik 建筑且材质码可无损往返 i8，才复用类别字节。其余测绘页保持 28 字节，流送地形和树实例保持原格式。主画面、镜面和街区阴影选择匹配的布局。 | [共用着色入口](../graphics/shaders/facade.wgsl) · [Dev 顶点计数](../reports/dev165/checks/geometry-final.csv) |
++| 消除上传中间数组 | 按原顺序直接写打包后的顶点和小索引。Dev 用 wgpu 创建时映射，允许后端决定是否需要暂存。Apple 用共享 Metal 缓冲。继续使用原地块计费与驻留上限。 | [Dev 上传](../graphics/src/gpu.rs) · [Apple 上传](../graphics/src/apple/geometry.rs) |
++
++## 各后端单独保留
++
++- **Dev 树影**　复用 128 × 128 个格子的小数组，保留树的顺序、按高度截断规则和每格 29 株上限。按实际长度填 wgpu 暂存区，不提供可写视图时走普通上传。44 次新旧输出逐字节一致。[实现](../graphics/src/gpu/crowns.rs) · [实测](../reports/dev165/checks/crowns.log)
++- **Apple 统一内存**　地形光追加速结构在桌面高预算下复用原顶点和过滤索引。分开建筑、命中材质和地形的分配阶段，在构建和压缩之间清掉临时引用。车辆、尾迹和浪花用最多三份上传缓冲，界面贴图最多四张。等待命令结束才能复用。Dev 继续由 wgpu 管理在途暂存。[构建](../graphics/src/apple/trace.rs) · [同步](../graphics/src/apple/render.rs)
++- **Apple 光追**　只在纯遮挡判断中接受任意命中。城镇投影按距离渐隐，水面反射读取材质，飞机需要深度，这几项保持最近命中。硬件不可用时显示 RT 关闭。Dev 保留软件求交用于跨平台基线。[硬件求交](../graphics/src/apple/intersection.metal)
++- **显示调度**　地图交互保留原预览，停手补齐地形和最终画质后停止提交。触控延迟、首帧、切后台、超分和屏幕呈现单独验收。离屏测试不能替代这些数据。[155 审查](../reports/review155/README.md) · [156–158 修复](../reports/cycle01010/README.md) · [159 与 A1 对照](../reports/apple163/README.md)
++
++## 已撤回的试验
++
++[Apple 164 原始记录](../reports/apple164/README.md) 中，以下结果在同一轮同机位对照中超出了可接受的画面差异。保留这些反例，避免后续平台直接打开激进开关。
++
++| 试验 | 观察到的变化 | 处理 |
++|---|---|---|
++| 无后备存储的深度附件 | 01 号机位变化 1,661 像素 | 保持 Private 深度 |
++| 城市子块剔除 | 变化 3,763 像素 | 保持原可见性判定 |
++| 合并重复顶点 | 变化 105,426 像素 | 保持原三角形和顶点次序 |
++| 放宽倒影免裁剪范围 | 24 张飞行图变化 1,073 像素 | 混合页有限距离细节恢复裁剪，重新核对运动画面 |
++
++## 下一轮可独立验证的项目
++
++1. **Vulkan 分段计时优先。** 在支持时间戳的实际适配器量主画面、倒影、树影和上传。主片元受重复着色限制时，再试静态地形和建筑的深度预通道。保持顶点计算和原绘制顺序，排除透明物与树叶，另量增加的顶点耗时。
++2. **分离加载峰值和热路径。** 记录首次上传的暂存占用、每次换块的字节数、GPU 等待和主线程 P95。对比工作线程预打包与分批上传。加载阶段允许实验分批提交和回收，飞行期间避免同步等待。独显上先查数据是否跨 PCIe，不全局强制可映射的主缓冲。
++3. **保留近景预算。** 当前东岸 03 驻留 117,372,936 字节，接近 112 MiB 上限。调整 u16 索引适用范围或成本会影响地块选择。先统计边界地块，再分别比较物理字节和计费字节。树的高度、半径不能按单位法线量化。
++4. **补真实设备数据。** 每个平台以旧、新、新、旧交替计时，预热与回读分开。固定与运动画面都保留旧版重拍，逐帧核查水线、共面细节和阴影。真机持续帧率、触控与温升测试每次单独征得用户同意。
++
++后续节点按[研发流程](DevelopmentCycle.md)更新本记录，注明版本、平台、配置、观察到的收益、画面差异和撤回原因。
+diff --git a/graphics/Cargo.toml b/graphics/Cargo.toml
+--- a/graphics/Cargo.toml
++++ b/graphics/Cargo.toml
+@@ -21,8 +21,11 @@
+ [lib]
+ crate-type = ["rlib", "staticlib"]
+ 
+-[target.'cfg(not(target_os = "visionos"))'.dependencies]
++[target.'cfg(not(any(target_os = "visionos", target_os = "android")))'.dependencies]
+ winit = { version = "0.30", default-features = false, features = ["rwh_06","x11","wayland","wayland-dlopen"] }
++
++[target.'cfg(target_os = "android")'.dependencies]
++winit = { version = "0.30", default-features = false, features = ["rwh_06","android-native-activity"] }
+ 
+ [target.'cfg(any(target_os = "macos",target_os = "ios"))'.dependencies]
+ objc = "0.2.7"
+@@ -34,7 +37,7 @@
+ foreign-types = "0.5"
+ 
+ [dev-dependencies]
+-naga={version="24",features=["wgsl-in"]}
++naga={version="24",features=["wgsl-in","spv-out"]}
+ 
+ [features]
+ default=["dev"]
+diff --git a/graphics/native_shaders.rs b/graphics/native_shaders.rs
+--- a/graphics/native_shaders.rs
++++ b/graphics/native_shaders.rs
+@@ -94,23 +94,7 @@
+     ] {
+         source.push_str(&shader(name));
+     }
+-    // Kovik pages have a fixed part code and an exact signed-byte material.
+-    // Decode into the same survey input as other settlements.
+-    source.push_str(
+-        r#"
+-struct Facade {
+- @location(0) p:vec3f, @location(1) normal_material:vec4i,
+- @location(2) u:f32, @location(3) vw:vec2i,
+-}
+-@vertex fn facade_vs(a:Facade)->Surface{
+- let packed=Survey(a.p,vec4i(a.normal_material.xyz,127),a.u,a.vw,f32(a.normal_material.w));
+- return place(unpack_survey(packed));
+-}
+-@vertex fn facade_depth_vs(a:Facade)->@builtin(position) vec4f{
+- return g.district*vec4f(a.p-g.origin.xyz,1.);
+-}
+-"#,
+-    );
++    source.push_str(&shader("facade"));
+     // All three fixed sun positions are available to water vertices.
+     let water = section(&source, "fn water_shadow(", "// Short crests").to_owned();
+     source = source.replace(
+diff --git a/graphics/shaders/facade.wgsl b/graphics/shaders/facade.wgsl
+new file mode 100644
+--- /dev/null
++++ b/graphics/shaders/facade.wgsl
+@@ -0,0 +1,13 @@
++// Fixed part=3.5 pages store the integer material in the class byte.
++
++struct Facade {
++ @location(0) p:vec3f, @location(1) normal_material:vec4i,
++ @location(2) u:f32, @location(3) vw:vec2i,
++}
++@vertex fn facade_vs(a:Facade)->Surface{
++ let packed=Survey(a.p,vec4i(a.normal_material.xyz,127),a.u,a.vw,f32(a.normal_material.w));
++ return place(unpack_survey(packed));
++}
++@vertex fn facade_depth_vs(a:Facade)->@builtin(position) vec4f{
++ return g.district*vec4f(a.p-g.origin.xyz,1.);
++}
+diff --git a/graphics/src/apple/geometry.rs b/graphics/src/apple/geometry.rs
+--- a/graphics/src/apple/geometry.rs
++++ b/graphics/src/apple/geometry.rs
+@@ -4,7 +4,7 @@
+ //! [`Stream::advance`] touches the device.
+ use super::render::buffer;
+ use crate::world::{self, Mesh, Tile, Vertex, TILE_COUNT};
+-use bytemuck::{Pod, Zeroable};
++use bytemuck::Pod;
+ use glam::Vec3;
+ use metal::{Buffer, DeviceRef, MTLIndexType, MTLPrimitiveType, RenderCommandEncoderRef};
+ use std::{
+@@ -20,41 +20,8 @@
+ const LIMIT: u64 = 112 * 1024 * 1024;
+ const STRIDE: u64 = std::mem::size_of::<Vertex>() as u64;
+ 
+-// Static world positions, road UVs and boat offsets keep their full bits.
+-// 28 B per vertex vs 44 B in the editor. The last signed byte stores the
+-// material family. A zero normal requests reconstruction on a flat facet.
+-#[repr(C)]
+-#[derive(Clone, Copy, Pod, Zeroable)]
+-struct SurveyVertex {
+-    xyz: [f32; 3],
+-    normal_class: [i8; 4],
+-    u: f32,
+-    vw: [i16; 2],
+-    info: f32,
+-}
+-pub(super) const SURVEY_STRIDE: u64 = std::mem::size_of::<SurveyVertex>() as u64;
+-const _: () =
+-    assert!(SURVEY_STRIDE == 28 && std::mem::offset_of!(SurveyVertex, xyz) == 0 && STRIDE == 44);
+-impl SurveyVertex {
+-    fn quantize(v: &Vertex) -> Self {
+-        let [nx, ny, nz] = if v.n == [0.6, -0.8, 0.] {
+-            [0; 3]
+-        } else {
+-            v.n.map(|k| (k * 127.).round() as i8)
+-        };
+-        let class = if v.part == 3.5 { 127 } else { v.part as i8 };
+-        let [u, v1, w, info] = v.paint;
+-        let vw = [v1, w].map(|f| (f * 1024.).round() as i16);
+-        Self {
+-            xyz: v.p,
+-            normal_class: [nx, ny, nz, class],
+-            u,
+-            vw,
+-            info,
+-        }
+-    }
+-}
+-
++use crate::world::survey::{FacadeVertex, MirrorFlags, SurveyVertex};
++pub(super) use crate::world::survey::{FACADE_STRIDE, SURVEY_STRIDE};
+ // An empty page is legal and never drawn, but Metal has no empty buffers.
+ fn store<T: Pod>(d: &DeviceRef, data: &[T]) -> Result<Buffer, String> {
+     let bytes: &[u8] = if data.is_empty() {
+@@ -96,44 +63,6 @@
+     Ok(dst)
+ }
+ 
+-// Standalone Kovik faces all have part=3.5 and an integer material.
+-// Use the former class byte for that material. Keep every other bit and
+-// index in place; no vertex merging, welding or triangle reordering.
+-#[repr(C)]
+-#[derive(Clone, Copy, Pod, Zeroable)]
+-struct FacadeVertex {
+-    xyz: [f32; 3],
+-    normal_material: [i8; 4],
+-    u: f32,
+-    vw: [i16; 2],
+-}
+-pub(super) const FACADE_STRIDE: u64 = std::mem::size_of::<FacadeVertex>() as u64;
+-const _: () = assert!(FACADE_STRIDE == 24);
+-impl FacadeVertex {
+-    fn eligible(v: &Vertex) -> bool {
+-        let k = v.paint[3];
+-        v.part == 3.5 && (k as i8 as f32).to_bits() == k.to_bits()
+-    }
+-    fn encode(v: &Vertex) -> Self {
+-        let mut packed = SurveyVertex::quantize(v);
+-        packed.normal_class[3] = packed.info as i8;
+-        Self {
+-            xyz: packed.xyz,
+-            normal_material: packed.normal_class,
+-            u: packed.u,
+-            vw: packed.vw,
+-        }
+-    }
+-}
+-
+-fn static_dry(v: &Vertex) -> bool {
+-    v.p[1] > 1.0
+-        && matches!(
+-            v.part,
+-            0. | 1. | 3. | 3.5 | 7. | 8. | 9. | 85. | 86. | 89. | 90.
+-        )
+-}
+-
+ pub(super) struct Geometry {
+     pub v: Buffer,
+     i: Buffer,
+@@ -146,7 +75,7 @@
+     pub casters: Range<u32>,
+     pub tiles: Vec<Tile>,
+     pub scenery: Vec<Tile>,
+-    pub above_water: HashSet<u32>,
++    pub above_water: MirrorFlags,
+     pub facade: bool,
+ }
+ impl Geometry {
+@@ -154,33 +83,12 @@
+         Self::page(d, m, false)
+     }
+     pub fn district(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
+-        let compact = !m.scenery.is_empty()
+-            && m.tiles.is_empty()
+-            && m.vertices.iter().all(FacadeVertex::eligible);
++        let compact = FacadeVertex::supports(&m);
+         Self::page(d, m, compact)
+     }
+     fn page(d: &DeviceRef, m: Mesh, facade: bool) -> Result<Self, String> {
+         let count = m.vertices.len();
+-        // Evaluate before packing. The 1 m guard keeps the no-discard path
+-        // well away from roundoff in camera-relative interpolation. Moving
+-        // props, enlarged lamps and RT-only exclusions stay on the original
+-        // path. Both coarse ground and architecture keep the exact same LOD.
+-        let above_water = m
+-            .tiles
+-            .iter()
+-            .chain(&m.scenery)
+-            .filter(|t| {
+-                // The mixed scenery pages contain coplanar, distance-limited
+-                // facade details. Changing discard/early depth on those runs
+-                // changes reflected pixels in moving views. Leave them intact.
+-                (facade || !m.tiles.is_empty() || !t.reach.is_finite())
+-                    && !t.far.is_empty()
+-                    && m.indices[t.far.start as usize..t.far.end as usize]
+-                        .iter()
+-                        .all(|&i| static_dry(&m.vertices[i as usize]))
+-            })
+-            .map(|t| t.far.start)
+-            .collect();
++        let above_water = MirrorFlags::new(&m, facade);
+         let v = if facade {
+             pack(d, &m.vertices, FacadeVertex::encode)?
+         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
+@@ -451,75 +359,6 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-
+-    #[test]
+-    fn packed_vertices_preserve_survey_positions_and_custom_materials() {
+-        for (part, tag) in [(3.5, 127), (85., 85), (83., 83), (93., 93)] {
+-            let v = Vertex {
+-                p: [24339.074, 99.29, -17820.],
+-                n: [0.6, -0.8, 0.],
+-                paint: [7545.564, -4.391, 19.6, 16777215.],
+-                part,
+-            };
+-            let p = SurveyVertex::quantize(&v);
+-            assert_eq!(p.xyz, v.p);
+-            assert_eq!(p.normal_class, [0, 0, 0, tag]);
+-            assert_eq!((p.u, p.info), (v.paint[0], v.paint[3]));
+-            for i in 0..2 {
+-                assert!((f32::from(p.vw[i]) / 1024. - v.paint[i + 1]).abs() <= 0.00049);
+-            }
+-        }
+-    }
+-
+-    #[test]
+-    fn compact_facades_keep_every_input_bit_the_shader_consumes() {
+-        let mut v = Vertex {
+-            p: [24_339.074, 99.29, -17_820.],
+-            n: [0.143, -0.81, 0.560],
+-            paint: [7545.564, -4.391, 19.6, 0.],
+-            part: 3.5,
+-        };
+-        for k in i8::MIN..=i8::MAX {
+-            v.paint[3] = f32::from(k);
+-            assert!(FacadeVertex::eligible(&v));
+-            let old = SurveyVertex::quantize(&v);
+-            let f = FacadeVertex::encode(&v);
+-            assert_eq!(old.xyz, f.xyz);
+-            assert_eq!(old.normal_class[3], 127);
+-            assert_eq!(&old.normal_class[..3], &f.normal_material[..3]);
+-            assert_eq!(
+-                (old.u, old.vw, old.info),
+-                (f.u, f.vw, f32::from(f.normal_material[3]))
+-            );
+-        }
+-        for k in [-129., -0., 0.5, 128., f32::NAN] {
+-            v.paint[3] = k;
+-            assert!(!FacadeVertex::eligible(&v));
+-        }
+-        v.paint[3] = 0.;
+-        v.part = 3.;
+-        assert!(!FacadeVertex::eligible(&v));
+-    }
+-
+-    #[test]
+-    fn mirror_fast_path_excludes_moving_and_waterline_vertices() {
+-        let mut v = Vertex {
+-            p: [0., 1.01, 0.],
+-            n: [0.; 3],
+-            paint: [0.; 4],
+-            part: 3.5,
+-        };
+-        assert!(static_dry(&v));
+-        for part in [4., 6., 10., 57., 70., 83., 87., 88., 91., 101.] {
+-            v.part = part;
+-            assert!(!static_dry(&v));
+-        }
+-        v.part = 0.;
+-        for y in [-1., 0., 1., f32::NAN] {
+-            v.p[1] = y;
+-            assert!(!static_dry(&v));
+-        }
+-    }
+ 
+     #[test]
+     fn known_costs_evict_far_tiles_and_stop_impossible_retries() {
+diff --git a/graphics/src/apple/scene.rs b/graphics/src/apple/scene.rs
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -161,26 +161,19 @@
+     m: &Geometry,
+     e: &Encoder,
+     tiles: &[Tile],
++    flags: &[bool],
+     opaque: &RenderPipelineStateRef,
+     clipped: &RenderPipelineStateRef,
+-    mut visible: impl FnMut(&Tile) -> bool,
++    visible: impl FnMut(&Tile) -> bool,
+ ) {
+-    let mut ix = 0..0;
+     let mut mode = None;
+-    for t in tiles.iter().filter(|t| visible(t)) {
+-        let clear = m.above_water.contains(&t.far.start);
+-        if ix.end != t.far.start || mode != Some(clear) {
+-            m.draw(e, ix);
+-            ix = t.far.clone();
+-            if mode != Some(clear) {
+-                e.set_render_pipeline_state(if clear { opaque } else { clipped });
+-                mode = Some(clear);
+-            }
+-        } else {
+-            ix.end = t.far.end;
+-        }
+-    }
+-    m.draw(e, ix);
++    crate::world::survey::mirror_runs(tiles, flags, visible, |dry, ix| {
++        if mode != Some(dry) {
++            e.set_render_pipeline_state(if dry { opaque } else { clipped });
++            mode = Some(dry);
++        }
++        m.draw(e, ix);
++    });
+ }
+ 
+ fn triangle(e: &Encoder, pipe: &RenderPipelineStateRef, n: u64) {
+@@ -571,7 +564,10 @@
+             }
+             e.end_encoding();
+         }
+-        if u.atmosphere[3] > 0. {
++        let mut sea =
++            world::water::visible(&self.water, Vec3::new(eye.x, -s.p.y, eye.z), &clip, cutoff)
++                .peekable();
++        if u.atmosphere[3] > 0. && sea.peek().is_some() {
+             let rev = u.mirror();
+             let sides = planes(Mat4::from_cols_array(&rev.vp));
+             let e = pass(
+@@ -595,16 +591,26 @@
+                 } else {
+                     (&pipes.town, &pipes.mirror_land)
+                 };
+-                reflected_runs(m, e, &m.scenery, opaque, clipped, |t| {
+-                    visible(&sides, t) && range(t, 0.18)
+-                });
++                reflected_runs(
++                    m,
++                    e,
++                    &m.scenery,
++                    &m.above_water.scenery,
++                    opaque,
++                    clipped,
++                    |t| visible(&sides, t) && range(t, 0.18),
++                );
+             }
+ 
+-            for tiles in [&self.land.scenery, &self.land.tiles] {
++            for (tiles, flags) in [
++                (&self.land.scenery, &self.land.above_water.scenery),
++                (&self.land.tiles, &self.land.above_water.tiles),
++            ] {
+                 reflected_runs(
+                     &self.land,
+                     e,
+                     tiles,
++                    flags,
+                     &pipes.ridge,
+                     &pipes.mirror_ridge,
+                     |t| visible(&sides, t),
+@@ -693,21 +699,15 @@
+             m.draw(e, 0..m.cut);
+         }
+         e.set_render_pipeline_state(&pipes.sea);
+-        world::water::visible(
+-            &self.water,
+-            Vec3::new(eye.x, -s.p.y, eye.z),
+-            &clip,
+-            cutoff,
+-            |i| {
+-                e.draw_indexed_primitives(
+-                    TRI,
+-                    i.len() as u64,
+-                    MTLIndexType::UInt32,
+-                    &self.grid,
+-                    i.start as u64 * 4,
+-                );
+-            },
+-        );
++        for i in sea {
++            e.draw_indexed_primitives(
++                TRI,
++                i.len() as u64,
++                MTLIndexType::UInt32,
++                &self.grid,
++                i.start as u64 * 4,
++            );
++        }
+         if let Some((batch, n)) = traffic.filter(|_| night) {
+             e.set_render_pipeline_state(&pipes.headlights);
+             e.set_depth_stencil_state(&self.alpha);
+diff --git a/graphics/src/gpu.rs b/graphics/src/gpu.rs
+--- a/graphics/src/gpu.rs
++++ b/graphics/src/gpu.rs
+@@ -1,3 +1,5 @@
++#[cfg(all(test, not(any(target_os = "ios", target_os = "visionos")), not(feature = "survey143")))]
++mod benchmark;
+ #[cfg(all(test, target_os = "macos"))]
+ mod cloud_bench;
+ mod crowns;
+@@ -5,6 +7,7 @@
+ mod stream;
+ mod surf;
+ mod traffic;
++use crate::world::survey::{self, FacadeVertex, MirrorFlags, SurveyVertex, SURVEY_STRIDE, FACADE_STRIDE};
+ use crate::{
+     session::{point, velocity, Sample, Session},
+     world::{self, Mesh, Tile, Vertex},
+@@ -29,7 +32,8 @@
+     include_str!("../shaders/scene.wgsl"),
+     include_str!("../shaders/traffic.wgsl"),
+     include_str!("../shaders/spray.wgsl"),
+-    include_str!("../shaders/deck.wgsl")
++    include_str!("../shaders/deck.wgsl"),
++    include_str!("../shaders/facade.wgsl")
+ );
+ /// Same material and shadow paths in flight and in the settled map.
+ /// Upscaling is a separate display choice handled by the Apple hosts.
+@@ -305,53 +309,64 @@
+         draw(range);
+     }
+ }
+-// Static world positions, road UVs and boat offsets keep their full bits.
+-// 28 B per vertex vs 44 B in the editor. The last signed byte stores the
+-// material family. A zero normal requests reconstruction on a flat facet.
+-#[repr(C)]
+-#[derive(Clone, Copy, Pod, Zeroable)]
+-struct SurveyVertex {
+-    xyz: [f32; 3],
+-    normal_class: [i8; 4],
+-    u: f32,
+-    vw: [i16; 2],
+-    info: f32,
+-}
+-impl SurveyVertex {
+-    fn quantize(v: &Vertex) -> Self {
+-        let [nx, ny, nz] = if v.n == [0.6, -0.8, 0.] {
+-            [0; 3]
+-        } else {
+-            v.n.map(|k| (k * 127.).round() as i8)
+-        };
+-        let class = if v.part == 3.5 { 127 } else { v.part as i8 };
+-        let [u, v1, w, info] = v.paint;
+-        let vw = [v1, w].map(|f| (f * 1024.).round() as i16);
+-        Self {
+-            xyz: v.p,
+-            normal_class: [nx, ny, nz, class],
+-            u,
+-            vw,
+-            info,
+-        }
+-    }
+-}
+-fn static_buffer(d: &w::Device, src: &[Vertex]) -> w::Buffer {
++// Populate the backend-provided mapping before the buffer becomes visible to
++// the GPU. On discrete adapters wgpu can use staging and device-local memory.
++fn packed_buffer<S, T: Pod>(
++    d: &w::Device,
++    label: &str,
++    usage: w::BufferUsages,
++    src: &[S],
++    encode: impl Fn(&S) -> T,
++) -> w::Buffer {
++    let bytes = (src.len() * std::mem::size_of::<T>()) as u64;
++    let size = bytes.next_multiple_of(w::COPY_BUFFER_ALIGNMENT);
+     let buffer = d.create_buffer(&w::BufferDescriptor {
+-        size: (src.len() * std::mem::size_of::<SurveyVertex>()) as u64,
+-        label: Some("World survey"),
+-        usage: w::BufferUsages::VERTEX,
+-        mapped_at_creation: true,
++        size,
++        label: Some(label),
++        usage,
++        mapped_at_creation: size > 0,
+     });
+-    {
++    if size > 0 {
+         let mut mapped = buffer.slice(..).get_mapped_range_mut();
+-        let output: &mut [SurveyVertex] = bytemuck::cast_slice_mut(&mut mapped);
+-        for (target, vertex) in output.iter_mut().zip(src) {
+-            *target = SurveyVertex::quantize(vertex);
+-        }
+-    }
+-    buffer.unmap();
++        let (payload, padding) = mapped.split_at_mut(bytes as usize);
++        for (target, item) in bytemuck::cast_slice_mut::<u8, T>(payload).iter_mut().zip(src) {
++            *target = encode(item);
++        }
++        padding.fill(0);
++        drop(mapped);
++        buffer.unmap();
++    }
+     buffer
++}
++
++struct MirrorPipelines {
++    opaque: w::RenderPipeline,
++    clipped: w::RenderPipeline,
++}
++
++impl MirrorPipelines {
++    fn draw(
++        &self,
++        pass: &mut w::RenderPass,
++        tiles: &[Tile],
++        flags: &[bool],
++        visible: impl FnMut(&Tile) -> bool,
++    ) {
++        let mut mode = None;
++        survey::mirror_runs(tiles, flags, visible, |dry, ix| {
++            if mode != Some(dry) {
++                pass.set_pipeline(if dry { &self.opaque } else { &self.clipped });
++                mode = Some(dry);
++            }
++            pass.draw_indexed(ix, 0, 0..1);
++        });
++    }
++}
++
++struct CityPipelines {
++    main: w::RenderPipeline,
++    mirror: MirrorPipelines,
++    depth: w::RenderPipeline,
+ }
+ 
+ // A positive-w convex box is conservatively bounded by its projected
+@@ -395,6 +410,8 @@
+ }
+ 
+ struct Geometry {
++    facade: bool,
++    above_water: MirrorFlags,
+     stems: Vec<[f32; 4]>,
+     v: w::Buffer,
+     i: w::Buffer,
+@@ -409,8 +426,19 @@
+ }
+ impl Geometry {
+     fn upload(d: &w::Device, m: Mesh) -> Self {
+-        let v = if !m.tiles.is_empty() || !m.scenery.is_empty() {
+-            static_buffer(d, &m.vertices)
++        Self::page(d, m, false)
++    }
++    #[cfg(not(feature = "survey143"))]
++    fn district(d: &w::Device, m: Mesh) -> Self {
++        let facade = FacadeVertex::supports(&m);
++        Self::page(d, m, facade)
++    }
++    fn page(d: &w::Device, m: Mesh, facade: bool) -> Self {
++        let above_water = MirrorFlags::new(&m, facade);
++        let v = if facade {
++            packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode)
++        } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
++            packed_buffer(d, "World survey", w::BufferUsages::VERTEX, &m.vertices, SurveyVertex::quantize)
+         } else {
+             array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX)
+         };
+@@ -418,9 +446,8 @@
+         let small = m.vertices.len() <= 65536;
+         drop(m.vertices);
+         let (i, index_format) = if small {
+-            let indices: Vec<u16> = m.indices.iter().map(|&idx| idx as u16).collect();
+             (
+-                array(d, "local indices", &indices, w::BufferUsages::INDEX),
++                packed_buffer(d, "local indices", w::BufferUsages::INDEX, &m.indices, |&i| i as u16),
+                 w::IndexFormat::Uint16,
+             )
+         } else {
+@@ -433,6 +460,8 @@
+             v,
+             i,
+             index_format,
++            above_water,
++            facade,
+             stems,
+             len: m.indices.len() as u32,
+             cut: m.cut,
+@@ -487,12 +516,13 @@
+     depth: w::TextureView,
+     street: Vec<[f32; 4]>,
+     avenues: Option<w::Buffer>,
++    #[cfg(test)]
++    test_map_raster: bool,
+     crown_cache: crowns::Cache,
+     crowns: w::Buffer,
+     shadow: w::TextureView,
+     district: w::TextureView,
+     solar_pipe: w::RenderPipeline,
+-    district_pipe: w::RenderPipeline,
+     shadow_cell: std::cell::Cell<Option<(i32, i32, TimeOfDay)>>,
+     weather: w::TextureView,
+     shadow_layout: w::BindGroupLayout,
+@@ -524,15 +554,15 @@
+     mirror_frame: w::BindGroup,
+     mirror_layout: w::BindGroupLayout,
+     mirror_group: w::BindGroup,
+-    reflected: [w::RenderPipeline; 3],
++    reflected: [w::RenderPipeline; 2],
+     group: w::BindGroup,
+     shadow_group: w::BindGroup,
+     sky_pipe: w::RenderPipeline,
+     air_pipe: w::RenderPipeline,
+     land_pipe: w::RenderPipeline,
+-    place_pipe: w::RenderPipeline,
++    city: [CityPipelines; 2],
+     ridge_pipe: w::RenderPipeline,
+-    mirror_ridge: w::RenderPipeline,
++    mirror_ridge: MirrorPipelines,
+     trees: w::RenderPipeline,
+     sea_pipe: w::RenderPipeline,
+     shade_pipe: w::RenderPipeline,
+@@ -770,7 +800,7 @@
+         let mut places = Vec::new();
+         #[cfg(not(feature = "survey143"))]
+         if districts.is_some() {
+-            world::kovik::districts(&mut city, |page| places.push(Geometry::upload(d, page)));
++            world::kovik::districts(&mut city, |page| places.push(Geometry::district(d, page)));
+         }
+         let lights = std::mem::take(&mut city.lights);
+         let trees = flight_rays::trees(&proxy, &city);
+@@ -919,11 +949,15 @@
+             attributes: &w::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x4,3=>Float32],
+         }];
+         let survey = [w::VertexBufferLayout {
+-            array_stride: std::mem::size_of::<SurveyVertex>() as u64,
++            array_stride: SURVEY_STRIDE,
+             step_mode: w::VertexStepMode::Vertex,
+             attributes: &w::vertex_attr_array![0=>Float32x3,1=>Sint8x4,2=>Float32,3=>Sint16x2,4=>Float32],
+         }];
+-        let (town_vs, town_layout) = ("settlement_vs", &survey[..]);
++        let facade = [w::VertexBufferLayout {
++            array_stride: FACADE_STRIDE,
++            step_mode: w::VertexStepMode::Vertex,
++            attributes: &w::vertex_attr_array![0=>Float32x3,1=>Sint8x4,2=>Float32,3=>Sint16x2],
++        }];
+         let stems = [w::VertexBufferLayout {
+             step_mode: w::VertexStepMode::Instance,
+             ..packed[0].clone()
+@@ -1021,12 +1055,28 @@
+         let pipe = |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool| {
+             make(vs, fs, buffers, alpha, samples)
+         };
++        // Reflections always have one sample, even with a 4x main target.
++        let mirrors = |vs: &str, fs: &str, clipped: &str, layout: &[w::VertexBufferLayout], main: &w::RenderPipeline| {
++            MirrorPipelines {
++                opaque: if samples == 1 { main.clone() } else { make(vs, fs, layout, false, 1) },
++                clipped: make(vs, clipped, layout, false, 1),
++            }
++        };
++        let city_pipes = |vs: &str, depth_vs: &str, layout: &[w::VertexBufferLayout]| {
++            let main = pipe(vs, "land_fs", layout, false);
++            CityPipelines {
++                mirror: mirrors(vs, "land_fs", "mirror_land_fs", layout, &main),
++                depth: pipe(depth_vs, "", layout, false),
++                main,
++            }
++        };
+         // Construct the independent, expensive terrain and water pipelines
+         // concurrently on first open. Leave the frame loop single-threaded.
+-        let (clouds, reflected, land_pipe, place_pipe, deck_pipe, sea_pipe) =
++        let (clouds, reflected, land_pipe, city_pipelines, deck_pipe, sea_pipe) =
+             std::thread::scope(|scope| {
+                 let land = scope.spawn(|| pipe("land_vs", "land_fs", &packed, false));
+-                let town = scope.spawn(|| pipe(town_vs, "land_fs", town_layout, false));
++                let town = scope.spawn(|| city_pipes("settlement_vs", "district_vs", &survey));
++                let facades = scope.spawn(|| city_pipes("facade_vs", "facade_depth_vs", &facade));
+                 let water = scope.spawn(|| {
+                     (
+                         pipe("deck_vs", "deck_fs", &packed, false),
+@@ -1036,7 +1086,6 @@
+                 let clouds = make("sky_vs", "cloud_fs", &[], false, 1);
+                 let reflected = [
+                     make("air_vs", "air_fs", &packed, false, 1),
+-                    make(town_vs, "mirror_land_fs", town_layout, false, 1),
+                     make("sky_vs", "sky_fs", &[], false, 1),
+                 ];
+                 let (deck, sea) = water.join().unwrap();
+@@ -1044,7 +1093,7 @@
+                     clouds,
+                     reflected,
+                     land.join().unwrap(),
+-                    town.join().unwrap(),
++                    [town.join().unwrap(), facades.join().unwrap()],
+                     deck,
+                     sea,
+                 )
+@@ -1055,13 +1104,15 @@
+         // The reflection and primary views use the same target format,
+         // vertex layouts and depth state. Only MSAA requires distinct PSOs.
+         let (air_pipe, sky_pipe) = if samples == 1 {
+-            (reflected[0].clone(), reflected[2].clone())
++            (reflected[0].clone(), reflected[1].clone())
+         } else {
+             (
+                 pipe("air_vs", "air_fs", &packed, false),
+                 pipe("sky_vs", "sky_fs", &[], false),
+             )
+         };
++        let ridge_pipe = pipe("ridge_vs", "ridge_fs", &survey, false);
++        let mirror_ridge = mirrors("ridge_vs", "ridge_fs", "mirror_ridge_fs", &survey, &ridge_pipe);
+         let shade_pipe = pipe("shadow_vs", "", &packed, false);
+         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
+         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
+@@ -1085,6 +1136,8 @@
+             crowns,
+             street,
+             avenues,
++            #[cfg(test)]
++            test_map_raster: false,
+             crown_cache: Default::default(),
+             weather,
+             compare,
+@@ -1123,16 +1176,15 @@
+             sky_pipe,
+             air_pipe,
+             land_pipe,
+-            place_pipe,
+-            ridge_pipe: pipe("ridge_vs", "ridge_fs", &survey, false),
+-            mirror_ridge: make("ridge_vs", "mirror_ridge_fs", &survey, false, 1),
++            city: city_pipelines,
++            ridge_pipe,
++            mirror_ridge,
+             trees: pipe("grove_vs", "tree_fs", &stems, false),
+             sea_pipe,
+             shade_pipe,
+             district,
+             shadow_cell: std::cell::Cell::new(None),
+             solar_pipe: pipe("sky_vs", "solar_depth", &[], false),
+-            district_pipe: pipe("district_vs", "", &survey, false),
+             plume_pipe,
+             crest_pipe,
+             spray_pipe,
+@@ -1310,7 +1362,10 @@
+         };
+         let map = session.is_none();
+         let preview = map && !settings.fx;
+-        let quality = SceneQuality::resolve(settings.economy, preview, session.is_none_or(|v| v.rays));
++        let rays_requested = session.is_none_or(|v| v.rays);
++        #[cfg(test)]
++        let rays_requested = rays_requested && !(map && self.test_map_raster);
++        let quality = SceneQuality::resolve(settings.economy, preview, rays_requested);
+         let rays = quality == SceneQuality::Rays;
+         // Build157: the settled map lights the ground exactly like balanced
+         // flight (scene rays, no raster district cache). Economy and drag
+@@ -1580,7 +1635,7 @@
+         };
+         for (is_scene, target, pipe) in [
+             (false, &self.shadow, &self.shade_pipe),
+-            (true, &self.district, &self.district_pipe),
++            (true, &self.district, &self.city[0].depth),
+         ] {
+             if night || (is_scene && (!district_shadows || !changed)) || (!is_scene && map) {
+                 continue;
+@@ -1607,6 +1662,7 @@
+             if is_scene {
+                 let light_planes = planes(district);
+                 for page in &self.places {
++                    p.set_pipeline(&self.city[page.facade as usize].depth);
+                     page.bind(&mut p);
+                     runs(
+                         &page.scenery,
+@@ -1618,16 +1674,19 @@
+                 if proxy_end>0{self.proxy.draw(&mut p, 0..proxy_end);}
+             }
+         }
+-        let reflect = Mat4::from_translation(Vec3::Y * (-2. * s.p.y))
+-            * Mat4::from_scale(Vec3::new(1., -1., 1.));
+-        let mut rev = u;
+-        rev.vp = (vp * reflect).to_cols_array();
+-        rev.inv = (vp * reflect).inverse().to_cols_array();
+-        rev.eye[1] = -2. * s.p.y - eye.y;
+-        rev.origin[3] = 1.;
+-        gpu.queue
+-            .write_buffer(&self.mirror_buf, 0, bytemuck::bytes_of(&rev));
+-        if mirror_mix > 0. {
++        let mut sea = world::water::visible(
++            &self.water, Vec3::new(eye.x, -s.p.y, eye.z), &main_planes, cutoff,
++        ).peekable();
++        if mirror_mix > 0. && sea.peek().is_some() {
++            let reflect = Mat4::from_translation(Vec3::Y * (-2. * s.p.y))
++                * Mat4::from_scale(Vec3::new(1., -1., 1.));
++            let mut rev = u;
++            rev.vp = (vp * reflect).to_cols_array();
++            rev.inv = (vp * reflect).inverse().to_cols_array();
++            rev.eye[1] = -2. * s.p.y - eye.y;
++            rev.origin[3] = 1.;
++            gpu.queue
++                .write_buffer(&self.mirror_buf, 0, bytemuck::bytes_of(&rev));
+             let mut r = encoder.begin_render_pass(&w::RenderPassDescriptor {
+                 label: Some("planar reflection"),
+                 color_attachments: &[Some(w::RenderPassColorAttachment {
+@@ -1653,28 +1712,21 @@
+             if !rays && reflection_planes.iter().all(|a| a.w >= -15.) {
+                 if proxy_end>0{self.proxy.draw(&mut r, 0..proxy_end);}
+             }
+-            r.set_pipeline(&self.reflected[1]);
+             for page in &self.places {
+                 page.bind(&mut r);
+-                runs(
+-                    &page.scenery,
++                self.city[page.facade as usize].mirror.draw(
++                    &mut r, &page.scenery, &page.above_water.scenery,
+                     |t| in_view(&reflection_planes, t) && near_enough(t, 0.18),
+-                    |ix| r.draw_indexed(ix, 0, 0..1),
+                 );
+             }
+-            r.set_pipeline(&self.mirror_ridge);
+             self.land.bind(&mut r);
+-            runs(
+-                &self.land.scenery,
+-                |t| in_view(&reflection_planes, t),
+-                |ix| r.draw_indexed(ix, 0, 0..1),
+-            );
+-            runs(
+-                &self.land.tiles,
+-                |t| in_view(&reflection_planes, t),
+-                |ix| r.draw_indexed(ix, 0, 0..1),
+-            );
+-            r.set_pipeline(&self.reflected[2]);
++            for (tiles, flags) in [
++                (&self.land.scenery, &self.land.above_water.scenery),
++                (&self.land.tiles, &self.land.above_water.tiles),
++            ] {
++                self.mirror_ridge.draw(&mut r, tiles, flags, |t| in_view(&reflection_planes, t));
++            }
++            r.set_pipeline(&self.reflected[1]);
+             r.draw(0..3, 0..1);
+         }
+         let mut p = encoder.begin_render_pass(&w::RenderPassDescriptor {
+@@ -1725,7 +1777,6 @@
+             }
+             if let Some(outfit) = &self.outfit { outfit.draw(&mut p, 0..outfit.len); }
+         }
+-        p.set_pipeline(&self.place_pipe);
+         // The simulator counts actual indexed submissions, excluding effects,
+         // aircraft, billboards, shadow and mirror work.
+         let mut submitted = 0u64;
+@@ -1733,6 +1784,7 @@
+         // distant glazing and trim on the first settled frame (also for picking).
+         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
+         for page in &self.places {
++            p.set_pipeline(&self.city[page.facade as usize].main);
+             page.bind(&mut p);
+             runs(
+                 &page.scenery,
+@@ -1790,16 +1842,10 @@
+         p.set_pipeline(&self.sea_pipe);
+         p.set_bind_group(2, &self.mirror_group, &[]);
+         p.set_index_buffer(self.grid.slice(..), w::IndexFormat::Uint32);
+-        world::water::visible(
+-            &self.water,
+-            Vec3::new(eye.x, -s.p.y, eye.z),
+-            &main_planes,
+-            cutoff,
+-            |range| {
+-                submitted += range.len() as u64;
+-                p.draw_indexed(range, 0, 0..1)
+-            },
+-        );
++        for range in sea {
++            submitted += range.len() as u64;
++            p.draw_indexed(range, 0, 0..1);
++        }
+         if night {
+             if let Some(traffic) = &self.traffic { traffic.lights(&mut p); }
+         }
+@@ -1900,39 +1946,30 @@
+         include_str!("../shaders/hud.wgsl"),
+     ] {
+         let module = naga::front::wgsl::parse_str(src).unwrap();
+-        naga::valid::Validator::new(
++        let info = naga::valid::Validator::new(
+             naga::valid::ValidationFlags::all(),
+             naga::valid::Capabilities::empty(),
+         )
+         .validate(&module)
+         .unwrap();
++        // Dev uses Vulkan outside Apple. Shader creation runs on the destination
++        // GPU, so cross-compiling Rust alone can't catch translation failures.
++        for entry in &module.entry_points {
++            let pipeline = naga::back::spv::PipelineOptions {
++                shader_stage: entry.stage,
++                entry_point: entry.name.clone(),
++            };
++            let code = naga::back::spv::write_vec(
++                &module, &info, &Default::default(), Some(&pipeline),
++            ).unwrap_or_else(|err| panic!("{}: {err:?}", entry.name));
++            assert_eq!(code.first(), Some(&0x0723_0203));
++        }
+     }
+ }
+ 
+ #[cfg(test)]
+ mod static_upload_tests {
+     use super::*;
+-
+-    #[test]
+-    fn packed_vertices_preserve_survey_positions_and_custom_materials() {
+-        assert_eq!(std::mem::size_of::<SurveyVertex>(), 28);
+-        for (part, tag) in [(3.5, 127), (85., 85), (83., 83), (93., 93)] {
+-            let v = Vertex {
+-                p: [24339.074, 99.29, -17820.],
+-                n: [0.6, -0.8, 0.],
+-                paint: [7545.564, -4.391, 19.6, 16777215.],
+-                part,
+-            };
+-            let p = SurveyVertex::quantize(&v);
+-            assert_eq!(p.xyz, v.p);
+-            assert_eq!(p.normal_class, [0, 0, 0, tag]);
+-            assert_eq!(p.info, v.paint[3]);
+-            assert_eq!(p.u, v.paint[0]);
+-            for i in 0..2 {
+-                assert!((f32::from(p.vw[i]) / 1024. - v.paint[i + 1]).abs() <= 0.00049);
+-            }
+-        }
+-    }
+ 
+     #[test]
+     fn expanding_mist_keeps_the_near_plane_and_both_wings() {
+diff --git a/graphics/src/gpu/benchmark.rs b/graphics/src/gpu/benchmark.rs
+new file mode 100644
+--- /dev/null
++++ b/graphics/src/gpu/benchmark.rs
+@@ -0,0 +1,241 @@
++//! Repeatable wgpu workload. Only built into the desktop test harness.
++//! Measurements exclude readback, display and presentation. Use the same
++//! binary and separate output directories for timing and screenshots.
++use super::*;
++use std::{fs, io::Write, path::Path, time::Instant};
++
++fn pose(id: u8) -> (Vec3, f32, f32) {
++    // 49 is an upward tilt from 03. No sea patch reaches the frustum.
++    if id == 49 {
++        let (p, orbit, _) = pose(3);
++        return (p, orbit, 65f32.to_radians());
++    }
++    // 50 is a low sunset waterline, looking along the skimming run.
++    if id == 50 {
++        return (Vec3::new(137., 4., 9380.), 0., 0.);
++    }
++    let text = if id >= 45 {
++        include_str!("../../../reports/apple163/extra.txt")
++    } else {
++        include_str!("../../../reports/apple163/poses.txt")
++    };
++    let key = if id >= 45 { id } else { (id - 1) % 8 + 1 };
++    let row = text
++        .lines()
++        .map(|l| {
++            l.split_whitespace()
++                .map(|s| s.parse::<f32>().unwrap())
++                .collect::<Vec<_>>()
++        })
++        .find(|row| row[0] == f32::from(key))
++        .unwrap();
++    (
++        Vec3::new(row[1], row[2], row[3]),
++        row[4].to_radians(),
++        row[5].to_radians(),
++    )
++}
++
++fn save(gpu: &Gpu, target: &w::Texture, path: &Path) {
++    let size = target.size();
++    let bytes = u64::from(size.width * size.height * 4);
++    let buf = gpu.device.create_buffer(&w::BufferDescriptor {
++        label: Some("Review RGBA"),
++        size: bytes,
++        usage: w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST,
++        mapped_at_creation: false,
++    });
++    let mut enc = gpu.device.create_command_encoder(&Default::default());
++    enc.copy_texture_to_buffer(
++        target.as_image_copy(),
++        w::TexelCopyBufferInfo {
++            buffer: &buf,
++            layout: w::TexelCopyBufferLayout {
++                offset: 0,
++                bytes_per_row: Some(4 * size.width),
++                rows_per_image: None,
++            },
++        },
++        size,
++    );
++    gpu.queue.submit(Some(enc.finish()));
++    let slice = buf.slice(..);
++    let (tx, rx) = std::sync::mpsc::channel();
++    slice.map_async(w::MapMode::Read, move |x| tx.send(x).unwrap());
++    gpu.device.poll(w::Maintain::Wait);
++    rx.recv().unwrap().unwrap();
++    let mut enc = png::Encoder::new(fs::File::create(path).unwrap(), size.width, size.height);
++    enc.set_color(png::ColorType::Rgba);
++    enc.set_depth(png::BitDepth::Eight);
++    enc.write_header()
++        .unwrap()
++        .write_image_data(&slice.get_mapped_range())
++        .unwrap();
++    buf.unmap();
++}
++
++#[test]
++#[ignore = "Requires a desktop GPU. Set SKYARC_DEV_OUT to the output directory."]
++fn dev_render_review() {
++    let dir = std::path::PathBuf::from(std::env::var_os("SKYARC_DEV_OUT").unwrap());
++    fs::create_dir_all(&dir).unwrap();
++    let selected = std::env::var("SKYARC_VIEWS").ok().map(|s| {
++        s.split(',')
++            .map(|v| v.parse::<u8>().unwrap())
++            .collect::<Vec<_>>()
++    });
++    let frames = std::env::var("SKYARC_DEV_FRAMES")
++        .map(|x| x.parse::<u32>().unwrap())
++        .unwrap_or(0);
++    let msaa = std::env::var("SKYARC_DEV_MSAA")
++        .map(|x| x.parse::<u32>().unwrap())
++        .unwrap_or(1);
++    let profile = std::env::var("SKYARC_DEV_PROFILE").unwrap_or_else(|_| "full".into());
++    assert!(matches!(
++        profile.as_str(),
++        "full" | "eco" | "preview" | "raster"
++    ));
++    let moving = std::env::var_os("SKYARC_DEV_MOVE").is_some();
++    assert!(!moving || frames > 0);
++    assert!(matches!(msaa, 1 | 4));
++    if let Some(ids) = &selected {
++        assert!(!ids.is_empty() && ids.iter().all(|v| matches!(v, 1..=40 | 45..=50)));
++    }
++    let mut times = fs::File::create(dir.join("frames.csv")).unwrap();
++    writeln!(times, "view,frame,encode_ms,total_ms").unwrap();
++    let mut pages = fs::File::create(dir.join("geometry.csv")).unwrap();
++    writeln!(
++        pages,
++        "view,pages,indices,vertex_bytes,index_bytes,land_vertex_bytes"
++    )
++    .unwrap();
++    let size = [1024, 640];
++    let gpu = pollster::block_on(Gpu::open(None, size));
++    assert_eq!(gpu.format, OUTPUT);
++    let target = attachment(&gpu.device, size, gpu.format, 1, w::TextureUsages::COPY_SRC);
++    let view = target.create_view(&Default::default());
++    let mut last = None;
++    let mut renderer = None;
++    for id in (1..=40u8).chain(45..=50) {
++        if selected.as_ref().is_some_and(|s| !s.contains(&id)) {
++            continue;
++        }
++        let map = !(33..=40).contains(&id);
++        assert!(map || profile != "preview");
++        let slot = match id {
++            1..=32 => (id - 1) / 8,
++            33..=40 => (id - 33) / 2,
++            45 | 47 => 1,
++            46 | 48 | 50 => 2,
++            49 => 0,
++            _ => unreachable!(),
++        };
++        let period = [
++            TimeOfDay::Day,
++            TimeOfDay::Dusk,
++            TimeOfDay::Sunset,
++            TimeOfDay::Night,
++        ][slot as usize];
++        if last != Some((period, map)) {
++            drop(renderer.take());
++            gpu.device.poll(w::Maintain::Wait);
++            renderer = Some(if map {
++                let mut atlas = Renderer::build(&gpu, size, msaa, period.bake(), false, Some(127));
++                atlas.test_map_raster = profile == "raster";
++                atlas
++            } else {
++                Renderer::for_period(&gpu, size, msaa, period)
++            });
++            last = Some((period, map));
++        }
++        let scene = renderer.as_ref().unwrap();
++        let mut flight = Session::new(0, true);
++        flight.rays = profile != "raster";
++        let camera = if !map && id % 2 == 0 { 7 } else { 0 };
++        let (p, orbit, look) = if map {
++            pose(id)
++        } else {
++            (flight.sample().p, 0., 0.)
++        };
++        let settings = Settings {
++            camera,
++            orbit,
++            look,
++            time_of_day: period,
++            economy: profile == "eco",
++            fx: profile != "preview",
++            ..Default::default()
++        };
++        let start = Instant::now();
++        loop {
++            let (focus, velocity) = if map {
++                (p, Vec3::ZERO)
++            } else {
++                flight.sample().streaming_focus(camera, Vec3::ZERO)
++            };
++            scene.terrain.borrow_mut().advance(
++                &gpu.device,
++                &scene.land.tiles,
++                focus,
++                velocity,
++                true,
++            );
++            if !scene.map_pending() {
++                break;
++            }
++            assert!(start.elapsed().as_secs() < 30, "settle timeout {id}");
++        }
++        let sum = |f: fn(&Geometry) -> u64| scene.places.iter().map(f).sum::<u64>();
++        writeln!(
++            pages,
++            "{id:02},{},{},{},{},{}",
++            scene.places.len(),
++            sum(|g| g.len as u64),
++            sum(|g| g.v.size()),
++            sum(|g| g.i.size()),
++            scene.land.v.size()
++        )
++        .unwrap();
++        for n in 0..=frames {
++            if moving && !map && n > 0 {
++                flight.update(
++                    std::time::Duration::from_secs_f64(1. / 60.),
++                    Default::default(),
++                );
++            }
++            let settings = if map && moving {
++                Settings {
++                    orbit: orbit
++                        + 24f32.to_radians() * (n as f32 * std::f32::consts::TAU / 240.).sin(),
++                    ..settings
++                }
++            } else {
++                settings
++            };
++            let t = Instant::now();
++            let mut enc = gpu.device.create_command_encoder(&Default::default());
++            if map {
++                scene.draw_map(&gpu, &mut enc, &view, Sample::map(p, 1.), settings, None);
++            } else {
++                scene.draw(&gpu, &mut enc, &view, &flight, settings, None);
++            }
++            let cmd = enc.finish();
++            let encode = t.elapsed().as_secs_f64() * 1e3;
++            gpu.queue.submit(Some(cmd));
++            gpu.device.poll(w::Maintain::Wait);
++            let total = t.elapsed().as_secs_f64() * 1e3;
++            writeln!(times, "{id:02},{n},{encode:.5},{total:.5}").unwrap();
++            if frames == 0
++                || (moving && n % 30 == 0 && std::env::var_os("SKYARC_DEV_SAMPLES").is_some())
++            {
++                let name = if moving {
++                    format!("{id:02}-{n:04}.png")
++                } else {
++                    format!("{id:02}.png")
++                };
++                save(&gpu, &target, &dir.join(name));
++            }
++        }
++        eprintln!("view {id:02} {profile} samples={msaa} {}", scene.stats());
++    }
++}
+diff --git a/graphics/src/gpu/crowns.rs b/graphics/src/gpu/crowns.rs
+--- a/graphics/src/gpu/crowns.rs
++++ b/graphics/src/gpu/crowns.rs
+@@ -3,7 +3,7 @@
+ //! No depth map, screen dependencies or off-camera caster culling.
+ use super::{stream::Stream, world, Mesh, Vec3};
+ use glam::Vec2;
+-use std::cell::Cell;
++use std::cell::{Cell, RefCell};
+ 
+ const SIDE: usize = 128;
+ const STEP: f32 = 12.;
+@@ -43,6 +43,7 @@
+ 
+ #[derive(Default)]
+ pub(super) struct Cache {
++    bins: RefCell<Vec<Vec<Stem>>>,
+     key: Cell<Option<([i32; 3], super::TimeOfDay, [u64; world::TILE_COUNT / 64])>>,
+ }
+ 
+@@ -70,26 +71,13 @@
+                 resident[id / 64] |= 1u64 << (id % 64);
+             }
+         }
+-        if self.key.replace(Some((cell, time, resident))) != Some((cell, time, resident)) {
+-            let mut bins = vec![Vec::new(); HEADERS];
+-            let mut insert = |stem: Stem| {
+-                let [x, y, z, data] = stem;
+-                let h = (data as u32 & 511) as f32 / 14.;
+-                let r = ((data as u32 >> 9) & 511) as f32 / 16.;
+-                let p = Vec3::new(x, y + h * 0.5, z);
+-                if (p - center).length_squared() > 1200. * 1200. {
+-                    return;
+-                }
+-                let uv = (Vec2::new(p.dot(axis), p.dot(up)) - origin) / STEP + 64.;
+-                let e = Vec2::new(r, up.y * h * 0.5 + sun.y * r) / STEP;
+-                let lo = (uv - e).floor().as_ivec2();
+-                let hi = (uv + e).floor().as_ivec2();
+-                for j in lo.y.max(0)..=hi.y.min(127) {
+-                    for i in lo.x.max(0)..=hi.x.min(127) {
+-                        bins[j as usize * SIDE + i as usize].push(stem);
+-                    }
+-                }
+-            };
++        let key = Some((cell, time, resident));
++        if self.key.get() != key {
++            let mut bins = self.bins.borrow_mut();
++            // Previous staging can have been interrupted before its write.
++            // Rebuild from empty cells even after a caught device panic.
++            reset(&mut bins);
++            let mut insert = |stem| scatter(&mut bins, stem, center, axis, up, sun, origin);
+             for &tree in street {
+                 insert(tree);
+             }
+@@ -102,23 +90,98 @@
+                     }
+                 }
+             }
+-            let mut words = vec![[0.; 4]; HEADERS];
+-            for (i, bin) in bins.iter_mut().enumerate() {
+-                // Fixed bound even for steep, densely wooded slopes.
+-                if bin.len() > 29 {
+-                    bin.select_nth_unstable_by(29, |a, b| {
+-                        ((b[3] as u32) & 511).cmp(&((a[3] as u32) & 511))
+-                    });
+-                    bin.truncate(29);
+-                }
+-                words[i] = [words.len() as f32, bin.len() as f32, 0., 0.];
+-                words.extend_from_slice(bin);
+-            }
+-            debug_assert!(words.len() <= WORDS);
+-            queue.write_buffer(buffer, 0, bytemuck::cast_slice(&words));
++            let bytes = truncate(&mut bins);
++            if let Some(mut staging) =
++                queue.write_buffer_with(buffer, 0, wgpu::BufferSize::new(bytes as u64).unwrap())
++            {
++                write_bins(&mut bins, staging.as_mut());
++            } else {
++                // Some adapters do not expose a writable staging view.
++                let mut data = vec![0; bytes];
++                write_bins(&mut bins, &mut data);
++                queue.write_buffer(buffer, 0, &data);
++            }
++            self.key.set(key);
+         }
+         origin
+     }
++}
++
++fn reset(bins: &mut Vec<Vec<Stem>>) {
++    bins.resize_with(HEADERS, Vec::new);
++    for bin in bins {
++        if bin.capacity() > 16 {
++            *bin = Vec::new();
++        } else {
++            bin.clear();
++        }
++    }
++}
++
++fn scatter(
++    bins: &mut [Vec<Stem>],
++    stem: Stem,
++    center: Vec3,
++    axis: Vec3,
++    up: Vec3,
++    sun: Vec3,
++    origin: Vec2,
++) {
++    let [x, y, z, data] = stem;
++    let h = (data as u32 & 511) as f32 / 14.;
++    let r = ((data as u32 >> 9) & 511) as f32 / 16.;
++    let p = Vec3::new(x, y + h * 0.5, z);
++    if (p - center).length_squared() > 1200. * 1200. {
++        return;
++    }
++    let uv = (Vec2::new(p.dot(axis), p.dot(up)) - origin) / STEP + 64.;
++    let e = Vec2::new(r, up.y * h * 0.5 + sun.y * r) / STEP;
++    let lo = (uv - e).floor().as_ivec2();
++    let hi = (uv + e).floor().as_ivec2();
++    for j in lo.y.max(0)..=hi.y.min(127) {
++        for i in lo.x.max(0)..=hi.x.min(127) {
++            bins[j as usize * SIDE + i as usize].push(stem);
++        }
++    }
++}
++
++const STRIDE: usize = std::mem::size_of::<Stem>();
++const PER_CELL: usize = 29;
++const _: () = assert!(HEADERS * (1 + PER_CELL) <= WORDS);
++
++// Keep the prior insertion order, tie-breaks and 29-tree cap, even on
++// dense slopes. Only allocate staging for the entries we will actually use.
++fn truncate(bins: &mut [Vec<Stem>]) -> usize {
++    let mut total = HEADERS;
++    for bin in bins {
++        if bin.len() > PER_CELL {
++            bin.select_nth_unstable_by(PER_CELL, |a, b| {
++                ((b[3] as u32) & 511).cmp(&((a[3] as u32) & 511))
++            });
++            bin.truncate(PER_CELL);
++        }
++        total += bin.len();
++    }
++    total * STRIDE
++}
++
++// Write both sections without reading staging memory or assuming alignment.
++// Retain only small buckets. Scratch payload stays at or below 4 MiB even after
++// visiting every patch of dense forest, plus the fixed Vec headers.
++fn write_bins(bins: &mut [Vec<Stem>], dest: &mut [u8]) {
++    let (headers, body) = dest.split_at_mut(HEADERS * STRIDE);
++    let mut offset = 0;
++    for (header, bin) in headers.chunks_exact_mut(STRIDE).zip(bins) {
++        let word = [(HEADERS + offset / STRIDE) as f32, bin.len() as f32, 0., 0.];
++        header.copy_from_slice(bytemuck::bytes_of(&word));
++        let end = offset + bin.len() * STRIDE;
++        body[offset..end].copy_from_slice(bytemuck::cast_slice(bin));
++        offset = end;
++        if bin.capacity() > 16 {
++            *bin = Vec::new();
++        }
++    }
++    debug_assert_eq!(offset, body.len());
+ }
+ 
+ #[test]
+@@ -136,3 +199,114 @@
+         assert_eq!((bits >> 9) & 511, 275);
+     }
+ }
++
++#[cfg(test)]
++mod parity {
++    use super::*;
++    use crate::period::TimeOfDay;
++
++    // Frozen Build 164 encoder including the CPU copy into staging.
++    fn legacy(bins: &mut [Vec<Stem>], out: &mut Vec<u8>) {
++        let mut words = vec![[0.; 4]; HEADERS];
++        for (i, bin) in bins.iter_mut().enumerate() {
++            if bin.len() > 29 {
++                bin.select_nth_unstable_by(29, |a, b| {
++                    ((b[3] as u32) & 511).cmp(&((a[3] as u32) & 511))
++                });
++                bin.truncate(29);
++            }
++            words[i] = [words.len() as f32, bin.len() as f32, 0., 0.];
++            words.extend_from_slice(bin);
++        }
++        out.clear();
++        out.extend_from_slice(bytemuck::cast_slice(&words));
++    }
++
++    #[test]
++    fn exact_offsets_selection_ties_and_empty_rebuild() {
++        let mut bins = vec![Vec::new(); HEADERS];
++        bins[1].push([5.; 4]);
++        bins[3].resize(500, [9.; 4]);
++        for n in [0, 1, 28, 29, 30, 64, 513] {
++            reset(&mut bins);
++            assert!(bins.iter().all(|b| b.is_empty() && b.capacity() <= 16));
++            for (i, index) in [0, 1, HEADERS - 1].into_iter().enumerate() {
++                for j in 0..n {
++                    bins[index].push([i as f32, j as f32, -1., (j % 8) as f32]);
++                }
++            }
++            let mut expected = vec![];
++            legacy(&mut bins.clone(), &mut expected);
++            let bytes = truncate(&mut bins);
++            let mut out = vec![255; bytes + 1];
++            write_bins(&mut bins, &mut out[1..]);
++            assert_eq!(out[0], 255);
++            assert!(out[1..] == expected);
++            assert!(bins.iter().all(|b| b.capacity() <= 16));
++        }
++    }
++
++    #[test]
++    #[ignore = "CPU benchmark. Uses the same terrain stream source as flight."]
++    #[cfg(not(feature = "survey143"))]
++    fn crown_rebuild_cpu() {
++        use std::time::Instant;
++        let mut input = Vec::new();
++        // Sample real tree instances in a 4x4 tile region. No GPU timing.
++        let center = Vec3::new(-1536., 128., -1024.);
++        for j in -3..=0 {
++            for i in -4..=-1 {
++                let id = (world::SIDE / 2).checked_add_signed(j).unwrap() * world::SIDE
++                    + (world::SIDE / 2).checked_add_signed(i).unwrap();
++                let m = world::detailed_map(id, TimeOfDay::Day.bake(), Some(127));
++                input.extend(stems(&m));
++            }
++        }
++        assert!(input.len() > 100);
++        let mut reuse = vec![Vec::new(); HEADERS];
++        let mut new = vec![];
++        let mut old = vec![];
++        let mut samples = [vec![], vec![]];
++        for k in 0..44 {
++            let sun = [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset][k % 3].sun();
++            let axis = sun.cross(Vec3::Y).normalize();
++            let up = axis.cross(sun);
++            let eye = center + Vec3::X * ((k % 4) as f32 * 128.);
++            let origin = Vec2::new(eye.dot(axis), eye.dot(up));
++            let fill = |bins: &mut [Vec<Stem>]| {
++                for &stem in &input {
++                    scatter(bins, stem, eye, axis, up, sun, origin);
++                }
++            };
++            for which in [k % 2, 1 - k % 2] {
++                let t = Instant::now();
++                if which == 0 {
++                    let mut bins = vec![Vec::new(); HEADERS];
++                    fill(&mut bins);
++                    legacy(&mut bins, &mut old);
++                } else {
++                    reset(&mut reuse);
++                    fill(&mut reuse);
++                    new.resize(truncate(&mut reuse), 0);
++                    write_bins(&mut reuse, &mut new);
++                }
++                if k >= 4 {
++                    samples[which].push(t.elapsed().as_micros());
++                }
++            }
++            assert!(old == new);
++            assert!(new.len() > HEADERS * STRIDE);
++        }
++        eprintln!("trees={} rebuilt=44 byte_match=44", input.len());
++        for (n, row) in samples.iter_mut().enumerate() {
++            row.sort_unstable();
++            eprintln!(
++                "{} n={} lower_median_us={} p95_us={} sorted_us={row:?}",
++                ["before", "after"][n],
++                row.len(),
++                row[19],
++                row[37]
++            );
++        }
++    }
++}
+diff --git a/graphics/src/main.rs b/graphics/src/main.rs
+--- a/graphics/src/main.rs
++++ b/graphics/src/main.rs
+@@ -633,7 +633,7 @@
+         let start = Instant::now();
+         let attrs = Window::default_attributes()
+             .with_visible(false)
+-            .with_title("SkyArc   /   Flight Lab   0.9.6")
++            .with_title(concat!("SkyArc   /   Dev   ", env!("CARGO_PKG_VERSION"), "   /   Build 165"))
+             .with_inner_size(LogicalSize::new(1120, 660))
+             .with_min_inner_size(LogicalSize::new(720, 420));
+         let window = Arc::new(el.create_window(attrs).unwrap());
+diff --git a/graphics/src/world.rs b/graphics/src/world.rs
+--- a/graphics/src/world.rs
++++ b/graphics/src/world.rs
+@@ -1,3 +1,4 @@
++pub(crate) mod survey;
+ pub(crate) mod quad;
+ mod airfield;
+ mod canoes;
+diff --git a/graphics/src/world/survey.rs b/graphics/src/world/survey.rs
+new file mode 100644
+--- /dev/null
++++ b/graphics/src/world/survey.rs
+@@ -0,0 +1,272 @@
++//! Static geometry shared by wgpu and the native Metal renderer.
++//! No backend handles here. The same layout, material eligibility and
++//! ordering must apply to the main image, sun map and planar reflection.
++use super::{Mesh, Tile, Vertex};
++use bytemuck::{Pod, Zeroable};
++use std::ops::Range;
++
++// Static world positions, road UVs and boat offsets keep their full bits.
++// 28 B per vertex vs 44 B in the editor. The last signed byte stores the
++// material family. A zero normal requests reconstruction on a flat facet.
++#[repr(C)]
++#[derive(Clone, Copy, Pod, Zeroable)]
++pub(crate) struct SurveyVertex {
++    pub(crate) xyz: [f32; 3],
++    pub(crate) normal_class: [i8; 4],
++    pub(crate) u: f32,
++    pub(crate) vw: [i16; 2],
++    pub(crate) info: f32,
++}
++pub(crate) const SURVEY_STRIDE: u64 = std::mem::size_of::<SurveyVertex>() as u64;
++const _: () = assert!(
++    SURVEY_STRIDE == 28
++        && std::mem::offset_of!(SurveyVertex, xyz) == 0
++        && std::mem::size_of::<Vertex>() == 44
++);
++impl SurveyVertex {
++    pub(crate) fn quantize(v: &Vertex) -> Self {
++        let [nx, ny, nz] = if v.n == [0.6, -0.8, 0.] {
++            [0; 3]
++        } else {
++            v.n.map(|k| (k * 127.).round() as i8)
++        };
++        let class = if v.part == 3.5 { 127 } else { v.part as i8 };
++        let [u, v1, w, info] = v.paint;
++        let vw = [v1, w].map(|f| (f * 1024.).round() as i16);
++        Self {
++            xyz: v.p,
++            normal_class: [nx, ny, nz, class],
++            u,
++            vw,
++            info,
++        }
++    }
++}
++
++// Standalone Kovik faces all have part=3.5 and an integer material.
++// Use the former class byte for that material. Keep every other bit and
++// index in place; no vertex merging, welding or triangle reordering.
++#[repr(C)]
++#[derive(Clone, Copy, Pod, Zeroable)]
++pub(crate) struct FacadeVertex {
++    pub(crate) xyz: [f32; 3],
++    pub(crate) normal_material: [i8; 4],
++    pub(crate) u: f32,
++    pub(crate) vw: [i16; 2],
++}
++pub(crate) const FACADE_STRIDE: u64 = std::mem::size_of::<FacadeVertex>() as u64;
++const _: () = assert!(FACADE_STRIDE == 24);
++impl FacadeVertex {
++    pub(crate) fn supports(m: &Mesh) -> bool {
++        !m.scenery.is_empty()
++            && m.tiles.is_empty()
++            && !m.vertices.is_empty()
++            && m.vertices.iter().all(Self::eligible)
++    }
++    fn eligible(v: &Vertex) -> bool {
++        let k = v.paint[3];
++        v.part == 3.5 && (k as i8 as f32).to_bits() == k.to_bits()
++    }
++    pub(crate) fn encode(v: &Vertex) -> Self {
++        let mut packed = SurveyVertex::quantize(v);
++        packed.normal_class[3] = packed.info as i8;
++        Self {
++            xyz: packed.xyz,
++            normal_material: packed.normal_class,
++            u: packed.u,
++            vw: packed.vw,
++        }
++    }
++}
++
++fn static_dry(v: &Vertex) -> bool {
++    v.p[1] > 1.0
++        && matches!(
++            v.part,
++            0. | 1. | 3. | 3.5 | 7. | 8. | 9. | 85. | 86. | 89. | 90.
++        )
++}
++
++/// Store a flag per source range. Terrain and scenery can have the same
++/// first index, so the first index alone is not a safe identifier.
++pub(crate) struct MirrorFlags {
++    pub(crate) tiles: Box<[bool]>,
++    pub(crate) scenery: Box<[bool]>,
++}
++impl MirrorFlags {
++    pub(crate) fn new(m: &Mesh, facade: bool) -> Self {
++        // Check source positions before packing. Moving models, lamps and
++        // ray-only exclusions keep the original clip. A one-metre margin
++        // avoids roundoff where interpolated positions meet sea level.
++        let classify = |t: &Tile| {
++            // Preserve early-depth behaviour for distance-limited coplanar
++            // details on mixed pages. These can flicker in moving mirrors.
++            (facade || !m.tiles.is_empty() || t.reach == f32::INFINITY)
++                && !t.far.is_empty()
++                && m.indices[t.far.start as usize..t.far.end as usize]
++                    .iter()
++                    .all(|&i| static_dry(&m.vertices[i as usize]))
++        };
++        Self {
++            tiles: m.tiles.iter().map(classify).collect(),
++            scenery: m.scenery.iter().map(classify).collect(),
++        }
++    }
++}
++
++/// Coalesce only adjacent ranges with the same clip state. Changing their
++/// order changes which fragment wins an equal depth test.
++pub(crate) fn mirror_runs(
++    tiles: &[Tile],
++    flags: &[bool],
++    mut visible: impl FnMut(&Tile) -> bool,
++    mut draw: impl FnMut(bool, Range<u32>),
++) {
++    assert_eq!(tiles.len(), flags.len());
++    let mut pending: Option<(bool, Range<u32>)> = None;
++    for (tile, &dry) in tiles.iter().zip(flags) {
++        if tile.far.is_empty() || !visible(tile) {
++            continue;
++        }
++        if let Some((mode, ix)) = &mut pending {
++            if *mode == dry && ix.end == tile.far.start {
++                ix.end = tile.far.end;
++                continue;
++            }
++        }
++        if let Some((prev, ix)) = pending.replace((dry, tile.far.clone())) {
++            draw(prev, ix);
++        }
++    }
++    if let Some((mode, ix)) = pending {
++        draw(mode, ix);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn packed_vertices_preserve_survey_positions_and_custom_materials() {
++        for (part, tag) in [(3.5, 127), (85., 85), (83., 83), (93., 93)] {
++            let v = Vertex {
++                p: [24339.074, 99.29, -17820.],
++                n: [0.6, -0.8, 0.],
++                paint: [7545.564, -4.391, 19.6, 16777215.],
++                part,
++            };
++            let p = SurveyVertex::quantize(&v);
++            assert_eq!(p.xyz, v.p);
++            assert_eq!(p.normal_class, [0, 0, 0, tag]);
++            assert_eq!((p.u, p.info), (v.paint[0], v.paint[3]));
++            for i in 0..2 {
++                assert!((f32::from(p.vw[i]) / 1024. - v.paint[i + 1]).abs() <= 0.00049);
++            }
++        }
++    }
++
++    #[test]
++    fn compact_facades_keep_every_input_bit_the_shader_consumes() {
++        let mut v = Vertex {
++            p: [24_339.074, 99.29, -17_820.],
++            n: [0.143, -0.81, 0.560],
++            paint: [7545.564, -4.391, 19.6, 0.],
++            part: 3.5,
++        };
++        for k in i8::MIN..=i8::MAX {
++            v.paint[3] = f32::from(k);
++            assert!(FacadeVertex::eligible(&v));
++            let old = SurveyVertex::quantize(&v);
++            let f = FacadeVertex::encode(&v);
++            assert_eq!(old.xyz, f.xyz);
++            assert_eq!(old.normal_class[3], 127);
++            assert_eq!(&old.normal_class[..3], &f.normal_material[..3]);
++            assert_eq!(
++                (old.u, old.vw, old.info),
++                (f.u, f.vw, f32::from(f.normal_material[3]))
++            );
++        }
++        for k in [-129., -0., 0.5, 128., f32::NAN] {
++            v.paint[3] = k;
++            assert!(!FacadeVertex::eligible(&v));
++        }
++        v.paint[3] = 0.;
++        v.part = 3.;
++        assert!(!FacadeVertex::eligible(&v));
++    }
++
++    #[test]
++    fn mirror_fast_path_excludes_moving_and_waterline_vertices() {
++        let mut v = Vertex {
++            p: [0., 1.01, 0.],
++            n: [0.; 3],
++            paint: [0.; 4],
++            part: 3.5,
++        };
++        assert!(static_dry(&v));
++        for part in [4., 6., 10., 57., 70., 83., 87., 88., 91., 101.] {
++            v.part = part;
++            assert!(!static_dry(&v));
++        }
++        v.part = 0.;
++        for y in [-1., 0., 1., f32::NAN] {
++            v.p[1] = y;
++            assert!(!static_dry(&v));
++        }
++    }
++
++    fn tile(id: usize) -> Tile {
++        let start = 3 * id as u32;
++        Tile {
++            id,
++            center: glam::Vec3::ZERO,
++            radius: 1.,
++            reach: 100.,
++            far: start..start + 3,
++        }
++    }
++
++    #[test]
++    fn reflection_keeps_gaps_order_and_state_changes() {
++        let tiles = (0..7).map(tile).collect::<Vec<_>>();
++        let mut draws = vec![];
++        mirror_runs(
++            &tiles,
++            &[true, true, true, true, false, false, true],
++            |t| t.id != 2,
++            |mode, r| draws.push((mode, r)),
++        );
++        assert_eq!(
++            draws,
++            [(true, 0..6), (true, 9..12), (false, 12..18), (true, 18..21)]
++        );
++    }
++    #[test]
++    fn mixed_detail_and_partial_submersion_keep_original_clip() {
++        let mut m = Mesh::default();
++        m.vertices = vec![
++            Vertex {
++                p: [0., 2., 0.],
++                n: [0.; 3],
++                part: 3.5,
++                paint: [0.; 4]
++            };
++            6
++        ];
++        m.indices = (0..6).collect();
++        m.scenery = vec![tile(0), tile(1)];
++        m.vertices[4].p[1] = 0.;
++        assert!(FacadeVertex::supports(&m));
++        assert_eq!(&*MirrorFlags::new(&m, true).scenery, [true, false]);
++        m.vertices[4].part = 4.;
++        assert!(!FacadeVertex::supports(&m));
++        assert_eq!(&*MirrorFlags::new(&m, false).scenery, [false, false]);
++        m.scenery[0].reach = f32::INFINITY;
++        assert_eq!(&*MirrorFlags::new(&m, false).scenery, [true, false]);
++        m.tiles.push(tile(0));
++        m.scenery[0].far = 0..6;
++        let flags = MirrorFlags::new(&m, false);
++        assert_eq!(&*flags.tiles, [true]);
++        assert_eq!(&*flags.scenery, [false, false]);
++    }
++}
+diff --git a/graphics/src/world/water.rs b/graphics/src/world/water.rs
+--- a/graphics/src/world/water.rs
++++ b/graphics/src/world/water.rs
+@@ -24,11 +24,11 @@
+         for i in (0..N).step_by(BLOCK as usize) {
+             let lo = Vec3::new(offset(i), 0., offset(j));
+             let hi = Vec3::new(offset(i + BLOCK), 0., offset(j + BLOCK));
+-            // Bound all eight carriers (sum A = 0.97 m, peak factor 2.49),
+-            // the shore fade and rounding in shader-side position arithmetic.
++            // waves.wgsl bounds eight carriers by 0.97 * 2.49 m. The
++            // sunset gain raises this to 3.334 m. Include rounding margin.
+             patches.push(Patch {
+                 center: (hi + lo) * 0.5,
+-                extent: (hi - lo) * 0.5 + Vec3::new(0.5, 3., 0.5),
++                extent: (hi - lo) * 0.5 + Vec3::new(0.5, 3.5, 0.5),
+             });
+             for z in j..j + BLOCK {
+                 for x in i..i + BLOCK {
+@@ -42,49 +42,69 @@
+     (indices, patches)
+ }
+ 
+-pub fn visible(
+-    patches: &[Patch],
++/// Peek at the first run before encoding reflections. Only the sea pass
++/// samples that texture. The same iterator then supplies the main draw
++/// ranges, so the skip condition exactly matches what would be drawn.
++pub fn visible<'a>(
++    patches: &'a [Patch],
+     center: Vec3,
+     planes: &[Vec4; 4],
+     cutoff: f32,
+-    mut draw: impl FnMut(Range<u32>),
+-) {
++) -> impl Iterator<Item = Range<u32>> + 'a {
+     let sides = planes.map(|s| (s, s.truncate().abs()));
+-    let mut start = None;
+-    for (i, patch) in patches.iter().enumerate() {
+-        let pos = (patch.center + center).extend(1.);
+-        let nearest = (patch.center.abs() - patch.extent).max(Vec3::ZERO);
+-        let inside = nearest.length_squared() <= cutoff * cutoff
+-            && sides
+-                .iter()
+-                .all(|(side, n)| side.dot(pos) >= -n.dot(patch.extent));
+-        let here = i as u32 * COUNT;
+-        if inside {
+-            start.get_or_insert(here);
+-        } else if let Some(begin) = start.take() {
+-            draw(begin..here);
++    let mut patches = patches.iter().enumerate();
++    std::iter::from_fn(move || {
++        let mut run: Option<Range<u32>> = None;
++        for (i, patch) in patches.by_ref() {
++            let pos = (patch.center + center).extend(1.);
++            let nearest = (patch.center.abs() - patch.extent).max(Vec3::ZERO);
++            let inside = nearest.length_squared() <= cutoff * cutoff
++                && sides
++                    .iter()
++                    .all(|(side, n)| side.dot(pos) >= -n.dot(patch.extent));
++            if inside {
++                let here = i as u32 * COUNT;
++                run.get_or_insert(here..here).end = here + COUNT;
++            } else if run.is_some() {
++                break;
++            }
+         }
+-    }
+-    if let Some(begin) = start {
+-        draw(begin..patches.len() as u32 * COUNT);
+-    }
++        run
++    })
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+     #[test]
++    fn peeking_skips_only_empty_views_and_preserves_separate_runs() {
++        let points = [-2., 2., 2., -2., 2., -2., -2., 2.].map(|y| Patch {
++            center: Vec3::new(0., y, 0.),
++            extent: Vec3::ZERO,
++        });
++        let mut runs = visible(&points, Vec3::ZERO, &[Vec4::Y; 4], 2.).peekable();
++        assert_eq!(runs.peek(), Some(&(COUNT..3 * COUNT)));
++        assert_eq!(
++            runs.collect::<Vec<_>>(),
++            [COUNT..3 * COUNT, 4 * COUNT..5 * COUNT, 7 * COUNT..8 * COUNT]
++        );
++        let (_, patches) = grid();
++        assert!(
++            visible(&patches, -Vec3::Y * 151., &[Vec4::Y; 4], f32::INFINITY)
++                .peekable()
++                .peek()
++                .is_none()
++        );
++    }
++    #[test]
+     fn same_grid_and_all_view_edges_are_conservative() {
+         let (indices, patches) = grid();
++        assert!(patches.iter().all(|p| p.extent.y > 0.97 * 2.49 * 1.38));
+         let mut cells = vec![false; (N * N) as usize];
+-        let mut all = Vec::new();
+-        visible(&patches, Vec3::ZERO, &[Vec4::W; 4], f32::INFINITY, |r| {
+-            all.push(r)
+-        });
+-        let mut limited = 0;
+-        visible(&patches, Vec3::ZERO, &[Vec4::W; 4], 4725., |r| {
+-            limited += r.len()
+-        });
++        let all = visible(&patches, Vec3::ZERO, &[Vec4::W; 4], f32::INFINITY).collect::<Vec<_>>();
++        let limited = visible(&patches, Vec3::ZERO, &[Vec4::W; 4], 4725.)
++            .map(|r| r.len())
++            .sum::<usize>();
+         assert!(limited > 0 && limited < indices.len());
+         assert_eq!(all.len(), 1);
+         assert_eq!(all[0], 0..N * N * 6);
+@@ -96,9 +116,9 @@
+             Vec4::new(0., -1., -0.35, 0.),
+         ];
+         let center = Vec3::new(2.3, -6., -1.);
+-        visible(&patches, center, &planes, f32::INFINITY, |r| {
+-            kept[(r.start / COUNT) as usize..(r.end / COUNT) as usize].fill(true)
+-        });
++        for r in visible(&patches, center, &planes, f32::INFINITY) {
++            kept[(r.start / COUNT) as usize..(r.end / COUNT) as usize].fill(true);
++        }
+         assert!(kept.iter().filter(|x| **x).count() < patches.len() / 2);
+         for (i, chunk) in indices.chunks_exact(6).enumerate() {
+             let a = chunk[0];
+@@ -108,7 +128,7 @@
+             assert!(!cells[k]);
+             cells[k] = true;
+             for v in [a, b, a + 1, b + 1] {
+-                for h in [-2.5, 2.5] {
++                for h in [-3.34, -2.5, 2.5, 3.34] {
+                     let p = (Vec3::new(offset(v % (N + 1)), h, offset(v / (N + 1))) + center)
+                         .extend(1.);
+                     if planes.iter().all(|s| s.dot(p) >= 0.) {
+diff --git a/platform/Apple/check-duo.py b/platform/Apple/check-duo.py
+--- a/platform/Apple/check-duo.py
++++ b/platform/Apple/check-duo.py
+@@ -150,3 +150,78 @@
+ 
+ exercise_update()
+ print("PASS • fresh, replacement, stale, delayed, missing, ambiguous and downgrade readbacks")
++
++
++def exercise_native_install():
++    """The deploy path is exercised with a synthetic package and mock device only."""
++    import hashlib
++    import plistlib
++    from unittest.mock import Mock
++    driver = runpy.run_path(str(here / "install-duo.py"))["main"]
++    scope = driver.__globals__
++    sign = scope["sign_native"]
++    scope["wait_for_duo"] = Mock(return_value=("mock-device", "mock-id"))
++    scope["duo"] = Mock(return_value=("mock-device", "mock-id"))
++    scope["build"] = scope["verify"] = Mock(side_effect=AssertionError("unexpected action"))
++    scope["validate"] = Mock()
++    scope["device_build"] = Mock(side_effect=["159", "164"])
++    with tempfile.TemporaryDirectory() as tmp:
++        root = Path(tmp)
++        source, enrolled = root / "Apple.app", root / "enrolled.app"
++        scope["OUTPUT"], scope["APP"] = root, enrolled
++        source.mkdir()
++        enrolled.mkdir()
++        (enrolled / "embedded.mobileprovision").write_bytes(b"test")
++        info = {"CFBundleIdentifier": scope["BUNDLE"] + ".apple",
++                "CFBundleExecutable": "SkyArcApple",
++                "CFBundleSupportedPlatforms": ["iPhoneOS"], "CFBundleVersion": "164"}
++        (source / "Info.plist").write_bytes(plistlib.dumps(info))
++        binary = b"test native binary"
++        (source / "SkyArcApple").write_bytes(binary)
++        sha = hashlib.sha256(binary).hexdigest()
++        ent = plistlib.dumps({"application-identifier": "TEST." + scope["BUNDLE"],
++                              "get-task-allow": True})
++        installs = []
++
++        def run(args, **kwargs):
++            if "--extract-certificates" in args:
++                (kwargs["cwd"] / "codesign0").write_bytes(b"test certificate")
++            elif args[0] == "xcrun":
++                assert args[1:-1] == ["devicectl", "device", "install", "app", "--device", "mock-device"]
++                app = args[-1]
++                assert app != source and scope["app_build"](app) == "164"
++                assert (app / "SkyArcApple").read_bytes() == binary
++                installs.append(app)
++
++        argv = ["install-duo.py", "--native-app", str(source), "--native-sha256", sha]
++        with patch("subprocess.run", side_effect=run), patch("subprocess.check_output", return_value=ent):
++            with patch("sys.argv", argv), contextlib.redirect_stderr(io.StringIO()):
++                try:
++                    driver()
++                    raise AssertionError("accepted native install without --install-only")
++                except SystemExit as error:
++                    assert error.code == 2
++                scope["wait_for_duo"].assert_not_called()
++            with tempfile.TemporaryDirectory(dir=root) as bad:
++                try:
++                    sign(source, Path(bad), "mock-id", "0" * 64)
++                    raise AssertionError("accepted changed binary")
++                except RuntimeError as error:
++                    assert "SHA-256" in str(error)
++            with patch("sys.argv", argv + ["--install-only"]), contextlib.redirect_stdout(io.StringIO()):
++                driver()
++            assert len(installs) == 1 and not installs[0].exists()
++            assert scope["device_build"].call_count == 2
++            assert plistlib.loads((source / "Info.plist").read_bytes()) == info
++            scope["duo"].return_value = ("other", "different-id")
++            with patch("sys.argv", argv + ["--install-only"]), contextlib.redirect_stdout(io.StringIO()):
++                try:
++                    driver()
++                    raise AssertionError("target change did not block the update")
++                except RuntimeError as error:
++                    assert "设备发生变化" in str(error)
++            assert len(installs) == 1
++
++
++exercise_native_install()
++print("PASS • native install-only, frozen binary, isolated signing, target recheck and exact readback")
+diff --git a/platform/Apple/install-duo.py b/platform/Apple/install-duo.py
+--- a/platform/Apple/install-duo.py
++++ b/platform/Apple/install-duo.py
+@@ -10,6 +10,8 @@
+ import re
+ import runpy
+ import secrets
++import shutil
++import tempfile
+ import subprocess
+ import sys
+ import time
+@@ -153,12 +155,14 @@
+     raise RuntimeError("设备未返回可核验的 SkyArc 构建号")
+ 
+ 
+-def install_update(device):
++def install_update(device, app=None):
++    if app is None:
++        app = APP
+     old=device_build(device)
+-    expected=app_build(APP)
++    expected=app_build(app)
+     if not expected.isdigit() or (old is not None and int(expected)<=int(old)):
+         raise RuntimeError(f"设备已有 {old}，待安装为 {expected}，请递增构建号后重新编译。未覆盖或卸载。")
+-    subprocess.run(["xcrun","devicectl","device","install","app","--device",device,APP],
++    subprocess.run(["xcrun","devicectl","device","install","app","--device",device,app],
+                    check=True,stdout=subprocess.PIPE)
+     actual=None
+     for attempt in range(5):
+@@ -172,6 +176,45 @@
+             print(f"{BUNDLE} 设备端回读 {old or '未安装'} → {actual}，构建号一致。",flush=True)
+             return
+     raise RuntimeError(f"未能确认更新，期望构建 {expected}，设备回读 {actual or '未知'}。")
++
++
++def sign_native(source, work, udid, expected_sha256):
++    """Sign a frozen native release in isolation using our validated Duo identity."""
++    validate(APP, udid)
++    info = plistlib.loads((source / "Info.plist").read_bytes())
++    if (info.get("CFBundleIdentifier") != BUNDLE + ".apple"
++            or info.get("CFBundleExecutable") != "SkyArcApple"
++            or info.get("CFBundleSupportedPlatforms") != ["iPhoneOS"]
++            or not str(info.get("CFBundleVersion", "")).isdigit()):
++        raise RuntimeError("需要原生 iPhoneOS 版 SkyArc Apple.app。")
++    if any(p.is_symlink() for p in source.rglob("*")):
++        raise RuntimeError("原生安装包中含有符号链接。")
++    dest = work / "SkyArc.app"
++    shutil.copytree(source, dest)
++    if hashlib.sha256((dest / "SkyArcApple").read_bytes()).hexdigest() != expected_sha256.lower():
++        raise RuntimeError("原生可执行文件与本次构建的 SHA-256 不一致。")
++    info["CFBundleIdentifier"] = BUNDLE
++    (dest / "Info.plist").write_bytes(plistlib.dumps(info))
++    entitlements = plistlib.loads(subprocess.check_output(
++        ["codesign", "-d", "--entitlements", ":-", APP], stderr=subprocess.DEVNULL))
++    if (not entitlements.get("application-identifier", "").endswith("." + BUNDLE)
++            or not entitlements.get("get-task-allow")):
++        raise RuntimeError("现有签名与 SkyArc 的开发权限不一致。")
++    ent = work / "development.plist"
++    ent.write_bytes(plistlib.dumps(entitlements))
++    shutil.copyfile(APP / "embedded.mobileprovision", dest / "embedded.mobileprovision")
++    # Use the exact signing certificate of the validated, provisioned app.
++    subprocess.run(["codesign", "-d", "--extract-certificates", APP], cwd=work,
++                   stderr=subprocess.PIPE, check=True)
++    cert = hashlib.sha1((work / "codesign0").read_bytes()).hexdigest()
++    subprocess.run(["xattr", "-cr", dest], check=True)
++    subprocess.run(["codesign", "--force", "--sign", cert, "--entitlements", ent,
++                    "--generate-entitlement-der", "--timestamp=none", dest],
++                   stderr=subprocess.PIPE, check=True)
++    validate(dest, udid)
++    if app_build(dest) != str(info["CFBundleVersion"]):
++        raise RuntimeError("原生签名包构建号发生变化。")
++    return dest
+ 
+ 
+ def build(udid=None):
+@@ -267,7 +310,13 @@
+                       help="运行已安装的 SkyArc 并检查真机回放，无需重装")
+     opts.add_argument("--wait", type=int, default=0, metavar="SECONDS",
+                       help="等待无线配对完成后，向唯一一台 Duo 安装并测试")
++    parser.add_argument("--native-app", type=Path, help="使用已构建的原生 iPhoneOS 安装包")
++    parser.add_argument("--native-sha256", help="原生可执行文件的构建哈希")
+     args=parser.parse_args()
++    if args.native_app is not None or args.native_sha256 is not None:
++        if not (args.install_only and args.native_app
++                and re.fullmatch(r"[0-9a-fA-F]{64}", args.native_sha256 or "")):
++            parser.error("原生包必须同时提供 --install-only、--native-app 和 --native-sha256。")
+     if args.wait < 0:
+         parser.error("等待秒数不能为负数。")
+     OUTPUT.mkdir(parents=True,exist_ok=True)
+@@ -277,6 +326,15 @@
+     device,udid=wait_for_duo(args.wait)
+     print("已识别 iPhone Duo 真机。",flush=True)
+     if args.check:
++        return
++    if args.native_app:
++        with tempfile.TemporaryDirectory(dir=OUTPUT) as tmp:
++            signed = sign_native(args.native_app.resolve(), Path(tmp), udid, args.native_sha256)
++            if duo() != (device, udid):
++                raise RuntimeError("设备发生变化，未安装。")
++            print("已核对原生包、设备和开发签名，准备更新到 " + app_build(signed), flush=True)
++            install_update(device, signed)
++        print("已安装原生版。未启动游戏或执行真机测试。")
+         return
+     if not args.verify_installed:
+         build(udid)

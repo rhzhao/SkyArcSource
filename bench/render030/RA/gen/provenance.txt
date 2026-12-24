@@ -1,0 +1,6 @@
+date_utc=2026-12-19T21:07:51Z
+crate=/Volumes/SkyArcStorage/Workspace/SkyArcEngine/bench/render030/RA/fglass
+rustc=rustc 1.71.0-nightly (1a5f8bce7 2023-05-26)
+spirv_builder=0.9.0 (render013 builder/Cargo.lock sha256 171b2f7956805919493af5a44e98ac0acd298cd43541a8f55901c55c13b9e0c0)
+spirv_cross bin_sha256=aa02be3ae4e25f0146fded99c1bc4b58c229501cb3fed5670975fdae685768d7
+msl_version=30000 metal_compile=none
