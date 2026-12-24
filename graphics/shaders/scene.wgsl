@@ -22,7 +22,18 @@ fn unpack_survey(vertex:Survey)->MeshIn{
 // A common set of warped erosion channels, bedding planes and fracture
 // lines on the two sides of the LOD transition. Project in three dimensions
 // so even the steepest cliffs retain a grain at grazing view angles.
-fn crags(p:vec3f,foot:f32)->vec3f{
+struct CragField{tint:vec3f,seam:f32,grit:f32}
+// Terms of landscape() that hills_lit() would otherwise repeat at the same
+// point. Negative scalars mean "not evaluated here".
+struct TerrainShare{crag:CragField,cragged:bool,relief:f32,hull:f32,open:f32}
+fn no_share()->TerrainShare{
+ return TerrainShare(CragField(vec3f(0.),0.,0.),false,-1.,-1.,-1.);
+}
+fn crag_color(f:CragField,foot:f32)->vec3f{
+ let fine=1.+(1.-smoothstep(.7,6.,foot))*f.grit;
+ return f.tint*fine*f.seam;
+}
+fn crag_field(p:vec3f)->CragField{
  let t=vec2f(.77*p.x-.64*p.z,.81*p.y+.17*p.x+.072*p.z);
  let warp=noise(p.xz*.011+vec2f(p.y*.004))-.5;
  let q=t+vec2f(warp*14.,5.*warp);
@@ -35,14 +46,14 @@ fn crags(p:vec3f,foot:f32)->vec3f{
  let cut=smoothstep(.014,.108,gully);
  let stone=.72+.34*cut+.63*(scree-.5)+.5*(fold-.21);
  let bands=noise(vec2f(.096*q.x,.37*q.y+1.18*scree));
- let fine=1.+(1.-smoothstep(.7,6.,foot))*(.59*(bands-.5)+.34*(grain-.5));
+ let grit=.59*(bands-.5)+.34*(grain-.5);
  // A long, tilted gneiss bed cut by two sets of steep joints.
  let bedrock=p.y+.26*p.x-.11*p.z+75.*noise3(p*.0037)+13.*fault;
  let layers=noise(vec2f(.049*bedrock,.007*q.x+fault*.25));
  let splits=abs(noise(vec2f(q.x*.043+warp,.005*p.y))-.49);
  let patina=mix(vec3f(.087,.105,.126),vec3f(.231,.204,.18),smoothstep(.14,.86,.37*layers+.41*joint+.22*fault));
  let ledge=1.-smoothstep(.03,.12,abs(layers-.48));
- return patina*stone*fine*(.72+.33*smoothstep(.012,.095,splits)+.10*ledge);
+ return CragField(patina*stone,.72+.33*smoothstep(.012,.095,splits)+.10*ledge,grit);
 }
 // A 320 m melt band follows elevation. A fixed, continuous offset lets
 // nearby ridges share snowfields without a straight horizontal paint line.
@@ -79,7 +90,13 @@ fn resort_sand(base:vec3f,p:vec3f,n:vec3f)->vec3f{
  let sand=vec3f(.74,.56,.33)*(.77+.23*drift+.18*r)*(.52+.48*smoothstep(.26,1.95,p.y));
  return mix(base,sand,shelf);
 }
-fn ridge_color(p:vec3f,n:vec3f)->vec3f{
+// A fully eclipsed vertex cannot get darker. Skip the horizon lookup.
+fn relief_umbra(baked:f32,p:vec3f)->f32{
+ if baked>=1. {return baked;}
+ return max(baked,horizon_shadow(p));
+}
+fn ridge_color(p:vec3f,n:vec3f)->vec3f{return ridge_shared(p,n,no_share());}
+fn ridge_shared(p:vec3f,n:vec3f,share:TerrainShare)->vec3f{
  let v=noise((p.xz+vec2f(p.y*.16,p.y*.10))*.015);
  let c=noise(p.xz*.0024);
  let rock=smoothstep(.166,.51,1.-n.y+.163*v);
@@ -87,7 +104,13 @@ fn ridge_color(p:vec3f,n:vec3f)->vec3f{
  let scale=length(p-g.origin.xyz-g.eye.xyz)*.0013;
  let clump=noise(p.xz*.049+vec2f(c,.08*p.y));
  let trees=mix(.87+.29*c,.49+.92*clump,smoothstep(.09,.38,v)*(1.-smoothstep(700.,1120.,p.y)));
- let ridge=mix(grass*trees,crags(p,scale)*(.65+.48*v+.31*c),rock);
+ var cliff=vec3f(0.);
+ if rock>0. {
+    var field=share.crag;
+    if !share.cragged {field=crag_field(p);}
+    cliff=crag_color(field,scale)*(.65+.48*v+.31*c);
+ }
+ let ridge=mix(grass*trees,cliff,rock);
  var stone=ridge;
  if p.y>SNOW_START{
     let snow=snowpack(p,n,v);
@@ -157,29 +180,37 @@ fn city_shade(p:vec3f,local:vec3f,dist:f32)->f32{
 // Both the permanent survey and the streaming tiles use the same paving.
 // No dependency on residency of a nearby tile, including in the mirror.
 fn hills(s:Surface)->vec4f{
- return hills_lit(s,city_shade(s.local,s.p,length(s.p-g.eye.xyz)));
+ return hills_lit(s,city_shade(s.local,s.p,length(s.p-g.eye.xyz)),
+                  max(.01,length(fwidth(s.local))),no_share());
 }
-fn hills_lit(s:Surface,city:f32)->vec4f{
+// The caller takes the footprint before any varying branch. landscape() must
+// call this, never hills(): a derivative inside a distance test is undefined.
+fn hills_lit(s:Surface,city:f32,footprint:f32,share:TerrainShare)->vec4f{
  let n=normalize(s.n);let p=s.local;
  let q=p.xz-g.pavement[0].xy;
  let airport=abs(q.x+150.)<710. && abs(q.y)<2210. && p.y>20.;
- let footprint=max(.01,length(fwidth(s.local)));
  if at_night(){
     if airport || all(abs(p.xz-vec2f(2496.,-3072.))<vec2f(2048.,2560.)) {return tonemap(fog(night_scene(s,p,n,footprint),s.p));}
     return tonemap(fog(night_rock(p,n,normalize(g.eye.xyz-s.p)),s.p));
  }
- var rock=city_floor(ridge_color(p,n),p,footprint);
+ var rock=city_floor(ridge_shared(p,n,share),p,footprint);
  if airport {rock=runway(rock,q,.5,length(s.p-g.eye.xyz),footprint);}
  // No direct sun (twilight): no direct term, no cloud shadow projected
  // along a below-horizon sun. The sky fill below is unchanged.
  let nosun=no_direct_sun();
  var direct=0.;
  var cloud=1.;
- let ridge_shadow=max(s.paint.w,horizon_shadow(p));
+ var ridge_shadow=share.relief;
+ if ridge_shadow<0. {ridge_shadow=relief_umbra(s.paint.w,p);}
  var hull=1.;
- if !nosun && p.y>= -4. && (p.y<60. || abs(p.y-738.)<5.) {hull=vessel_sun(p,0.);}
+ if !nosun && p.y>= -4. && (p.y<60. || abs(p.y-738.)<5.) {
+    hull=share.hull;
+    if hull<0. {hull=vessel_sun(p,0.);}
+ }
  if !nosun {
-    direct=sat(dot(n,g.sun.xyz))*(1.-.97*ridge_shadow)*(1.-avenue_opacity(p,vec3f(1e6),0.))*city*hull;
+    var open=share.open;
+    if open<0. {open=1.-avenue_opacity(p,vec3f(1e6),0.);}
+    direct=sat(dot(n,g.sun.xyz))*(1.-.97*ridge_shadow)*open*city*hull;
     cloud=1.-.52*smoothstep(.42,.72,noise((p.xz+g.sun.xz*(2600.-p.y)/max(.02,g.sun.y))*.0005));
  }
  let dusk=twilight();
@@ -670,7 +701,7 @@ fn landscape(s:Surface)->vec4f{
  if at_night(){return tonemap(fog(night_scene(s,p,n,footprint),s.p));}
  let runway_q=p.xz-g.pavement[0].xy;
  let airport=abs(runway_q.x+150.)<710.&&abs(runway_q.y)<2210.;
- if base&&dist>=5180.&&!airport{return hills(s);}
+ if base&&dist>=5180.&&!airport{return hills_lit(s,city_shade(p,s.p,dist),footprint,no_share());}
  // Twilight: no solar shadow rays or shadow maps. Every receiver takes the
  // uniform umbra state (vis 0), so sky fill, contact darkening and
  // reflections remain while the direct and cast-shadow terms vanish.
@@ -678,11 +709,17 @@ fn landscape(s:Surface)->vec4f{
  var vis=0.;
  var city=1.;
  var jet=1.;
+ // The only fragments that read the shared terms are the ones that write them.
+ let blended=base && !airport && dist>3290.;
+ var share=no_share();
  let landing=airport && (base || (s.part==1. && n.y>.9)) && g.flap.w<.5 && g.controls.w>.90 && g.power.w<12.;
  if !nosun {
     let plane=flight_sun(s.p);
     if landing {jet=plane;}
-    vis=select(plane,1.,landing)*crown_sun(p,dist);
+    // Past CROWN_END (1240 m) this is exactly 1-avenue_opacity(p,vec3f(1e6),0.).
+    let open=crown_sun(p,dist);
+    if blended {share.open=open;}
+    vis=select(plane,1.,landing)*open;
     if base || s.part==1. || s.part==7. || s.part==86. || s.part==89. || s.part==90. || s.part==3. {vis*=detail_sun(p,dist);}
     // Keep the value for the blend into hills. Never trace it twice.
     city=city_shade(p,s.p,dist);
@@ -697,7 +734,9 @@ fn landscape(s:Surface)->vec4f{
        let nl=min(1.,abs(dot(n,g.sun.xyz)));
        let slope=sqrt(max(0.,1.-nl*nl))/max(nl,.14);
        let bias=select(0.,clamp(1.42*slope+.12,.6,10.25),afloat);
-       vis*=vessel_sun(p,bias);
+       let hull=vessel_sun(p,bias);
+       if blended {share.hull=hull;}
+       vis*=hull;
     }
     if s.part==86. || s.part==89. {vis*=1.-.97*s.occlusion.x;}
     if architectural_surface(s.part) && vis>.04 && dot(n,g.sun.xyz)>.0 {
@@ -812,17 +851,23 @@ fn landscape(s:Surface)->vec4f{
    c=mix(vec3f(.61,.467,.261)*(.79+.26*v),c,smoothstep(.55,5.8,p.y+2.*coarse));
    let rock_detail=fbm(vec2f(p.x*.031+p.z*.026,p.y*.064+sin(p.z*.004)*.66));
    let cliff=fbm(vec2f((p.z+p.x*.67)*.018,p.y*.009+coarse));
-   let strata=fbm(vec2f((p.x-p.z)*.02,(p.y+p.x*.037+p.z*.17)*.151));
+   var strata=0.;
+   if rock>0. {strata=fbm(vec2f((p.x-p.z)*.02,(p.y+p.x*.037+p.z*.17)*.151));}
    c*=.4+v*.45+rock_detail*.27;
    c*=mix(1.,.49+cliff*.52+strata*.44,rock);
    let grove=(1.-smoothstep(.31,.58,1.-n.y))*smoothstep(15.,100.,p.y)*(1.-smoothstep(760.,1190.,p.y));
-   c=mix(c,vec3f(.013,.067,.034)*(.48+noise(p.xz*.25)*.91),grove*smoothstep(.32,.65,coarse));
+   if grove>0. {c=mix(c,vec3f(.013,.067,.034)*(.48+noise(p.xz*.25)*.91),grove*smoothstep(.32,.65,coarse));}
    let gulley=fbm(vec2f((p.x*.75-p.z)*.0065+coarse*.82,(p.y+p.z*.26)*.019));
-   let canopy=noise(p.xz*.134+coarse)+.39*noise(p.xz*.284);
+   var canopy=0.;
+   if grove>0. {canopy=noise(p.xz*.134+coarse)+.39*noise(p.xz*.284);}
    let local=mix(1.,.32+.99*canopy,grove);
    c*=local*(.75+.43*gulley)*(.88+.22*cliff);
-   let outcrop=crags(p,footprint)*(.61+.57*gulley+.35*v);
-   c=mix(c,outcrop,.84*rock*(1.-smoothstep(890.,1270.,p.y-400.*rock+(v-.5)*262.)));
+   let ledges=.84*rock*(1.-smoothstep(890.,1270.,p.y-400.*rock+(v-.5)*262.));
+   if ledges>0. {
+      let field=crag_field(p);
+      if blended {share.crag=field;share.cragged=true;}
+      c=mix(c,crag_color(field,footprint)*(.61+.57*gulley+.35*v),ledges);
+   }
    c*=1.-.19*smoothstep(.42,.76,rock_detail)*rock;
    if p.y>SNOW_START {
       let snow=snowpack(p,n,v);
@@ -832,7 +877,8 @@ fn landscape(s:Surface)->vec4f{
    if rock*exposed>.001 {
       n=normalize(mix(n,rock_face(p,n,footprint),rock*exposed));
    }
-   let relief_shadow=max(s.paint.w,horizon_shadow(p));
+   let relief_shadow=relief_umbra(s.paint.w,p);
+   if blended {share.relief=relief_shadow;}
    vis*=1.-.97*relief_shadow;
    c*=1.-.2*relief_shadow;
    // Shore dunes, crushed rock, dark wet sand and cultivated meadows.
@@ -893,7 +939,10 @@ fn landscape(s:Surface)->vec4f{
    // Do not erase the distant engineered runway during the approach.
 
    if dist>2170.&&!airport{
-     return mix(tonemap(fog(land_radiance(c,p,n,dist,light*vis,s.part,s.paint.rgb),s.p)),hills_lit(s,city),smoothstep(3290.,5180.,dist));
+     let foreground=tonemap(fog(land_radiance(c,p,n,dist,light*vis,s.part,s.paint.rgb),s.p));
+     // The blend weight is exactly zero up to 3290 m.
+     if dist<=3290. {return foreground;}
+     return mix(foreground,hills_lit(s,city,footprint,share),smoothstep(3290.,5180.,dist));
    }
 
  }else if s.part>=90.{
