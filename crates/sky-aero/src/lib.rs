@@ -62,6 +62,18 @@ pub enum Aerodynamics {
     /// Humid gas properties and local section flow, enabled since Build 161.
     #[default]
     LocalFlow,
+    /// LocalFlow with twice the air-brake drag, for live battle flights since
+    /// Dev 237. Identical to LocalFlow, bit for bit, while the brake is shut.
+    Battle237,
+}
+impl Aerodynamics {
+    /// Multiplier on every panel's air-brake drag coefficient.
+    pub(crate) fn brake_gain(self) -> f32 {
+        match self {
+            Self::Reference160 | Self::LocalFlow => 1.,
+            Self::Battle237 => 2.,
+        }
+    }
 }
 #[derive(Clone, Copy, Default)]
 struct Ground {

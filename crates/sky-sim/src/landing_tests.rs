@@ -634,6 +634,87 @@ fn a_player_can_stop_wait_and_take_off_again() {
     }
 }
 
+/// The automatic retard is for flight only. Holding the air brake from the
+/// approach to a stop must not disturb the rollout, the parking hold, a
+/// ground run-up or the next takeoff.
+#[test]
+fn battle_brake_allows_landing_parking_and_another_takeoff() {
+    let mut flight = player(BASE);
+    flight.enable_battle_aero();
+    let mut touched = false;
+    for _ in 0..120 * 90 {
+        let f = flight
+            .step(PilotInput {
+                air_brake: true,
+                wheel_brake: touched,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(f.end, End::Flying, "t{}", f.tick);
+        touched |= f.state[27] != 0.;
+        if flight.parked() {
+            break;
+        }
+    }
+    assert!(touched && flight.parked());
+    // On the wheels the lever works normally with the air brake still out.
+    let mut last = None;
+    for _ in 0..50 {
+        last = Some(
+            flight
+                .step(PilotInput {
+                    throttle_rate: 0.45,
+                    air_brake: true,
+                    wheel_brake: true,
+                    ..Default::default()
+                })
+                .unwrap(),
+        );
+        assert!(flight.parked());
+    }
+    let last = last.unwrap();
+    assert!(last.extra[0] > 0.18 && last.state[47] > 0.18);
+    let mut before = [0f64; 2]; // speed, pitch
+    for _ in 0..120 * 40 {
+        let f = flight
+            .step(PilotInput {
+                keys: [i8::from(before[0] > 85. && before[1] < 0.14), 0, 0],
+                throttle_rate: 0.45,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(f.end, End::Flying, "takeoff t{}", f.tick);
+        before = [f.extra[6], f.extra[9]];
+        if f.extra[7] > 30. {
+            return;
+        }
+    }
+    panic!("did not take off again");
+}
+
+/// With power still set, the retard ends once the wheels are down: a tick
+/// that starts airborne runs at idle, one that starts on the ground does not.
+#[test]
+fn battle_brake_returns_a_set_throttle_at_touchdown() {
+    let mut flight = player(BASE);
+    flight.enable_battle_aero();
+    flight.lever.set(0.3);
+    let (mut grounded, mut seen) = (false, [false; 2]);
+    for _ in 0..240 {
+        let f = flight
+            .step(PilotInput {
+                air_brake: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(f.end, End::Flying, "t{}", f.tick);
+        assert_eq!(f.extra[0], if grounded { 0.3 } else { 0. }, "t{}", f.tick);
+        seen[usize::from(grounded)] = true;
+        grounded = f.state[27] != 0.;
+    }
+    assert!(seen[0] && seen[1]);
+}
+
 /// The ground hold must not shorten a landing. An interactive rollout matches
 /// the plain sky-aero one bit for bit, wheel brakes down to walking pace and
 /// a fast unbraked roll at closed throttle alike.

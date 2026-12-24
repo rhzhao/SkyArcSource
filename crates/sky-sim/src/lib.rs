@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 pub mod broken;
 mod assist;
+#[cfg(test)]
+mod brake_tests;
 pub mod clock;
 mod field;
 #[cfg(test)]
@@ -195,6 +197,13 @@ impl Flight {
         self.aero = version;
         self.plane.set_aerodynamics(version);
     }
+    /// Battle flight model: doubled air-brake drag in Sim and Arcade, and in
+    /// Arcade the air brake also holds the engines at idle while airborne.
+    /// Live flights only. Recordings keep the version they were flown with.
+    /// Belongs to this flight: call it again after creating a new one.
+    pub fn enable_battle_aero(&mut self) {
+        self.set_aerodynamics(Aerodynamics::Battle237);
+    }
     /// Test and scenario hook: replace the initial velocity and attitude
     /// before the first tick. Gear and spool keep their launch values.
     #[cfg(test)]
@@ -276,12 +285,23 @@ impl Flight {
         }
         let above = self.state[1] as f64
             - sky_world::relief::floor(self.state[0] as f64, self.state[2] as f64);
-        self.pilot_event(input.event, above)?;
+        // Braking overrides the engine command only. The lever itself stays
+        // where the pilot left it, so releasing the brake restores it exactly.
+        // Throttle keys and the boost toggle are therefore ignored meanwhile.
+        // Speed hold would push against the brake and is disengaged instead.
+        let retard = self.aero == Aerodynamics::Battle237
+            && self.mode == Profile::Arcade
+            && !self.grounded
+            && input.air_brake;
+        if !(retard && input.event == Event::ToggleBoost) {
+            self.pilot_event(input.event, above)?;
+        }
         let [pitch, roll, yaw] = self.keys.sample(input);
-        if input.throttle_rate != 0. && self.hold {
+        if (retard || input.throttle_rate != 0.) && self.hold {
             self.set_hold(false);
         }
-        self.lever.advance(input.throttle_rate);
+        self.lever
+            .advance(if retard { 0. } else { input.throttle_rate });
         let humidity = self.weather.advance(self.tick, &self.state[..3], above);
         let wind = self.weather.wind;
         self.plane.environment(wind, humidity)?;
@@ -348,7 +368,7 @@ impl Flight {
             pitch: cmd as f32,
             roll: roll_in as f32,
             yaw: pedal as f32,
-            throttle: self.lever.command(),
+            throttle: if retard { 0. } else { self.lever.command() },
             gear: self.gear,
             sas: self.sas,
             air_brake: input.air_brake,
@@ -425,7 +445,8 @@ impl Flight {
             if self.end == End::Flying { bed } else { 0. },
         );
         let extra = [
-            self.lever.lever,
+            // Cockpit lever and readout follow the automatic retard.
+            if retard { 0. } else { self.lever.lever },
             cmd,
             extra_g,
             state[6] as f64 + self.turn.rate[0] * scale,

@@ -70,6 +70,12 @@ pub(crate) fn forces(m: &mut Model, b: &mut Body, step: Step, air: &Air, commit:
 
     // 1. Aerodynamic surfaces. Ground effect acts on horizontal lifting panels.
     let airbrake = m.actuated_airbrake;
+    // Legacy ignores the aerodynamics version, as it does for the air model.
+    let brake_gain = if m.sky_profile == 0 {
+        1.0
+    } else {
+        m.aerodynamics.brake_gain()
+    };
     let state = surface::FlowState {
         angular_velocity: b.angular_velocity_body,
         center: b.center_of_mass_body,
@@ -77,6 +83,7 @@ pub(crate) fn forces(m: &mut Model, b: &mut Body, step: Step, air: &Air, commit:
         velocity_body: v_body,
         mach,
         airbrake,
+        brake_gain,
     };
     for s in &mut m.surfaces[..m.surface_count] {
         let (drag, lift) = if s.lift_normal_body.y > 0.75 {
@@ -259,6 +266,42 @@ mod tests {
             );
             assert_ne!(prev.0, m.surfaces[0].last_total_force_body);
         }
+    }
+    #[test]
+    fn battle_air_doubles_only_the_air_brake_drag() {
+        use crate::Aerodynamics::{Battle237, LocalFlow};
+        // Force along the flight path (N, positive = drag).
+        let drag = |profile, version, brake| {
+            let mut m = crate::airframe::new(0., 0.6);
+            m.sky_profile = profile;
+            m.aerodynamics = version;
+            m.actuated_airbrake = brake;
+            let air = atmosphere::local(&m, 0.);
+            let mut b = m.body;
+            b.velocity_world = Vec3::new(0., 0., -200.);
+            let step = Step {
+                yaw: 0.,
+                brake: 0.,
+                dt: crate::DT as f32,
+                ground: Ground {
+                    fallback: -1000.,
+                    ..Ground::default()
+                },
+            };
+            forces(&mut m, &mut b, step, &air, false);
+            b.accumulated_force_world.z
+        };
+        for profile in [1, 2] {
+            let clean = drag(profile, LocalFlow, 0.);
+            assert_eq!(clean, drag(profile, Battle237, 0.));
+            let old = drag(profile, LocalFlow, 1.) - clean;
+            let new = drag(profile, Battle237, 1.) - clean;
+            assert!(
+                old > 50_000. && (new / old - 2.).abs() < 0.001,
+                "{old} {new}"
+            );
+        }
+        assert_eq!(drag(0, LocalFlow, 1.), drag(0, Battle237, 1.));
     }
     #[test]
     fn ground_effect_fades_with_height() {
