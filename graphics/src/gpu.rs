@@ -674,6 +674,229 @@ const QUADCUT_STEPS: &[(&str, &str, u8)] = &[
     ("baseline", "full_tail", COAST_ALL),
 ];
 
+#[cfg(test)]
+const SUB_CITY0: u8 = 1 << 0;
+#[cfg(test)]
+const SUB_CITYF: u8 = 1 << 1;
+#[cfg(test)]
+const SUB_TRAFFIC: u8 = 1 << 2;
+#[cfg(test)]
+const SUB_RIDGE_SCENERY: u8 = 1 << 3;
+#[cfg(test)]
+const SUB_RIDGE_FAR: u8 = 1 << 4;
+#[cfg(test)]
+const SUB_NEAR_LAND: u8 = 1 << 5;
+#[cfg(test)]
+const SUB_ALL: u8 =
+    SUB_CITY0 | SUB_CITYF | SUB_TRAFFIC | SUB_RIDGE_SCENERY | SUB_RIDGE_FAR | SUB_NEAR_LAND;
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct QuadPerf2Stats {
+    city0_draws: u32,
+    city0_tris: u64,
+    cityf_draws: u32,
+    cityf_tris: u64,
+    traffic_tris: u64,
+    ridge_scenery_draws: u32,
+    ridge_scenery_tris: u64,
+    ridge_far_draws: u32,
+    ridge_far_tris: u64,
+    near_tiles: u32,
+    near_tris: u64,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuadPerf2Fs {
+    Real,
+    Flat,
+    Fwidth,
+}
+#[cfg(test)]
+impl QuadPerf2Fs {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Real => "real",
+            Self::Flat => "flat",
+            Self::Fwidth => "fwidth",
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QuadPerf2Config {
+    coast_mask: u8,
+    sub_mask: u8,
+    fs: QuadPerf2Fs,
+}
+
+#[cfg(test)]
+struct QuadPerf2DiagPipes {
+    ridge_flat: w::RenderPipeline,
+    land_flat: w::RenderPipeline,
+    city0_flat: w::RenderPipeline,
+    cityf_flat: w::RenderPipeline,
+    ridge_fwidth: w::RenderPipeline,
+    land_fwidth: w::RenderPipeline,
+}
+
+#[cfg(test)]
+const QUADPERF2_DIAG_WGSL: &str = "
+struct Surface{
+ @builtin(position) clip:vec4f,@location(0) p:vec3f,@location(1) n:vec3f,
+ @location(2) paint:vec4f,@location(3) local:vec3f,@location(4) @interpolate(flat) part:f32,@location(5) occlusion:vec2f
+}
+@fragment fn diag_flat_fs(s:Surface)->@location(0) vec4f{
+ return vec4f(s.n*0.5+vec3f(0.5),1.0);
+}
+@fragment fn diag_fwidth_fs(s:Surface)->@location(0) vec4f{
+ let fw=length(fwidth(s.local));
+ return vec4f(s.n*0.5+vec3f(0.5+fw*1e-6),1.0);
+}
+";
+
+#[cfg(test)]
+#[allow(dead_code)]
+const QUADPERF2_STEPS: &[(&str, &str, QuadPerf2Config)] = &[
+    (
+        "warmup",
+        "warmup",
+        QuadPerf2Config {
+            coast_mask: COAST_ALL,
+            sub_mask: SUB_ALL,
+            fs: QuadPerf2Fs::Real,
+        },
+    ),
+    (
+        "baseline",
+        "full_head",
+        QuadPerf2Config {
+            coast_mask: COAST_ALL,
+            sub_mask: SUB_ALL,
+            fs: QuadPerf2Fs::Real,
+        },
+    ),
+    (
+        "control",
+        "base_sky_air",
+        QuadPerf2Config {
+            coast_mask: COAST_SKY | COAST_AIR,
+            sub_mask: 0,
+            fs: QuadPerf2Fs::Real,
+        },
+    ),
+    (
+        "land_sub",
+        "only_ridge_scenery",
+        QuadPerf2Config {
+            coast_mask: COAST_SKY | COAST_AIR | COAST_LAND,
+            sub_mask: SUB_RIDGE_SCENERY,
+            fs: QuadPerf2Fs::Real,
+        },
+    ),
+    (
+        "land_sub",
+        "only_ridge_far",
+        QuadPerf2Config {
+            coast_mask: COAST_SKY | COAST_AIR | COAST_LAND,
+            sub_mask: SUB_RIDGE_FAR,
+            fs: QuadPerf2Fs::Real,
+        },
+    ),
+    (
+        "land_sub",
+        "only_near_land",
+        QuadPerf2Config {
+            coast_mask: COAST_SKY | COAST_AIR | COAST_LAND,
+            sub_mask: SUB_NEAR_LAND,
+            fs: QuadPerf2Fs::Real,
+        },
+    ),
+    (
+        "land_sub",
+        "full_land_only",
+        QuadPerf2Config {
+            coast_mask: COAST_SKY | COAST_AIR | COAST_LAND,
+            sub_mask: SUB_RIDGE_SCENERY | SUB_RIDGE_FAR | SUB_NEAR_LAND,
+            fs: QuadPerf2Fs::Real,
+        },
+    ),
+    (
+        "city_sub",
+        "only_city0",
+        QuadPerf2Config {
+            coast_mask: COAST_SKY | COAST_AIR | COAST_CITY,
+            sub_mask: SUB_CITY0,
+            fs: QuadPerf2Fs::Real,
+        },
+    ),
+    (
+        "city_sub",
+        "only_cityf",
+        QuadPerf2Config {
+            coast_mask: COAST_SKY | COAST_AIR | COAST_CITY,
+            sub_mask: SUB_CITYF,
+            fs: QuadPerf2Fs::Real,
+        },
+    ),
+    (
+        "city_sub",
+        "only_traffic",
+        QuadPerf2Config {
+            coast_mask: COAST_SKY | COAST_AIR | COAST_CITY,
+            sub_mask: SUB_TRAFFIC,
+            fs: QuadPerf2Fs::Real,
+        },
+    ),
+    (
+        "fs_probe",
+        "flat_ridge_far",
+        QuadPerf2Config {
+            coast_mask: COAST_SKY | COAST_AIR | COAST_LAND,
+            sub_mask: SUB_RIDGE_FAR,
+            fs: QuadPerf2Fs::Flat,
+        },
+    ),
+    (
+        "fs_probe",
+        "flat_near_land",
+        QuadPerf2Config {
+            coast_mask: COAST_SKY | COAST_AIR | COAST_LAND,
+            sub_mask: SUB_NEAR_LAND,
+            fs: QuadPerf2Fs::Flat,
+        },
+    ),
+    (
+        "fs_probe",
+        "flat_city_all",
+        QuadPerf2Config {
+            coast_mask: COAST_SKY | COAST_AIR | COAST_CITY,
+            sub_mask: SUB_CITY0 | SUB_CITYF,
+            fs: QuadPerf2Fs::Flat,
+        },
+    ),
+    (
+        "fs_probe",
+        "fwidth_land_all",
+        QuadPerf2Config {
+            coast_mask: COAST_SKY | COAST_AIR | COAST_LAND,
+            sub_mask: SUB_RIDGE_FAR | SUB_NEAR_LAND,
+            fs: QuadPerf2Fs::Fwidth,
+        },
+    ),
+    (
+        "baseline",
+        "full_tail",
+        QuadPerf2Config {
+            coast_mask: COAST_ALL,
+            sub_mask: SUB_ALL,
+            fs: QuadPerf2Fs::Real,
+        },
+    ),
+];
+
 pub struct Renderer {
     pub(crate) post: crate::post::Post,
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -688,6 +911,14 @@ pub struct Renderer {
     test_map_raster: bool,
     #[cfg(test)]
     test_coast_mask: std::cell::Cell<u8>,
+    #[cfg(test)]
+    test_quadperf2_sub: std::cell::Cell<u8>,
+    #[cfg(test)]
+    test_quadperf2_fs: std::cell::Cell<QuadPerf2Fs>,
+    #[cfg(test)]
+    test_quadperf2_stats: std::cell::Cell<QuadPerf2Stats>,
+    #[cfg(test)]
+    test_quadperf2_pipes: Option<QuadPerf2DiagPipes>,
     crown_cache: crowns::Cache,
     crowns: w::Buffer,
     shadow: w::TextureView,
@@ -1442,6 +1673,68 @@ impl Renderer {
         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
         let plume_pipe = pipe("plume_vs", "plume_fs", &[], true);
+        #[cfg(test)]
+        let test_quadperf2_pipes = std::env::var_os("SKYARC_DEV_QUADPERF2")
+            .is_some_and(|v| {
+                matches!(
+                    v.to_string_lossy().trim(),
+                    "1" | "true" | "TRUE" | "yes" | "on" | "sweep"
+                )
+            })
+            .then(|| {
+                let diag_shader = d.create_shader_module(w::ShaderModuleDescriptor {
+                    label: Some("QuadPerf2 diag FS"),
+                    source: w::ShaderSource::Wgsl(QUADPERF2_DIAG_WGSL.into()),
+                });
+                let diag_targets = [Some(w::ColorTargetState {
+                    format: gpu.format,
+                    blend: None,
+                    write_mask: w::ColorWrites::ALL,
+                })];
+                let diag_pipe = |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout]| {
+                    d.create_render_pipeline(&w::RenderPipelineDescriptor {
+                        label: Some(fs),
+                        layout: Some(&general),
+                        vertex: w::VertexState {
+                            module: &shader,
+                            entry_point: Some(vs),
+                            buffers,
+                            compilation_options: Default::default(),
+                        },
+                        fragment: Some(w::FragmentState {
+                            module: &diag_shader,
+                            entry_point: Some(fs),
+                            targets: &diag_targets,
+                            compilation_options: Default::default(),
+                        }),
+                        primitive: w::PrimitiveState {
+                            cull_mode: None,
+                            ..Default::default()
+                        },
+                        depth_stencil: Some(w::DepthStencilState {
+                            format: DEPTH,
+                            depth_write_enabled: true,
+                            depth_compare: w::CompareFunction::GreaterEqual,
+                            stencil: Default::default(),
+                            bias: Default::default(),
+                        }),
+                        multisample: w::MultisampleState {
+                            count: samples,
+                            ..Default::default()
+                        },
+                        multiview: None,
+                        cache: None,
+                    })
+                };
+                QuadPerf2DiagPipes {
+                    ridge_flat: diag_pipe("ridge_vs", "diag_flat_fs", &survey),
+                    land_flat: diag_pipe("land_vs", "diag_flat_fs", &packed),
+                    city0_flat: diag_pipe("settlement_vs", "diag_flat_fs", &survey),
+                    cityf_flat: diag_pipe("facade_vs", "diag_flat_fs", &facade),
+                    ridge_fwidth: diag_pipe("ridge_vs", "diag_fwidth_fs", &survey),
+                    land_fwidth: diag_pipe("land_vs", "diag_fwidth_fs", &packed),
+                }
+            });
         Self {
             post: crate::post::Post::new(gpu, size),
                     #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -1464,6 +1757,14 @@ impl Renderer {
             test_map_raster: false,
             #[cfg(test)]
             test_coast_mask: std::cell::Cell::new(COAST_ALL),
+            #[cfg(test)]
+            test_quadperf2_sub: std::cell::Cell::new(SUB_ALL),
+            #[cfg(test)]
+            test_quadperf2_fs: std::cell::Cell::new(QuadPerf2Fs::Real),
+            #[cfg(test)]
+            test_quadperf2_stats: std::cell::Cell::new(QuadPerf2Stats::default()),
+            #[cfg(test)]
+            test_quadperf2_pipes,
             crown_cache: Default::default(),
             weather,
             compare,
@@ -2177,6 +2478,24 @@ impl Renderer {
                 }
             }
         }
+        #[cfg(test)]
+        let (has_city0, has_cityf, has_traffic, has_ridge_scenery, has_ridge_far, has_near_land, q2_fs) = {
+            let sub = self.test_quadperf2_sub.get();
+            (
+                sub & SUB_CITY0 != 0,
+                sub & SUB_CITYF != 0,
+                sub & SUB_TRAFFIC != 0,
+                sub & SUB_RIDGE_SCENERY != 0,
+                sub & SUB_RIDGE_FAR != 0,
+                sub & SUB_NEAR_LAND != 0,
+                self.test_quadperf2_fs.get(),
+            )
+        };
+        #[cfg(not(test))]
+        let (has_city0, has_cityf, has_traffic, has_ridge_scenery, has_ridge_far, has_near_land) =
+            (true, true, true, true, true, true);
+        #[cfg(test)]
+        let mut q2_stats = QuadPerf2Stats::default();
         // The simulator counts actual indexed submissions, excluding effects,
         // aircraft, billboards, shadow and mirror work.
         let mut submitted = 0u64;
@@ -2185,9 +2504,38 @@ impl Renderer {
             // distant glazing and trim on the first settled frame (also for picking).
             let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
             for page in &self.places {
+                if !page.facade {
+                    if !has_city0 {
+                        continue;
+                    }
+                } else if !has_cityf {
+                    continue;
+                }
+                #[cfg(test)]
+                let use_real_city = q2_fs == QuadPerf2Fs::Real;
+                #[cfg(not(test))]
+                let use_real_city = true;
+                #[cfg(test)]
+                {
+                    let city_pipe = if q2_fs == QuadPerf2Fs::Flat {
+                        let dp = self
+                            .test_quadperf2_pipes
+                            .as_ref()
+                            .expect("SKYARC_DEV_QUADPERF2=1 required for diag FS");
+                        if page.facade {
+                            &dp.cityf_flat
+                        } else {
+                            &dp.city0_flat
+                        }
+                    } else {
+                        &self.city[page.facade as usize].main
+                    };
+                    p.set_pipeline(city_pipe);
+                }
+                #[cfg(not(test))]
                 p.set_pipeline(&self.city[page.facade as usize].main);
                 page.bind(&mut p);
-                if let Some(pure) = if !page.facade {
+                if let Some(pure) = if !page.facade && use_real_city {
                     self.city_pure35.as_ref()
                 } else {
                     None
@@ -2206,6 +2554,11 @@ impl Renderer {
                                 });
                                 bound_pure = is_pure;
                             }
+                            #[cfg(test)]
+                            {
+                                q2_stats.city0_draws += 1;
+                                q2_stats.city0_tris += ix.len() as u64 / 3;
+                            }
                             submitted += ix.len() as u64;
                             p.draw_indexed(ix, 0, 0..1)
                         },
@@ -2215,6 +2568,16 @@ impl Renderer {
                         &page.scenery,
                         |t| in_view(&main_planes, t) && near_enough(t, detail_range),
                         |ix| {
+                            #[cfg(test)]
+                            {
+                                if page.facade {
+                                    q2_stats.cityf_draws += 1;
+                                    q2_stats.cityf_tris += ix.len() as u64 / 3;
+                                } else {
+                                    q2_stats.city0_draws += 1;
+                                    q2_stats.city0_tris += ix.len() as u64 / 3;
+                                }
+                            }
                             submitted += ix.len() as u64;
                             p.draw_indexed(ix, 0, 0..1)
                         },
@@ -2222,8 +2585,15 @@ impl Renderer {
                 }
             }
 
-            if let Some(traffic) = &self.traffic {
-                submitted += traffic.draw(&mut p, &gpu.queue, s.p + eye, s.time, &main_planes, cutoff);
+            if has_traffic {
+                if let Some(traffic) = &self.traffic {
+                    let t_ix = traffic.draw(&mut p, &gpu.queue, s.p + eye, s.time, &main_planes, cutoff);
+                    #[cfg(test)]
+                    {
+                        q2_stats.traffic_tris += t_ix / 3;
+                    }
+                    submitted += t_ix;
+                }
             }
         }
         let visible = |tile: &Tile| in_view(&main_planes, tile);
@@ -2233,41 +2603,85 @@ impl Renderer {
         // resident tiles. Never traverse the full map once per forest pass.
         let mut near = [None; stream::SLOTS];
         let mut active_count = 0;
-        if has_land {
+        let collect_near = (has_land && has_near_land) || has_trees;
+        if has_land && (has_ridge_scenery || has_ridge_far) {
+            #[cfg(test)]
+            {
+                let ridge_p = match q2_fs {
+                    QuadPerf2Fs::Real => &self.ridge_pipe,
+                    QuadPerf2Fs::Flat => {
+                        &self
+                            .test_quadperf2_pipes
+                            .as_ref()
+                            .expect("SKYARC_DEV_QUADPERF2=1 required for diag FS")
+                            .ridge_flat
+                    }
+                    QuadPerf2Fs::Fwidth => {
+                        &self
+                            .test_quadperf2_pipes
+                            .as_ref()
+                            .expect("SKYARC_DEV_QUADPERF2=1 required for diag FS")
+                            .ridge_fwidth
+                    }
+                };
+                p.set_pipeline(ridge_p);
+            }
+            #[cfg(not(test))]
             p.set_pipeline(&self.ridge_pipe);
             self.land.bind(&mut p);
-            runs(
-                &self.land.scenery,
-                |t| in_view(&main_planes, t),
-                |ix| { submitted += ix.len() as u64; p.draw_indexed(ix, 0, 0..1) },
-            );
-            runs(
-                &self.land.tiles,
-                |t| {
-                    if !visible(t) {
-                        return false;
-                    }
-                    if !fine(t) {
-                        return true;
-                    }
-                    let Some(mesh) = terrain.active.get(&t.id) else {
-                        return true;
-                    };
-                    near[active_count] = Some((t, mesh));
-                    active_count += 1;
-                    false
-                },
-                |ix| {
-                    submitted += ix.len() as u64;
-                    p.draw_indexed(ix, 0, 0..1)
-                },
-            );
-            p.set_pipeline(&self.land_pipe);
-            for (_, m) in near[..active_count].iter().flatten() {
-                submitted += m.cut as u64;
-                m.draw(&mut p, 0..m.cut);
+            if has_ridge_scenery {
+                runs(
+                    &self.land.scenery,
+                    |t| in_view(&main_planes, t),
+                    |ix| {
+                        #[cfg(test)]
+                        {
+                            q2_stats.ridge_scenery_draws += 1;
+                            q2_stats.ridge_scenery_tris += ix.len() as u64 / 3;
+                        }
+                        submitted += ix.len() as u64;
+                        p.draw_indexed(ix, 0, 0..1)
+                    },
+                );
             }
-        } else if has_trees {
+            if has_ridge_far {
+                runs(
+                    &self.land.tiles,
+                    |t| {
+                        if !visible(t) {
+                            return false;
+                        }
+                        if !fine(t) {
+                            return true;
+                        }
+                        let Some(mesh) = terrain.active.get(&t.id) else {
+                            return true;
+                        };
+                        near[active_count] = Some((t, mesh));
+                        active_count += 1;
+                        false
+                    },
+                    |ix| {
+                        #[cfg(test)]
+                        {
+                            q2_stats.ridge_far_draws += 1;
+                            q2_stats.ridge_far_tris += ix.len() as u64 / 3;
+                        }
+                        submitted += ix.len() as u64;
+                        p.draw_indexed(ix, 0, 0..1)
+                    },
+                );
+            } else if collect_near {
+                for t in &self.land.tiles {
+                    if visible(t) && fine(t) {
+                        if let Some(mesh) = terrain.active.get(&t.id) {
+                            near[active_count] = Some((t, mesh));
+                            active_count += 1;
+                        }
+                    }
+                }
+            }
+        } else if collect_near {
             for t in &self.land.tiles {
                 if visible(t) && fine(t) {
                     if let Some(mesh) = terrain.active.get(&t.id) {
@@ -2277,6 +2691,42 @@ impl Renderer {
                 }
             }
         }
+        if has_land && has_near_land {
+            #[cfg(test)]
+            {
+                let land_p = match q2_fs {
+                    QuadPerf2Fs::Real => &self.land_pipe,
+                    QuadPerf2Fs::Flat => {
+                        &self
+                            .test_quadperf2_pipes
+                            .as_ref()
+                            .expect("SKYARC_DEV_QUADPERF2=1 required for diag FS")
+                            .land_flat
+                    }
+                    QuadPerf2Fs::Fwidth => {
+                        &self
+                            .test_quadperf2_pipes
+                            .as_ref()
+                            .expect("SKYARC_DEV_QUADPERF2=1 required for diag FS")
+                            .land_fwidth
+                    }
+                };
+                p.set_pipeline(land_p);
+            }
+            #[cfg(not(test))]
+            p.set_pipeline(&self.land_pipe);
+            for (_, m) in near[..active_count].iter().flatten() {
+                #[cfg(test)]
+                {
+                    q2_stats.near_tiles += 1;
+                    q2_stats.near_tris += m.cut as u64 / 3;
+                }
+                submitted += m.cut as u64;
+                m.draw(&mut p, 0..m.cut);
+            }
+        }
+        #[cfg(test)]
+        self.test_quadperf2_stats.set(q2_stats);
         if has_sea {
             p.set_pipeline(&self.sea_pipe);
             p.set_bind_group(2, &self.mirror_group, &[]);
@@ -2286,7 +2736,7 @@ impl Renderer {
                 p.draw_indexed(range, 0, 0..1);
             }
         }
-        if has_city && night {
+        if has_city && has_traffic && night {
             if let Some(traffic) = &self.traffic { traffic.lights(&mut p); }
         }
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -2603,6 +3053,60 @@ mod static_upload_tests {
         assert_eq!(drops.len(), bits.len());
         for &b in &bits {
             assert!(drops.contains(&(COAST_ALL & !b)));
+        }
+    }
+    #[test]
+    fn quadperf2_schedule_and_wgsl_are_valid() {
+        let sub_bits = [
+            SUB_CITY0,
+            SUB_CITYF,
+            SUB_TRAFFIC,
+            SUB_RIDGE_SCENERY,
+            SUB_RIDGE_FAR,
+            SUB_NEAR_LAND,
+        ];
+        assert_eq!(sub_bits.iter().copied().fold(0u8, |a, b| a | b), SUB_ALL);
+        assert_eq!(SUB_ALL, 0x3f);
+        for (i, &b) in sub_bits.iter().enumerate() {
+            assert_eq!(b.count_ones(), 1);
+            for &other in &sub_bits[i + 1..] {
+                assert_eq!(b & other, 0);
+            }
+        }
+        assert_eq!(QUADPERF2_STEPS.first().map(|s| s.1), Some("warmup"));
+        assert_eq!(QUADPERF2_STEPS.get(1).map(|s| s.1), Some("full_head"));
+        assert_eq!(QUADPERF2_STEPS.last().map(|s| s.1), Some("full_tail"));
+        let mut names = std::collections::HashSet::new();
+        for &(_, name, cfg) in QUADPERF2_STEPS {
+            assert!(names.insert(name), "duplicate quadperf2 step {name}");
+            assert!(cfg.coast_mask <= COAST_ALL);
+            assert!(cfg.sub_mask <= SUB_ALL);
+            if cfg.fs == QuadPerf2Fs::Fwidth {
+                assert_eq!(cfg.coast_mask & COAST_CITY, 0);
+            }
+        }
+        let module = naga::front::wgsl::parse_str(QUADPERF2_DIAG_WGSL).unwrap();
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap();
+        let entries: Vec<_> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(entries, ["diag_flat_fs", "diag_fwidth_fs"]);
+        for entry in &module.entry_points {
+            let pipeline = naga::back::spv::PipelineOptions {
+                shader_stage: entry.stage,
+                entry_point: entry.name.clone(),
+            };
+            let code = naga::back::spv::write_vec(
+                &module,
+                &info,
+                &Default::default(),
+                Some(&pipeline),
+            )
+            .unwrap_or_else(|err| panic!("{}: {err:?}", entry.name));
+            assert_eq!(code.first(), Some(&0x0723_0203));
         }
     }
 }
