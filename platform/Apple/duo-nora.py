@@ -83,7 +83,7 @@ def summarize(rows):
                 rejected=sum(int(r['skips']) for r in rows))
 
 
-ARMS = ('A','VS','VO','V','G','GS','FS','F','F2','GP')
+ARMS = ('A','VS','VO','V','G','GS','FS','F','F2','GP','FB','FR')
 SIZES = {1:(1536,1081,2853,2007), 2:(2853,2007,2853,2007)}
 BUNDLE = 'org.skyarc.flightlab'
 # Official 218 A1 generated Metal sources. V arms use the same shaders.

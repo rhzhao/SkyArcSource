@@ -18,9 +18,11 @@ pub(super) enum Arm {
     F,
     F2,
     GP,
+    FB,
+    FR,
 }
-pub(super) const ARMS: [Arm; 10] =
-    [Arm::A, Arm::VS, Arm::VO, Arm::V, Arm::G, Arm::GS, Arm::FS, Arm::F, Arm::F2, Arm::GP];
+pub(super) const ARMS: [Arm; 12] =
+    [Arm::A, Arm::VS, Arm::VO, Arm::V, Arm::G, Arm::GS, Arm::FS, Arm::F, Arm::F2, Arm::GP, Arm::FB, Arm::FR];
 impl Arm {
     // 218 experiments are closed. Kept so former call sites stay A.
     pub(super) const fn terrain(self) -> bool { false }
@@ -31,12 +33,14 @@ impl Arm {
             Self::A => "A", Self::VS => "VS", Self::VO => "VO", Self::V => "V",
             Self::G => "G", Self::GS => "GS", Self::FS => "FS", Self::F => "F",
             Self::F2 => "F2", Self::GP => "GP",
+            Self::FB => "FB",
+            Self::FR => "FR",
         }
     }
     /// Arms that swap MSL libraries. VS/VO/V are Rust-side (V1) and use A libraries.
     pub(super) const fn library_dir(self) -> Option<&'static str> {
         match self {
-            Self::G | Self::GS | Self::FS | Self::F | Self::F2 | Self::GP => Some(self.name()),
+            Self::G | Self::GS | Self::FS | Self::F | Self::F2 | Self::GP | Self::FB | Self::FR => Some(self.name()),
             Self::A | Self::VS | Self::VO | Self::V => None,
         }
     }
@@ -113,7 +117,7 @@ mod tests {
             assert_eq!(Arm::from_args(&bad,true).0, Arm::A);
         }
         assert_eq!(Arm::from_args(&args("??"),true).1, "??");
-        assert_eq!(ARMS.iter().filter(|a| a.library_dir().is_some()).count(), 6);
+        assert_eq!(ARMS.iter().filter(|a| a.library_dir().is_some()).count(), 8);
         assert_eq!(Arm::from_args(&[],true), (Arm::A, "A".to_string()));
         assert_eq!(Arm::from_args(&["--experiment218".to_string(),"B".to_string()],true).1, "experiment218-closed");
     }
