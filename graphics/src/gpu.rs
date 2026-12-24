@@ -135,10 +135,8 @@ fn scene_source() -> std::borrow::Cow<'static, str> {
         }
         return shader.into();
     }
-    #[cfg(any())]
-    { stream::trial::shader(arc49::textured(SCENE, 11).into()) }
     #[cfg(not(any()))]
-    { stream::trial::shader(SCENE.into()) }
+    { SCENE.into() }
 }
 pub const OUTPUT: w::TextureFormat = w::TextureFormat::Rgba8UnormSrgb;
 const DEPTH: w::TextureFormat = w::TextureFormat::Depth32Float;
@@ -454,7 +452,7 @@ impl Geometry {
         };
         let stems = crowns::stems(&m);
         // Index 65535 is Metal's 16-bit restart marker.
-        let small = m.vertices.len() < 65536 && !stream::trial::wide();
+        let small = m.vertices.len() < 65536;
         drop(m.vertices);
         let (i, index_format) = if small {
             (
