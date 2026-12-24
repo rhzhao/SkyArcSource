@@ -1,6 +1,4 @@
-//! Build159 frame uniforms without wgpu. Field order, packing and values
-//! follow `gpu.rs` (`Uniforms` / `draw_scene`) exactly so the generated MSL
-//! can read the same `Globals` block as `common.wgsl`.
+//! Dev frame layout with an Apple-only shadow origin appended at the end.
 use crate::{
     period::TimeOfDay,
     session::{Sample, Session},
@@ -9,7 +7,7 @@ use crate::{
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 
-/// Mirrors `Globals` in shaders/common.wgsl: 5 matrices, then 27 vec4s.
+/// Common Globals prefix, then the shared caster/receiver origin.
 #[repr(C)]
 #[derive(Pod, Zeroable, Clone, Copy, Debug, PartialEq)]
 pub(super) struct Uniforms {
@@ -43,6 +41,7 @@ pub(super) struct Uniforms {
     pub atmosphere: [f32; 4],
     pub canopy_origin: [f32; 4],
     pub parallel_field: [f32; 4],
+    pub leaf_center: [f32; 4],
 }
 
 /// Cabin camera index in Dev (`settings.camera == 7`).
@@ -134,6 +133,7 @@ pub(super) fn make(
         aero: [mist.wing, f.state[18], f.state[19], s.v.y],
         pavement: sky_world::FIELD,
         parallel_field: sky_world::PARALLEL,
+        leaf_center: leaf_center(sun, s.p + eye),
         climate: [
             session.map_or(0., |v| v.weather as f32),
             session.map_or(0., |v| v.wind()[0]),
@@ -213,6 +213,15 @@ pub(super) fn make(
     }
 }
 
+// Compute this once. Rasterization, receivers and the CPU cache key must
+// agree even if the unrounded eye lies exactly on a half-cell boundary.
+fn leaf_center(sun: Vec3, eye: Vec3) -> [f32; 4] {
+    let right = sun.cross(Vec3::Y).normalize();
+    let up = right.cross(sun);
+    let snap = |a: Vec3| (a.dot(eye) / 12.).round_ties_even() * 12.;
+    [snap(right), snap(up), snap(sun), 0.]
+}
+
 impl Uniforms {
     /// Planar sea reflection camera (Dev `rev`): reflect about the sea
     /// plane y = -origin.y in local space and flag `origin.w` = 1.
@@ -249,7 +258,7 @@ mod tests {
 
     #[test]
     fn layout_matches_common_wgsl_globals() {
-        assert_eq!(size_of::<Uniforms>(), 5 * 64 + 27 * 16);
+        assert_eq!(size_of::<Uniforms>(), 5 * 64 + 28 * 16);
         assert_eq!(size_of::<Uniforms>() % 16, 0);
         assert_eq!(offset_of!(Uniforms, eye), 320);
         assert_eq!(offset_of!(Uniforms, size), 320 + 8 * 16);
@@ -260,6 +269,7 @@ mod tests {
         assert_eq!(offset_of!(Uniforms, atmosphere), 320 + 24 * 16);
         assert_eq!(offset_of!(Uniforms, canopy_origin), 320 + 25 * 16);
         assert_eq!(offset_of!(Uniforms, parallel_field), 320 + 26 * 16);
+        assert_eq!(offset_of!(Uniforms, leaf_center), 320 + 27 * 16);
     }
 
     #[test]

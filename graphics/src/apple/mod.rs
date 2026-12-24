@@ -7,15 +7,18 @@ mod fx;
 mod geometry;
 mod host;
 mod inputs;
+mod instruments;
 mod notes;
 mod pipeline;
 mod ray;
 pub(crate) mod render;
 #[cfg(all(test, target_os = "macos"))]
 mod review;
-mod scene;
 mod route;
+mod scene;
+mod stages;
 mod trace;
+mod trial;
 mod ui;
 use crate::session::Session;
 use camera::Camera;
@@ -64,7 +67,7 @@ struct Hit {
     h: f32,
     action: Action,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Ui {
     mode: u8,
     period: u8,
@@ -96,6 +99,7 @@ struct Touch {
 struct Client {
     gpu: Renderer,
     ui: Ui,
+    painter: instruments::Painter,
     hits: Vec<Hit>,
     cam: Camera,
     size: Vec2,
@@ -112,6 +116,7 @@ struct Client {
     rt: bool,
     verify: bool,
     tour: Option<usize>,
+    trial: Option<trial::Trial>,
     start: Instant,
     last: Instant,
     last_hud: Instant,
@@ -131,6 +136,7 @@ impl Client {
         };
         let mut c = Self {
             gpu: Renderer::new(layer).expect("Apple Metal renderer"),
+            painter: instruments::Painter::default(),
             ui: Ui {
                 loading: true,
                 quality: arg("--quality").unwrap_or(1).min(2),
@@ -154,6 +160,7 @@ impl Client {
             active: true,
             rt: !args.iter().any(|s| s == "--rt-off"),
             verify: args.iter().any(|s| s == "--verify" || s == "--verify-tour"),
+            trial: trial::Trial::new(&args),
             tour: args.iter().any(|s| s == "--verify-tour").then_some(0),
             start: now,
             last: now,
@@ -166,7 +173,7 @@ impl Client {
         if args.iter().any(|s| s == "--map") {
             c.action(Action::Map)
         }
-        if args.iter().any(|s| s == "--fly") {
+        if c.trial.is_some() || args.iter().any(|s| s == "--fly") {
             c.action(Action::Start)
         }
         c
@@ -181,6 +188,9 @@ impl Client {
         self.last = Instant::now();
         self.dirty = true;
         if !on {
+            if let Some(t) = self.trial.as_mut() {
+                t.interrupt();
+            }
             self.keys.clear();
             self.touch.clear();
             self.points.clear();
@@ -286,6 +296,9 @@ impl Client {
     }
     fn text(&mut self, _text: &str) {}
     fn key(&mut self, k: &str, pressed: bool) {
+        if self.trial.is_some() {
+            return;
+        }
         if !pressed {
             self.keys.remove(k);
             return;
@@ -320,6 +333,9 @@ impl Client {
         self.action(a)
     }
     fn pointer(&mut self, id: u64, phase: u8, x: f32, y: f32) {
+        if self.trial.is_some() {
+            return;
+        }
         let p = Vec2::new(x, y);
         if !p.is_finite() {
             return;
@@ -567,6 +583,20 @@ impl Client {
         if !self.dirty && !self.redraw && !fly && !self.gpu.pump() {
             return;
         }
+        if let Some(t) = self.trial.as_mut().filter(|_| self.gpu.ready()) {
+            let Some(s) = self.session.as_mut() else {
+                self.trial = None;
+                return;
+            };
+            if !t.advance(s, now) {
+                if t.finished(now) {
+                    self.trial = None;
+                    self.action(Action::Home);
+                }
+                return;
+            }
+            self.ui.period = t.period;
+        }
         let input = self.controls();
         let out = [w, h].map(|x| (x * scale).round().clamp(1., 8192.) as u32);
         let elapsed = self.start.elapsed().as_secs_f32();
@@ -598,7 +628,9 @@ impl Client {
                 if input.throttle_rate != 0. {
                     s.throttle_target = None;
                 }
-                s.update(dt, input);
+                if self.trial.is_none() {
+                    s.update(dt, input);
+                }
                 if self.ui.paused != s.paused {
                     self.ui.paused = s.paused;
                     self.dirty = true;
@@ -606,6 +638,10 @@ impl Client {
             }
             let f = s.sample();
             let (eye, local) = camera::flight(&f, self.ui.view, self.orbit, w / h);
+            let (eye, local) = self
+                .trial
+                .as_ref()
+                .map_or((eye, local), |t| t.pose.camera(w / h));
             v.eye = eye;
             v.vp = local;
             v.pose = f;
@@ -626,6 +662,17 @@ impl Client {
         if self.ui.rt != v.rays {
             self.ui.rt = v.rays;
             self.dirty = true
+        }
+        if self.dirty || !fly {
+            self.painter.invalidate();
+        }
+        if let Some(bitmap) = self.painter.take() {
+            let before = Instant::now();
+            self.hits = bitmap.hits;
+            self.gpu.overlay(bitmap.size, &bitmap.data);
+            if let Some(t) = self.trial.as_mut() {
+                t.hud = before.elapsed().as_secs_f64() * 1e3;
+            }
         }
         if self.dirty || (fly || v.map) && (now - self.last_hud).as_millis() > 130 {
             self.ui.marks.clear();
@@ -655,13 +702,30 @@ impl Client {
             }
             let sc = scale.min(2.);
             let dim = [w, h].map(|x| (x * sc).round().max(1.) as u32);
-            let (data, hits) = ui::paint(&self.ui, dim[0] as usize, dim[1] as usize, sc);
-            self.hits = hits;
-            self.gpu.overlay(dim, &data);
+            if self.dirty || !fly || self.verify || !self.painter.request(&self.ui, dim, sc) {
+                let before = Instant::now();
+                let (data, hits) = ui::paint(&self.ui, dim[0] as usize, dim[1] as usize, sc);
+                self.hits = hits;
+                self.gpu.overlay(dim, &data);
+                if let Some(t) = self.trial.as_mut() {
+                    t.hud = before.elapsed().as_secs_f64() * 1e3;
+                }
+            }
             self.last_hud = now;
         }
         self.dirty = false;
-        self.redraw = !self.gpu.draw(out, v, self.session.as_ref(), self.verify);
+        self.redraw = !self.gpu.draw(
+            out,
+            v,
+            self.session.as_ref(),
+            self.verify,
+            self.trial.as_mut().filter(|_| fly),
+        );
+        if self.redraw && fly {
+            if let Some(t) = self.trial.as_mut() {
+                t.rejected();
+            }
+        }
         if !self.redraw {
             self.frames += 1
         }

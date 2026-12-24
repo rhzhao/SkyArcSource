@@ -41,7 +41,8 @@ fn scene(rt: bool) -> String {
  fn nativeAny(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return nativeScene.xy;}
  fn reliefHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return nativeRelief.xy;}
  fn airHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return nativeVehicle.xy;}
- fn vehiclePaint(index:f32)->vec4f{return vehicleColors[u32(index)];}
+ fn vehiclePaint(index:f32)->vec4f{return vehicleColors[18u+u32(index)];}
+ fn vehicleBox(i:u32)->vec4f{return vehicleColors[i];}
  fn nativeHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{
    return nativeScene.xy;
  }
@@ -56,6 +57,7 @@ fn scene(rt: bool) -> String {
  fn reliefHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
  fn airHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
  fn vehiclePaint(index:f32)->vec4f{return vec4f(0.);}
+ fn vehicleBox(i:u32)->vec4f{return vec4f(0.);}
  "#);
     }
     // Reuse the exact pose and material equations. Every local-space
@@ -130,7 +132,9 @@ fn scene(rt: bool) -> String {
  // comes from the far side of the lake and can still show a bright facade.
  ("let shade_lake=mix(select(.26,.115,period_has(PERIOD_LIT_WATER)),1.,light*vis);","let shade_lake=mix(select(.46,.24,period_has(PERIOD_LIT_WATER)),1.,sat(light*vis));"),
  ("let shore=water_radiance(p,mirror_ray,dist)*exposure;", "let shore=water_radiance(p,mirror_ray,dist)*mix(1.,exposure,.14+.6*rapid);"),
- ("if p.y>=f32(packed)-8.", "if !sunset() && p.y>=f32(packed)-8."),
+ ("if p.y>=f32(packed)-8.", "if p.y>=f32(select(packed&4095u,packed>>12u,sunset()))-8."),
+ ("let reflectedSky=city_reflection(p,n,paneRay,footprint,window_sky(paneRay,light*vis*sat(dot(n,g.sun.xyz))));", "var reflectedSky=vec3f(0.); if window>0. {reflectedSky=city_reflection(p,n,paneRay,footprint,window_sky(paneRay,light*vis*sat(dot(n,g.sun.xyz))));}"),
+ ("parallel_field:vec4f,", "parallel_field:vec4f, leaf_center:vec4f,"),
  ("arrayLength(&blocks)", "u32(g.canopy_origin.x)"),
  ("let layers=select(c.yw,c.xz,g.sun.w>.5);","let layers=vec2f(periodShade(p,select(c.y,c.x,g.sun.w>.5)),select(c.w,c.z,g.sun.w>.5));"),
  ("let shade=select(fract(v.c.w)*2.,floor(v.c.w)/255.,g.sun.w>.5);","let shade=periodShade(v.p,select(fract(v.c.w)*2.,floor(v.c.w)/255.,g.sun.w>.5));"),
@@ -139,6 +143,22 @@ fn scene(rt: bool) -> String {
  ("if v.c.w<=-1.", "if v.c.w<=-1. && sunset()"),
  ("flight_hit(6u,g.origin.xyz+s.p,rayIn,g.sun.xyz,Bounce(depth/max(.42,-rayIn.y)+.24,vec3f(0.),0.),false)", "reefHit(g.origin.xyz+s.p,rayIn,depth/max(.42,-rayIn.y)+.24)")
  ]{assert!(source.contains(from),"shader interface drift: {from}");source=source.replace(from,to);}
+    // These two vertex streams already guarantee a constant material
+    // family. Fold unrelated shader branches without changing interpolation.
+    source.push_str(
+        r#"
+ @fragment fn facade_fs(s:Surface)->@location(0) vec4f{
+    var f=s;f.part=3.5;return landscape(f);
+ }
+ @fragment fn facade_clip_fs(s:Surface)->@location(0) vec4f{
+    if s.p.y+g.origin.y<0. {discard;}
+    var f=s;f.part=3.5;return landscape(f);
+ }
+ @fragment fn terrain_fs(s:Surface)->@location(0) vec4f{
+    var f=s;f.part=0.;return landscape(f);
+ }
+ "#,
+    );
     source
 }
 fn compile(source: &str, rt: bool) -> String {

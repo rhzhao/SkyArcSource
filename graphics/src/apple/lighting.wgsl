@@ -49,9 +49,17 @@ fn surface_hit(d:f32,ray:vec3f,tint:vec4f)->CityHit{
 fn city_query(p:vec3f,ray:vec3f,limit:f32,shadow:bool)->CityHit{
  let miss=CityHit(limit,vec3f(0.),vec4f(0.));
  if g.optics.x<.5{return miss;}
- let h=nativeHit(p,ray,limit,select(.11,.58,shadow));
+ if shadow {
+    // town_sun only needs the closest distance in its outer fade band.
+    // A miss or ANY opaque hit in the inner 84% resolves the query.
+    let first=nativeAny(p,ray,limit,.58);
+    if first.y<0.{return miss;}
+    if first.x<=.84*limit{return CityHit(first.x,vec3f(0.),vec4f(0.));}
+    let closest=nativeHit(p,ray,limit,.58);
+    return CityHit(closest.x,vec3f(0.),vec4f(0.));
+ }
+ let h=nativeHit(p,ray,limit,.11);
  if h.y<0.{return miss;}
- if shadow{return CityHit(h.x,vec3f(0.),vec4f(0.));}
  let tint=material(h.y);
  if tint.w<.5{return miss;}
  return surface_hit(h.x,ray,tint);
@@ -70,10 +78,8 @@ fn leaf_space(p:vec3f)->vec4f{
  let sun=g.sun.xyz;
  let right=normalize(cross(sun,vec3f(0.,1.,0.)));
  let up=cross(right,sun);
- let origin=g.eye.xyz+g.origin.xyz;
  let q=vec3f(dot(right,p),dot(up,p),dot(sun,p));
- let centre=vec3f(dot(right,origin),dot(up,origin),dot(sun,origin));
- let delta=q-round(centre/12.)*12.;
+ let delta=q-g.leaf_center.xyz;
  return vec4f(delta.xy/768.,.5-delta.z/4096.,1.);
 }
 struct LeafDepth { @builtin(position) position: vec4f, @location(0) uv:vec2f }
@@ -137,6 +143,16 @@ fn air_intersection(id:u32,o:vec3f,r:vec3f,sun:vec3f,best:Bounce,depthOnly:bool)
  let span=min(center+15.,best.d)-start;
  if span<=.035 {return best;}
  let group=select(id,id-5u,id>=8u);
+ // Most texels of the 512² solar pass miss both moving tails.
+ // Avoid hardware queries when the actual bounded ray misses a part.
+ let box=vehicleBox(2u*group);
+ if box.w<.5{return best;}
+ let safe=select(r,vec3f(1e-7),abs(r)<vec3f(1e-7));
+ let a=(box.xyz-o)/safe;
+ let b=(vehicleBox(2u*group+1u).xyz-o)/safe;
+ let lo=min(a,b);
+ let hi=max(a,b);
+ if max(start,max(max(lo.x,lo.y),lo.z))>min(start+span,min(min(hi.x,hi.y),hi.z)){return best;}
  let h=airHit(o+r*start+vec3f(f32(group)*64.,0.,0.),r,span,.035);
  if h.y<0. {return best;}
  let d=start+h.x;

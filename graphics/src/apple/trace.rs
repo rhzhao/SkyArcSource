@@ -92,6 +92,10 @@ impl Vehicle {
         m: &Mesh,
     ) -> Result<Self, String> {
         let mut store = Store::default();
+        // Per-rigid-part bounds are in the same unshifted frame as the
+        // inverse-animated rays. Never approximate accepted intersections.
+        let mut lo = [Vec3::splat(f32::INFINITY); 9];
+        let mut hi = [-lo[0]; 9];
         for tri in m.indices.chunks_exact(3) {
             let Some(v) = corners(m, tri) else {
                 continue;
@@ -108,6 +112,10 @@ impl Vehicle {
             };
             // Bound each local query to the enclosing sphere. Separating
             // rigid groups by 64 m keeps all nine in a single Metal BLAS.
+            for pt in p {
+                lo[group] = lo[group].min(pt);
+                hi[group] = hi[group].max(pt);
+            }
             let shift = Vec3::X * (group as f32 * 64.);
             let rgb = if part == 2 {
                 Vec3::new(0.034, 0.096, 0.155)
@@ -123,6 +131,23 @@ impl Vehicle {
             );
         }
         let rays = Rays::build(d, q, gate, &store.points)?;
+        // Store a fixed 18-word prefix before the material table. Pad for
+        // the packed transform, interpolation and near-parallel directions.
+        for i in 0..9 {
+            let valid = lo[i].is_finite();
+            let pad = Vec3::splat(0.08);
+            store.surfaces.push(
+                (if valid { lo[i] - pad } else { Vec3::ZERO })
+                    .extend(valid as u8 as f32)
+                    .to_array(),
+            );
+            store.surfaces.push(
+                (if valid { hi[i] + pad } else { Vec3::ZERO })
+                    .extend(0.)
+                    .to_array(),
+            );
+        }
+        store.surfaces.rotate_right(18);
         let paint = super::render::buffer(d, bytemuck::cast_slice(&store.surfaces))
             .ok_or("vehicle material allocation")?;
         Ok(Self { rays, paint })
@@ -145,7 +170,7 @@ impl Trace {
         [
             block_count,
             self.rays.triangles(),
-            self.aircraft[quad as usize].rays.triangles(),
+            self.aircraft[quad as usize].rays.triangles() + 18,
         ]
         .map(|n| n as u32 * 16)
     }
@@ -193,6 +218,66 @@ impl TraceBuilder {
                 continue;
             };
             self.classes[class].push(p, surface);
+        }
+    }
+
+    // Build a conservative sunset corridor from the actual opaque BLAS
+    // triangles, including cliffs, not just from the district proxy boxes.
+    // Both 12-bit ceilings fit exactly in the f32 header's integer range.
+    pub fn sunset_bounds(&self, blocks: &mut [[f32; 4]], sun: Vec3) {
+        const N: i32 = 768;
+        const CELL: f32 = 64.;
+        let idx = |x: i32, z: i32| (x + z * N) as usize;
+        let cell = |x: f32| ((x + 24576.) / CELL).floor() as i32;
+        let mut tops = vec![f32::NEG_INFINITY; (N * N) as usize];
+        for store in &self.classes {
+            for t in store.points.chunks_exact(3) {
+                let [a, b, c] = [Vec3::from(t[0]), Vec3::from(t[1]), Vec3::from(t[2])];
+                let lo = a.min(b).min(c) - Vec3::splat(0.125);
+                let hi = a.max(b).max(c) + Vec3::splat(0.125);
+                for z in cell(lo.z).max(0)..=cell(hi.z).min(N - 1) {
+                    for x in cell(lo.x).max(0)..=cell(hi.x).min(N - 1) {
+                        let h = &mut tops[idx(x, z)];
+                        *h = h.max(hi.y);
+                    }
+                }
+            }
+        }
+        let mut bounds = vec![0u16; tops.len()];
+        for (i, top) in tops.into_iter().enumerate() {
+            if top <= -8. {
+                continue;
+            }
+            // Nearest sample on [0,1150] is within 32 m, and rounding
+            // the horizontal offset moves it by at most another 32 m.
+            for step in 0..=18 {
+                let offset = sun * (step as f32);
+                let h = top + 8. - sun.y * ((step as f32 - 0.5) * CELL).max(0.);
+                if h <= 0. {
+                    break;
+                }
+                let h = h.ceil().min(4095.) as u16;
+                let x = i as i32 % N - offset.x.round() as i32;
+                let z = i as i32 / N - offset.z.round() as i32;
+                for j in (z - 1).max(0)..=(z + 1).min(N - 1) {
+                    for k in (x - 1).max(0)..=(x + 1).min(N - 1) {
+                        let b = &mut bounds[idx(k, j)];
+                        *b = (*b).max(h);
+                    }
+                }
+            }
+        }
+        for (i, (block, high)) in blocks.iter_mut().zip(bounds).enumerate() {
+            let x = i as i32 % N;
+            let z = i as i32 / N;
+            // Geometry beyond the survey boundary may still occlude a receiver.
+            let high = if x.min(z).min(N - 1 - x).min(N - 1 - z) < 20 {
+                4095
+            } else {
+                high
+            };
+            debug_assert!((0.0..=4095.).contains(&block[3]) && block[3].fract() == 0.);
+            block[3] += high as f32 * 4096.;
         }
     }
 
@@ -603,4 +688,29 @@ fn octahedral_normals_preserve_plane_and_finish() {
             assert!(n.normalize().dot(face) > 0.9998);
         }
     }
+}
+
+#[test]
+fn sunset_corridor_covers_opaque_hits_and_preserves_other_periods() {
+    let mut b = TraceBuilder {
+        classes: Default::default(),
+        terrain: vec![],
+        indices: vec![],
+        open: CLASSES,
+        cap: MOBILE_CAP,
+    };
+    let sun = crate::period::TimeOfDay::Sunset.sun();
+    let target = Vec3::new(127.95, 183., -3200.03);
+    b.classes[1].push([target, target + Vec3::X, target + Vec3::Z], [0.; 4]);
+    let mut headers = vec![[0., 0., 0., 345.]; 768 * 768];
+    b.sunset_bounds(&mut headers, sun);
+    for n in 0..=11500 {
+        let p = target - sun * (n as f32 * 0.1);
+        let cell = |v: f32| ((v + 24576.) / 64.) as usize;
+        let packed = headers[cell(p.x) + 768 * cell(p.z)][3] as u32;
+        assert_eq!(packed & 4095, 345);
+        assert!(p.y < (packed >> 12) as f32 - 8.);
+    }
+    assert_eq!(headers[384 * 768 + 384][3], 345.);
+    assert_eq!(headers[0][3], (4095 * 4096 + 345) as f32);
 }

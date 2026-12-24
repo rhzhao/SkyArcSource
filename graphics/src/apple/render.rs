@@ -471,6 +471,7 @@ impl Renderer {
         mut v: View,
         session: Option<&Session>,
         verify: bool,
+        mut trial: Option<&mut super::trial::Trial>,
     ) -> bool {
         if self.submitted.len() >= IN_FLIGHT {
             return false;
@@ -517,10 +518,24 @@ impl Renderer {
         }
         let s = self.surface.as_ref().unwrap();
 
+        if let Some(t) = trial.as_mut().filter(|t| t.diagnostic) {
+            t.start_diagnostic(&self.d);
+        }
         let cmd = self.q.new_command_buffer();
         if let Some(scene) = &mut self.scene {
             v.rays &= !self.disable_rt;
-            scene.encode(&self.d, cmd, &s.targets, &v, session, false);
+            let before = std::time::Instant::now();
+            scene.encode(
+                &self.d,
+                cmd,
+                &s.targets,
+                &v,
+                session,
+                trial.as_ref().is_some_and(|t| t.photos || t.diagnostic),
+            );
+            if let Some(t) = trial.as_mut() {
+                t.enc = before.elapsed().as_secs_f64() * 1e3;
+            }
         } else {
             let pass = RenderPassDescriptor::new();
             let dst = pass.color_attachments().object_at(0).unwrap();
@@ -535,6 +550,7 @@ impl Renderer {
                 .filter(|_| v.quality == 1 || (v.map && v.quality == 0 && !v.preview));
         // Hold a scarce drawable only for scaling and presentation. If
         // acquisition fails, the encoded shadow update was never submitted.
+        let acquire = std::time::Instant::now();
         let Some(drawable) = self.layer.next_drawable() else {
             if let Some(scene) = &mut self.scene {
                 scene.cancel_uploads(cmd);
@@ -542,23 +558,48 @@ impl Renderer {
             }
             return false;
         };
+        if let Some(t) = trial.as_mut() {
+            t.wait = acquire.elapsed().as_secs_f64() * 1e3;
+        }
         let base = fx.map_or(&*s.targets.color, |f| f.encode(cmd, &s.targets.color));
         let pass = RenderPassDescriptor::new();
         let dst = pass.color_attachments().object_at(0).unwrap();
         dst.set_texture(Some(drawable.texture()));
         dst.set_load_action(MTLLoadAction::DontCare);
         dst.set_store_action(MTLStoreAction::Store);
+        super::stages::attach(pass, "Composite");
         let enc = cmd.new_render_command_encoder(pass);
         enc.set_render_pipeline_state(&self.overlay);
         enc.set_fragment_texture(0, Some(base));
         enc.set_fragment_texture(1, Some(self.ui.texture()));
         enc.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
         enc.end_encoding();
+        if let Some(t) = trial.as_mut() {
+            t.observe(
+                cmd,
+                drawable,
+                &self.d,
+                &v,
+                base,
+                fx.is_some(),
+                input,
+                out,
+                self.scene.as_ref().is_some_and(Scene::streaming),
+            );
+        }
         cmd.present_drawable(drawable);
         cmd.commit();
         // Track only committed work; a frame dropped for lack of a drawable
         // never reaches the GPU and must not pin the HUD texture.
         self.ui.used_by(cmd);
+        if let Some(t) = trial.as_mut().filter(|t| t.diagnostic) {
+            t.diagnostic_finished(cmd);
+        }
+        if let Some(t) = trial.filter(|t| t.photos) {
+            if let Err(e) = t.save_photo(cmd) {
+                eprintln!("Duo photo error {e}");
+            }
+        }
         if verify {
             cmd.wait_until_completed();
             eprintln!(

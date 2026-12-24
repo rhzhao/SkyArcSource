@@ -31,7 +31,7 @@ pub const LEGS: [Leg; 14] = [
     leg("千米海岛远景", 5., 2.4, false),
     leg("海城全景", 5., 2.3, true),
     leg("高楼与住宅远景", 5., 2.5, true),
-    leg("跨音速加速", 12., 8.5, false),
+    leg("跨音速加速", 12., 7.85, false),
 ];
 pub fn number(period: usize, leg: usize) -> usize {
     period * LEGS.len() + leg + 1
@@ -90,7 +90,7 @@ pub fn at(leg: usize, t: f32) -> Pose {
             )
         }
         5 => (
-            Vec3::new(2930., 154., -340. - 183. * t),
+            Vec3::new(2930., 195., -340. - 183. * t),
             Vec3::NEG_Z * 183.,
             3.,
             19.,
@@ -102,10 +102,10 @@ pub fn at(leg: usize, t: f32) -> Pose {
             15.,
         ),
         7 => (
-            Vec3::new(2530., 432., 6730. - 175. * t),
+            Vec3::new(2310., 212., 6730. - 175. * t),
             Vec3::NEG_Z * 175.,
-            7.,
-            23.,
+            3.,
+            27.,
         ),
         8 => (
             Vec3::new(6620., 2620., -5040. - 246. * t),

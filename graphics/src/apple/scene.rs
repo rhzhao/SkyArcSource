@@ -27,7 +27,24 @@ struct Cars {
     i: Buffer,
     nose: f32,
 }
+// leaf_vs uses immutable tree cards, the period and a snapped sun-space
+// origin. Tile IDs fully determine their geometry for the life of a Scene.
+#[derive(PartialEq)]
+struct LeafKey {
+    center: [f32; 4],
+    time: TimeOfDay,
+    tiles: [u64; world::TILE_COUNT.div_ceil(64)],
+}
+impl LeafKey {
+    fn mark(&mut self, id: usize) {
+        self.tiles[id / 64] |= 1 << (id % 64);
+    }
+    fn contains(&self, id: usize) -> bool {
+        self.tiles[id / 64] & (1 << (id % 64)) != 0
+    }
+}
 pub(super) struct Scene {
+    leaves: Option<LeafKey>,
     raster: Programs,
     rt: Option<(Programs, Trace)>,
     inputs: Inputs,
@@ -122,6 +139,7 @@ fn pass<'a>(
     }
     #[cfg(all(test, target_os = "macos"))]
     super::review::observe(pass, name);
+    super::stages::attach(pass, name);
     let e = cmd.new_render_command_encoder(pass);
     e.set_label(name);
     e
@@ -211,12 +229,13 @@ impl Scene {
         }
         let beacons = buffer(d, bytemuck::cast_slice(&city.lights));
         let avenues = buffer(d, bytemuck::cast_slice(&city.street_trees));
-        let blocks = city.reflection_grid();
+        let mut blocks = city.reflection_grid();
         let block_count = blocks.len();
         pages.insert(0, Geometry::upload(d, city)?);
         let (terrain, heights) = world::terrain_for(bake);
         if let Some(b) = builder.as_mut() {
-            b.add(&terrain, true)
+            b.add(&terrain, true);
+            b.sunset_bounds(&mut blocks, TimeOfDay::Sunset.sun());
         }
         let land = Geometry::upload(d, terrain)?;
         let outfit = world::outfit();
@@ -337,6 +356,7 @@ impl Scene {
             shadow: texture(d, [512; 2], DEPTH, false).ok_or("jet depth")?,
             district: texture(d, [2048; 2], DEPTH, false).ok_or("district depth")?,
             cell: None,
+            leaves: None,
         })
     }
     pub fn cancel_uploads(&mut self, cmd: &CommandBufferRef) {
@@ -345,12 +365,16 @@ impl Scene {
     }
     pub fn invalidate_shadows(&mut self) {
         self.cell = None;
+        self.leaves = None;
     }
     pub fn supports_rt(&self) -> bool {
         self.rt.is_some()
     }
     // While the camera is stationary, accept completed uploads without
     // submitting frames. Present once when the new terrain set has settled.
+    pub fn streaming(&self) -> bool {
+        self.stream.pending()
+    }
     pub fn pump(&mut self, d: &DeviceRef) -> bool {
         let Some((focus, drift)) = self.settle_at else {
             return false;
@@ -545,24 +569,36 @@ impl Scene {
             self.cell = Some(cell);
         }
         if !night && quality >= 0 {
-            let e = pass(cmd, "Foliage sunlight", None, Some(&self.foliage));
-            e.set_depth_stencil_state(&self.shade);
-            send(e, &u);
-            self.inputs.bind(e);
-            e.set_render_pipeline_state(&pipes.foliage);
-            if let Some(a) = &self.avenues {
-                e.set_vertex_buffer(0, Some(a), 0);
-                e.draw_primitives_instanced(TRI, 0, 12, a.length() / 44);
-            }
+            let mut key = LeafKey {
+                center: u.leaf_center,
+                time,
+                tiles: [0; world::TILE_COUNT.div_ceil(64)],
+            };
             for tile in &self.land.tiles {
-                if tile.center.distance_squared(absolute) > (tile.radius + 1250.).powi(2) {
-                    continue;
-                }
-                if let Some(m) = self.stream.active.get(&tile.id) {
-                    m.shadow_grove(e);
+                if tile.center.distance_squared(absolute) <= (tile.radius + 1250.).powi(2)
+                    && self.stream.active.contains_key(&tile.id)
+                {
+                    key.mark(tile.id);
                 }
             }
-            e.end_encoding();
+            if self.leaves.as_ref() != Some(&key) {
+                let e = pass(cmd, "Foliage sunlight", None, Some(&self.foliage));
+                e.set_depth_stencil_state(&self.shade);
+                send(e, &u);
+                self.inputs.bind(e);
+                e.set_render_pipeline_state(&pipes.foliage);
+                if let Some(a) = &self.avenues {
+                    e.set_vertex_buffer(0, Some(a), 0);
+                    e.draw_primitives_instanced(TRI, 0, 12, a.length() / 44);
+                }
+                for tile in &self.land.tiles {
+                    if key.contains(tile.id) {
+                        self.stream.active[&tile.id].shadow_grove(e);
+                    }
+                }
+                e.end_encoding();
+                self.leaves = Some(key);
+            }
         }
         let mut sea =
             world::water::visible(&self.water, Vec3::new(eye.x, -s.p.y, eye.z), &clip, cutoff)
