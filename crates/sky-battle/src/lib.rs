@@ -216,6 +216,8 @@ pub struct Fire {
 }
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
+    /// A fresh id for every match, including a restart on the same thread.
+    pub generation: u64,
     pub time: f32,
     pub wind: Vec3,
     pub planes: Vec<Plane>,
