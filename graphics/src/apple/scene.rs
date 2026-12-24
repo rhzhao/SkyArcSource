@@ -251,13 +251,9 @@ impl Scene {
         let rt = (|| -> Result<_, String> {
             ray::support(d)?;
             let pipes = Programs::new(d, true)?;
-            let (lock, wake) = &*gate;
-            let _guard = wake
-                .wait_while(lock.lock().unwrap(), |active| !*active)
-                .unwrap();
             let trace = builder
                 .ok_or("RT unavailable")?
-                .finish(d, q, &airframe, &drone)?;
+                .finish(d, q, &gate, &airframe, &drone)?;
             eprintln!(
                 "SkyArc A1 Metal hardware RT • {} triangles",
                 trace.triangles()
@@ -532,7 +528,9 @@ impl Scene {
             );
             self.bind(e, &rev, t);
             e.set_depth_stencil_state(&self.opaque);
-            if !map && sides.iter().all(|p| p.w >= -15.) {
+            // In daylight the ray hit already supplies the articulated reflection.
+            // Night still needs the planar pass for the navigation lights.
+            if !map && (hardware.is_none() || night) && sides.iter().all(|p| p.w >= -15.) {
                 e.set_render_pipeline_state(&pipes.air);
                 proxy.draw(e, 0..end);
             }

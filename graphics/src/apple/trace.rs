@@ -83,7 +83,12 @@ struct Vehicle {
     paint: Buffer,
 }
 impl Vehicle {
-    fn new(d: &DeviceRef, q: &metal::CommandQueueRef, m: &Mesh) -> Result<Self, String> {
+    fn new(
+        d: &DeviceRef,
+        q: &metal::CommandQueueRef,
+        gate: &super::render::Gate,
+        m: &Mesh,
+    ) -> Result<Self, String> {
         let mut store = Store::default();
         for tri in m.indices.chunks_exact(3) {
             let Some(v) = corners(m, tri) else {
@@ -115,7 +120,7 @@ impl Vehicle {
                 rgb.extend(encode_face(face, 0.)).to_array(),
             );
         }
-        let rays = Rays::build(d, q, &store.points)?;
+        let rays = Rays::build(d, q, gate, &store.points)?;
         let paint = super::render::buffer(d, bytemuck::cast_slice(&store.surfaces))
             .ok_or("vehicle material allocation")?;
         Ok(Self { rays, paint })
@@ -329,6 +334,7 @@ impl TraceBuilder {
         mut self,
         d: &metal::DeviceRef,
         q: &metal::CommandQueueRef,
+        gate: &super::render::Gate,
         proxy: &Mesh,
         drone: &Mesh,
     ) -> Result<Trace, String> {
@@ -347,7 +353,7 @@ impl TraceBuilder {
         let positions = super::render::buffer(d, bytemuck::cast_slice(&self.terrain))
             .ok_or("relief buffer allocation")?;
         drop(self.terrain);
-        let terrain = Rays::build_buffer(d, q, positions, count)?;
+        let terrain = Rays::build_buffer(d, q, gate, positions, count)?;
         eprintln!(
             "A1 RT detail levels {:?} · relief {} · target {}",
             self.classes.each_ref().map(Store::len),
@@ -384,8 +390,11 @@ impl TraceBuilder {
             store.clear();
         }
         debug_assert_eq!((tp, ts), (total * 36, total * 16));
-        let rays = Rays::build_buffer(d, q, points, total)?;
-        let aircraft = [Vehicle::new(d, q, proxy)?, Vehicle::new(d, q, drone)?];
+        let rays = Rays::build_buffer(d, q, gate, points, total)?;
+        let aircraft = [
+            Vehicle::new(d, q, gate, proxy)?,
+            Vehicle::new(d, q, gate, drone)?,
+        ];
         Ok(Trace {
             rays,
             terrain,

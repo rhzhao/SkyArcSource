@@ -8,11 +8,7 @@ use crate::session::{Sample, Session};
 use glam::{Mat4, Quat, Vec3};
 use metal::*;
 use objc::{msg_send, sel, sel_impl};
-use std::{
-    path::Path,
-    sync::{Arc, Condvar, Mutex},
-    time::Instant,
-};
+use std::{path::Path, time::Instant};
 fn capture(d: &DeviceRef, q: &CommandQueueRef, s: &mut Scene, dir: &Path) {
     let targets = Targets::new(d, [1024, 640]).unwrap();
     let td = TextureDescriptor::new();
@@ -34,7 +30,7 @@ fn capture(d: &DeviceRef, q: &CommandQueueRef, s: &mut Scene, dir: &Path) {
         assert!(s.supports_rt(), "hardware ray path required");
     }
     let flight = Session::new(0, true);
-    for n in 1..=40u8 {
+    for n in (1..=40u8).chain(45..=48) {
         if !take.is_empty() && !take.contains(&n) {
             continue;
         }
@@ -48,20 +44,34 @@ fn capture(d: &DeviceRef, q: &CommandQueueRef, s: &mut Scene, dir: &Path) {
                 period,
                 quality: if economy { 0 } else { 1 },
                 preview: false,
-                map: n <= 32,
+                map: n <= 32 || n >= 45,
                 rays: rays && !economy,
             };
             let mut session = None;
-            if n <= 32 {
-                let index = (n - 1) % 8;
-                let a = include_str!("../../../reports/apple163/poses.txt")
+            if v.map {
+                let (poses, index, id) = if n >= 45 {
+                    v.period = if n % 2 == 1 { 1 } else { 2 };
+                    (
+                        include_str!("../../../reports/apple163/extra.txt"),
+                        n - 45,
+                        n,
+                    )
+                } else {
+                    let i = (n - 1) % 8;
+                    (
+                        include_str!("../../../reports/apple163/poses.txt"),
+                        i,
+                        i + 1,
+                    )
+                };
+                let a = poses
                     .lines()
                     .nth(index as usize)
                     .unwrap()
                     .split_whitespace()
                     .map(|v| v.parse::<f32>().unwrap())
                     .collect::<Vec<_>>();
-                assert_eq!(index + 1, a[0] as u8);
+                assert_eq!(id, a[0] as u8);
                 v.pose.p = Vec3::new(a[1], a[2], a[3]);
                 let rot = Quat::from_rotation_y(-a[4].to_radians())
                     * Quat::from_rotation_x(a[5].to_radians());
@@ -73,6 +83,40 @@ fn capture(d: &DeviceRef, q: &CommandQueueRef, s: &mut Scene, dir: &Path) {
                 v.camera = if n % 2 == 1 { 0 } else { 7 };
                 v.period = (n - 33) / 2;
                 (v.eye, v.vp) = super::camera::flight(&v.pose, v.camera, glam::Vec2::ZERO, 1.6);
+            }
+            if let Ok(path) = std::env::var("SKYARC_FRAME_TIMES") {
+                // Force identical, fully resident views, even in the map
+                // editor. No drawable, upscaler, disk access or readback
+                // inside a sample. Serialize so no GPU work is left over.
+                use std::io::Write;
+                let mut out = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .unwrap();
+                let prime = q.new_command_buffer();
+                s.encode(d, prime, &targets, &v, session, true);
+                prime.commit();
+                prime.wait_until_completed();
+                assert_eq!(prime.status(), MTLCommandBufferStatus::Completed);
+                for idx in 1..=120 {
+                    objc::rc::autoreleasepool(|| {
+                        let now = Instant::now();
+                        let cmd = q.new_command_buffer();
+                        s.encode(d, cmd, &targets, &v, session, false);
+                        cmd.commit();
+                        cmd.wait_until_completed();
+                        let ms = now.elapsed().as_secs_f64() * 1000.;
+                        assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+                        let gpu_ms = unsafe {
+                            let start: f64 = msg_send![cmd, GPUStartTime];
+                            let end: f64 = msg_send![cmd, GPUEndTime];
+                            (end - start) * 1000.
+                        };
+                        writeln!(out, "{n:02},{idx},{ms:.4},{gpu_ms:.4}").unwrap();
+                    });
+                }
+                return;
             }
             let start = Instant::now();
             let cmd = q.new_command_buffer();
@@ -132,7 +176,7 @@ fn review_a1() {
     objc::rc::autoreleasepool(|| {
         let d = Device::system_default().unwrap();
         let q = d.new_command_queue();
-        let mut scene = Scene::build(&d, &q, Arc::new((Mutex::new(true), Condvar::new()))).unwrap();
+        let mut scene = Scene::build(&d, &q, Default::default()).unwrap();
         capture(&d, &q, &mut scene, &dir);
     });
 }

@@ -121,11 +121,16 @@ fn scene(rt: bool) -> String {
         "if next_anchor.w-prev.anchor.w",
     );
     for (from,to) in [
+ // A shadow weakens the lake's direct and bottom lighting. A reflection
+ // comes from the far side of the lake and can still show a bright facade.
+ ("let shade_lake=mix(select(.26,.115,period_has(PERIOD_LIT_WATER)),1.,light*vis);","let shade_lake=mix(select(.46,.24,period_has(PERIOD_LIT_WATER)),1.,sat(light*vis));"),
+ ("let shore=water_radiance(p,mirror_ray,dist)*exposure;", "let shore=water_radiance(p,mirror_ray,dist)*mix(1.,exposure,.14+.6*rapid);"),
  ("if p.y>=f32(packed)-8.", "if !sunset() && p.y>=f32(packed)-8."),
  ("arrayLength(&blocks)", "u32(g.canopy_origin.x)"),
  ("let layers=select(c.yw,c.xz,g.sun.w>.5);","let layers=vec2f(periodShade(p,select(c.y,c.x,g.sun.w>.5)),select(c.w,c.z,g.sun.w>.5));"),
  ("let shade=select(fract(v.c.w)*2.,floor(v.c.w)/255.,g.sun.w>.5);","let shade=periodShade(v.p,select(fract(v.c.w)*2.,floor(v.c.w)/255.,g.sun.w>.5));"),
  ("select(v.c.y,v.c.x,g.sun.w>.5)","periodShade(v.p,select(v.c.y,v.c.x,g.sun.w>.5))"),
+ ("vis*=1.-.97*ridge_eclipse(p);","vis*=1.-.97*building_eclipse(p);"),
  ("if v.c.w<=-1.", "if v.c.w<=-1. && sunset()"),
  ("flight_hit(6u,g.origin.xyz+s.p,rayIn,g.sun.xyz,Bounce(depth/max(.42,-rayIn.y)+.24,vec3f(0.),0.),false)", "reefHit(g.origin.xyz+s.p,rayIn,depth/max(.42,-rayIn.y)+.24)")
  ]{assert!(source.contains(from),"shader interface drift: {from}");source=source.replace(from,to);}

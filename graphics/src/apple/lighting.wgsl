@@ -20,6 +20,19 @@ fn ridge_eclipse(p:vec3f)->f32{
  let occlusion=textureSampleLevel(ridge_mask,repeat_samp,uv,0.).rgb;
  return select(select(occlusion.b,occlusion.g,g.sun.w>.5),occlusion.r,sunset());
 }
+// Water and steep terrain vertices use the fixed, water-level mask.
+// A roof can clear a ridge even if the street below it is in shadow.
+// Query that receiver at its true altitude with the terrain-only BLAS.
+// Fade from the ground mask to avoid hits against an adjacent coarse cell.
+fn building_eclipse(p:vec3f)->f32{
+ let ground=ridge_eclipse(p);
+ if ground<=0. || g.optics.x<.5{return ground;}
+ let rise=p.y-max(0.,bed(p.xz));
+ if rise<=1.5{return ground;}
+ let hit=reliefHit(p+vec3f(0.,1.55,0.),g.sun.xyz,12741.,16.);
+ let shadow=select(0.,1.,hit.y>=0.);
+ return mix(ground,shadow,smoothstep(1.5,7.5,rise));
+}
 // Reverse the octahedral encoding in trace::encode_face. Orient a two-sided
 // surface toward the incoming ray without changing the plane of the facade.
 fn surface_hit(d:f32,ray:vec3f,tint:vec4f)->CityHit{

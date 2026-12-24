@@ -36,6 +36,7 @@ impl Rays {
     pub(super) fn build(
         d: &DeviceRef,
         q: &CommandQueueRef,
+        gate: &super::render::Gate,
         points: &[[f32; 3]],
     ) -> Result<Self, String> {
         support(d)?;
@@ -57,7 +58,7 @@ impl Rays {
         objc::rc::autoreleasepool(|| {
             let vertices = super::render::buffer(d, bytemuck::cast_slice(points))
                 .ok_or("ray: vertex buffer allocation failed")?;
-            build_inner(d, q, vertices, triangles)
+            build_inner(d, q, gate, vertices, triangles)
         })
     }
 
@@ -68,6 +69,7 @@ impl Rays {
     pub(super) fn build_buffer(
         d: &DeviceRef,
         q: &CommandQueueRef,
+        gate: &super::render::Gate,
         vertices: Buffer,
         triangles: usize,
     ) -> Result<Self, String> {
@@ -78,7 +80,7 @@ impl Rays {
         if vertices.length() < (triangles * 36) as u64 {
             return Err("ray: vertex buffer shorter than triangle count".into());
         }
-        objc::rc::autoreleasepool(|| build_inner(d, q, vertices, triangles))
+        objc::rc::autoreleasepool(|| build_inner(d, q, gate, vertices, triangles))
     }
 
     pub(super) fn bind(&self, encoder: &RenderCommandEncoderRef, slot: u64) {
@@ -146,6 +148,7 @@ fn responds(obj: *mut Object, s: objc::runtime::Sel) -> bool {
 fn build_inner(
     d: &DeviceRef,
     q: &CommandQueueRef,
+    gate: &super::render::Gate,
     vertices: Buffer,
     triangles: usize,
 ) -> Result<Rays, String> {
@@ -190,8 +193,7 @@ fn build_inner(
     enc.build_acceleration_structure(&full, &primitive, &scratch, 0);
     enc.write_compacted_acceleration_structure_size(&full, &compacted, 0);
     enc.end_encoding();
-    cb.commit();
-    cb.wait_until_completed();
+    gate.commit(cb)?;
     finished(cb, "build")?;
     // The structure owns its copy now; release inputs before compaction so
     // they never coexist with the compacted allocation.
@@ -216,8 +218,7 @@ fn build_inner(
     let enc = cb.new_acceleration_structure_command_encoder();
     enc.copy_and_compact_acceleration_structure(&full, &structure);
     enc.end_encoding();
-    cb.commit();
-    cb.wait_until_completed();
+    gate.commit(cb)?;
     finished(cb, "compact")?;
     Ok(Rays {
         structure,
