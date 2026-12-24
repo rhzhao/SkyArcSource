@@ -1,6 +1,7 @@
 //! Conservative sea-tap visibility for Dev's wgpu planar reflection pass
-//! (Round 2: strict 1x single-sample gate + exact 8-point ground-perturbation
-//! envelope, untouched shader and 4x MSAA full fallback).
+//! (Round 3: production logic unchanged from Round 2; tests fixed for 07-bay
+//! 137.625 m cliff fallback + ~220 m positive control, 3-point tap+smudge
+//! verification, and H/base + terrain04-arm3 dual compatibility).
 //!
 //! `sea_fs` is the only consumer of the planar reflection texture (`reflected`,
 //! 4 `textureSampleLevel(..., repeat_samp, ..., 0.)` calls). Rather than
@@ -910,7 +911,8 @@ mod tests {
                     )
                 };
                 let tap = (uv + shift).clamp(Vec2::splat(0.002), Vec2::splat(0.998));
-                for tap in [tap - smudge, tap + smudge] {
+                // Check all three day/dusk sea_fs taps: centre `lookup`, `lookup - smudge`, `lookup + smudge`.
+                for tap in [tap, tap - smudge, tap + smudge] {
                     for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                         let i = (tap.x * MIRROR[0] as f32 - 0.5).floor() as i32 + x;
                         let j = (tap.y * MIRROR[1] as f32 - 0.5).floor() as i32 + y;
@@ -1021,9 +1023,6 @@ mod tests {
     /// rejects every `samples != 1`.
     #[test]
     fn msaa_non_centroid_extrapolation_forces_full_fallback() {
-        // Exact arithmetic from devtapsa review: depths (389.237, 412.188,
-        // 389.237) m, vertex wave heights (0.129, -1.125, 0.099) m, screen
-        // barycentrics at uncovered pixel center (8.377, -7.474, 0.097).
         let inv_w = [1. / 389.237_f32, 1. / 412.188_f32, 1. / 389.237_f32];
         let lam = [8.377_f32, -7.474_f32, 0.097_f32];
         let h = [0.129_f32, -1.125_f32, 0.099_f32];
@@ -1389,24 +1388,34 @@ mod tests {
         assert_eq!(old.peak, new.peak);
     }
 
-    /// Repeatable Arc07 trigger evidence on the real loaded survey across all 8
-    /// `views.csv` poses (`01-forest` .. `08-climb`) at Dev's 1536x1081 1x target.
+    /// Repeatable Arc07 trigger & fallback evidence on the real loaded survey
+    /// across all 8 `views.csv` poses (`01-forest` .. `08-climb`) at Dev's
+    /// 1536x1081 1x target, plus a ~220 m elevated positive control for 07-bay:
+    /// - 07-bay original pose (`y=60`, `eye.y=62.508682`, limit `54.508682 m`)
+    ///   sits beside cliff node `(1344, -6656)` at `137.625 m`, so `above()`
+    ///   MUST conservatively return `None` (full original submission).
+    /// - 07-bay elevated to `y=220` at the same XZ passes `above()` and acts as
+    ///   positive control.
+    /// - Every active view (`01..06`, `07-bay-220m`, `08-climb`) is checked
+    ///   individually with strong per-view assertions and all 3 `sea_fs` taps
+    ///   (`[tap, tap - smudge, tap + smudge]`).
     #[test]
     fn arc07_dev_views_trigger_and_preserve_every_readable_texel() {
-        let cover = Cover::banks(sky_world::relief::grid()).unwrap();
+        let heights = sky_world::relief::grid();
+        let cover = Cover::banks(heights).unwrap();
         let aspect = SCREEN[0] as f32 / SCREEN[1] as f32;
-        let views = [
-            ("01-forest", Vec3::new(-2700., 762., -7000.), 115f32, 20f32, 14f32, 24f32, 60f32),
-            ("02-rock", Vec3::new(-3400., 785., -8200.), 115., 20., 14., 24., 60.),
-            ("03-city", Vec3::new(2100., 256., -4400.), 195., 0., 14., 24., 60.),
-            ("04-harbor", Vec3::new(300., 40., -3000.), 90., 0., 6., 24., 60.),
-            ("05-lake", Vec3::new(2050., 45., -3200.), 90., 0., 6., 24., 60.),
-            ("06-turn", Vec3::new(600., 300., -6600.), 150., -26., 12., 24., 60.),
-            ("07-bay", Vec3::new(1300., 60., -6600.), 165., 0., 6., 24., 60.),
-            ("08-climb", Vec3::new(2440., 460., -3600.), 180., 0., 25., 24., 60.),
-        ];
-        let mut total_culled = 0u32;
-        for (name, p, heading, yaw, pitch, dist, fov) in views {
+
+        // Verify the real survey cliff node `(1344, -6656)` that legitimately
+        // triggers conservative fallback for 07-bay's low `y=60` pose.
+        let bay_cliff_i = ((1344. + SPAN) / 16.) as usize;
+        let bay_cliff_j = ((-6656. + SPAN) / 16.) as usize;
+        let bay_cliff_h = heights[bay_cliff_j * NODES + bay_cliff_i];
+        assert!(
+            bay_cliff_h > 130. && (bay_cliff_h - 137.625).abs() < 1.0,
+            "unexpected (1344, -6656) survey height: {bay_cliff_h}"
+        );
+
+        let build_cam = |p: Vec3, heading: f32, yaw: f32, pitch: f32, dist: f32, fov: f32| {
             let cam = glam::Quat::from_rotation_y(-(heading + yaw).to_radians())
                 * glam::Quat::from_rotation_x(-pitch.to_radians());
             let local = cam * Vec3::Z * dist;
@@ -1416,6 +1425,51 @@ mod tests {
             let mirror = vp
                 * Mat4::from_translation(Vec3::Y * (-2. * p.y))
                 * Mat4::from_scale(Vec3::new(1., -1., 1.));
+            (local, eye, vp, mirror)
+        };
+
+        // 07-bay original pose MUST fall back conservatively (`None`, full original path).
+        {
+            let p = Vec3::new(1300., 60., -6600.);
+            let (local, eye, vp, mirror) = build_cam(p, 165., 0., 6., 24., 60.);
+            assert!((eye.y - 62.508682).abs() < 0.05, "07-bay eye={eye}");
+            assert!(
+                cover
+                    .taps(
+                        vp,
+                        local,
+                        eye,
+                        mirror,
+                        p,
+                        false,
+                        false,
+                        SCREEN,
+                        MIRROR,
+                        1,
+                        f32::INFINITY,
+                    )
+                    .is_none(),
+                "07-bay original pose must fall back due to (1344,-6656) height {bay_cliff_h} > eye limit"
+            );
+        }
+
+        // All 7 active `views.csv` poses plus 07-bay raised to y=220 m at the same XZ.
+        let active_views = [
+            ("01-forest", Vec3::new(-2700., 762., -7000.), 115f32, 20f32, 14f32, 24f32, 60f32),
+            ("02-rock", Vec3::new(-3400., 785., -8200.), 115., 20., 14., 24., 60.),
+            ("03-city", Vec3::new(2100., 256., -4400.), 195., 0., 14., 24., 60.),
+            ("04-harbor", Vec3::new(300., 40., -3000.), 90., 0., 6., 24., 60.),
+            ("05-lake", Vec3::new(2050., 45., -3200.), 90., 0., 6., 24., 60.),
+            ("06-turn", Vec3::new(600., 300., -6600.), 150., -26., 12., 24., 60.),
+            ("07-bay-220m", Vec3::new(1300., 220., -6600.), 165., 0., 6., 24., 60.),
+            ("08-climb", Vec3::new(2440., 460., -3600.), 180., 0., 25., 24., 60.),
+        ];
+        let mut total_culled = 0u32;
+        let mut total_kept = 0u32;
+        let mut total_sea_reads = 0u32;
+        for (idx, (name, p, heading, yaw, pitch, dist, fov)) in active_views.into_iter().enumerate()
+        {
+            let (local, eye, vp, mirror) = build_cam(p, heading, yaw, pitch, dist, fov);
             let mut taps = cover
                 .taps(
                     vp,
@@ -1431,11 +1485,31 @@ mod tests {
                     f32::INFINITY,
                 )
                 .unwrap_or_else(|| panic!("{name} unexpectedly fell back (eye={eye})"));
-            // Lightweight forward-model sanity check on the real survey for each view.
-            let mut d = Dice(73 + total_culled);
+
+            // Per-view boundary invariants: unknown/near-eye always kept, submerged always rejected.
+            assert!(!taps.unread(&UNKNOWN), "{name}: UNKNOWN must be kept");
+            assert!(
+                !taps.unread(&[
+                    eye.x - 5.,
+                    eye.y - 5.,
+                    eye.z - 5.,
+                    eye.x + 5.,
+                    eye.y + 5.,
+                    eye.z + 5.,
+                ]),
+                "{name}: near-eye box must be kept"
+            );
+            assert!(
+                taps.unread(&[p.x - 10., -40., p.z - 10., p.x + 10., -10., p.z + 10.]),
+                "{name}: fully submerged box must be rejected"
+            );
+
+            // Real-survey 3-point (`[tap, tap - smudge, tap + smudge]`) forward sea mask per view.
+            let mut d = Dice(73 + idx as u32 * 997);
             let inv = vp.inverse();
             let mut read = vec![false; (MIRROR[0] * MIRROR[1]) as usize];
-            for _ in 0..2_000 {
+            let mut view_reads = 0u32;
+            for _ in 0..2_500 {
                 let uv = Vec2::new(d.unit(), d.unit());
                 let h = inv * Vec4::new(uv.x * 2. - 1., 1. - uv.y * 2., 0.5, 1.);
                 let ray = (h.truncate() - local * h.w).normalize();
@@ -1443,7 +1517,13 @@ mod tests {
                     continue;
                 }
                 let over = eye + ray * ((eye.y - 4.) / -ray.y);
-                let dist = eye.y / -ray.y;
+                let flat = eye.y / -ray.y;
+                let crest = if flat * Vec2::new(ray.x, ray.z).length() < 1000. {
+                    d.span(-2.41, 2.41)
+                } else {
+                    0.
+                };
+                let dist = (eye.y - crest) / -ray.y;
                 if dist > 35_000.
                     || over.x.abs().max(over.z.abs()) < HALF
                         && sky_world::relief::surface(over.x.into(), over.z.into()) > 4.0
@@ -1456,51 +1536,81 @@ mod tests {
                     c.x * vp.x_axis.x + c.y * vp.z_axis.x,
                     c.x * vp.x_axis.y + c.y * vp.z_axis.y,
                 );
-                let crest = if dist < 1008. { d.span(-2.41, 2.41) } else { 0. };
                 let tap = (uv + warp * Vec2::new(0.079, 0.134) + Vec2::Y * (crest * 0.009))
                     .clamp(Vec2::splat(0.002), Vec2::splat(0.998));
                 let smudge = Vec2::new(0.0005, 0.00354);
-                for tap in [tap - smudge, tap + smudge] {
+                for tap in [tap, tap - smudge, tap + smudge] {
                     for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                         let i = ((tap.x * MIRROR[0] as f32 - 0.5).floor() as i32 + x)
                             .rem_euclid(MIRROR[0] as i32) as usize;
                         let j = ((tap.y * MIRROR[1] as f32 - 0.5).floor() as i32 + y)
                             .rem_euclid(MIRROR[1] as i32) as usize;
                         read[j * MIRROR[0] as usize + i] = true;
+                        view_reads += 1;
                     }
                 }
             }
+            total_sea_reads += view_reads;
+
+            // Probe both Kovik footprint boxes and view-aligned forward boxes.
+            let fwd = (-local).normalize();
+            let right = fwd.cross(Vec3::Y).normalize_or_zero();
+            let mut probe_boxes = Vec::with_capacity(64 + 12);
             for gx in 0..8 {
                 for gz in 0..8 {
                     let x = 1400. + gx as f32 * 320.;
                     let z = -4800. + gz as f32 * 320.;
-                    let box6 = [x, 15., z, x + 120., 75., z + 120.];
-                    if taps.unread(&box6) {
-                        total_culled += 1;
-                        for _ in 0..32 {
-                            let pt = Vec3::new(
-                                d.span(box6[0], box6[3]),
-                                d.span(box6[1], box6[4]),
-                                d.span(box6[2], box6[5]),
-                            );
-                            let h = mirror * (pt - p).extend(1.);
-                            if h.w <= 0.55 {
-                                continue;
-                            }
-                            let u = (0.5 + 0.5 * h.x / h.w) * MIRROR[0] as f32;
-                            let v = (0.5 - 0.5 * h.y / h.w) * MIRROR[1] as f32;
-                            if u >= 0. && v >= 0. && u < MIRROR[0] as f32 && v < MIRROR[1] as f32 {
-                                assert!(
-                                    !read[v as usize * MIRROR[0] as usize + u as usize],
-                                    "{name}: rejected box hit readable texel at {pt}"
-                                );
-                            }
-                        }
+                    probe_boxes.push([x, 15., z, x + 120., 75., z + 120.]);
+                }
+            }
+            for dist_m in [800f32, 1600., 2400., 3200.] {
+                for lat in [-600f32, 0., 600.] {
+                    let c = eye + fwd * dist_m + right * lat;
+                    probe_boxes.push([c.x - 60., 15., c.z - 60., c.x + 60., 75., c.z + 60.]);
+                }
+            }
+            let (mut view_culled, mut view_kept) = (0u32, 0u32);
+            for box6 in probe_boxes {
+                if !taps.unread(&box6) {
+                    view_kept += 1;
+                    continue;
+                }
+                view_culled += 1;
+                for _ in 0..48 {
+                    let pt = Vec3::new(
+                        d.span(box6[0], box6[3]),
+                        d.span(box6[1], box6[4]),
+                        d.span(box6[2], box6[5]),
+                    );
+                    let h = mirror * (pt - p).extend(1.);
+                    if h.w <= 0.55 {
+                        continue;
+                    }
+                    let u = (0.5 + 0.5 * h.x / h.w) * MIRROR[0] as f32;
+                    let v = (0.5 - 0.5 * h.y / h.w) * MIRROR[1] as f32;
+                    if u >= 0. && v >= 0. && u < MIRROR[0] as f32 && v < MIRROR[1] as f32 {
+                        assert!(
+                            !read[v as usize * MIRROR[0] as usize + u as usize],
+                            "{name}: rejected box hit readable texel at {pt}"
+                        );
                     }
                 }
             }
+            assert!(
+                view_culled > 0 || view_reads > 0,
+                "{name}: expected active sea sampling or box culling (culled={view_culled}, reads={view_reads})"
+            );
+            assert!(
+                view_culled + view_kept == 76,
+                "{name}: unexpected probe count"
+            );
+            total_culled += view_culled;
+            total_kept += view_kept;
         }
-        assert!(total_culled > 20, "expected city boxes culled across Arc07 views, got {total_culled}");
+        assert!(
+            total_culled > 40 && total_kept > 40 && total_sea_reads > 10_000,
+            "culled={total_culled} kept={total_kept} reads={total_sea_reads}"
+        );
     }
 
     #[test]
@@ -1579,8 +1689,9 @@ mod tests {
         assert_eq!(fixed, [0., 1., 3., 7., 8., 9., 85., 86., 89., 90., 3.5]);
     }
 
-    /// Lock every Dev WGSL, page-shader and wgpu pipeline/sampler contract that
-    /// `Cover::taps` and `Taps::unread` rely upon.
+    /// Lock every Dev WGSL, optional page-shader and wgpu pipeline/sampler
+    /// contract that `Cover::taps` and `Taps::unread` rely upon. Works on both
+    /// `H/base` (without `pages.rs`) and `terrain04-arm3` (with `pages.rs`).
     #[test]
     fn dev_wgsl_and_wgpu_mirror_contract_is_unchanged() {
         let scene = include_str!("../../shaders/scene.wgsl");
@@ -1641,13 +1752,6 @@ mod tests {
         ] {
             assert_eq!(common.matches(line).count(), 1, "{line}");
         }
-        let pages = include_str!("pages.rs");
-        assert_eq!(
-            pages
-                .matches("@fragment fn mirror_page_fs(s:Surface)->@location(0) vec4f{\n    if s.p.y+g.origin.y<0. {discard;}")
-                .count(),
-            1
-        );
         let survey = include_str!("../world/survey.rs");
         assert_eq!(
             survey
@@ -1658,6 +1762,21 @@ mod tests {
             1
         );
         let gpu = include_str!("../gpu.rs");
+        let pages_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gpu/pages.rs");
+        if pages_path.is_file() {
+            let pages = std::fs::read_to_string(&pages_path).unwrap();
+            assert_eq!(
+                pages
+                    .matches("@fragment fn mirror_page_fs(s:Surface)->@location(0) vec4f{\n    if s.p.y+g.origin.y<0. {discard;}")
+                    .count(),
+                1
+            );
+        } else {
+            assert!(
+                gpu.contains("\"mirror_land_fs\""),
+                "expected mirror_land_fs in base gpu.rs"
+            );
+        }
         for line in [
             "let dim = mirror_dim(size);",
             "address_mode_u: w::AddressMode::Repeat,\n            address_mode_v: w::AddressMode::Repeat,\n            mag_filter: w::FilterMode::Linear,\n            min_filter: w::FilterMode::Linear,",
