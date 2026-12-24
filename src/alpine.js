@@ -1,3 +1,4 @@
+import {urbanGround} from './urbanGround.js'
 import * as T from 'three'
 import {waterLevelGLSL} from './ground.js'
 import {meadowFloor} from './meadow.js'
@@ -130,7 +131,7 @@ void main(){
 }
 `
 
-export const rock=folds+waterLevelGLSL+meadowFloor+coastalSand+`
+export const rock=folds+waterLevelGLSL+urbanGround+meadowFloor+coastalSand+`
 varying vec3 vP,vN;
 varying vec3 vLand;
 
@@ -251,6 +252,7 @@ void main(){
   vec3 base=mix(stone,grass,meadow);
   base=mix(base,vec3(.69,.63,.49),1.-smoothstep(2.,14.,p.y+n*5.));
   base=meadowColour(base,p,meadow,stand,dist);
+  base=cityLevel(base,p,a.r,c.g);
 
   // Snow is deposited in concave, sheltered chutes and on top of ledges.
   // At high elevations the steepest ribs still shed their snow. Ice shows

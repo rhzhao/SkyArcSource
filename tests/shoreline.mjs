@@ -4,9 +4,9 @@ import {build} from 'esbuild'
 import {openBrowser} from './chrome.mjs'
 
 // node tests/shoreline.mjs [path/to/0.4]
-// The two 384 x 256 m windows are inside separate terrain patches. Pixel
+// The 384 x 256 m windows are inside separate terrain patches. Pixel
 // centres sample the same world points on both sides of every LOD switch.
-const beaches=[['east',3682,1321],['south',212,11704]]
+const beaches=[['east',3682,1321],['south',212,11704],['inlet',1100,-2464]]
 const cases=process.argv[2]?[['baseline',resolve(process.argv[2])]]:[]
 cases.push(['current',process.cwd()])
 const probe=String.raw`
@@ -111,7 +111,7 @@ try{
     page.on('pageerror',e=>errors.push(String(e)))
     page.on('console',m=>{if(m.type()==='error')errors.push(m.text().slice(0,1800))})
     await page.addScriptTag({content:bundle.outputFiles[0].text})
-    const results=await page.evaluate(sites=>window.shoreline(sites),beaches).catch(e=>{
+    const results=await page.evaluate(sites=>window.shoreline(sites),revision==="current"?beaches:beaches.slice(0,2)).catch(e=>{
       assert.deepEqual(errors,[])
       throw e
     })

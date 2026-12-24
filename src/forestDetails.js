@@ -7,7 +7,7 @@ export function treeDetails(kind,random,point,index,wood){
   function trunk(){
     // Long flutes, short cracks and a flared root collar. Staggering the
     // grooves a little per ring lets the bark curve around the trunk.
-    const n=42,rings=24,height=conifer?.973:.794
+    const n=48,rings=30,height=conifer?.973:.794
     const base=conifer?.017:oak?.029:.022
     let previous
     for(let j=0;j<=rings;j++){
@@ -49,13 +49,26 @@ export function treeDetails(kind,random,point,index,wood){
     }
     const root=part(0,0,0,.77)
     if(narrow){
-      const l=part(.39,-1,-.11,.87),u=part(.47,1,0,1.11),tip=part(1,0,.1,1.16)
-      index.push(root,l,u,u,l,tip)
+      const width=larch?.61:kind===4?.81:1
+      const l=part(.39,-width,-.11,.87),u=part(.47,width,0,1.11)
+      const rib=part(.49,0,.29,1.07),tip=part(1,0,.1,1.16)
+      index.push(root,l,rib,root,rib,u,l,tip,rib,rib,tip,u)
     }else{
-      const l=part(.31,-.89,-.13,.95),m=part(.45,0,.35,1.17)
-      const u=part(.39,1,-.25,1.08),b=part(.73,-.67,-.08,.89)
-      const v=part(.81,.58,-.12,1.02),tip=part(1,0,.16,1.23)
-      index.push(root,l,m,root,m,u,l,b,m,m,b,tip,m,tip,v,m,v,u)
+      // Each leaf has its own folded central vein. Vary the outline by
+      // species so the maple lobes and willow lance look different up close.
+      const edge=kind===2?[.92,.55,1.11,.4]:oak?[.78,1,.65,.82]:
+        willow?[.71,.99,.81,.42]:[.97,1,.72,.41]
+      let tip=root,left=root,right=root
+      for(let i=0;i<4;i++){
+        const t=.19+.204*i
+        const l=part(t,-edge[i],-.14,.89+.041*i),u=part(t+.031,edge[i],-.21,1.06)
+        const vein=part(t+.017,0,.29-.035*i,1.12)
+        if(i)index.push(left,l,tip,right,tip,u)
+        index.push(tip,l,vein,tip,vein,u)
+        left=l;right=u;tip=vein
+      }
+      const end=part(1,0,.16,1.21)
+      index.push(left,end,tip,tip,end,right)
     }
   }
   function cone(x,y,z,size){
@@ -69,6 +82,16 @@ export function treeDetails(kind,random,point,index,wood){
       point(x+size*.226*c,y-.76*size,z+size*.226*s,c,-.18,s,i/n,.23,7,.86)
       const b=first+2*((i+1)%n)
       index.push(top,k,b,k,b,k+1,k+1,b,b+1,k+1,b+1,end)
+    }
+    // Raised scales wind around the fruit in staggered rows.
+    for(let j=0;j<13;j++){
+      const a=j*2.4,c=Math.cos(a),s=Math.sin(a),t=.2+j*.046
+      const r=size*(.29-.10*t)
+      const u=x+r*c,v=z+r*s,h=y-size*t
+      const k=point(u-size*s*.112,h,v+size*c*.112,c,.31,s,0,1,7,1.03)
+      point(u+size*s*.112,h,v-size*c*.112,c,.31,s,1,1,7,.94)
+      point(u+size*c*.091,h-size*.16,v+size*s*.091,c,-.23,s,.5,0,7,1.25)
+      index.push(k,k+1,k+2)
     }
   }
   function spray(a,y,d,dy){
@@ -87,8 +110,8 @@ export function treeDetails(kind,random,point,index,wood){
       const u=x*t+Math.cos(angle)*width,v=z*t+Math.sin(angle)*width
       const y2=h+width*(kind===4?.12:-.36+.27*r())
       wood(x*t,h,z*t,u,y2,v,.011*d,.004*d,3)
-      for(let k=0;k<5;k++){
-        const ratio=.27+.17*k,length=d*(.075+.083*r())
+      for(let k=0;k<7;k++){
+        const ratio=.19+.13*k,length=d*(.075+.083*r())
         const rise=length*((larch?.14:-.26)+r()*.89)
         leaf(x*t+(u-x*t)*ratio,h+(y2-h)*ratio,z*t+(v-z*t)*ratio,
           angle+(k%2?1:-1)*(.39+.92*r()),length,rise,.024*d,true,.82+.34*r())

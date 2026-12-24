@@ -1,7 +1,7 @@
 {
   "name": "skyarc-web",
   "private": true,
-  "version": "0.6.0",
+  "version": "0.7.0",
   "type": "module",
   "scripts": {
     "build": "node tools/build.mjs",
@@ -23,6 +23,11 @@
     "qa:boost": "node tests/boost.mjs",
     "qa:coast": "node tests/views.mjs",
     "qa:survey": "node tests/views.mjs --survey",
+    "qa:districts": "node tests/views.mjs --districts",
+    "qa:bayside": "node tests/views.mjs --bayside",
+    "qa:depth": "node tests/streetDepth.mjs",
+    "qa:waterside": "node tests/waterside.mjs",
+    "qa:stability": "node tests/stability.mjs",
     "qa:movie": "node tests/views.mjs --movie",
     "qa:showcase": "node tests/showcase.mjs",
     "geology": "node tests/geology.mjs"

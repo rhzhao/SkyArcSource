@@ -1,125 +1,178 @@
-import {surveyPoint} from './urbanPlan.js'
 import {F} from './urbanMaterial.js'
-import {roadX,roadZ} from './urbanTraffic.js'
-import {metal,steel,stone,pearl,ink,gold,aqua,wood,red,oxide} from './urbanSkyline.js'
+import {dist,offset} from './urbanPlan.js'
+import {steel,metal,ink,stone,wood,pearl,aqua,oxide,sand} from './urbanSkyline.js'
 
-const asphalt=[.16,.176,.178],kerb=[.655,.668,.64],amber=[.98,.697,.238]
-const sides=[-1,1]
-
-// One pavement ribbon per physical link and one square per junction. The
-// outside streets have full width even when there is only a lot on one side.
-export function roads({add:b,fine:s},lots){
-  const links=new Map(),nodes=new Map(),parkable=new Set()
-  function node(i,j){
-    const key=i*32+j
-    if(!nodes.has(key))nodes.set(key,{i,j,degree:0})
-    return nodes.get(key)
-  }
-  function link(i,j,east){
-    const key=(i*32+j)*2+Number(east)
-    let e=links.get(key)
-    if(!e){
-      node(i,j).degree++
-      node(i+Number(east),j+Number(!east)).degree++
-      e={i,j,east,users:0}
-      links.set(key,e)
-    }
-    e.users++
-    return key
-  }
-  for(const lot of lots){
-    const {i,j}=lot
-    lot.street=[link(i,j,false),link(i,j,true),link(i+1,j,false),link(i,j+1,true)]
-  }
-  const height=22
-  let signals=0,lamps=0,shelters=0,bends=0,slanted=0,length=0
-  const roadSegments=[],boundary=[]
-  for(const [id,{i,j,east,users}] of links){
-    const x=roadX(i)+(east?72:0),z=roadZ(j)+(east?0:70)
-    const level=east&&(j===15||j===16)?2:(east?j:i)%4===0?1:0
-    let prev=surveyPoint(roadX(i),roadZ(j)),first,last
-    for(let l=1;l<=16;l++){
-      const p=surveyPoint(roadX(i)+(east?9*l:0),roadZ(j)+(east?0:8.75*l))
-      const dx=p.x-prev.x,dz=p.z-prev.z
-      length+=Math.hypot(dx,dz)
-      last=Math.atan2(east?dz:dx,east?dx:dz)
-      if(l===1)first=last
-      if(Math.abs(last)>.175)slanted++
-      if(users===1)boundary.push([prev.x,prev.z,p.x,p.z])
-      roadSegments.push([prev.x,prev.z,p.x,p.z,level])
-      prev=p
-    }
-    if(Math.abs(last-first)>.057)bends++
-    const span=east?130:126
-    const bridge=!east&&j===15&&i>=3&&i<=11
-    // Local u follows the carriageway, v is the cross-section. On a
-    // raised bridge the road markings continue over both approach ramps.
-    function street(fn,u,y,v,w,h,d,c,mode=0,grade=0){
-      if(east)fn(x+u,height+y,z+v,w,h,d,c,mode)
-      else fn(x+v,height+y,z+u,d,h,w,c,mode,'box',0,0,grade)
-    }
-    if(!bridge){
-      street(b,0,.121,0,span,.258,14,asphalt,F.road)
-      if(users===2)parkable.add(id)
-    }else{
-      street(b,0,.641,0,52,.408,14,asphalt,F.road)
-      for(const side of sides){
-        street(b,side*51,.121,0,24,.258,14,asphalt,F.road)
-        street(b,side*32.5,.4075,0,Math.hypot(13,.595),.28,14,asphalt,F.road,side*Math.atan(.595/13))
+const warm=[1,.79,.44],sides=[-1,1]
+const key=(x,z)=>Math.floor(x/32)*4096+Math.floor(z/32)
+// Find T junctions and crossings in the centreline data. Raise both
+// approaches to the higher road at each crossing on sloping terrain.
+function connect(routes){
+  const cells=new Map(),junctions=[]
+  for(const road of routes){
+    const {path}=road
+    for(const p of path){
+      const k=key(p.x,p.z)
+      for(const dx of [-4096,0,4096])for(const dz of [-1,0,1]){
+        const items=cells.get(k+dx+dz)
+        if(items)for(const {q,other} of items){
+          if(other===road)continue
+          const d=dist(p,q)
+          if(d>24)continue
+          if(d<road.width*.5+4)q.open=true
+          if(d<other.width*.5+4)p.open=true
+          if(d>5.6)continue
+          const last=road.junctions.find(v=>Math.abs(v.index-p.index)<4)
+          if(last)continue
+          const y=Math.max(p.y,q.y)
+          const joint={x:(q.x+p.x)*.5,z:(p.z+q.z)*.5,y}
+          for(const [a,b] of [[p,road],[q,other]]){
+            b.junctions.push(a)
+            for(let i=-4;i<=4;i++){
+              const n=b.path[a.index+i]
+              if(n)n.y=Math.max(n.y,y-Math.max(0,Math.abs(i)-1)*.52)
+            }
+          }
+          junctions.push(joint)
+        }
       }
+      if(!cells.has(k))cells.set(k,[])
+      cells.get(k).push({q:p,other:road})
     }
+  }
+  return junctions
+}
+
+function furnishings({fine:s},p,side,road,style){
+  const w=road.width*.5,k=side
+  function part(dx,dy,dz,a,h,b,c,mode=0){
+    const d=k*(w+dx)
+    s(p.x+p.nx*d-p.nz*dz,p.y+dy,p.z+p.nz*d+p.nx*dz,a,h,b,c,mode,'box',p.yaw)
+  }
+  if(style==='signal'){
+    part(1.2,3.27,0,.235,6.34,.235,metal)
+    part(-1.55,6.38,0,5.9,.225,.245,steel)
+    part(-3.8,5.51,0,.74,1.92,.35,ink)
+    part(-3.8,5.51,-k*.194,.65,1.85,.088,ink,k>0?F.signalZ:F.signalX)
+    part(.77,3.01,-k*.16,1.41,.59,.126,aqua,F.banner)
+    return
+  }
+  if(style==='stop'){
+    part(1.66,3.46,0,3.08,.208,8.92,aqua)
+    part(.166,3.34,0,.154,.185,8.96,warm,F.lamp)
+    part(2.92,1.78,0,.129,3.1,8.89,steel,F.glass)
+    for(const i of sides){
+      part(1.66,1.76,i*4.36,2.65,3.06,.119,stone,F.glass)
+      part(.35,1.76,i*4.33,.148,3.1,.146,steel)
+      part(2.14,.48,i*2.18,.588,.711,.204,metal)
+    }
+    part(2.19,.878,0,.788,.184,5.46,wood)
+    part(2.47,1.31,0,.111,.734,5.44,wood)
+    part(.51,1.97,5.33,.126,3.62,.166,metal)
+    part(.51,3.49,5.33,.138,.844,.91,oxide,F.banner)
+    return
+  }
+  const h=road.rank===2?9.13:6.31
+  part(.78,.58,0,.451,.836,.45,steel)
+  part(.78,h*.52,0,.168,h,.17,metal)
+  part(-.48,h,0,2.78,.192,.215,steel)
+  part(-1.74,h-.11,0,.89,.357,.456,ink)
+  part(-1.74,h-.304,0,.798,.102,.411,warm,F.lamp)
+  if(road.rank===2)part(1.4,5.38,.11,1.25,2.142,.064,k===1?aqua:oxide,F.banner)
+}
+export function buildRoads(fabric,plan,segments,urban,ground,random,parked){
+  const {add:b,fine:s,fitting:fit,ribbon,canal}=fabric,{routes,river}=plan
+  const rand=random(734123)
+  const junctions=connect(routes)
+  const stats={links:routes.length,junctions:junctions.length,signals:0,lamps:0,shelters:0,
+    length:0,bends:0,slanted:0,sections:0,exits:0,feederLength:0,riverLength:Math.round(river.at(-1).d)}
+  canal(river)
+  for(let i=1;i<river.length;i++){
+    const p=river[i],prev=river[i-1]
     for(const k of sides){
-      if(!bridge)street(s,0,.574,k*7.169,span-.28,.34,.352,kerb)
-      for(const u of [-50,0,50]){
-        if(bridge&&u===0)continue
-        const v=k*8.33,post=(a,h,d,w,r,c,mode)=>street(s,u,a,d,w,h,r,c,mode)
-        post(1.12,1.43,v,.592,.592,metal)
-        post(4.92,8.4,v,.257,.257,steel)
-        post(9.16,.244,k*6.86,.322,3.21,steel)
-        post(8.91,.33,k*5.59,.691,1.59,ink)
-        post(8.68,.16,k*5.56,.604,1.46,[1,.847,.567],F.lamp)
-        if(u===0)post(6.21,1.93,k*9.117,.215,1.48,(i+j)%2?oxide:aqua,F.banner)
-        lamps++
+      const a=offset(p,k*(p.half+.42)),q=offset(prev,k*(prev.half+.42)),yaw=Math.atan2(q.x-a.x,q.z-a.z)
+      const x=(q.x+a.x)*.5,z=(q.z+a.z)*.5,l=dist(q,a)
+      b(x,22.61,z,.83,1.08,l+.16,sand,0,'box',yaw)
+      const dry=!routes.some(r=>r.bridge&&r.path.some(v=>dist(v,a)<16))
+      if(!dry)continue
+      s(x,23.95,z,.093,.136,l+.14,metal,0,'box',yaw)
+      for(const j of [0,.5])s(x+(a.x-x)*j*2,23.46,z+(a.z-z)*j*2,.122,1.06,.122,metal)
+      if(i%4===0){
+        const t=offset(p,k*(p.half+13))
+        urban.push(t.x,22,t.z,10+rand()*7)
       }
-    }
-    if(users===2&&east&&(i*7+j*3)%5===0&&j!==15&&j!==16){
-      // Bus shelters face the kerb, with a bench and route board.
-      const u=16,k=i%2?1:-1
-      street(s,u,3.89,k*9.17,10.28,.318,3.2,aqua)
-      street(s,u,3.65,k*7.89,9.86,.19,.22,amber,F.lamp)
-      street(s,u,2.236,k*10.43,9.85,2.95,.229,steel,F.glass)
-      street(s,u,1.239,k*9.722,7.1,.321,.83,wood)
-      for(const a of sides){
-        street(s,u+a*4.73,2.08,k*8.21,.263,3.16,.263,metal)
-        street(s,u+a*3.19,.934,k*9.72,.327,.55,.638,metal)
+      if(i%9===3){
+        const t=offset(p,k*(p.half+4))
+        s(t.x,22.98,t.z,.88,.86,3.8,wood,0,'box',yaw)
+        s(t.x+.4*k*Math.cos(yaw),23.51,t.z-.4*k*Math.sin(yaw),.15,.71,3.77,wood,0,'box',yaw)
       }
-      street(s,u+6.7,2.2,k*8.148,.201,3.26,.201,metal)
-      street(s,u+6.7,3.63,k*8.148,1.13,1.19,.28,aqua,F.banner)
-      shelters++
     }
   }
-  for(const {i,j,degree} of nodes.values()){
-    const x=roadX(i),z=roadZ(j)
-    b(x,height+.121,z,14,.258,14,asphalt,F.road)
-    if(degree!==4)continue
-    for(const east of [false,true])for(const k of sides){
-      // Red, amber and green lenses are drawn by the controller in the
-      // material. All roads in one direction share the same green wave.
-      const u=k*8.32,v=(east?-k:k)*8.63
-      function part(along,level,cross,w,h,d,c,mode=0){
-        if(east)s(x+along,height+level,z+cross,w,h,d,c,mode)
-        else s(x+cross,height+level,z+along,d,h,w,c,mode)
+  Object.defineProperty(segments,'river',{value:river})
+  for(const [id,road] of routes.entries()){
+    const {path,width,rank,bridge}=road
+    stats.length+=road.length
+    if(road.branch||rank===0){stats.exits++;stats.feederLength+=road.length}
+    const walk=rank===2?4.6:rank===1?3.14:1.97
+    let bend=0
+    for(let i=1;i<path.length;i++){
+      const a=path[i-1],p=path[i],x=(p.x+a.x)/2,z=(p.z+a.z)/2
+      const y=(p.y+a.y)/2,l=dist(a,p),angle=Math.atan2(p.x-a.x,p.z-a.z)
+      segments.push([a.x,a.z,p.x,p.z,rank])
+      stats.sections++
+      if(Math.min(Math.abs(p.nx),Math.abs(p.nz))>.174)stats.slanted++
+      bend+=Math.abs(Math.asin(Math.min(1,Math.max(-1,a.nx*p.nz-a.nz*p.nx))))
+      const foundation=y-ground(x,z)
+      if(foundation>1.02||bridge){
+        const d=bridge?1.02:foundation+2.2
+        b(x,y-d*.5-.24,z,width+2*walk-.16,d,l+.41,bridge?steel:stone,0,'box',angle,0,-Math.atan2(p.y-a.y,l))
       }
-      part(u,3.92,v,.253,6.78,.253,steel)
-      part(u,7.31,v*.604,.272,.261,7.19,steel)
-      part(u,6.128,v*.266,.64,2.28,.91,ink)
-      part(u+k*.337,6.128,v*.266,.147,2.101,.786,ink,east?F.signalX:F.signalZ)
-      part(u,4.19,v,.311,.647,2.71,(i+j)%2?aqua:metal,F.banner)
-      signals++
+      if(p.open)continue
+      if(!bridge&&i%4===1&&rank>0){
+        for(const k of sides){
+          const u=offset(p,k*(width*.5-.23))
+          fit(u.x,p.y+.041,u.z,.41,.082,.832,metal,0,'drain',p.yaw)
+        }
+      }
+      if(bridge){
+        for(const k of sides){
+          const off=k*(width*.5+walk-.31)
+          const X=x+off*Math.cos(angle),Z=z-off*Math.sin(angle),tilt=-Math.atan2(p.y-a.y,l)
+          b(X,y+.41,Z,.687,.81,l+.25,pearl,0,'box',angle,0,tilt)
+          s(X,y+1.5,Z,.145,.155,l+.24,metal,0,'box',angle,0,tilt)
+          s(X,y+1.11,Z,.16,.84,.17,steel)
+          if(i%6===0)b(X,y+1.75,Z,.458,.449,.433,warm,F.lamp,'drum')
+        }
+        continue
+      }
+      const atStop=rank>0&&road.junctions.some(q=>Math.abs(q.index-i)===3)
+      if(atStop){
+        p.crossing=true
+        furnishings(fabric,p,1,road,'signal');stats.signals++
+        continue
+      }
+      const side=(i+id)&1?1:-1
+      if(i%(rank>0?5:8)===1){
+        furnishings(fabric,p,side,road,'lamp');stats.lamps++
+      }
+      if(rank&&i%39===9&&!path[i-1].open&&!path[i+1]?.open){
+        furnishings(fabric,p,-side,road,'stop');stats.shelters++
+        continue
+      }
+      if(i%3===1&&i<path.length-2){
+        const a=offset(p,side*(width*.5+walk-.71))
+        if(p.y-ground(a.x,a.z)<1.6&&!p.open)urban.push(a.x,p.y+.09,a.z,6.5+rand()*7.5)
+      }
+      if(rank===2||road.hillside||i<3||i>path.length-4||p.y>30||path[i+1].open||path[i-1].open)continue
+      for(const k of sides){
+        if(rand()>(rank?.42:.20))continue
+        const u=offset(p,k*(width*.5-1.06))
+        parked.push({x:u.x,y:p.y,z:u.z,yaw:p.yaw+(k>0?Math.PI:0),type:[0,0,4,5,7,9,11][Math.floor(rand()*7)],
+          tint:[stone,oxide,steel,aqua,pearl,ink][Math.floor(rand()*6)]})
+      }
     }
+    if(bend>.057)stats.bends++
+    ribbon(path,width,0,[26,25,24][rank],walk)
   }
-  Object.defineProperty(roadSegments,'boundary',{value:boundary})
-  const corners=Array.from(nodes.values()).filter(n=>n.degree===2).map(n=>surveyPoint(roadX(n.i),roadZ(n.j)))
-  return {parkable,roadSegments,corners,stats:{links:links.size,junctions:nodes.size,signals,lamps,shelters,
-    length:Math.round(length),bends,slanted,sections:roadSegments.length}}
+  stats.length=Math.round(stats.length);stats.feederLength=Math.round(stats.feederLength)
+  return stats
 }

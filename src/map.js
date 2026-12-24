@@ -12,6 +12,11 @@ function drawStreets(c){
   c.save()
   c.lineJoin='round'
   c.lineCap='round'
+  if(roads.river){
+    c.beginPath()
+    for(const p of roads.river)c.lineTo(256+p.x/64,256+p.z/64)
+    c.strokeStyle='#2984ac';c.lineWidth=2.3;c.stroke()
+  }
   for(let rank=0;rank<3;rank++){
     c.beginPath()
     for(const [x,z,u,v,kind] of roads)if(kind===rank){

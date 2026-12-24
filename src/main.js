@@ -1,3 +1,4 @@
+import {sceneNear} from './precision.js'
 import {Optics} from './optics.js'
 import {lookouts,compose} from './lookouts.js'
 import {Chase} from './chase.js'
@@ -480,6 +481,8 @@ function follow(delta){
     focus.copy(f.p).addScaledVector(camera.up,cam===2?0:d*(.088*(1-ease)-ease*(portrait?.084:.026)))
     camera.lookAt(focus)
   }
+  const eye=camera.position,showExterior=sight<0&&(menu||cam!==1)
+  camera.near=sceneNear(eye.y-floor(eye.x,eye.z),showExterior?eye.distanceTo(f.p):Infinity)
   camera.updateProjectionMatrix();camera.updateMatrixWorld()
 }
 function objective(){
@@ -514,7 +517,7 @@ function render(now){
   else light.u.uPlane.value.copy(f.p)
   light.u.uTime.value=skyTime
   const subject=sight>=0?observer:f
-  world.update(camera.position,subject.p);scenery.update(subject,world.low)
+  world.update(camera.position,subject.p);scenery.update(subject,world.low,camera.position)
   airFX.update(f,dialog?0:delta,world.low,world.cloudContact,weather,!menu&&intro<.18,cam===1)
   if(!menu){
     if(now-uiTime>45){updateHud();uiTime=now}

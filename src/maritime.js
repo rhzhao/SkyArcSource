@@ -1,5 +1,5 @@
 import * as T from 'three'
-import {swellHeight} from './swells.js'
+import {swellHeight,swellWeight} from './swells.js'
 import {tau,marineMaterial,instances,visible} from './offshoreKit.js'
 import {navigationMark} from './offshoreMarks.js'
 import {tug,trawler,catamaran,survey,outline} from './offshoreWorking.js'
@@ -86,18 +86,23 @@ const marks=[
 // Sample the water at the ends and sides of each vessel; the long hulls
 // average out short waves while the narrow marks follow their local slope.
 const transform=new T.Object3D()
+// All route footprints and marker sites are on the full-depth side of
+// the shoal fade. Apply the mesh fade at each probe, not just amidships.
+function height(x,z,t,eye){
+  const amp=swellWeight(Math.hypot(x-eye.x,z-eye.z))
+  return amp>0?amp*swellHeight(x,z,t):0
+}
 function floatAt(x,z,yaw,t,length,eye){
-  const amp=1-T.MathUtils.smoothstep(Math.hypot(eye.x-x,eye.z-z),585,995)
   const half=length*.347,side=length*.086
   const c=Math.cos(yaw),s=Math.sin(yaw)
-  const bow=swellHeight(x+s*half,z+c*half,t),stern=swellHeight(x-s*half,z-c*half,t)
-  const right=swellHeight(x+c*side,z-s*side,t),left=swellHeight(x-c*side,z+s*side,t)
-  const center=swellHeight(x,z,t)
+  const bow=height(x+s*half,z+c*half,t,eye),stern=height(x-s*half,z-c*half,t,eye)
+  const right=height(x+c*side,z-s*side,t,eye),left=height(x-c*side,z+s*side,t,eye)
+  const center=height(x,z,t,eye)
   const y=(center*2+bow+stern+right+left)/6
   const pitch=Math.atan2(stern-bow,2*half)
   const roll=Math.atan2(right-left,2*side)
-  transform.position.set(x,y*amp,z)
-  transform.rotation.set(pitch*amp,yaw,roll*amp,'YXZ')
+  transform.position.set(x,y,z)
+  transform.rotation.set(pitch,yaw,roll,'YXZ')
   transform.updateMatrix()
   return transform.matrix
 }

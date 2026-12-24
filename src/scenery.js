@@ -56,10 +56,10 @@ export class Scenery{
       ring.add(halo)
     }
   }
-  update(f,low){
+  update(f,low,eye=f.p){
     const {x,y,z}=f.p
     this.harbour.update(f.p,low)
-    this.maritime.update(f.p,low)
+    this.maritime.update(eye,low)
     // A narrow mast collider; the translucent wake and spinning blade disks
     // do not block the whole channel.
     if(!f.ended&&y<140)for(const [tx,tz,r] of this.maritime.towers){
@@ -76,7 +76,7 @@ export class Scenery{
       tile.visible=dist<4700&&bounds.center.distanceToSquared(f.p)<(bounds.radius+(low?(tile.userData.lowRange??510):(tile.userData.range??1790)))**2
     }
     const nearAirport=Math.abs(x-1300)<570&&Math.abs(z-6200)<1950&&y<220
-    if(!f.ended&&(nearAirport||dist<3100&&y<780)){
+    if(!f.ended&&(nearAirport||dist<3600&&y<780)){
       const footprints=nearAirport?this.airportBlocks:this.blocks
       for(const [bx,bz,w,d,h,bottom=-Infinity,c=1,s=0] of footprints){
         const dx=x-bx,dz=z-bz

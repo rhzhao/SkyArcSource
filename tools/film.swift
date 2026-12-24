@@ -6,7 +6,10 @@ import CoreImage
 
 enum CaptureError: Error { case invalid(Int), encoder(String) }
 let folder = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-let out = folder.appendingPathComponent(".build/movie/146-mist.mp4")
+let coast = CommandLine.arguments.contains("--bayside")
+let count = coast ? 720 : 300
+let prefix = coast ? ".build/bayside/177-" : ".build/movie/146-"
+let out = folder.appendingPathComponent(prefix + (coast ? "bayside.mp4" : "mist.mp4"))
 let width = 1440
 let height = 864
 let size = CGRect(x: 0, y: 0, width: width, height: height)
@@ -34,9 +37,9 @@ guard writer.startWriting() else { throw writer.error ?? CaptureError.encoder("s
 writer.startSession(atSourceTime: .zero)
 let context = CIContext(options: [.cacheIntermediates: false])
 let space = CGColorSpace(name: CGColorSpace.sRGB)!
-for i in 0..<300 {
+for i in 0..<count {
     try autoreleasepool {
-        let url = folder.appendingPathComponent(String(format: ".build/movie/146-%03d.jpg",i))
+        let url = folder.appendingPathComponent(String(format: prefix + "%03d.jpg",i))
         guard let image = CIImage(contentsOf: url), image.extent == size,
               let pool = source.pixelBufferPool else { throw CaptureError.invalid(i) }
         let deadline = Date().addingTimeInterval(15)
@@ -58,4 +61,4 @@ writer.finishWriting { finished.signal() }
 guard finished.wait(timeout: .now()+30) == .success, writer.status == .completed else {
     throw writer.error ?? CaptureError.encoder("end")
 }
-print("H.264, 300 frames, 1440 x 864, 30 fps, 10 seconds")
+print("H.264, \(count) frames, 1440 x 864, 30 fps")

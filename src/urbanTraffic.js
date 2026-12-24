@@ -1,10 +1,4 @@
 import * as T from 'three'
-import {surveyPoint,belt} from './urbanPlan.js'
-
-// Road centreline coordinates shared by the pavement, signal controller
-// and traffic. One complete green wave takes 14 seconds per block.
-export const roadX=i=>1378+144*i,roadZ=j=>-4710+140*j
-export const interval=14
 const sides=[-1,1]
 const paint=[
   [.803,.826,.833],[.596,.64,.69],[.222,.273,.303],[.068,.195,.367],[.801,.204,.069],
@@ -155,58 +149,10 @@ function bodywork(type){
   return g
 }
 
-// Each row and each column is a continuous clockwise loop. Long sides
-// occupy the through lane, short return links use the outside lane. Opposing
-// vehicles therefore stay on different sides even where loops share a road.
-function loop(i0,j0,i1,j1,horizontal){
-  const dx=horizontal?4.8:1.88,dz=horizontal?1.88:4.8
-  const x0=roadX(i0)+dx,x1=roadX(i1)-dx,z0=roadZ(j0)+dz,z1=roadZ(j1)-dz
-  const corners=[[x0,z0],[x1,z0],[x1,z1],[x0,z1]],legs=[]
-  for(let i=0;i<4;i++){
-    const [x,z]=corners[i],[xx,zz]=corners[(i+1)%4]
-    const n=i%2?j1-j0:i1-i0
-    for(let k=0;k<n;k++){
-      const a=k===0?x:x+Math.sign(xx-x)*(k*144-dx)
-      const b=k===0?z:z+Math.sign(zz-z)*(k*140-dz)
-      const c=k===n-1?xx:x+Math.sign(xx-x)*((k+1)*144-dx)
-      const d=k===n-1?zz:z+Math.sign(zz-z)*((k+1)*140-dz)
-      legs.push({x:a,z:b,u:c-a,v:d-b,turn:k===0})
-    }
-  }
-  return legs
-}
-
-// Ease through a corner along a quadratic tangent to its two centre lines.
-// Sampling absolute simulation time keeps positions stable across pauses,
-// inspection camera jumps and changes in frame rate.
-const forward={}
-export function roadPose(legs,t,p){
-  const n=legs.length
-  t=(t%n+n)%n
-  const j=Math.floor(t),f=t-j,next=legs[(j+1)%n],leg=legs[j]
-  const corner=.051
-  let dx=leg.u,dz=leg.v,x=leg.x+f*dx,z=leg.z+f*dz
-  if(f<corner&&leg.turn||f>1-corner&&next.turn){
-    const early=f<corner,a=early?legs[(j+n-1)%n]:leg,b=early?leg:next
-    const s=(f+corner-(early?0:1))/(corner*2),q=1-s
-    x=b.x+corner*(s*s*b.u-q*q*a.u)
-    z=b.z+corner*(s*s*b.v-q*q*a.v)
-    dx=a.u*q+b.u*s;dz=a.v*q+b.v*s
-  }
-  const bridge=x>1801&&x<2973&&Math.abs(z+2540)<39
-  p.surveyX=x;p.surveyZ=z
-  const a=surveyPoint(x,z,p)
-  const b=surveyPoint(x+dx*.003,z+dz*.003,forward)
-  p.yaw=Math.atan2(b.x-a.x,b.z-a.z)
-  p.y=22.25+(bridge?.595*Math.min(1,(39-Math.abs(z+2540))/13):0)
-  p.pitch=bridge&&Math.abs(z+2540)>26?Math.atan(.595/13)*Math.sign((z+2540)*dz):0
-  return p
-}
-
 // Treat the open coast road as two lanes joined by a three-metre
 // turning circle at either end. Sampling the vertical tangent is important
 // where the promenade climbs from the beach to the central plateau.
-export function promenadePose(path,distance,p={}){
+export function promenadePose(path,distance,p={},lane=3){
   const length=path.length-1,arc=Math.PI*.5,cycle=(length+arc)*2
   const position=(distance%cycle+cycle)%cycle
   const sign=position<length+arc?1:-1,leg=position-(sign<0?length+arc:0)
@@ -214,7 +160,7 @@ export function promenadePose(path,distance,p={}){
   const i=Math.min(length-1,Math.floor(t)),a=path[i],b=path[i+1],s=t-i
   const dx=(b.x-a.x)*sign,dz=(b.z-a.z)*sign,L=Math.max(.001,Math.hypot(dx,dz))
   const angle=Math.max(0,leg-length)*2
-  const cross=3*Math.cos(angle),ahead=3*Math.sin(angle)
+  const cross=lane*Math.cos(angle),ahead=lane*Math.sin(angle)
   p.x=a.x+s*(b.x-a.x)+(dx*ahead-dz*cross)/L
   p.z=a.z+s*(b.z-a.z)+(dz*ahead+dx*cross)/L
   p.y=a.y+s*(b.y-a.y)
@@ -224,27 +170,21 @@ export function promenadePose(path,distance,p={}){
 }
 export const vehicleModels=['Saloon','City taxi','Delivery van','Transit bus','Sports coupe','Pickup',
   'Box lorry','Crossover','Double decker','Estate','Milk tanker','City compact']
-export function traffic(city,light,lots,parked,random){
+export function traffic(city,light,routes,parked,random){
   const rand=random(938421),lines=[],fleet=vehicleModels.map(()=>[]),meshes=[]
-  for(const horizontal of [true,false])for(let k=0;k<(horizontal?25:16);k++){
-    const line=lots.filter(({i,j})=>(horizontal?j:i)===k).map(({i,j})=>horizontal?i:j)
-    if(!line.length)continue
-    const a=Math.min(...line),b=Math.max(...line)+1
-    const legs=horizontal?loop(a,k,b,k+1,true):loop(k,a,k+1,b,false)
-    lines.push(legs)
-    for(let j=0;j<legs.length;j++)for(let i=0;i<5;i++){
-      if(rand()<(i===2?.11:.337))continue
-      const phase=(horizontal?0:interval/2)+1.073+1.105*i+rand()*.207
-      const choice=rand()
-      const type=i===2&&choice<.476?[3,6,8,10][Math.floor(choice/.119)]:
-        choice<.091?2:choice<.19?1:choice<.298?4:choice<.417?5:choice<.589?7:choice<.71?9:choice<.829?11:0
-      const tint=type===1?paint[5]:type===3?paint[k%2?9:4]:paint[Math.floor(rand()*paint.length)]
-      fleet[type].push({legs,offset:j-phase/interval,tint})
+  for(const {path,width,length,rank,bridge} of routes){
+    if(bridge||length<80)continue
+    const lane=rank===2?2.44:rank===1?1.91:1.24
+    const period=(path.length-1+Math.PI*.5)*2
+    const count=Math.floor(length*2/(rank===2?23:rank===1?28:43))
+    const speed=(rank===2?14:rank===1?10:6)*(path.length-1)/length
+    lines.push(path)
+    for(let j=0;j<count;j++){
+      let type=Math.floor(rand()*vehicleModels.length)
+      if(!rank&&[3,6,8,10].includes(type))type=11
+      const tint=type===1?paint[5]:paint[Math.floor(rand()*paint.length)]
+      fleet[type].push({path,offset:(j+rand()*.33)*period/count,tint,lane,speed})
     }
-  }
-  for(const k of sides)for(let i=0;i<188;i++){
-    const type=Math.floor(rand()*vehicleModels.length)
-    fleet[type].push({ring:k,offset:(i+rand()*.6)*2*Math.PI/188,tint:paint[Math.floor(rand()*paint.length)]})
   }
   const shore=city.userData.promenade
   const coast=shore?.length>2?140:0
@@ -264,25 +204,18 @@ export function traffic(city,light,lots,parked,random){
     mesh.frustumCulled=false;mesh.matrixAutoUpdate=false
     meshes.push(mesh);city.add(mesh)
   }
-  city.userData.traffic={loops:lines.length+2+(coast?1:0),coast,moving,parked:parked.length,types:fleet.map(f=>f.length),models:vehicleModels}
+  city.userData.traffic={loops:lines.length+(coast?1:0),coast,moving,parked:parked.length,types:fleet.map(f=>f.length),models:vehicleModels}
   function updateCity(eye,low){
-    const t=(light.u?.uTime?.value??0)/interval,radius=low?565:1290
-    const near=!eye||Math.hypot(eye.x-2500,eye.z+3000)<2590+radius&&eye.y<radius+64
+    const t=(light.u?.uTime?.value??0),radius=low?565:1290
+    const near=!eye||Math.hypot(eye.x-2500,eye.z+3000)<3310+radius&&eye.y<radius+64
     for(let k=0;k<fleet.length;k++){
       const mesh=meshes[k];mesh.visible=near
       if(!near)continue
       let n=0
       for(const car of fleet[k]){
         let v=car
-        if(car.legs)v=roadPose(car.legs,t+car.offset,p)
-        else if(car.coastal)v=promenadePose(shore,t*32.8+car.offset,p)
-        else if(car.ring){
-          const angle=car.offset+car.ring*t*.157
-          const offset=-car.ring*2.497
-          v=belt(angle,offset)
-          const q=belt(angle+car.ring*.0001,offset)
-          v.y=22.315;v.yaw=Math.atan2(q.x-v.x,q.z-v.z)
-        }
+        if(car.path)v=promenadePose(car.path,t*car.speed+car.offset,p,car.lane)
+        else if(car.coastal)v=promenadePose(shore,t*2.34+car.offset,p)
         if(eye&&(v.x-eye.x)**2+(v.y-eye.y)**2+(v.z-eye.z)**2>radius*radius)continue
         obj.position.set(v.x,v.y,v.z)
         obj.rotation.set(v.pitch||0,v.yaw,0,'YXZ')

@@ -18,9 +18,21 @@ attribute vec4 surface;
 varying vec3 vP,vColor;
 varying vec4 vSample;
 varying vec2 vLight;
+varying float vCoverage;
 void main(){
   float k=traits.x,h=tree.w,angle=abs(traits.w);
   float tip=clamp(position.y,0.,1.);
+  float dist=distance(tree.xyz,uForest.xyz);
+  float edge=dist/(uForest.w*(.63+.017*h));
+  #ifdef DISTANT
+    // Same rank as the CPU buckets. Feather the last few hundred metres
+    // for each tree independently and overlap the near mesh transition.
+    float fade=(uForest.w>260.?5600.:3400.)-1650.*fract(angle*17.);
+    vCoverage=smoothstep(.79,.96,edge)*(1.-smoothstep(fade-480.,fade,dist));
+  #else
+    vCoverage=1.-smoothstep(.88,1.,edge);
+  #endif
+  if(vCoverage<.005){gl_Position=vec4(2.,2.,2.,1.);return;}
   vec3 p=position,n=normal;
   float row=surface.z,ao=surface.w;
   vec2 uv=surface.xy;
@@ -31,15 +43,19 @@ void main(){
   #ifdef DISTANT
     vec3 eye=cameraPosition-tree.xyz;
     vec2 look=normalize(eye.xz+vec2(.0001,0.));
+    float facing=(row>.5?abs(eye.y):length(eye.xz))/max(length(eye),.001);
+    vCoverage*=smoothstep(.035,.24,facing);
     vec2 right=vec2(look.y,-look.x);
     float radius=traits.y*crownRadius(k)*(.9+.2*aspect);
     p.xz=right*p.x*radius;
     if(row>.5){
-      p.xz+=look*radius*position.z;
+      // Anchor the plan view to the tree rather than rotating every
+      // overhead crown as the aircraft passes directly above its trunk.
+      p.xz=radius*mat2(axis.x,axis.y,-axis.y,axis.x)*position.xz;
       p.y=mod(k,4.)<.5?.47:mod(k,4.)<1.5?.58:.68;
       tip=p.y;
-      n=vec3(p.x,.56,position.z);
-      ao=1.13;
+      n=vec3(.31*p.x/radius,.82,.31*p.z/radius);
+      ao=1.06;
     }else{
       n=vec3(p.xz.x/radius,.19+tip*.47,p.xz.y/radius);
       p.y=tip*1.056-.043;
@@ -82,22 +98,20 @@ void main(){
   vLight=vec2(sun,ao);
   vSample=vec4(tile(uv,min(3.,row)),row,k);
   gl_Position=projectionMatrix*viewMatrix*vec4(vP,1.);
-  #ifdef DISTANT
-    float d=distance(tree.xyz,uForest.xyz);
-    if(d<uForest.w*(.63+.017*h))gl_Position=vec4(2.,2.,2.,1.);
-  #endif
 }`
 const fragment=`
 varying vec3 vP,vColor;
 varying vec4 vSample;
 varying vec2 vLight;
+varying float vCoverage;
 uniform sampler2D uLeaves;
 void main(){
   bool bark=vSample.z>3.5&&vSample.z<4.5;
   vec4 leaf=texture2D(uLeaves,vSample.xy);
   if(bark)leaf=vec4(.64,1.,0.,1.);
   if(vSample.z>5.5)leaf=vec4(.66,0.,0.,1.);
-  if(leaf.a<.21)discard;
+  float coverage=vCoverage*smoothstep(.17,.69,leaf.a);
+  if(coverage<.10)discard;
   float shadow=shade(vP);
   vec3 wood=vSample.w>2.5&&vSample.w<3.5?vec3(.54,.50,.41):vec3(.212,.131,.071);
   float grain=1.;
@@ -114,13 +128,23 @@ void main(){
       grain=.72+.51*tips.r+.16*tips.g;
       float backlight=pow5(max(0.,dot(normalize(vP-cameraPosition),uSun)));
       grain+=.44*backlight*(1.-shadow);
+      // A narrow midrib and a sunlit rim on resolved leaves, filtered
+      // down to their mean colour when a blade is smaller than a pixel.
+      vec2 local=vec2(8.,4.)*vSample.xy;
+      float span=fwidth(local.x)+fwidth(local.y);
+      float ridge=abs(fract(local.x)-.5);
+      float pattern=sin(29.*local.y+17.*ridge);
+      float blade=1.-smoothstep(.035,.21,span);
+      if(vSample.z>5.5&&vSample.z<6.5){
+        grain+=blade*(.14*(1.-smoothstep(.008,.058,ridge))+.047*pattern);
+      }
     }
     if(vP.z<0.&&vP.x>1000.)shadow=max(shadow,cityShade(vP));
   #endif
   vec3 albedo=mix(vColor,wood,leaf.g)*(.48+.99*leaf.r)*grain;
   vec3 col=albedo*vLight.y*(vec3(.58,.65,.72)+uWarm*(.22+.66*vLight.x)*(1.-.68*shadow));
   col+=uRadiance*max(0.,vLight.y-.89)*.16*(1.-leaf.g);
-  gl_FragColor=vec4(air(col,vP),smoothstep(.2,.67,leaf.a));
+  gl_FragColor=vec4(air(col,vP),coverage);
 }`
 
 // Sample the exact triangle of the 32 m grid. Bilinear heights leave the

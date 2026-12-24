@@ -20,6 +20,21 @@ float seaBed(vec2 xz){
   return h+dot(f,vec2(hs,ht)-h);
 }
 `
+// A steep bank can span several metres of depth in a single wave cell.
+// A calm dry vertex alone leaves its wet neighbour free to lift the shore.
+// Check all six connected grid edges so every triangle touching a bank is
+// flat. The depth bound is checked against all three basins in seas70.
+export const shoreEdges=[[1,0],[-1,0],[0,1],[0,-1],[1,-1],[-1,1]]
+export const shoreLimit=20
+export const shoreGuardGLSL=`
+float shoreGuard(vec2 q,float level,float depth,float spacing){
+  if(depth<=0.)return 0.;
+  if(depth>=${shoreLimit}.)return 1.;
+  float shallow=depth;
+  ${shoreEdges.map(([x,z])=>'shallow=min(shallow,level-seaBed(q+spacing*vec2('+x+'.,'+z+'.)));').join('\n  ')}
+  return smoothstep(.04,.81,shallow);
+}
+`
 // The mesh shifts by whole cells, preserving the exact sample positions in
 // every shared cell. The last ring is flat, spanning the distant ocean.
 export function seaGrid(){
@@ -31,12 +46,13 @@ export function seaGrid(){
   }
   return g
 }
-export const oceanVertex='uniform float uTime; uniform sampler2D uTerrain;\n'+swellGLSL+bottomGLSL+`
+export const oceanVertex='uniform float uTime; uniform sampler2D uTerrain;\n'+swellGLSL+bottomGLSL+shoreGuardGLSL+`
 varying vec3 vP;
 void main(){
   vec2 q=position.xz+4.*floor(cameraPosition.xz*.25);
-  float fade=1.-smoothstep(585.,995.,distance(q,cameraPosition.xz));
-  float amp=fade*smoothstep(1.45,12.,-seaBed(q));
+  float depth=-seaBed(q);
+  float amp=swellWeight(q)*smoothstep(1.45,12.,depth);
+  if(amp>0.)amp*=shoreGuard(q,0.,depth,4.);
   vP=vec3(q.x,amp*seaHeight(q,uTime),q.y);
   gl_Position=projectionMatrix*viewMatrix*vec4(vP,1.);
 }`

@@ -45,17 +45,27 @@ export function forestAtlas(r){
       leaf(x+Math.cos(a)*d,y+Math.sin(a)*d,radius*(.14+.32*r()),light*(.66+.56*r()),maple)
     }
   }
-  function feathers(){
-    line(128,255,128,7,3,122)
-    for(let j=0;j<51;j++){
-      const t=(j+r())/52,y=250-226*t,s=j%2?1:-1
-      const dx=s*(63+46*r())*Math.pow(Math.sin(Math.PI*(.05+.94*t)),.56)
-      const dy=-11-Math.abs(dx)*(.32+.28*r())
+  function feathers(kind){
+    const cedar=kind===4,larch=kind===5,pine=kind===1
+    const tiers=cedar?47:larch?39:51
+    line(128,255,128,7,3,122,145)
+    for(let j=0;j<tiers;j++){
+      const t=(j+r())/(tiers+1),y=250-226*t,s=j%2?1:-1
+      const dx=s*(63+46*r())*Math.pow(Math.sin(Math.PI*(.05+.94*t)),cedar?.39:.59)
+      const dy=-11-Math.abs(dx)*((cedar?.15:pine?.51:.32)+.28*r())
       const light=90+85*r()+36*t
-      line(128,y,128+dx,y+dy,4,light)
+      const bend=cedar?12:larch?3:-6
+      // Differentiate flat cedar sprays, long paired pine needles
+      // and the airy tufts of larch even on the distant tree cards.
+      line(128,y,128+dx*.5,y+dy*.5+bend,3,light,90)
+      line(128+dx*.5,y+dy*.5+bend,128+dx,y+dy,2,light)
       for(let k=0;k<19;k++){
-        const u=k/19,x=128+dx*u,v=y+dy*u
-        line(x,v,x+s*(4+r()*12),v-3+(k%2?-1:1)*(5+14*r())*(1-.55*u),2.2+r()*3,light*(.75+.51*r()))
+        const u=k/19,x=128+dx*u,v=y+dy*u+2*bend*Math.min(u,1-u)
+        const length=(pine?11:4)+r()*(cedar?7:12)
+        const height=(5+14*r())*(1-.55*u),w=(larch?1.35:2.2)+r()*(cedar?4:2.2)
+        line(x,v,x+s*length,v-3+(k%2?-1:1)*height,w,light*(.75+.51*r()))
+        if(larch&&k%3===1)line(x,v,x+s*length*.39,v-height*.91,1.6,light*1.24)
+        if(pine)line(x,v,x+s*length*1.22,v+(k%2?-1:1)*height*.62,1.58,light*1.14)
       }
     }
   }
@@ -63,7 +73,7 @@ export function forestAtlas(r){
     const conifer=k%4<2,poplar=k===3,cedar=k===4,larch=k===5,willow=k===7
     c.save();c.translate(k*256,512)
     c.beginPath();c.rect(2,2,252,252);c.clip()
-    if(conifer)feathers()
+    if(conifer)feathers(k)
     else{
       for(let i=0;i<97;i++){
         const a=i*2.4,d=93*Math.sqrt(r())

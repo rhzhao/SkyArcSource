@@ -1,4 +1,6 @@
+import {cityCover} from './urbanGround.js'
 import * as T from 'three'
+import {forestCover} from './meadow.js'
 import tile from '../assets/noise.bin'
 import mask from '../assets/shadow.bin'
 export function tex(data,n,format=T.RGBAFormat,repeat=false){
@@ -17,6 +19,8 @@ export class Lighting{
   constructor(){
     this.u={uLow:{value:0},uFlow:{value:new T.Vector4()},uMist:{value:0},uTrace:{value:0},uTerrain:{value:null},uAirportDepth:{value:null},uAirportMatrix:{value:new T.Matrix4()},uCityDepth:{value:null},uCityMatrix:{value:new T.Matrix4()},uShadowOn:{value:0},uLightMatrix:{value:new T.Matrix4()},uOcclusion:{value:null},uTime:{value:0},uNoise:{value:tex(tile,512,T.RGBAFormat,true)},uShade:{value:tex(mask,1024,T.RedFormat)},
       uPlane:{value:new T.Vector3()},uClouds:{value:1}}
+    this.u.uCityLand={value:cityCover()}
+    this.u.uForestCover={value:forestCover()}
     this.set(0)
   }
   set(index){

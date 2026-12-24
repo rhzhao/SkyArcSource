@@ -1,9 +1,10 @@
 import * as T from 'three'
 import {waterLevel} from './ground.js'
 import {forestAtlas} from './forestAtlas.js'
-import {crown,treeSpecies} from './forestModels.js'
+import {crown,treeSpecies,radii} from './forestModels.js'
 import {forestMaterials} from './forestShaders.js'
-import {Meadow} from './meadow.js'
+import {Meadow,canPlant,paintForestCover} from './meadow.js'
+import {slopeForest} from './forestSlope.js'
 
 const pitch=1200,reach=375
 function silhouettes(){
@@ -30,23 +31,27 @@ function batch(scene,shape,material,data,bounds){
   scene.add(mesh)
   return mesh
 }
-function reserved(x,z){
+function protectedSite(x,z){
   return x>790&&x<1540&&z>4180&&z<8200||
-    ((x-2530)/1600)**2+((z+3000)/2420)**2<.81**2||
     (x+7430)**2+(z-4070)**2<185**2
 }
+function reserved(x,z){
+  return protectedSite(x,z)||((x-2530)/1600)**2+((z+3000)/2420)**2<.81**2
+}
 export function plant(ground,random,urban=[]){
+  const avoid=urban.excludesVegetation
+  const preserve=avoid?protectedSite:reserved
   const tiles=new Map(),r=random(38271),park=random(57209)
   const type=random(930227)
-  function place(x,y,z,h,k,tint,width,urbanTree=false){
-    const rotation=urbanTree?-.01-6.27*park():.01+6.27*r()
+  function place(x,y,z,h,k,tint,width,urbanTree=false,angle){
+    const rotation=angle??(urbanTree?-.01-6.27*park():.01+6.27*r())
     // The fishing village has hand-placed trees along its lanes. Leave its
     // footprint clear without changing any of the surrounding grove seeds.
     if(!urbanTree&&x>=-1730&&x<=-1030&&z>=3560&&z<=3970)return
     if(!urbanTree&&(y<17||Math.abs(x)>15400||Math.abs(z)>15400))return
     // Preserve the distribution of long-established groves. An independent
     // seed introduces cold-adapted conifers and riparian broadleaf stands.
-    if(!urbanTree&&k<4&&h>6){
+    if(angle==null&&!urbanTree&&k<4&&h>6){
       const v=type(),high=y-waterLevel(x,z)>345
       if(k===0)k=v<.50?0:v<(high?.653:.82)?4:5
       else if(k===1)k=v<.62?1:v<.87?4:5
@@ -55,16 +60,26 @@ export function plant(ground,random,urban=[]){
     }
     // The new coastal road and glacier landing sites cross existing stands.
     // Apply exclusions after both random streams to preserve the other trees.
-    if(!urbanTree&&(x>480&&x<1640&&z> -4600&&z< -1360||
+    if(!urbanTree&&((avoid?!canPlant(avoid,x,z,1+h*width*radii[k]):
+        x>480&&x<1640&&z> -4600&&z< -1360)||
       (x-8241)**2+(z+9881)**2<130**2||(x-8829)**2+(z+7332)**2<145**2))return
     const i=Math.floor(x/pitch),j=Math.floor(z/pitch),id=100*i+j
     let tile=tiles.get(id)
     if(!tile){
-      tile={i,j,lo:Infinity,hi:-Infinity,list:[],count:treeSpecies.map(()=>0)}
+      tile={i,j,lo:Infinity,hi:-Infinity,list:new Float32Array(1024),length:0,count:treeSpecies.map(()=>0)}
       tiles.set(id,tile)
     }
     tile.lo=Math.min(tile.lo,y);tile.hi=Math.max(tile.hi,y+h)
-    tile.list.push(x,y,z,h,k,width,tint,rotation)
+    // Keep working storage in 32-bit instance format throughout planting.
+    const a=tile.length
+    if(a===tile.list.length){
+      const bigger=new Float32Array(a+8*Math.ceil(a/16))
+      bigger.set(tile.list);tile.list=bigger
+    }
+    const list=tile.list
+    list[a]=x;list[a+1]=y;list[a+2]=z;list[a+3]=h
+    list[a+4]=k;list[a+5]=width;list[a+6]=tint;list[a+7]=rotation
+    tile.length+=8
     tile.count[k]++
   }
   for(let j=0;j<urban.length;j+=4){
@@ -151,6 +166,8 @@ export function plant(ground,random,urban=[]){
       }
     }
   }
+  slopeForest(ground,waterLevel,tiles,place,preserve)
+  for(const tile of tiles.values())tile.list=tile.list.subarray(0,tile.length)
   return [...tiles.values()]
 }
 
@@ -162,23 +179,32 @@ const maxClose=16
 export class Forest{
   tiles=[];pools=[];focus=new T.Vector4()
   constructor(scene,light,ground,random,urban=[],atlas=forestAtlas(random(113))){
-    this.meadow=new Meadow(scene,light,ground,random)
-    const r=random(961)
+    this.meadow=new Meadow(scene,light,ground,random,urban.excludesVegetation)
     const mats=forestMaterials(light,atlas,this.focus)
     const shape=silhouettes(),patch=new T.PlaneGeometry(2,2,3,3)
     const tiles=plant(ground,random,urban)
-    for(const {i,j,lo,hi,list} of tiles){
-      // Thin the far edge uniformly across each grove.
-      for(let a=list.length-8;a>0;a-=8){
-        const b=8*Math.floor(r()*(1+a/8))
-        for(let k=0;k<8;k++){
-          const t=list[a+k];list[a+k]=list[b+k];list[b+k]=t
-        }
+    if(light.u?.uForestCover)paintForestCover(light.u.uForestCover.value,tiles)
+    for(const tile of tiles){
+      const {i,j,lo,hi,list}=tile
+      // Bucket by a stable per-tree fade rank. The CPU can omit every
+      // bucket beyond the near side of the tile without a visible edge.
+      const ends=new Uint32Array(32)
+      for(let n=7;n<list.length;n+=8){
+        const code=Math.fround(Math.abs(list[n])*17)
+        ends[Math.floor((code-Math.floor(code))*32)]++
       }
-      const data=new T.InstancedInterleavedBuffer(new Float32Array(list),8)
+      for(let n=1;n<32;n++)ends[n]+=ends[n-1]
+      const sorted=new Float32Array(list.length),start=ends.slice()
+      for(let n=0;n<list.length;n+=8){
+        const code=Math.fround(Math.abs(list[n+7])*17)
+        const offset=8*--start[Math.floor((code-Math.floor(code))*32)]
+        for(let q=0;q<8;q++)sorted[offset+q]=list[n+q]
+      }
+      tile.list=null
+      const data=new T.InstancedInterleavedBuffer(sorted,8)
       const center=new T.Vector3((i+.5)*pitch,(lo+hi)/2,(j+.5)*pitch)
       const bounds=new T.Sphere(center,Math.hypot(pitch*.708,(hi-lo)/2)+24)
-      this.tiles.push({bounds,data,mesh:batch(scene,shape,mats.far,data,bounds)})
+      this.tiles.push({bounds,ends,data,mesh:batch(scene,shape,mats.far,data,bounds)})
     }
     // Even the tallest tree switches to 3D inside half a tile. Four tiles
     // bound the total population of each species in the moving buffers.
@@ -201,11 +227,12 @@ export class Forest{
     focus.set(eye.x,eye.y,eye.z,limit)
     const close=[]
     for(const pool of this.pools)pool.n=0
-    for(const {bounds,data,mesh} of this.tiles){
+    for(const {bounds,ends,data,mesh} of this.tiles){
       const d=bounds.center.distanceTo(eye)
-      mesh.visible=d<far
+      const fraction=(far-d+bounds.radius)/1650
+      mesh.visible=fraction>0
       if(!mesh.visible)continue
-      mesh.geometry.instanceCount=Math.ceil(data.count*Math.min(1,(far-d)/1650))
+      mesh.geometry.instanceCount=ends[Math.min(31,1+Math.floor(fraction*32))]
       if(d>bounds.radius+limit*1.25)continue
       const a=data.array
       for(let i=0;i<a.length;i+=8){

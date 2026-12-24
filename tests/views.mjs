@@ -43,18 +43,42 @@ const extras=[
   ...['amber','aurora','ember'].map((name,i)=>flight(name,242,[13,9,-14],[0,0,-.25],i,1)),
   ['fjord',[9360,1590,-6630],[8920,1264,-7930],0]
 ]
+const reel=process.argv.includes('--bayside')
+const districts=process.argv.includes('--districts')||reel
+const walk=[
+  ['city',[2600,3000,-930],[2500,0,-3000],1],
+  ['river',[1525,516,-2000],[2400,22,-2930],1],
+  ['town',[1713,330,-141],[2130,31,-763],1],
+  ['hill',[4750,1010,4530],[5275,719,4110],0],
+  ['sea',[-210,13,8543],[-104,4,8419],0],
+  ['lake',[-7400,744,4550],[-7650,734,4400],0],
+  ['avenue',[2188,58,-2850],[2210,45,-3130],1],
+  ['quay',[1771,64,-2508],[2100,25,-2490],0],
+  ['forest',[4381,360,3782],[4370,353,3793],1],
+  ['slope',[3090,510,-1700],[3640,115,-2630],1],
+  ['shore',[3794,112,1050],[3715,11,1285],1],
+  ['suburb',[1900,203,-1270],[2260,62,-1880],1],
+  ['ridge',[4250,660,4600],[4890,585,3850],1],
+  ['estuary',[18,1215,-1740],[2130,22,-2680],1],
+  ['falls',[3460,186,-2714],[3820,102,-2786],1],
+  ['lock',[977,146,-2383],[1440,10,-2510],1],
+  ['promenade',[2298,53,-2401],[2600,23,-2380],2],
+  ['centre',[1090,312,-2220],[2260,107,-3010],0]
+]
+
 const survey=process.argv.includes('--survey'),movie=process.argv.includes('--movie')
 const old=process.argv.slice(2).find(v=>!v.startsWith('--'))
 const cases=old?[[resolve(old),0],[process.cwd(),1]]:[[process.cwd(),1]]
 const subset=process.env.SHOTS?.split(',').map(Number)
 const browser=await openBrowser()
 const errors=[],rows=[]
-const dir=movie?'.build/movie':'.build/qa'
+const dir=reel?'.build/bayside':districts?'.build/districts':movie?'.build/movie':'.build/qa'
 mkdirSync(dir,{recursive:true})
 try{
   for(const [root,revision] of cases){
     const result=await build({stdin:{contents:`
       import * as T from 'three'
+      ${districts&&revision?"import {sceneNear} from './src/precision.js'":''}
       import {World,floor} from './src/world.js'
       import {Lighting} from './src/lighting.js'
       import {Scenery} from './src/scenery.js'
@@ -66,7 +90,7 @@ try{
       import {Cockpit} from './src/cockpit.js'
       ${survey&&revision?"import {streetChart} from './src/map.js'":''}
       const renderer=new T.WebGLRenderer({antialias:true,preserveDrawingBuffer:true})
-      renderer.setSize(${movie?1440:1680},${movie?864:1008})
+      renderer.setSize(${movie||reel?1440:1680},${movie||reel?864:1008})
       const gl=renderer.getContext(),pixel=new Uint8Array(4)
       const light=new Lighting(),scene=new T.Scene(),camera=new T.PerspectiveCamera(49,5/3,.38,42000)
       const world=new World(scene,light),scenery=new Scenery(scene,light),shadow=new CityShadow(scenery,light)
@@ -78,7 +102,7 @@ try{
       light.u.uTime.value=0
       ${survey&&revision?"streetChart(scenery.city.userData.roadSegments)":''}
       let cockpit
-      window.capture=([name,eye,aim,sun,steps=0,style=0],moving=false)=>{
+      window.capture=([name,eye,aim,sun,steps=0,style=0,elapsed=0],moving=false)=>{
         const cabin=name==='cabin' 
         light.set(sun)
         const body=steps>0||name==='burner'||name.startsWith('vap')
@@ -87,7 +111,7 @@ try{
           f.reset(steps||name.startsWith('vapor-')?12:5)
         }
         if(plane.setStyle)plane.setStyle(style)
-        light.u.uTime.value=0
+        light.u.uTime.value=elapsed
         light.u.uClouds.value=.86
         if(body){
           const n=steps|| (name==='burner'?245:name.startsWith('vapor-')?589:580)
@@ -106,6 +130,7 @@ try{
         plane.root.visible=body&&!cabin;plane.pose(f,false)
         light.u.uPlane.value.copy(body?f.p:new T.Vector3(0,-500,0))
         camera.fov=cabin?63:body?48:49
+        ${districts&&revision?'camera.near=sceneNear(eye[1]-floor(eye[0],eye[2]))':''}
         camera.updateProjectionMatrix();camera.updateMatrixWorld()
         let calls=0,triangles=0
         const render=renderer.render.bind(renderer)
@@ -142,7 +167,28 @@ try{
     page.on('console',m=>{if(m.type()==='error')errors.push(m.text().slice(0,1600))})
     await page.addScriptTag({content:result.outputFiles[0].text})
     assert.deepEqual(errors,[])
-    if(movie){
+    if(reel){
+      // Six uninterrupted camera moves at 30 fps. Time also drives
+      // traffic, trees, offshore buoys, hulls, water and foam.
+      const shots=[
+        ['river',[1370,530,-1830],[1780,384,-2100],[2380,39,-2870],[2440,39,-2820],1],
+        ['avenue',[2186,61,-2762],[2200,60,-2910],[2200,30,-3090],[2230,38,-3190],1],
+        ['estuary',[410,830,-1750],[760,645,-2030],[1990,49,-2700],[2040,41,-2840],1],
+        ['sea',[-221,6.1,8544],[-209,3.8,8526],[-108,6,8420],[-89,6,8422],0],
+        ['lake',[-7400,743,4550],[-7431,741.6,4500],[-7650,734,4400],[-7670,739,4407],1],
+        ['forest',[4250,660,4600],[4490,718,4300],[4890,585,3850],[5000,619,3820],1]
+      ]
+      for(const [name,eye,end,target,look,sun] of shots)for(let i=0;i<120;i++){
+        const n=rows.length,t=i/119
+        const mix=(a,b)=>a.map((x,j)=>x+(b[j]-x)*t)
+        const loc=[name,mix(eye,end),mix(target,look),sun,0,0,n/30]
+        const {png,...row}=await page.evaluate(v=>window.capture(v,true),loc)
+        assert.equal(row.error,0,errors.join('\n'))
+        assert.deepEqual(errors,[])
+        writeFileSync(dir+'/177-'+String(n).padStart(3,'0')+'.jpg',Buffer.from(png.split(',')[1],'base64'))
+        rows.push({frame:n,...row})
+      }
+    }else if(movie){
       // One captured game frame per 120 Hz physics step, no interpolated frames.
       for(let i=0;i<300;i++){
         const q=i/299,theta=.11+.30*q
@@ -152,16 +198,16 @@ try{
         writeFileSync(dir+'/146-'+String(i).padStart(3,'0')+'.jpg',Buffer.from(png.split(',')[1],'base64'))
         rows.push({step:480+i,...row})
       }
-    }else for(const [i,loc] of (survey?[...pairs,...extras]:locations).entries()){
-      if(i>=(survey?pairs.length:10)&&!revision)continue
-      const number=survey?(i<pairs.length?(i>=11?147+2*(i-11):114+2*i)+revision:136+i-pairs.length):(i>=10?100+i:81+2*i+revision)
+    }else for(const [i,loc] of (districts?walk:survey?[...pairs,...extras]:locations).entries()){
+      if(i>=(districts?6:survey?pairs.length:10)&&!revision)continue
+      const number=districts?(i<6?157+i*2+revision:163+i+(i>13?1:0)):survey?(i<pairs.length?(i>=11?147+2*(i-11):114+2*i)+revision:136+i-pairs.length):(i>=10?100+i:81+2*i+revision)
       if(subset&&!subset.includes(number))continue
       if(survey&&revision&&loc[0]==='street'){
         // Same city intersection, reoriented with the new road.
         loc[1]=[1925.73,47,-2656.72];loc[2]=[1938.63,26,-2711.37]
       }
       const {png,...row}=await page.evaluate(loc=>window.capture(loc),loc)
-      const id=number+'-'+row.name+(i>=(survey?pairs.length:10)?'':revision?'-after':'-before')
+      const id=number+'-'+row.name+(i>=(districts?6:survey?pairs.length:10)?'':revision?'-after':'-before')
       writeFileSync(dir+'/'+id+'.png',Buffer.from(png.split(',')[1],'base64'))
       assert.deepEqual(errors,[])
       assert.equal(row.error,0,errors.join('\n'))

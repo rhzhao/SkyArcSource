@@ -22,6 +22,8 @@ function road(points,half,ground){
     for(let k=-1;k<=1;k+=.5)p.y=Math.max(p.y,ground(p.x+k*c*half,p.z-k*s*half))
     // A short embankment and a long level main span over the inlet.
     p.y+=.64
+    // The old coastal terrace now crosses the tidal inlet on a high deck.
+    if(p.x>1020&&p.x<1250&&Math.abs(p.z+2450)<160)p.y=Math.max(p.y,44)
     if(p.x<700&&p.z>-2740&&p.z< -1980)p.y=Math.max(p.y,33)
   }
   for(let j=0;j<2;j++){
@@ -71,7 +73,7 @@ export function esplanade(buffers,segments,blocks,trees,ground,random,stats){
     const w=13+rng()*11,d=12+rng()*8
     const off=24+rng()*6
     const x=p.x+side*Math.cos(p.yaw)*off,z=p.z-side*Math.sin(p.yaw)*off
-    if(x<843||x>1340||z< -4110||z> -1707)return
+    if(Math.abs(z+2460)<142&&x>1010||x<843||x>1340||z< -4110||z> -1707)return
     const near=(x,z,a,b,r)=>((x-a)**2+(z-b)**2)<r*r
     if(foot.some(q=>near(x,z,q.x,q.z,28)))return
     for(const path of roads)if(path.some(q=>near(x,z,q.x,q.z,22)))return
@@ -119,7 +121,7 @@ export function esplanade(buffers,segments,blocks,trees,ground,random,stats){
       const opening=junctions.some(q=>(x-q.x)**2+(z-q.z)**2<14**2)
       const dy=deck?1.86:Math.max(2.3,y-h+3)
       segments.push([a.x,a.z,p.x,p.z,k?1:2])
-      b(x,y-dy*.5-.088,z,width+.6,dy,length+.34,deck?steel:quartz,0,'box',yaw,0,-Math.asin((p.y-a.y)/length))
+      b(x,y-dy*.5-.271,z,width+.6,dy,length+.13,deck?steel:quartz,0,'box',yaw,0,-Math.asin((p.y-a.y)/length))
       if(deck)blocks.push([x,z,width*.5,length*.5,y,y-dy,Math.cos(yaw),Math.sin(yaw)])
       if(deck&&i%7===1&&!span){
         b(x,(y+h)*.5-1.3,z,4.3,y-h,4.3,quartz,0,'drum')

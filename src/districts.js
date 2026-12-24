@@ -1,8 +1,10 @@
+import {stampCity} from './urbanGround.js'
+import {waterworks} from './waterworks.js'
 import {joineryRange} from './urbanDetail.js'
 import {esplanade} from './esplanade.js'
-import {layout} from './urbanPlan.js'
-import {parkway} from './urbanPaving.js'
-import {roads} from './urbanRoads.js'
+import {plan,offset,district} from './urbanPlan.js'
+import {footprint,survey,layout,cottage} from './urbanEdge.js'
+import {buildRoads} from './urbanRoads.js'
 import {traffic} from './urbanTraffic.js'
 import {F,fabric} from './urbanMaterial.js'
 import {skyline,styles,pearl,sand,stone,steel,metal,ink,gold,blue,aqua,pool,oxide,copper,green,wood,red} from './urbanSkyline.js'
@@ -16,65 +18,12 @@ const cars=[pearl,stone,steel,blue,oxide,gold,pearl,red,ink,aqua]
 const gardens=[[.207,.386,.149],[.126,.285,.137],[.205,.323,.153],green]
 const pick=(r,items)=>items[Math.floor(r()*items.length)]
 
-// Coordinates here are lot indices. These anchor the skyline, leaving the
-// lower southern waterfront open to the player arriving from the bay.
-const anchors=new Map([
-  ['4/13','beacon'],['6/13','gateway'],['3/11','sail'],['9/12','observation'],
-  ['6/10','spiral'],['3/14','wheel'],['4/16','stadium']
-])
-function publicWorks({add:b,fine:s,blocks,urban},parked,parkable){
-  function parkCar(x,y,z,r,across,sign,eligible=true){
+function publicWorks({add:b,fine:s,blocks,urban},parked){
+  function parkCar(x,y,z,r,across,sign){
     const delivery=r()<.081
     const tint=delivery?(r()>.5?gold:aqua):pick(r,cars)
     const model=delivery?1:r()
-    if(eligible)parked.push({x,y,z,tint,type:model>.894?2:[4,5,7,9,11,0,0][Math.floor(model*7)],yaw:across?sign*Math.PI*.5:sign<0?Math.PI:0})
-  }
-  function streets(x,h,z,r,canal,street){
-    if(!canal)b(x,h+.322,z,130,.685,126,pick(r,[paved,tile,paved,stone]),F.paver)
-    for(const sign of sides){
-      // Short outer return links stay clear. On internal streets leave
-      // gaps between parked cars and keep all crosswalks unobstructed.
-      const side=sign>0?2:0
-      for(let l=-2;l<=2;l++){
-        const a=r()
-        if(a<.4)parkCar(x+sign*66.82,h+.25,z+l*21+r()*5,r,false,sign,parkable.has(street[side])&&a<.37)
-        const c=r()
-        if(c<.42)parkCar(x+l*21+r()*5,h+.25,z+sign*64.82,r,true,-sign,parkable.has(street[side+1])&&c<.385)
-      }
-      for(let l=-48;l<=48;l+=16){
-        if((!canal||Math.abs(l)>26)&&r()<.79)urban.push(x+sign*59,h+.64,z+l,9+r()*8)
-        if(r()<.72)urban.push(x+l,h+.64,z+sign*57,8+r()*9)
-      }
-    }
-  }
-  function canal(x,h,z,i,r){
-    const bank=i===2||i===11?9:0
-    const center=x+(i===2?bank*.5:i===11?-bank*.5:0)
-    b(center,h+.382,z,144-bank,.242,44,pool,F.water)
-    if(bank)b(x+(i===2?-60:60),h+.472,z,10,.59,44,sand,F.paver)
-    for(const k of sides){
-      b(x,h+.472,z+k*42.5,130,.57,41,paved,F.paver)
-      b(x,h+.857,z+k*43.5,117,.341,23,pick(r,gardens),F.lawn)
-      b(x,h+.8,z+k*22.4,130,.76,1.29,sand)
-      for(let j=-4;j<=4;j++){
-        urban.push(x+13.1*j,h+1,z+k*(42+r()*6),12+r()*9)
-        s(x+12*j,h+1.21,z+k*28,3.7,.86,1.25,wood)
-        s(x+12*j,h+1.76,z+k*28.5,3.7,.82,.17,wood)
-      }
-      if(i!==2){
-        b(x-72+k*7.5,h+1.16,z,1.11,1.65,49,stone)
-        for(let j=-2;j<=2;j++)s(x-72+k*7.5,h+2.48,z+j*9,1.37,1.52,1.24,sand)
-      }
-    }
-    // Foreshortened hull, cabin, mast and small timber landing.
-    if(r()>.21){
-      const u=x+Math.round(r()*64-32),k=r()<.5?-1:1
-      b(u,h+1.01,z+15*k,3.8,.84,15,wood)
-      b(u-5.5,h+1.05,z+10*k,5.4,1.46,15,pearl,0,'flare')
-      b(u-5.5,h+2.41,z+10.73*k,3.44,1.37,7.71,blue,F.glass)
-      b(u-5.5,h+3.19,z+10.73*k,4.01,.34,8.11,pearl)
-      b(u-5.5,h+5.03,z+10.73*k,.245,4.29,.245,metal)
-    }
+    parked.push({x,y,z,tint,type:model>.894?2:[4,5,7,9,11,0,0][Math.floor(model*7)],yaw:across?sign*Math.PI*.5:sign<0?Math.PI:0})
   }
   function park(x,y,z,r){
     const type=r()
@@ -173,108 +122,145 @@ function publicWorks({add:b,fine:s,blocks,urban},parked,parkable){
       s(u-7.2,y+1.6,z+30,3.07,3.2,3.23,pearl)
     }
   }
-  return {streets,canal,park,industry}
+  return {park,industry}
 }
 
 export function buildCity(scene,lightSource,_material,blocks,ground,random){
-  const urban=[]
-  const lots=[],parked=[]
+  const urban=[],parked=[],roadSegments=[]
   const buffers=fabric(scene,lightSource)
-  const parts=layout(buffers,blocks,urban,parked)
-  const {site,close}=parts
-  const b=parts.add
-  for(let i=0;i<16;i++)for(let j=0;j<25;j++){
-    const x=1450+144*i,z=-4640+140*j
-    if(Math.hypot((x-2530)/1600,(z+3000)/2420)>.738)continue
-    lots.push({i,j,x,z})
-  }
-  const {parkable,stats,roadSegments,corners}=roads(parts,lots)
-  Object.assign(stats,parkway(buffers,roadSegments,corners,blocks,urban,random))
+  const network=plan(ground,random),stats={}
   const promenade=esplanade(buffers,roadSegments,blocks,urban,ground,random,stats)
-  const styleCounts=Array(styles.length).fill(0)
-  const anchorCounts={}
+  waterworks(buffers,blocks,ground,random,urban)
+  const lots=[]
+  const surveyor=survey(network,roadSegments,blocks)
+  urban.excludesVegetation=surveyor.excludes
+  Object.assign(stats,buildRoads(buffers,network,roadSegments,urban,ground,random,parked))
+  const parts=layout(buffers,blocks,urban,parked),styleCounts=Array(styles.length).fill(0)
+  const {site,close,add:b}=parts
   parts.styleCounts=styleCounts
-  const towers=skyline(parts),civic=publicWorks(parts,parts.parking,parkable)
-  for(const {i,j,x,z,street} of lots){
-    close()
-    // Independent streams keep a change to a single lot from reshuffling
-    // every other neighbourhood or changing the street trees.
-    const index=1+i*25+j,r=random((index*2654435761)>>>0)
-    const h=ground(x,z),y=h+.664,canal=j===15&&i>=2&&i<=11
-    civic.streets(x,h,z,random((index*155111263)>>>0),canal,street)
-    if(canal){civic.canal(x,h,z,i,r);continue}
-    const anchor=anchors.get(i+'/'+j)
-    if(anchor){
-      site(x,z,118,116)
-      towers[anchor](x,y,z);anchorCounts[anchor]=1
-      continue
-    }
-    if(r()<.088||(j===14&&i===4)||(i===8&&j===12)){
-      site(x,z,116,115);civic.park(x,y,z,r);continue
-    }
-    if((i>=13&&j<14||j<=2)&&r()<.74){
-      site(x,z,119,116);civic.industry(x,y,z,r);continue
-    }
-    const core=Math.exp(-((x-2226)**2+(z+3010)**2)/386000)
-    const east=Math.exp(-((x-3080)**2+(z+3480)**2)/226000)
-    const density=Math.max(core,.79*east)
-    const district=r()
-    if((j>=19||i<3||i>=13)&&district<.659){
-      // Terraced neighbourhoods with shared interior courtyards, slate
-      // and terracotta pitched roofs and individual shop fronts.
-      const n=r()>.34?3:2
-      for(const k of sides){
-        const rise=14+Math.floor(r()*4)*3.51
-        for(let l=0;l<n;l++){
-          const xx=x+(l-(n-1)*.5)*106/n
-          const w=106/n-3-r()*5,d=26+r()*11
-          site(xx,z+k*33,w+2,d+7)
-          towers.building(xx,y,z+k*33,w,d,rise+r()*3.1,(index+l)%5===0?8:(index+l)%7===0?9:2,pick(r,masonry),r)
-          close()
-        }
-      }
-      b(x,y+.093,z,105,.176,18,pick(r,gardens),F.lawn)
-      for(let k=-4;k<=4;k++)parts.urban.push(x+k*11,y+.16,z+r()*5,10+r()*8)
-      continue
-    }
-    let plots
-    if(district<.19){
-      plots=[[-27,-11,43,73],[27,16,41,70]]
-      b(x+27,y+.082,z-37,44,.163,23,green,F.lawn)
-      b(x-27,y+.078,z+41,47,.151,16,green,F.lawn)
-    }else if(district<.42){
-      plots=[[-29,-29,42,39],[29,-29,41,42],[-29,29,39,41],[29,29,42,39]]
-    }else if(district<.78){
-      const dir=r()>.5?1:-1
-      plots=[[-dir*28,0,45,76],[dir*29,-28,39,39],[dir*29,28,43,41]]
-    }else{
-      plots=[[0,-29,83,41],[-29,27,43,42],[27,27,39,41]]
-    }
-    plots.forEach(([u,v,w,d],lot)=>{
-      const height=18+Math.round(10*r()+density*(13+35*r())*(lot===0?1:.71))*3.85
-      const family=r()
-      let style=height>66?(family<.34?0:family<.46?1:family<.66?3:family<.81?4:5):
-        (family<.41?1:family<.68?2:family<.81?3:family<.92?0:5)
-      const theme=(index*29+lot*13)%31
-      if(theme<13){
-        const quarter=height>60?[6,7,11,10,6,11,7]:[8,9,10,6,8,7,9]
-        style=quarter[(index+lot)%quarter.length]
-      }
-      const cladding=style===2?masonry:style===1||style===3?home:glass
-      const width=w+r()*6-5,depth=d+r()*5-4
-      site(x+u,z+v,width+3,depth+8)
-      towers.building(x+u,y,z+v,width,depth,height,style,pick(r,cladding),r)
+  const towers=skyline(parts),civic=publicWorks(parts,parts.parked)
+  const anchorCounts={},landmarks={},zones={}
+  const civicSites=[
+    ['gateway',2314,-2820,124,87],['beacon',2060,-3100,112,96],
+    ['sail',1860,-3270,113,98],['observation',2750,-2840,87,88],
+    ['spiral',2800,-3520,92,92],['wheel',1990,-2630,112,47],
+    ['stadium',1850,-2110,138,118],['park',2450,-3050,125,124],
+    ['park',2900,-4060,125,124],['park',3030,-1790,125,124],
+    ['industry',2790,-4500,128,129],['industry',2340,-4370,128,129]
+  ]
+  for(const [id,u,v,w,d] of civicSites){
+    // Sites have a minimum clear envelope. Move the less constrained
+    // landmarks to the nearest open block, preserving the twin tower gap.
+    for(let i=0;i<2300;i++){
+      const ring=7*Math.sqrt(i),a=i*2.39996
+      const x=u+ring*Math.cos(a),z=v+ring*Math.sin(a)
+      if(ground(x,z)!==22)continue
+      const yaw=i===0?0:.19*Math.sin(a)
+      const lot=footprint(x,z,yaw,w,d)
+      if(surveyor.busy(lot))continue
+      surveyor.reserve(lot)
+      lots.push(lot)
+      site(x,z,yaw)
+      b(x,22.28,z,w-1,.95,d-1,id==='park'?green:paved,F.paver)
+      if(towers[id])towers[id](x,22.755,z)
+      else civic[id](x,22.755,z,random(1005+i))
       close()
-    })
+      anchorCounts[id]=(anchorCounts[id]||0)+1
+      landmarks[id]=[Math.round(x),Math.round(z)]
+      break
+    }
   }
-  close()
+  const paint=[[.71,.274,.138],[.363,.191,.138],[.284,.217,.193],[.139,.258,.262],[.326,.351,.319]]
+  let dwellings=0,total=0
+  const index=new Map()
+  for(const [i,road] of network.routes.entries())index.set(road,i)
+  const roads=network.routes.slice().sort((a,b)=>b.rank-a.rank)
+  for(const road of roads){
+    const {path,rank,width}=road
+    if(road.bridge)continue
+    for(const side of sides){
+      const r=random(471759+index.get(road)*6961+side*15821)
+      const theme=Math.floor(r()*paint.length)
+      const walk=[1.97,3.14,4.6][rank]
+      let next=7+r()*10
+      for(let i=1;i<path.length-1;i++){
+        const p=path[i]
+        if(p.d<next||p.open)continue
+        const zone=district(p.x,p.z)
+        const centre=zone==='centre',secondary=zone==='station',mixed=zone==='mixed'
+        const town=zone==='town',hills=zone==='hills',outer=zone==='suburb'
+        const dense=centre||secondary||mixed
+        const zoneStats=zones[zone]??={buildings:0,metres:0,sumHeight:0}
+        const gap=town?.32:hills?.37:outer?.218:dense?.042:.18
+        next=p.d+7
+        if(r()<gap){next+=4+16*r();continue}
+        const house=town||hills||outer&&r()<.78||mixed&&r()<.167
+        const w=house?10+r()*7:centre?32+r()*27:27+r()*23
+        const d=house?9+r()*9:dense?26+r()*19:21+r()*13
+        const setback=house?3+r()*6:4+r()*3
+        const yaw=p.yaw-side*Math.PI*.5
+        const base=width*.5+walk+d*.5+setback
+        const {x,z}=offset(p,side*base)
+        if(x<1380&&z< -1600||x>3830)continue
+        const lot=footprint(x,z,yaw,w+(house?3.3:4.6),d+(house?4.4:6))
+        if(surveyor.busy(lot))continue
+        let low=Infinity,high=-Infinity
+        for(const a of sides)for(const t of sides){
+          const h=ground(x+a*lot.a*lot.c+t*lot.b*lot.s,z-a*lot.a*lot.s+t*lot.b*lot.c)
+          low=Math.min(low,h);high=Math.max(high,h)
+        }
+        if(low<5||high-low>(house?8:3.6)||Math.abs(p.y-high)>6)continue
+        surveyor.reserve(lot)
+        lot.home=house;lots.push(lot)
+        const y=Math.max(high+.76,p.y+.18)
+        next=p.d+w+(house?4.6:4.9)+r()*(dense?3:12)
+        const core=Math.exp(-((x-2150)**2+(z+3090)**2)/285000)
+        const east=Math.exp(-((x-2960)**2+(z+3640)**2)/197000)
+        const power=Math.max(core,east*.64)
+        const height=house?5.9+3.2*Math.floor(r()*(town?2.2:3)):
+          16+Math.round(r()*(outer?4:8)+power*(11+34*r()))*3.68
+        site(x,z,yaw)
+        const pavedDepth=d+(house?3.9:5.75)
+        const stem=y-low+1.1
+        b(x,y-stem*.5,z,w+(house?2.4:4.1),stem,pavedDepth,house?pick(r,gardens):paved,house?F.lawn:F.paver)
+        if(house){
+          cottage(parts,x,y,z,w,d,height,r,{roof:paint[(theme+(r()<.74?0:1))%paint.length],wall:pick(r,home)})
+          dwellings++
+        }else{
+          const family=height>74?[0,1,3,4,5,6,7,11,0,11]:[2,1,8,10,9,2,3,1,6,0]
+          const style=pick(r,family)
+          towers.building(x,y,z,w,d,height,style,pick(r,style===2?masonry:style===1||style===3?home:glass),r)
+          if(style<4){
+            for(const k of sides){
+              parts.fitting(x+k*w*.23,y+3.96,z+d*.5+.09,w*.195,1.39,.36,metal,0,'grille')
+              parts.closeup(x+k*w*.27,y+height+.88,z-d*.424,w*.397,1.06,.178,steel,0,'baluster')
+            }
+          }
+        }
+        close()
+        zoneStats.buildings++;zoneStats.sumHeight+=height
+        total++
+      }
+    }
+  }
+  for(const {path} of roads)for(let i=1;i<path.length;i++){
+    const p=path[i],zone=zones[district(p.x,p.z)]
+    if(zone)zone.metres+=p.d-path[i-1].d
+  }
+  for(const values of Object.values(zones)){
+    values.metres=Math.round(values.metres)
+    values.meanHeight=Math.round(values.sumHeight/values.buildings*10)/10
+    values.buildingsPerKm=Math.round(1000*values.buildings/values.metres)
+    delete values.sumHeight
+  }
+  stampCity(lightSource,network,lots)
   const {city,roofTiles}=buffers.finish()
   city.userData.roadSegments=roadSegments
   city.userData.promenade=promenade
-  city.userData.architecture={styles,styleCounts,anchorCounts,plots:parts.poses.length,
-    minYaw:Math.min(...parts.poses.map(p=>p.yaw)),maxYaw:Math.max(...parts.poses.map(p=>p.yaw))}
-  city.userData.roads=stats
-  const moveTraffic=traffic(city,lightSource,lots,parked,random),updateFrames=joineryRange(roofTiles)
+  city.userData.architecture={styles,styleCounts,anchorCounts,landmarks,zones,dwellings,
+    plots:total,minYaw:Math.min(...parts.poses.map(p=>p.yaw)),maxYaw:Math.max(...parts.poses.map(p=>p.yaw))}
+  city.userData.roads={...stats,trimmedPatches:city.userData.trimmedPaving}
+  const moveTraffic=traffic(city,lightSource,network.routes,parked,random),updateFrames=joineryRange(roofTiles)
   function updateCity(eye,low){
     moveTraffic(eye,low)
     updateFrames(eye,low)

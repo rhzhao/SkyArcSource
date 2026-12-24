@@ -1,11 +1,15 @@
 import * as T from 'three'
 import {instances,visible} from './offshoreKit.js'
+import {bottomGLSL,shoreGuardGLSL} from './tide.js'
 import {swellGLSL} from './swells.js'
 
 const vertex=`
 uniform float uTime;
+uniform sampler2D uTerrain;
 varying vec3 vP;
 varying vec2 vMark;
+${bottomGLSL}
+${shoreGuardGLSL}
 ${swellGLSL}
 void main(){
   #ifdef SURF_RING
@@ -14,7 +18,10 @@ void main(){
     vP=position;
   #endif
   vMark=uv;
-  vP.y=(1.-smoothstep(585.,995.,distance(vP.xz,cameraPosition.xz)))*seaHeight(vP.xz,uTime)+.097;
+  float depth=-seaBed(vP.xz);
+  float amp=swellWeight(vP.xz)*smoothstep(1.45,12.,depth);
+  if(amp>0.)amp*=shoreGuard(vP.xz,0.,depth,4.);
+  vP.y=amp*seaHeight(vP.xz,uTime)+.115;
   gl_Position=projectionMatrix*viewMatrix*vec4(vP,1.);
 }`
 const fragment=`
@@ -63,7 +70,7 @@ function material(light,ring=false){
 
 // A single streaming grid for all visible wakes. Sample the vessel's past
 // course behind the transom so the trail turns gradually with the ship.
-const rows=77,cols=27,vertices=rows*cols
+const rows=105,cols=45,vertices=rows*cols
 export class Wakes{
   at={}
   constructor(scene,light,count,rings){

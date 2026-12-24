@@ -1,3 +1,4 @@
+import {carveInlet} from './inlet.js'
 import {clamp} from './physics.js'
 import {carveLakes,waterLevel} from './lakebeds.js'
 export {waterLevel,waterLevelGLSL} from './lakebeds.js'
@@ -5,6 +6,7 @@ export {waterLevel,waterLevelGLSL} from './lakebeds.js'
 export function groundSource(bytes) {
   const grid=new Uint16Array(bytes.buffer,bytes.byteOffset,1025*1025).slice()
   carveLakes(grid)
+  carveInlet(grid)
   const node=(x,z)=>grid[clamp(x,0,1024)+clamp(z,0,1024)*1025]/16-256
   function ground(x,z) {
     const i=x/32+512,j=z/32+512,a=Math.floor(i),b=Math.floor(j),s=i-a,t=j-b

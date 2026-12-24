@@ -1,10 +1,5 @@
 import * as T from 'three'
-import {neighbourhoods} from './urbanEdge.js'
-import {surveyPoint,belt} from './urbanPlan.js'
 
-// The street paint is evaluated in survey coordinates. Sharing each ribbon's
-// end section with the next keeps stop lines and stripes continuous, including
-// on the approaches to the nine bridges.
 export const pavingVertex=`
 attribute vec4 finish;
 attribute vec2 measure;
@@ -13,126 +8,150 @@ varying vec2 st,span,props;
 void main(){
   P=position;N=normal;base=finish.rgb;
   span=measure;st=uv;props=vec2(finish.a,.5);
-  gl_Position=projectionMatrix*viewMatrix*vec4(position,1.);
-  // Restore one depth bin when looking down from above the cloud deck.
-  gl_Position.z-=gl_Position.w*.00000019*smoothstep(1250.,3400.,distance(cameraPosition,P));
+  gl_Position=projectionMatrix*(viewMatrix*vec4(position,1.));
 }`
 
+// Clip overlapping pavement *before* upload. One road owns each patch
+// of a junction, followed by the footpaths. A depth offset cannot decide
+// which set of lines is supposed to survive a T or Y junction.
+function cut(polygon,clip){
+  let inside=polygon
+  const pieces=[]
+  for(let i=0;i<clip.length;i++){
+    const a=clip[i],b=clip[(i+1)%clip.length],u=b.x-a.x,v=b.z-a.z
+    const keep=[],out=[]
+    let prev=inside.at(-1),s=(prev.x-a.x)*v-(prev.z-a.z)*u
+    for(const p of inside){
+      const t=(p.x-a.x)*v-(p.z-a.z)*u
+      if((s>0)!==(t>0)){
+        const f=s/(s-t),g=1-f
+        const q={x:g*prev.x+f*p.x,z:g*prev.z+f*p.z,y:g*prev.y+f*p.y,
+          along:g*prev.along+f*p.along,across:g*prev.across+f*p.across}
+        keep.push(q);out.push(q)
+      }
+      if(t>0)keep.push(p)
+      else out.push(p)
+      prev=p;s=t
+    }
+    if(keep.length<3)return [polygon]
+    if(out.length>=3)pieces.push(out)
+    inside=keep
+  }
+  return pieces
+}
+function intersections(quads,emit){
+  const grid=new Map()
+  let trimmed=0
+  for(const q of quads){
+    let fragments=[q.points]
+    const nearby=new Set()
+    const ix=Math.floor(q.left/32),iz=Math.floor(q.top/32)
+    for(let x=ix;x<=Math.floor(q.right/32);x++)for(let z=iz;z<=Math.floor(q.bottom/32);z++){
+      const k=x*4096+z
+      if(!grid.has(k))grid.set(k,[])
+      const cell=grid.get(k)
+      for(const f of cell){
+        if(f.owner===q.owner||q.left>=f.right||q.right<=f.left||q.top>=f.bottom||q.bottom<=f.top)continue
+        nearby.add(f)
+      }
+      cell.push(q)
+    }
+    for(const p of nearby){
+      if(!fragments.length)break
+      fragments=fragments.flatMap(f=>cut(f,p.points))
+    }
+    if(fragments[0]!==q.points)trimmed++
+    for(const piece of fragments)emit(piece,q)
+  }
+  return trimmed
+}
+const pavementColor=[.143,.16,.174],sideColor=[.435,.45,.439]
 export function pavement(){
-  let pos=[],uv=[],size=[],finish=[],idx=[]
-  function point(x,y,z,u,v,w,d,c,mode){
-    const i=pos.length/3
-    pos.push(x,y,z);uv.push(u,v);size.push(w,d);finish.push(...c,mode)
-    return i
-  }
-  function slab(x,y,z,w,h,d,c,mode,grade){
-    const ny=d<18?1:Math.ceil(d/9),nx=w<18?1:Math.ceil(w/9)
-    const cos=Math.cos(grade),sin=Math.sin(grade)
-    function vert(i,j,wall){
-      const u=i/nx,v=j/ny,xx=x+w*(u-.5)
-      const zz=z+d*(v-.5)*cos+sin*h*.5
-      const elevation=y+h*.5*cos-(v-.5)*d*sin
-      const a=surveyPoint(xx,zz)
-      return point(a.x,wall?elevation-h:elevation,a.z,mode===8?xx:u,mode===8?zz:v,w,d,c,mode)
-    }
-    for(let j=0;j<=ny;j++)for(let i=0;i<=nx;i++){
-      const a=vert(i,j,false)
-      if(i&&j){
-        const b=a-nx-1
-        idx.push(b-1,a-1,b,b,a-1,a)
+  const quads=[],pos=[],uv=[],measure=[],finish=[],idx=[]
+  function band(path,start,end,level,mode,color,width,walk=false){
+    let along=0,prev,owner={}
+    for(let i=0;i<path.length;i++){
+      const p=path[i],a=path[i-1]||p,b=path[i+1]||p
+      const dx=b.x-a.x,dz=b.z-a.z,l=Math.hypot(dx,dz)||1
+      along+=Math.hypot(a.x-p.x,a.z-p.z)
+      function vertex(t){
+        const w=typeof t==='function'?t(p):t
+        return {x:p.x+dz*w/l,y:(p.y??level)+(walk?.146:0),z:p.z-dx*w/l,along,across:w}
       }
-    }
-    if(mode===8&&Math.min(w,d)===14&&h<.3)return
-    // Separate rim vertices keep the shading normal of the pavement flat.
-    for(let side=0;side<4;side++){
-      const n=side%2?ny:nx
-      for(let j=0;j<=n;j++){
-        const u=side===0?j:side===1?nx:side===2?nx-j:0
-        const v=side===0?0:side===1?j:side===2?ny:ny-j
-        const a=vert(u,v,false);vert(u,v,true)
-        if(j)idx.push(a-2,a,a-1,a-1,a,a+1)
+      const right=vertex(end),left=vertex(start)
+      if(walk){left.across=-width*.5;right.across=width*.5}
+      if(prev){
+        const points=[prev.right,prev.left,left,right]
+        const x=points.map(v=>v.x),z=points.map(v=>v.z)
+        const stripe=p.crossing&&!walk&&mode>=24
+        const q={owner,points,width,mode:stripe?28:mode,color,walk,
+          left:Math.min(...x),right:Math.max(...x),top:Math.min(...z),bottom:Math.max(...z)}
+        quads.push(q)
       }
+      prev={left,right}
     }
+    return along
   }
-
-  function ribbon(path,width,height,style=24){
-    const c=style===24?[.138,.16,.188]:[.204,.225,.232]
-    let length=0,prev=0
-    for(let j=0;j<path.length;j++){
-      const p=path[j],a=path[j-1]||p,b=path[j+1]||p
-      const dx=b.x-a.x,dz=b.z-a.z,r=width*.5/Math.hypot(dx,dz)
-      length+=Math.hypot(a.x-p.x,a.z-p.z)
-      const k=point(p.x+dz*r,p.y??height,p.z-dx*r,length,-width*.5,width,1,c,style)
-      point(p.x-dz*r,p.y??height,p.z+dx*r,length,width*.5,width,1,c,style)
-      if(j)idx.push(prev,prev+1,k,prev+1,k+1,k)
-      prev=k
+  function ribbon(path,width,height,style=24,walk=0){
+    const w=width*.5
+    const length=band(path,-w,w,height,style,pavementColor,width)
+    if(walk){
+      band(path,w,w+walk,height,27,sideColor,walk,true)
+      band(path,-w-walk,-w,height,27,sideColor,walk,true)
     }
     return length
   }
+  function canal(path){
+    band(path,p=>-p.half,p=>p.half,22.31,10,[.036,.259,.298],50)
+    for(const k of [-1,1]){
+      const lo=k===1?0:9.5,hi=9.5-lo
+      band(path,p=>k*(p.half+lo),p=>k*(p.half+hi),0,27,[.632,.584,.475],9.5,true)
+    }
+  }
+  function kerb(a,b,q){
+    const i=pos.length/3
+    for(const p of [a,b]){
+      for(const drop of [0,1.21]){
+        pos.push(p.x,p.y-drop,p.z)
+        uv.push(p.along,drop);measure.push(q.width,1);finish.push(.352,.373,.358,0)
+      }
+    }
+    idx.push(i,i+1,i+2,i+2,i+1,i+3)
+  }
+  function emit(piece,q){
+    // Vertical returns stop the exposed sidewalk edge hovering over grass.
+    if(q.walk)for(let i=0;i<piece.length;i++){
+      const a=piece[i],b=piece[(i+1)%piece.length]
+      if(Math.abs(a.across-b.across)<.0001&&Math.abs(a.across)>.499*q.width)kerb(a,b,q)
+    }
+    const base=pos.length/3
+    for(const v of piece){
+      pos.push(v.x,v.y,v.z)
+      uv.push(v.along,v.across)
+      measure.push(q.width,1);finish.push(...q.color,q.mode)
+    }
+    for(let i=1;i<piece.length-1;i++){
+      const a=piece[0],b=piece[i],c=piece[i+1]
+      const area=(b.z-a.z)*(c.x-a.x)-(b.x-a.x)*(c.z-a.z)
+      if(Math.abs(area)>.000003)idx.push(base,base+(area>0?i:i+1),base+(area>0?i+1:i))
+    }
+  }
   function draw(city,material){
+    // Banks go under bridges. They are never coplanar with the travel deck.
+    const isCanal=q=>q.mode===10||q.width===9.5&&q.walk
+    for(const q of quads)if(isCanal(q))emit(q.points,q)
+    const layers=quads.filter(q=>!isCanal(q)).sort((a,b)=>a.walk-b.walk||b.width-a.width)
+    city.userData.trimmedPaving=intersections(layers,emit)
     const g=new T.BufferGeometry()
     g.setAttribute('position',new T.Float32BufferAttribute(pos,3))
     g.setAttribute('uv',new T.Float32BufferAttribute(uv,2))
-    g.setAttribute('measure',new T.Float32BufferAttribute(size,2))
+    g.setAttribute('measure',new T.Float32BufferAttribute(measure,2))
     g.setAttribute('finish',new T.Float32BufferAttribute(finish,4))
     g.setIndex(idx);g.computeVertexNormals();g.computeBoundingSphere()
     const mesh=new T.Mesh(g,material)
-    mesh.name='Curved avenues, canal and plazas'
+    mesh.name='River walks, boulevards and clipped intersections'
     mesh.matrixAutoUpdate=false
     city.add(mesh)
-    pos=uv=size=finish=idx=null
   }
-  return {slab,ribbon,draw}
-}
-
-export function parkway(fabric,roadSegments,corners,blocks,trees,random){
-  const {add:b,fine:s,ribbon}=fabric
-  const path=[],n=960
-  const alum=[.573,.604,.62],post=[.139,.179,.217],warm=[1,.784,.413]
-  const eps=Math.PI*2/n
-  for(let j=0;j<=n;j++)path.push(belt(j*eps))
-  const length=ribbon(path,18,22.315)
-  const exits=[]
-  let linkLength=0
-  for(const start of corners){
-    // All convex boundary junctions get an outward link. Bend it towards
-    // the nearest opening on long approaches, with a fork for a bus lane.
-    const a=Math.atan2((start.z+3000)/2420,(start.x-2530)/1600)
-    const reach=belt(a),run=Math.hypot(start.x-reach.x,start.z-reach.z)
-    const drift=Math.min(.076,run*.00045)*(Math.cos(a*11)>0?1:-1)
-    const route=[]
-    for(let routeID=0;routeID<(run>118?2:1);routeID++){
-      const exit=a+(routeID?-drift:drift),end=belt(exit)
-      exits.push((Math.round(exit/eps)+n)%n)
-      const first=routeID?8:0,at=routeID?route[first]:start,branch=[]
-      for(let step=0;step<=16-first;step++){
-        const f=step/(16-first),turn=Math.sin(f*Math.PI)**2*(routeID?-1:1)*Math.min(run*.136,17)
-        const point={x:at.x*(1-f)+end.x*f-turn*Math.sin(exit),z:at.z*(1-f)+end.z*f+turn*Math.cos(exit)}
-        branch.push(point)
-        if(!routeID)route.push(point)
-      }
-      linkLength+=ribbon(branch,routeID?9.2:12.6,routeID?22.413:22.361,25)
-      for(let i=0;i<branch.length-1;i++)roadSegments.push([branch[i].x,branch[i].z,branch[i+1].x,branch[i+1].z,1])
-    }
-  }
-  for(let j=0;j<n;j++){
-    const p=path[j],q=path[j+1],dx=q.x-p.x,dz=q.z-p.z,l=Math.hypot(dx,dz)
-    const x=(p.x+q.x)*.5,z=(p.z+q.z)*.5,yaw=Math.atan2(dx,dz)
-    roadSegments.push([p.x,p.z,q.x,q.z,2])
-    for(const k of [-1,1]){
-      if(k===1&&x<2530&&[-1840,-2960,-4190].some(a=>Math.abs(z-a)<24))continue
-      if(k===-1&&exits.some(e=>Math.min(Math.abs(j-e),n-Math.abs(j-e))<2))continue
-      const xx=x+k*dz/l*8.75,zz=z-k*dx/l*8.75
-      b(xx,22.56,zz,.55,.53,l+.052,alum,0,'box',yaw)
-      s(xx,23.2,zz,.22,.211,l+.048,post,0,'box',yaw)
-      for(const t of [-.33,0,.33])s(xx+dx*t,22.956,zz+dz*t,.211,.61,.192,post)
-      if(j%5===0){
-        s(xx,26.88,zz,.29,9.23,.29,post)
-        s(xx-1.57*k*dz/l,31.43,zz+1.57*k*dx/l,3.61,.265,.472,alum,0,'box',yaw)
-        s(xx-2.59*k*dz/l,31.22,zz+2.59*k*dx/l,1.32,.183,.66,warm,13,'box',yaw)
-      }
-    }
-  }
-  const edge=neighbourhoods(fabric,path,roadSegments,blocks,trees,random(74931))
-  return {exits:exits.length,beltLength:Math.round(length),feederLength:Math.round(linkLength),...edge}
+  return {ribbon,canal,draw}
 }

@@ -1,11 +1,46 @@
 import * as T from 'three'
+import {radii} from './forestModels.js'
 import {waterLevel} from './ground.js'
 import {meadowModel,meadowSpecies,grassCount} from './meadowModels.js'
+
+// A single byte per terrain square. It is valid (empty) before scenery
+// loads, including terrain-only test renders and the water reflection.
+export function forestCover(){
+  const map=new T.DataTexture(new Uint8Array(1024*1024),1024,1024,T.RedFormat)
+  map.minFilter=T.LinearMipmapLinearFilter;map.magFilter=T.LinearFilter
+  map.generateMipmaps=map.needsUpdate=true
+  return map
+}
+export function paintForestCover(map,tiles){
+  const field=map.image.data
+  field.fill(0)
+  function add(i,amount){field[i]=Math.min(255,field[i]+Math.round(amount))}
+  for(const {list} of tiles)for(let j=0;j<list.length;j+=8){
+    if(list[j+7]<0)continue
+    const u=list[j]/32+511.5,v=list[j+2]/32+511.5
+    const i=Math.floor(u),k=Math.floor(v),offset=i+k*1024
+    const x=u-i,z=v-k
+    const radius=list[j+3]*list[j+5]*radii[list[j+4]]
+    const area=Math.PI*radius*radius*(255/1024)
+    add(offset,area*(1-x)*(1-z));add(offset+1,area*x*(1-z))
+    add(offset+1024,area*(1-x)*z);add(offset+1025,area*x*z)
+  }
+  map.needsUpdate=true
+}
 
 // Both the terrain tint and the individual stems follow these long swathes
 // and smaller pockets of flowers. The shoreline fades to bare beach first.
 export const meadowFloor=`
+uniform sampler2D uForestCover;
 vec3 meadowColour(vec3 base,vec3 p,float meadow,float stand,float dist){
+  // Use the real crowns for the dark woodland floor. At cruise altitude
+  // this outlives the last tree cards and keeps individual glades visible.
+  float canopy=texture2D(uForestCover,p.xz/32768.+.5).r;
+  float cover=smoothstep(.02,.66,canopy)*smoothstep(4.,21.,p.y-waterLevel(p.xz));
+  float reach=smoothstep(1800.,5400.,dist);
+  vec3 timber=mix(vec3(.059,.146,.105),vec3(.159,.235,.113),stand);
+  base=mix(base,base*.61+timber*.12,cover);
+  base=mix(base,timber,cover*reach*.69);
   if(dist>2800.||p.y<17.||p.y>944.||meadow<.025)return base;
   vec2 q=p.xz;
   vec2 airport=abs(q-vec2(1160.,6200.));
@@ -39,7 +74,7 @@ vec3 meadowColour(vec3 base,vec3 p,float meadow,float stand,float dist){
   petals=mix(petals,second,smoothstep(-.25,.35,secondBloom));
   tint=mix(tint,petals,bloom*.57*footprint);
   tint*=.94+.27*(seed.r-.31)*footprint;
-  return mix(base,tint,.68*mask*meadow*(1.-.73*stand));
+  return mix(base,tint,.68*mask*meadow*(1.-.73*stand)*(1.-.67*cover));
 }
 `
 
@@ -98,18 +133,27 @@ function batch(scene,model,capacity,mat,bounds){
   scene.add(mesh)
   return {data,mesh,total:0,bounds}
 }
-function reserved(x,z){
+// The city survey may supply a local occupancy test shared by trees,
+// grass and flowers. Most of the map falls outside its bounding box.
+export function canPlant(avoid,x,z,radius){
+  const b=avoid.bounds
+  if(b&&(x+radius<b[0]||z+radius<b[1]||x-radius>b[2]||z-radius>b[3]))return true
+  return !avoid(x,z,radius)
+}
+function reserved(x,z,avoid){
   return Math.abs(x-1160)<482&&Math.abs(z-6200)<2062||
     Math.abs(x+1380)<397&&Math.abs(z-3765)<255||
-    Math.abs(x-1060)<582&&Math.abs(z+2980)<1622||
+
     (x-8241)**2+(z+9881)**2<132**2||(x-8829)**2+(z+7332)**2<147**2||
-    ((x-2530)/1600)**2+((z+3000)/2420)**2<.863**2||
+    (avoid?!canPlant(avoid,x,z,.7):Math.abs(x-1060)<582&&Math.abs(z+2980)<1622||
+      ((x-2530)/1600)**2+((z+3000)/2420)**2<.863**2)||
     (x+7430)**2+(z-4070)**2<219**2
 }
 const clamp=x=>Math.max(0,Math.min(1,x))
 export class Meadow{
   cells=[];pools=[]
-  constructor(scene,light,ground,random){
+  constructor(scene,light,ground,random,avoid){
+    this.avoid=avoid
     this.ground=ground;this.random=random
     const mat=light.material(vertex,fragment,{})
     for(let i=0;i<25;i++){
@@ -140,7 +184,7 @@ export class Meadow{
     const r=this.random(Math.imul(i,1849219)^Math.imul(j,537029)^153391)
     for(let n=0;n<tufts;n++){
       const u=r(),v=r(),x=x0+u*pitch,z=z0+v*pitch
-      if(reserved(x,z))continue
+      if(reserved(x,z,this.avoid))continue
       const upper=u+v>1
       const dx=(upper?d-c:b-a)/pitch,dz=(upper?d-b:c-a)/pitch
       const slope=dx*dx+dz*dz

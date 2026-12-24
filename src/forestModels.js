@@ -6,7 +6,10 @@ export const treeSpecies=['spruce','pine','maple','aspen','cedar','larch','oak',
 export const radii=[.222,.286,.371,.188,.324,.186,.432,.343]
 const tau=Math.PI*2
 export function crown(kind,level,random){
-  const r=random(637+kind*357),radius=radii[kind],pine=kind%4<2
+  const r=random(4627+kind*379),radius=radii[kind],pine=kind%4<2
+  // Generate primary limbs in their own stream. Additional fans and
+  // branchlets cannot reshuffle the major forks at a detail transition.
+  const skeleton=random(637+kind*357),fringe=random(7702)
   const fine=level===true||level==='branch'
   const cedar=kind===4,larch=kind===5,oak=kind===6,willow=kind===7
   const vertices=[],normal=[],surface=[],index=[]
@@ -44,9 +47,27 @@ export function crown(kind,level,random){
     const end=pt(1,0,d*.053,.64,.5,1)
     index.push(base,left,top,top,left,end,base,top,right,right,top,end)
   }
+  // A pitched lateral fan grows from the bough's midrib, with different
+  // lift on the two sides. The far geometry keeps the dominant limb.
+  function fan(a,y,d,dy,t,side){
+    const c=Math.cos(a),s=Math.sin(a)
+    const x=d*c*t,z=d*s*t,h=y+dy*t+.056*d*Math.sin(Math.PI*t)
+    const b=a+side*(.63+.24*Math.sin(47*y+a))
+    const u=Math.cos(b),v=Math.sin(b),length=d*(.67-.34*t)
+    const lift=length*(cedar?.15:larch?.07:-.26)
+    function part(f,q,fold){
+      const width=length*(larch?.24:.42)*q
+      const nx=u-v*q,nz=v+u*q
+      return point(x+length*u*f-width*v,h+lift*f+length*fold,z+length*v*f+width*u,
+        nx,.54+.45*f,nz,.5+.5*q,f,2,.73+.49*f)
+    }
+    const root=part(0,0,0),left=part(.52,-1,-.13)
+    const rib=part(.6,0,.1),right=part(.48,1,-.09),end=part(1,0,.08)
+    index.push(root,left,rib,root,rib,right,left,end,rib,right,rib,end)
+  }
   function lobe(x,y,z,w,h,low=false){
     if(!low)detail?.cluster(x,y,z,w,h)
-    const n=fine&&!low?9:6,row=low?5:3
+    const n=low?6:fine?12:7,row=low?5:3
     const top=point(x+.09*w,y+h,z,0,1,0,.5,1,row,1.2)
     const bottom=point(x,y-h,z,0,-1,0,.5,0,row,.58)
     // Three latitudes keep the silhouette round in oblique views, even
@@ -110,22 +131,28 @@ export function crown(kind,level,random){
   else wood(0,-.09,0,0,pine?.975:.795,0,pine?.017:oak?.029:.022,.004,fine?8:5)
   if(pine){
     const base=kind===0?.167:cedar?.219:larch?.275:.294
-    const levels=kind===0?(fine?15:11):larch?(fine?14:10):(fine?11:8)
+    const levels=kind===0?15:larch?14:11
     for(let i=0;i<levels;i++){
       const t=i/levels,y=base+(.97-base)*t
-      const n=fine?9:6
+      const n=9
       for(let j=0;j<n;j++){
-        const a=tau*j/n+i*2.29+.32*r(),height=y+.072*(r()-.41)
-        const d=radius*(.67+.46*r())*Math.pow(1-t,kind===0?.74:cedar?.42:.55)*
+        const a=tau*j/n+i*2.29+.32*skeleton(),height=y+.072*(skeleton()-.41)
+        const d=radius*(.67+.46*skeleton())*Math.pow(1-t,kind===0?.74:cedar?.42:.55)*
           (cedar&&i%2?.74:1)
-        const dy=cedar?.033+.022*r():larch?.016+.041*r():
-          (kind===0?-.048:.006)+.070*(t+r()-.52)
-        bough(a,height,d,dy,d*(larch?.39:fine?.59:.77))
+        const dy=cedar?.033+.022*skeleton():larch?.016+.041*skeleton():
+          (kind===0?-.048:.006)+.070*(t+skeleton()-.52)
+        if(!fine&&(i*3+j)%4===1)continue
+        bough(a,height,d,dy,d*(larch?.39:fine?.59:.73))
         detail?.spray(a,height,d,dy)
+        if(i<levels-2&&(fine||j%4===0)){
+          const side=(i+j)%2?1:-1
+          fan(a,height,d,dy,.48,side)
+          if(fine)fan(a,height,d,dy,.65,-side)
+        }
         // Secondary whorls tilt down so that a low pass sees a dense
         // mass of needles instead of a stack of flat rings.
         if(fine&&j%2===1)bough(a+.29,height+.009,d*.85,dy-(cedar?.032:.061),d*.35)
-        if(fine&&i<4&&j%2===0){
+        if(fine?i<5&&j%2===0:i<3&&j%3===0){
           const x=Math.cos(a)*d,z=Math.sin(a)*d
           wood(0,height,0,x*.81,height+dy*.78,z*.81,.007,.002,3)
           if(j===2||j===6){
@@ -141,7 +168,7 @@ export function crown(kind,level,random){
     const upright=kind===3
     for(let j=0;j<10;j++){
       const a=j*2.4,s=Math.sin(a),c=Math.cos(a),t=j/10
-      const d=radius*(.41+.23*r())*(1-.46*t*t)*(oak?1.14:willow?1.12:1)
+      const d=radius*(.41+.23*skeleton())*(1-.46*t*t)*(oak?1.14:willow?1.12:1)
       const y=willow?.572+.256*t:oak?.378+.371*t:
         (upright?.343:.455)+(upright?.537:.375)*t
       const x=d*c,z=d*s
@@ -150,14 +177,28 @@ export function crown(kind,level,random){
         wood(0,b,0,w,y-.089,u,.011,.007,4)
         wood(w,y-.089,u,x,y,z,.007,.0025,3)
         wood(w,y-.089,u,x*.85-.051*s,y-.034,z*.85+.051*c,.005,.002,3)
-      }
-      lobe(x,y,z,radius*(.4+.17*r()),upright?.136:oak?.193:.154)
+        // Opposed outer forks and smaller secondary leaf clumps form a
+        // broken canopy silhouette when flying obliquely past the tree.
+        const span=radius*(oak?.33:.29)
+        for(const side of [-1,1]){
+          const ex=1.15*x-side*s*span,ez=1.15*z+side*c*span
+          const ey=y+(willow?-.104:side*.089)
+          wood(x,y,z,ex,ey,ez,.0048,.0018,3)
+          const cap=span*.71
+          const first=vertices.length/3
+          for(const [u,v] of [[-1,-1],[1,-1],[1,1],[-1,1]]){
+            point(ex+cap*(s*u-c*v*.52),ey+.85*cap*v,ez-cap*(c*u+s*v*.52),
+              c+s*u,.54+.46*v,s-c*u,.5+.5*u,.5+.5*v,2,.99+v*.13)
+          }
+          index.push(first,first+1,first+2,first,first+2,first+3)
+        }
+      }else wood(0,y-.136,0,x,y,z,.012,.0038,3)
+      lobe(x,y,z,radius*(.4+.17*skeleton()),upright?.136:oak?.193:.154)
       if(willow){
-        const fringe=fine?7:4
-        for(let l=0;l<fringe;l++){
-          const b=a+(l+.15*r())*2.48/fringe-1.24
-          pendant(x+Math.cos(b)*radius*.36,y,z+Math.sin(b)*radius*.36,b,
-            Math.min(y-.091,.296+.31*r()))
+        for(let l=0;l<7;l++){
+          const b=a+(l+.15*fringe())*2.48/7-1.24
+          const drop=Math.min(y-.091,.296+.31*fringe())
+          if(fine||l%2===0)pendant(x+Math.cos(b)*radius*.36,y,z+Math.sin(b)*radius*.36,b,drop)
         }
       }
     }

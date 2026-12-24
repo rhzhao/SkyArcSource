@@ -1,13 +1,18 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
+import {sceneNear} from '../src/precision.js'
+import {pavement} from '../src/urbanPaving.js'
+import {MeshBasicMaterial,Group} from 'three'
 import {setup,measure} from './detail.mjs'
-import {parcel,surveyPoint,westernAccess,belt} from '../src/urbanPlan.js'
+import {plan,closest,dist,westernAccess} from '../src/urbanPlan.js'
 import {promenadePose} from '../src/urbanTraffic.js'
 import {groundSource} from '../src/ground.js'
 import {readFileSync} from 'node:fs'
 
 const {ground}=groundSource(readFileSync(new URL('../assets/terrain.bin',import.meta.url)))
-const {city,roofTiles,blocks}=setup()
+const {city,roofTiles,blocks,urban}=setup()
+const random=seed=>()=>{seed^=seed<<13;seed^=seed>>>17;seed^=seed<<5;return (seed>>>0)/4294967296}
+const network=plan(ground,random)
 const {architecture,traffic,roads,roadSegments,promenade}=city.userData
 test('Model families have physical instances and close-range fittings',()=>{
   assert.ok(architecture.styles.length>=12&&traffic.models.length>=8)
@@ -22,26 +27,63 @@ test('Curved streets, arcades and the old fly-through remain in register',()=>{
   assert.ok(roads.bends>roads.links*.5)
   assert.ok(roads.exits>=12&&roads.feederLength>1500)
   assert.ok(roadSegments.every(v=>v.length===5&&v.every(Number.isFinite)))
-  const gateway=parcel(2314,-2820,118,116)
-  assert.ok(Math.hypot(gateway.X-2314,gateway.Z+2820)<1e-6)
+  assert.deepEqual(architecture.landmarks.gateway,[2314,-2820])
   const hit=y=>blocks.some(([x,z,w,d,h,base=0,c=1,s=0])=>{
     const dx=2314-x,dz=-2820-z
     return y>=base-3&&y<h+3&&Math.abs(dx*c-dz*s)<w+4&&Math.abs(dx*s+dz*c)<d+4
   })
   assert.deepEqual([95,131,200,212].map(hit),[false,true,false,true])
-  for(const [u,v] of [[1954,-2610],[2242,-2470],[3106,-3730]]){
-    const {x,z}=surveyPoint(u,v)
+  for(const {path} of network.routes){
+    const {x,z}=path[0]
     assert.ok(roadSegments.some(([a,b])=>Math.hypot(x-a,z-b)<.01))
+    assert.ok(urban.excludesVegetation(x,z,0))
   }
 })
-test('The belt, west ramps and promenade lanes remain grounded',()=>{
-  for(let j=0;j<960;j++){
-    const a=2*Math.PI*j/960
-    for(const off of [-9,9]){
-      const p=belt(a,off)
-      assert.ok(ground(p.x,p.z)<22.316)
-    }
+test('The river, cape, hills and villages have distinct street networks and sizes',()=>{
+  const {routes,river}=network
+  const groups=architecture.zones
+  assert.ok(groups.centre.meanHeight>groups.suburb.meanHeight*4)
+  assert.ok(groups.station.meanHeight>groups.mixed.meanHeight*1.5)
+  assert.ok(groups.town.buildings>140&&groups.hills.buildings>80)
+  assert.ok(routes.filter(a=>a.branch).length>45)
+  assert.ok(routes.filter(a=>a.blind).length>=6)
+  assert.equal(routes.filter(a=>a.bridge).length,4)
+  const hill=routes.find(a=>a.hillside)
+  assert.ok(hill.path.length>260&&hill.path.every(p=>p.y>ground(p.x,p.z)))
+  for(const shore of routes.slice(0,2))for(const p of shore.path){
+    const w=closest(river,p.x,p.z)
+    assert.ok(dist(p,w)>w.half+15)
   }
+  for(const p of river)assert.ok(urban.excludesVegetation(p.x,p.z))
+  // The central business district cannot be regenerated over a flat sea.
+  const altered=plan((x,z)=>ground(x+66,z),random).routes
+  const shifted=altered.find(r=>r.hillside)
+  assert.ok(Math.abs(shifted.path[0].x-hill.path[0].x)>50)
+})
+test('A junction submits a single pavement surface even with overlapping sidewalks',()=>{
+  const g=new Group(),builder=pavement()
+  for(const dir of [0,1])builder.ribbon([-30,-15,0,15,30].map(t=>({x:dir?t:0,z:dir?0:t})),12,22,25,2)
+  builder.draw(g,new MeshBasicMaterial())
+  const {index,attributes}=g.children[0].geometry
+  let area=0
+  const p=attributes.position
+  for(let i=0;i<index.count;i+=3){
+    const [a,b,c]=[index.getX(i),index.getX(i+1),index.getX(i+2)]
+    area+=Math.abs((p.getX(b)-p.getX(a))*(p.getZ(c)-p.getZ(a))-(p.getZ(b)-p.getZ(a))*(p.getX(c)-p.getX(a)))*.5
+  }
+  assert.ok(Math.abs(area-(60*16*2-16**2))<.01)
+  assert.ok(roads.trimmedPatches>500)
+})
+test('The depth range keeps the cockpit exterior clear and separates road levels at altitude',()=>{
+  for(const distance of [11,14,17,33,86]){
+    const near=sceneNear(650,distance)
+    assert.ok(near>=.38&&near<=Math.max(.38,distance-13.8))
+  }
+  const near=sceneNear(2950)
+  assert.ok(3000**2/(near*2**24)<.02)
+  assert.equal(sceneNear(.5),.38)
+})
+test('Western landings and promenade lanes remain grounded',()=>{
   for(const z of [-4190,-2960,-1840]){
     const p=westernAccess(z)
     assert.ok(p.x<1800&&Math.abs(p.y-22.315)<.001)
