@@ -1,0 +1,108 @@
+// A point light has no solar direction or camera-dependent shadow map. Both
+// endpoints are in world metres, including on mirrors and secondary hits.
+fn flame_below_ground(q:vec3f)->bool{
+    return all(abs(q.xz)<=vec2f(24576.)) && q.y+.24<bed(q.xz);
+}
+
+fn flame_terrain_blocked(a:vec3f,b:vec3f)->bool{
+    if flame_below_ground(a) || flame_below_ground(b) {return true;}
+
+    // bed() is linear on each triangle. The lowest clearance on the segment
+    // must occur at an endpoint or a crossing of x, z or x+z grid lines.
+    // Walking all three also catches a ridge entirely inside one 16 m cell.
+    let scale=f32(textureDimensions(height_tex,0).x-1u)/49152.;
+    let d=b-a;
+    let phase=fract(vec3f(a.xz,a.x+a.z)*scale);
+    let slope=vec3f(d.xz,d.x+d.z)*scale;
+    let interval=1./max(abs(slope),vec3f(1e-7));
+    var boundary=select(1.-phase,phase,slope<vec3f(0.))*interval;
+    // Negative directions starting exactly on an edge visit the next one.
+    boundary=select(boundary,boundary+interval,boundary==vec3f(0.));
+    // At 400 m maximum radius the three families contribute at most
+    // sqrt(8)*400/16 + 3 crossings. Keep malformed inputs bounded too.
+    for(var i=0;i<80;i++){
+        let t=min(boundary.x,min(boundary.y,boundary.z));
+        if t>=1. {break;}
+        if flame_below_ground(a+d*t) {return true;}
+        boundary+=select(vec3f(0.),interval,boundary==vec3f(t));
+    }
+    return false;
+}
+
+// Clip the finite segment against one live oriented box. A reflection
+// proxy can extend past a recessed wall, at either end of the segment.
+fn flame_shell_blocked(index:u32,p:vec3f,ray:vec3f,reach:f32,bias:f32)->bool{
+    let center=blocks[index];
+    let size=blocks[index+1u];
+    if any(size.xyz<=vec3f(0.)) {return false;}
+    var lower=-size.xyz;
+    let material=blocks[index+2u].w;
+    // Some facades start above grade. Close small gaps only for buildings
+    // and their breached or falling replacements (-9), never for awnings.
+    // Leave both the shared grid and the current top of the box untouched.
+    if material>=0. || material== -9. {
+        let grade=bed(center.xz);
+        let gap=center.y-size.y-grade;
+        if gap>0. && gap<=12. {lower.y=grade-center.y;}
+    }
+    let x=vec3f(center.w,0.,size.w);
+    let z=vec3f(-size.w,0.,center.w);
+    let rel=p-center.xyz;
+    let o=vec3f(dot(rel,x),rel.y,dot(rel,z));
+    let r=vec3f(dot(ray,x),ray.y,dot(ray,z));
+    let inv=select(vec3f(-1.),vec3f(1.),r>=vec3f(0.))/max(abs(r),vec3f(1e-7));
+    let a=(lower-o)*inv;
+    let b=(size.xyz-o)*inv;
+    let lo=min(a,b);
+    let hi=max(a,b);
+    let enter=max(0.,max(lo.x,max(lo.y,lo.z)));
+    let leave=min(reach,min(hi.x,min(hi.y,hi.z)));
+    if leave<=enter {return false;}
+
+    // Measure depth at the midpoint of the part *inside* the proxy. A
+    // shallow recess can see its own light, but opposite faces of the
+    // same building still shadow one another. Ignore grazing contacts.
+    let mid=o+.5*(enter+leave)*r;
+    let near_surface=enter<=bias || leave>=reach-bias;
+    let inset=select(.02,1.5,near_surface);
+    return all(min(mid-lower,size.xyz-mid)>vec3f(inset));
+}
+
+fn flame_city_blocked(p:vec3f,ray:vec3f,reach:f32,bias:f32)->bool{
+    let uv=(p.xz+24576.)/64.;
+    var cell=vec2i(floor(uv));
+    let step=select(vec2i(-1),vec2i(1),ray.xz>=vec2f(0.));
+    let stride=64./max(abs(ray.xz),vec2f(1e-7));
+    var next=stride*select(fract(uv),1.-fract(uv),step>vec2i(0));
+    next=select(vec2f(1e6),next,abs(ray.xz)>vec2f(1e-7));
+    let lowest=p.y+min(ray.y*reach,0.);
+    // A 400 m segment crosses at most seven 64 m boundaries per axis.
+    for(var i=0;i<16;i++){
+        if all(cell>=vec2i(0)) && all(cell<vec2i(768)){
+            let h=blocks[u32(cell.x+cell.y*768)];
+            // h.z bounds actual roofs. The sunward bound is zero at night.
+            if lowest<h.z {
+                for(var j=0u;j<u32(h.y);j++){
+                    if flame_shell_blocked(u32(h.x)+3u*j,p,ray,reach,bias) {return true;}
+                }
+            }
+        }
+        let edge=min(next.x,next.y);
+        if edge>=reach {break;}
+        let crossed=next==vec2f(edge);
+        cell+=select(vec2i(0),step,crossed);
+        next+=select(vec2f(0.),stride,crossed);
+    }
+    return false;
+}
+
+fn flame_visibility(p:vec3<f32>,light:vec3<f32>)->f32{
+    let delta=light-p;
+    let distance_to_light=length(delta);
+    let bias=.58;
+    if distance_to_light<=2.*bias {return 1.;}
+    let ray=delta/distance_to_light;
+    if flame_city_blocked(p,ray,distance_to_light,bias) {return 0.;}
+    if flame_terrain_blocked(p+ray*bias,light-ray*bias) {return 0.;}
+    return 1.;
+}
