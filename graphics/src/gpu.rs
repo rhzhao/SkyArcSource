@@ -420,7 +420,7 @@ fn mist_crop(clip: Mat4, dim: [u32; 2], wing_only: bool) -> Option<[u32; 4]> {
 struct Geometry {
     facade: bool,
     above_water: MirrorFlags,
-    stems: Vec<[f32; 4]>,
+    stems: crowns::Stems,
     v: w::Buffer,
     i: w::Buffer,
     index_format: w::IndexFormat,
