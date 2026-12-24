@@ -823,7 +823,7 @@ fn lab240(){
     let burst=read("L_BURST").parse::<usize>().unwrap();
     let folder=std::path::PathBuf::from(read("L_PATH"));
     let args=vec!["--duo".to_string(),"nora-fixed".into(),"--arm240".into(),arm.clone(),"--route240".into(),id.to_string()];
-    rt240::init(&args,true);
+    assert!(rt240::init(&args,true));
     assert_eq!(rt240::route(),id);
     assert_eq!(stress240::selected(),id);
     let mut file=std::io::BufWriter::new(std::fs::File::create(folder.join("rows.csv")).unwrap());

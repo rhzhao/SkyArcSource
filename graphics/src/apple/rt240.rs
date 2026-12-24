@@ -9,6 +9,7 @@ static TRIAL: OnceLock<Config> = OnceLock::new();
 static LIVE: AtomicBool = AtomicBool::new(false);
 fn parse(args:&[String], trial:bool)->Option<Config>{
     if !trial || args.iter().any(|s|matches!(s.as_str(),"--experiment218"|"--arc49"|"--rt-off"|"--verify"|"--verify-tour"|"--drone")){return None}
+    if args.iter().any(|s|s.starts_with("--") && s.contains("240") && !matches!(s.as_str(),"--route240"|"--arm240"|"--burst240")){return None}
     let value=|key:&str|->Option<&str>{
         let mut it=args.iter().enumerate().filter(|(_,s)|s.as_str()==key);
         let (i,_)=it.next()?;
@@ -26,16 +27,18 @@ fn parse(args:&[String], trial:bool)->Option<Config>{
     } else {0};
     Some(Config{arm,route,burst})
 }
-pub(super) fn init(args:&[String], trial:bool) {
-    if !args.iter().any(|s|s.ends_with("240") && s.starts_with("--")) {return}
+pub(super) fn init(args:&[String], trial:bool)->bool {
+    if !args.iter().any(|s|s.contains("240") && s.starts_with("--")) {return true}
     match parse(args,trial) {
         Some(c) if TRIAL.set(c).is_ok() => {
             LIVE.store(true,Ordering::Release);
             eprintln!("Duo240 arm={:?} route={} burst={}", c.arm,c.route,c.burst);
+            true
         },
-        _=>{ stop(); eprintln!("Duo240 refused"); }
+        _=>{ stop(); eprintln!("Duo240 refused");false }
     }
 }
+pub(super) fn enabled()->bool{LIVE.load(Ordering::Relaxed)}
 pub(super) fn stop(){LIVE.store(false,Ordering::Release);}
 fn cfg()->Config{
     if LIVE.load(Ordering::Acquire) {TRIAL.get().copied().unwrap_or(OFF)} else {OFF}
@@ -56,9 +59,9 @@ pub(super) fn clear(){
  let arm=match c.arm{Arm::A=>"A",Arm::S=>"S",Arm::M=>"M",Arm::SM=>"SM",Arm::SR=>"SR"};
  FRAME.set(Sample{arm,route:c.route,..Default::default()});
 }
-pub(super) fn redrawn(){FRAME.set(Sample{redraw:FRAME.get().redraw+1,..FRAME.get()});}
-pub(super) fn reflect(total:u64,cut:u64){let f=FRAME.get();FRAME.set(Sample{reflected:f.reflected+total,skipped:f.skipped+cut,..f});}
-pub(super) fn main_pass(n:u64){let f=FRAME.get();FRAME.set(Sample{main:f.main+n,..f});}
+pub(super) fn redrawn(){FRAME.set(Sample{redraw:FRAME.get().redraw.saturating_add(1),..FRAME.get()});}
+pub(super) fn reflect(total:u64,cut:u64){let f=FRAME.get();FRAME.set(Sample{reflected:f.reflected.saturating_add(total),skipped:f.skipped.saturating_add(cut),..f});}
+pub(super) fn main_pass(n:u64){let f=FRAME.get();FRAME.set(Sample{main:f.main.saturating_add(n),..f});}
 pub(super) fn sample()->Sample{FRAME.get()}
 #[cfg(test)]
 mod tests {
@@ -67,7 +70,7 @@ mod tests {
     #[test]fn rejects_mixed_and_invalid(){
         let s="--duo nora --arm240 SM --route240 2";
         assert!(get(s,false).is_none());
-        for a in ["--duo nora","--arm240 A","--route240 0","--arc49","--experiment218 FT","--burst240 4","--rt-off"] {
+        for a in ["--ghost240 x","--duo nora","--arm240 A","--route240 0","--arc49","--experiment218 FT","--burst240 4","--rt-off"] {
             assert!(get(&format!("{s} {a}"),true).is_none());
         }
         for invalid in ["--duo timing --arm240 S --route240 2","--duo nora --arm240 L --route240 1","--duo photos --arm240 A","--duo nora --arm240 M --route240 4"]{

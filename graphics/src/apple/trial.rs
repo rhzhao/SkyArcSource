@@ -259,12 +259,7 @@ impl Trial {
         if self.interrupted || self.end.is_some(){return false;}
         self.cpu = now;
         self.hud = 0.;
-        let ready = if let Some(period) = self.nora {
-            self.advance_nora(s, now, period)
-        } else {
-            self.advance_survey(s, now)
-        };
-        if ready && self.checked.is_none_or(|prev| now.duration_since(prev).as_secs_f32() >= 0.5) {
+        if self.checked.is_none_or(|prev| now.duration_since(prev).as_secs_f32() >= 0.5) {
             unsafe {
                 let info: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
                 self.thermal = (msg_send![info, thermalState], msg_send![info, isLowPowerModeEnabled]);
@@ -275,6 +270,11 @@ impl Trial {
                 self.interrupted=true;return false;
             }
         }
+        let ready = if let Some(period) = self.nora {
+            self.advance_nora(s, now, period)
+        } else {
+            self.advance_survey(s, now)
+        };
         ready
     }
     fn advance_survey(&mut self, s: &mut Session, now: Instant) -> bool {

@@ -896,7 +896,7 @@ impl Scene {
                 eprintln!("Scene initialization failed, rebuilding shadows");
             }
         }
-        super::rt240::clear(); // Never include shader warmup in actual frame totals.
+        if super::rt240::enabled() {super::rt240::clear();}
         self.encode_snapshot(d, cmd, t, v, session, true);
     }
 
@@ -1121,10 +1121,10 @@ impl Scene {
                     key.mark(tile.id);
                 }
             }
-            if super::rt240::force() {self.leaves = None;}
+            if super::rt240::force() && hold.is_some() {self.leaves = None;}
             if self.leaves.as_ref() != Some(&key) {
                 let e = pass("Foliage sunlight", None, Some(&self.foliage));
-                if measured {
+                if measured && super::rt240::enabled() {
                     super::rt240::redrawn();
                 }
                 e.set_depth_stencil_state(&self.shade);
@@ -1249,7 +1249,7 @@ impl Scene {
                         !cut
                     },
                 );
-                super::rt240::reflect(total240,skipped240);
+                if measured && super::rt240::enabled() {super::rt240::reflect(total240,skipped240);}
             }
 
             for (tiles, flags) in [
@@ -1349,7 +1349,7 @@ impl Scene {
                 if take {main240+=t.far.len() as u64/3;}
                 take
             });
-            super::rt240::main_pass(main240);
+            if measured && super::rt240::enabled() {super::rt240::main_pass(main240);}
         }
         let traffic = if map {
             None
