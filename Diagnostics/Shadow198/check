@@ -1,0 +1,11 @@
+set -e
+export TMPDIR=$D/tmp SKYARC_MOBILE_BUDGET=1 SKYARC_CASES=${SKYARC_CASES:-06,07} SKYARC_CONDITIONS=$D/$2
+"$D/$1.test" review_conditions --ignored --nocapture >"$D/$2.log" 2>&1 || { tail -30 "$D/$2.log"; exit 1; }
+tail -9 "$D/$2.log"
+python3 - "$D/$2" <<'PY'
+import sys, numpy as np, csv,pathlib
+t=pathlib.Path(sys.argv[1]); rows=list(csv.DictReader((t/'poses.csv').open()))
+for a,b in zip(rows[::2],rows[1::2]):
+ u,v=[np.fromfile(t/r['path'],np.uint8).reshape(-1,4)[:,:3] for r in [a,b]]
+ if a['frame']=='0' or not np.array_equal(u,v): print(a['frame'],a['id'],np.any(u!=v,axis=1).sum(),abs(u.astype(int)-v).max())
+PY

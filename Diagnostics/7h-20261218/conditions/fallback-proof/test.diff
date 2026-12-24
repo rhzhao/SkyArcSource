@@ -1,0 +1,25 @@
+--- /Volumes/SkyArcStorage/Diagnostics/0.10.20/metal/ship5/frozen/graphics/src/apple/pipeline.rs	2026-12-18 03:53:16
++++ /Volumes/SkyArcStorage/Diagnostics/7h-20261218/conditions/fallback-proof/src/graphics/src/apple/pipeline.rs	2026-12-18 04:09:22
+@@ -177,12 +177,22 @@
+ 
+     #[cfg(any(target_os = "ios", test))]
+     pub(super) fn nocturnal(d: &DeviceRef) -> Result<Self, String> {
++        #[cfg(test)]
++        if std::env::var("SKYARC_FAIL_TEST").unwrap().parse::<u8>().unwrap()>=1 {
++            return Err("expected fault in private test".into());
++        }
++
+         Self::compile(d, true, include_str!(concat!(env!("OUT_DIR"), "/nocturnal.metal")))
+     }
+ 
+     // Fall back to the former mixed town PSO if the full night library fails.
+     #[cfg(any(target_os = "ios", test))]
+     pub(super) fn night_town(d: &DeviceRef) -> Result<Pipe, String> {
++        #[cfg(test)]
++        if std::env::var("SKYARC_FAIL_TEST").unwrap().parse::<u8>().unwrap()>=2 {
++            return Err("expected fault in private test".into());
++        }
++
+         let source = include_str!(concat!(env!("OUT_DIR"), "/night.metal"));
+         let shader = d.new_library_with_source(source, &CompileOptions::new())?;
+         make(d, &shader, "settlement_vs", "land_fs", false)

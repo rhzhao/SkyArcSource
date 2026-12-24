@@ -1,0 +1,12 @@
+--- /Volumes/SkyArcStorage/Diagnostics/0.10.20/metal/ship5/frozen/graphics/src/apple/scene.rs	2026-12-18 03:57:42
++++ graphics/src/apple/scene.rs	2026-12-18 05:33:30
+@@ -939,6 +939,9 @@
+             e.end_encoding();
+         }
+         let e = pass(cmd, "Survey and flight", Some(&t.image), Some(&t.depth));
++        if std::env::var_os("SKYARC_PRIME_CLIP").is_some() {
++            e.set_scissor_rect(MTLScissorRect { x: 32, y: 32, width: 8, height: 8 });
++        }
+         self.bind(e, &u, t);
+         e.set_fragment_texture(8, Some(&t.mirror));
+         e.set_depth_stencil_state(&self.opaque);

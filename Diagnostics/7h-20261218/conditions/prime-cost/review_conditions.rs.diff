@@ -1,0 +1,84 @@
+--- /Volumes/SkyArcStorage/Diagnostics/0.10.20/metal/ship5/frozen/graphics/src/apple/review_conditions.rs	2026-12-18 03:57:42
++++ graphics/src/apple/review_conditions.rs	2026-12-18 05:36:52
+@@ -61,7 +61,7 @@
+                 for &fov in views {
+                     let scale = (43f32.to_radians() * 0.5).tan() / (fov.to_radians() * 0.5).tan();
+                     let vp = Mat4::from_scale(Vec3::new(scale, scale, 1.)) * base_vp;
+-                    for &period in &[0, 1, 2, 3, 2, 0] {
++                    for &period in &[env::var("SKYARC_DIRECT_CASE").unwrap().parse::<u8>().unwrap()] {
+                         let id = period as usize * 14 + leg + 1;
+                         let v = View {
+                             eye,
+@@ -102,43 +102,35 @@
+                             if let Ok(mode) = env::var("SKYARC_PREFLIGHT") {
+                                 let start = Instant::now();
+                                 objc::rc::autoreleasepool(|| {
+-                                    if mode == "settle" {
+-                                        scene.settle_only(&d, &v);
+-                                        return;
++                                    let cmd=q.new_command_buffer();
++                                    let mut aux=View {..v};
++                                    let setup=Targets::new(&d,targets.size).unwrap();
++                                    if mode=="async" {
++                                        scene.encode(&d,cmd,&setup,&aux,Some(&flight),false);
++                                    } else if mode=="masked" || mode=="masked-night" {
++                                        if mode=="masked-night" { aux.period=3; }
++                                        std::env::set_var("SKYARC_PRIME_CLIP",&mode);
++                                        scene.encode(&d,cmd,&setup,&aux,Some(&flight),false);
++                                        std::env::remove_var("SKYARC_PRIME_CLIP");
++                                    } else {
++                                        scene.prime_first(cmd,&setup,&aux,&u,&mode);
+                                     }
+-                                    let cmd = q.new_command_buffer();
+-                                    if mode != "empty" {
+-                                        let mut prime = View { ..v };
+-                                        let size = match mode.as_str() {
+-                                            "small" => [128, 90],
+-                                            "quick-day" => [128, 90],
+-                                            "quick-night" | "night" => {
+-                                                prime.period = 3;
+-                                                [128, 90]
+-                                            }
+-                                            "full" => targets.size,
+-                                            _ => panic!("unrecognised preflight mode"),
+-                                        };
+-                                        let warm = Targets::new(&d, size).unwrap();
+-                                        scene.encode(
+-                                            &d,
+-                                            cmd,
+-                                            &warm,
+-                                            &prime,
+-                                            Some(&flight),
+-                                            !mode.starts_with("quick-"),
+-                                        );
+-                                    }
+                                     cmd.commit();
+                                     cmd.wait_until_completed();
+-                                    assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
++                                    assert_eq!(cmd.status(),MTLCommandBufferStatus::Completed);
++                                    eprintln!("PRIME_GPU {} {:?}",mode,
++                                        unsafe {
++                                            let begin:f64=msg_send![cmd,GPUStartTime];
++                                            let end:f64=msg_send![cmd,GPUEndTime];
++                                            (end-begin)*1000.
++                                        });
+                                     scene.invalidate_shadows();
+                                 });
+                                 eprintln!("PREP {mode} {:?}", start.elapsed());
+                             }
+                         }
+                         for repeat in 0..2 {
+-                            if repeat == 1 {
++                            if repeat == 1 && env::var_os("SKYARC_KEEP").is_none() {
+                                 scene.invalidate_shadows();
+                             }
+                             objc::rc::autoreleasepool(|| {
+@@ -158,7 +150,7 @@
+                             });
+                             seq += 1;
+                         }
+-                        if probe.is_some() {
++                        if true {
+                             assert_eq!(seq, 2);
+                             return;
+                         }

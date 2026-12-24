@@ -1,0 +1,115 @@
+--- /Volumes/SkyArcStorage/Diagnostics/0.10.20/metal/ship/frozen/graphics/src/apple/scene.rs	2026-12-18 02:53:32
++++ /Volumes/SkyArcStorage/Diagnostics/7h-20261218/msl/src/graphics/src/apple/scene.rs	2026-12-18 03:21:29
+@@ -147,8 +147,9 @@
+     raster: Programs,
+     rt: Option<(Programs, Trace)>,
+     daylight: Option<Programs>,
+-    #[cfg(target_os = "ios")]
++    #[cfg(any(target_os = "ios", test))]
+     night_town: Option<RenderPipelineState>,
++    pub(super) legacy_night: bool,
+     inputs: Inputs,
+     block_count: usize,
+     city: Vec<Geometry>,
+@@ -335,6 +336,7 @@
+ impl Scene {
+     #[cfg(all(test, target_os = "macos"))]
+     pub(super) fn use_reference(&mut self) {
++        assert!(self.night_town.is_some());
+         self.daylight = None;
+         self.invalidate_shadows();
+     }
+@@ -446,7 +448,7 @@
+             .ok()
+             .flatten();
+         // This runs on the scene loader. Never compile during a period switch.
+-        #[cfg(target_os = "ios")]
++        #[cfg(any(target_os = "ios", test))]
+         let night_town = rt.as_ref().and_then(|_| {
+             let started = Instant::now();
+             match Programs::night_town(d) {
+@@ -494,8 +496,9 @@
+             raster,
+             rt,
+             daylight,
+-            #[cfg(target_os = "ios")]
++            #[cfg(any(target_os = "ios", test))]
+             night_town,
++            legacy_night:true,
+             inputs,
+             block_count,
+             city: pages,
+@@ -940,8 +943,8 @@
+             1.
+         };
+         let town = &pipes.town;
+-        #[cfg(target_os = "ios")]
+-        let town = if use_night_town(time, v.quality, !map && !v.map, hardware.is_some(), &u) {
++        #[cfg(any(target_os = "ios", test))]
++        let town = if self.legacy_night && use_night_town(time, v.quality, !map && !v.map, hardware.is_some(), &u) {
+             self.night_town.as_ref().unwrap_or(town)
+         } else {
+             town
+--- /Volumes/SkyArcStorage/Diagnostics/0.10.20/metal/ship/frozen/graphics/src/apple/review.rs	2026-12-18 02:06:03
++++ /Volumes/SkyArcStorage/Diagnostics/7h-20261218/msl/src/graphics/src/apple/review.rs	2026-12-18 03:21:29
+@@ -574,7 +574,7 @@
+     ids.dedup();
+     let variants = env::var("SKYARC_CANDIDATES").unwrap();
+     assert!(!variants.is_empty());
+-    if mode != "time" {
++    if counters {
+         assert_eq!(
+             variants.len(),
+             1,
+@@ -607,6 +607,11 @@
+         let mut scene = Scene::build(&d, &q, Default::default()).unwrap();
+         assert!(scene.supports_rt());
+         scene.use_reference();
++        if env::var_os("SKYARC_D_BASE").is_some() {
++            assert!(ids.iter().all(|id| *id<=28));
++            let mut d_base=Programs::experiment(&d,&fs::read_to_string(root.join("D.metal")).unwrap()).unwrap();
++            scene.swap_experiment(&mut d_base);
++        }
+         let t = Targets::new(&d, [1536, 1081]).unwrap();
+         if counters {
+             setup_passes(&d);
+@@ -621,13 +626,14 @@
+                 continue;
+             }
+             for candidate in variants.chars() {
+-                assert!("ANTCBHXZY".contains(candidate));
+-                let name = if "NT".contains(candidate) {
++                assert!("ADBNZOGWSCLHR".contains(candidate));
++                let name = if false {
+                     format!("{candidate}{period}")
+                 } else {
+                     candidate.to_string()
+                 };
+                 let mut other = (candidate != 'A' || mode == "time").then(|| {
++                    let name=if candidate=='A' && env::var_os("SKYARC_D_BASE").is_some() { "D".to_string() } else { name.clone() };
+                     let src = fs::read_to_string(root.join(format!("{name}.metal"))).unwrap();
+                     let start = Instant::now();
+                     let program =
+@@ -691,10 +697,12 @@
+                             };
+                             for (slot, &use_other) in order.iter().enumerate() {
+                                 let tag = if use_other { candidate } else { 'A' };
++                                scene.legacy_night=tag!='N';
++                                scene.invalidate_shadows();
+                                 if let Some(o) = other.as_mut().filter(|_| use_other) {
+                                     scene.swap_experiment(o);
+                                 }
+-                                let warm: usize = if frames == 1 { 0 } else { 3 };
++                                let warm: usize = 3;
+                                 for idx in 0..(warm + frames) {
+                                     objc::rc::autoreleasepool(|| {
+                                         let now = Instant::now();
+@@ -709,7 +717,7 @@
+                                         );
+                                         let cpu = now.elapsed().as_secs_f64() * 1e3;
+                                         assert!(!scene.streaming(), "unsettled terrain at {id}");
+-                                        let read = (frames == 1).then(|| {
++                                        let read = (frames == 1 && idx==warm).then(|| {
+                                             SampledFrame::take(
+                                                 &d,
+                                                 cmd,
