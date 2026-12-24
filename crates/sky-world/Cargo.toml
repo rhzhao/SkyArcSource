@@ -8,5 +8,8 @@ publish.workspace = true
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(original_survey)', 'cfg(accepted04)'] }
 
+[dependencies]
+glam = "0.29"
+
 [features]
 survey143 = []

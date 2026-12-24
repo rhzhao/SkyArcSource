@@ -1,6 +1,7 @@
 //! Original Web 0.7.4 survey surrounded by a continuous alpine archipelago. Samples
 //! are independent of flight paths, inputs and expected replay output.
 #![forbid(unsafe_code)]
+pub mod battle;
 mod archipelago;
 pub mod eastern;
 pub mod plan;

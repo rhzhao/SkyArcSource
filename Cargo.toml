@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 exclude = ["crates/sky-aero-sys"]
-members = ["crates/sky-aero", "crates/sky-world","crates/sky-sim", "apps/sky-replay", "graphics","crates/sky-view", "crates/sky-host"]
+members = ["crates/sky-battle", "crates/sky-aero", "crates/sky-world","crates/sky-sim", "apps/sky-replay", "graphics","crates/sky-view", "crates/sky-host"]
 
 [workspace.package]
 edition = "2021"

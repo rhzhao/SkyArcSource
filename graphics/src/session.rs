@@ -105,6 +105,8 @@ fn surface_animation_has_full_authority_and_bounded_mix() {
 }
 
 pub struct Session {
+    #[cfg(feature="dev")]
+    pub battle: Option<sky_battle::Battle>,
     quad: Option<quad::Quad>,
     visual_stick: [[f32; 2]; 2],
     chase: [Quat; 2],
@@ -131,6 +133,14 @@ pub struct Session {
     pub events: VecDeque<Event>,
 }
 impl Session {
+    #[cfg(feature="dev")]
+    pub fn start_battle(&mut self) {
+        if !self.live || self.is_arc49() || self.quad.is_some() {return;}
+        let f=self.cur();
+        self.battle=Some(sky_battle::Battle::new(sky_battle::Pose{
+            p:point(f),q:attitude(f),v:velocity(f)
+        }));
+    }
     pub fn new(demo: usize, live: bool) -> Self {
         Self::with_profile(
             demo,
@@ -174,6 +184,8 @@ impl Session {
         flight.set_interactive(live);
         let drone = quad.is_some();
         let mut s = Self {
+            #[cfg(feature="dev")]
+            battle: None,
             quad,
             weather: 0,
             rays: true,

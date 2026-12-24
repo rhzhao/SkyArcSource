@@ -1,5 +1,6 @@
 //! A fixed-step simulation with no browser, platform or GPU dependencies.
 #![forbid(unsafe_code)]
+pub mod broken;
 mod assist;
 pub mod clock;
 mod field;
