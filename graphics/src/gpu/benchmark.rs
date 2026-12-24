@@ -96,72 +96,13 @@ fn dev_render_review() {
         "full" | "eco" | "preview" | "raster"
     ));
     let moving = std::env::var_os("SKYARC_DEV_MOVE").is_some();
-    let quadcut = match std::env::var("SKYARC_DEV_QUADCUT") {
-        Ok(v) if matches!(v.trim(), "" | "0" | "false" | "FALSE" | "off") => false,
-        Ok(v) if matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on" | "sweep") => true,
-        Ok(v) => panic!("invalid SKYARC_DEV_QUADCUT value: {v:?}"),
-        Err(std::env::VarError::NotPresent) => false,
-        Err(e) => panic!("SKYARC_DEV_QUADCUT: {e}"),
-    };
-    let quadperf2 = match std::env::var("SKYARC_DEV_QUADPERF2") {
-        Ok(v) if matches!(v.trim(), "" | "0" | "false" | "FALSE" | "off") => false,
-        Ok(v) if matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on" | "sweep") => true,
-        Ok(v) => panic!("invalid SKYARC_DEV_QUADPERF2 value: {v:?}"),
-        Err(std::env::VarError::NotPresent) => false,
-        Err(e) => panic!("SKYARC_DEV_QUADPERF2: {e}"),
-    };
-    assert!(
-        !(quadcut && quadperf2),
-        "set either SKYARC_DEV_QUADCUT or SKYARC_DEV_QUADPERF2, not both"
-    );
-    let quadcut_repeats = std::env::var("SKYARC_DEV_QUADCUT_REPEATS")
-        .map(|x| x.parse::<u32>().unwrap())
-        .unwrap_or(3);
-    let quadcut_png = std::env::var("SKYARC_DEV_QUADCUT_PNG")
-        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"))
-        .unwrap_or(false);
-    let selected = selected
-        .or_else(|| quadperf2.then(|| vec![33, 34, 40]))
-        .or_else(|| quadcut.then(|| vec![33, 34, 35, 39, 40]));
     assert!(!moving || frames > 0);
     assert!(matches!(msaa, 1 | 4));
-    if quadcut || quadperf2 {
-        assert!(!moving, "diag sweep requires fixed pose");
-        assert_eq!(
-            profile, "full",
-            "diag sweep requires full RT/lighting profile"
-        );
-        assert!(
-            quadcut_repeats >= 1,
-            "SKYARC_DEV_QUADCUT_REPEATS must be >= 1"
-        );
-    }
     if let Some(ids) = &selected {
         assert!(!ids.is_empty() && ids.iter().all(|v| matches!(v, 1..=40 | 45..=50)));
     }
-    let mut times = (!(quadcut || quadperf2)).then(|| {
-        let mut f = fs::File::create(dir.join("frames.csv")).unwrap();
-        writeln!(f, "view,frame,encode_ms,total_ms").unwrap();
-        f
-    });
-    let mut cut_csv = quadcut.then(|| {
-        let mut f = fs::File::create(dir.join("quadcut.csv")).unwrap();
-        writeln!(
-            f,
-            "msaa,view,period,camera,step,phase,group,mask,frame,encode_ms,total_ms"
-        )
-        .unwrap();
-        f
-    });
-    let mut qp2_csv = quadperf2.then(|| {
-        let mut f = fs::File::create(dir.join("quadperf2.csv")).unwrap();
-        writeln!(
-            f,
-            "msaa,view,period,camera,step,phase,group,coast_mask,sub_mask,fs_mode,frame,encode_ms,total_ms,city0_draws,city0_tris,cityf_draws,cityf_tris,traffic_tris,ridge_scenery_draws,ridge_scenery_tris,ridge_far_draws,ridge_far_tris,near_tiles,near_tris"
-        )
-        .unwrap();
-        f
-    });
+    let mut times = fs::File::create(dir.join("frames.csv")).unwrap();
+    writeln!(times, "view,frame,encode_ms,total_ms").unwrap();
     let mut pages = fs::File::create(dir.join("geometry.csv")).unwrap();
     writeln!(
         pages,
@@ -176,10 +117,6 @@ fn dev_render_review() {
     let mut last = None;
     let mut renderer = None;
     let tw = std::env::var_os("SKYARC_TWILIGHT_REVIEW").is_some();
-    assert!(
-        !(quadcut || quadperf2) || !tw,
-        "diag sweep does not support SKYARC_TWILIGHT_REVIEW"
-    );
     for id in (1..=40u8).chain(45..=50) {
         if tw && id>7 { continue; }
         if selected.as_ref().is_some_and(|s| !s.contains(&id)) {
@@ -263,245 +200,46 @@ fn dev_render_review() {
             scene.land.v.size()
         )
         .unwrap();
-        if let Some(qp2) = qp2_csv.as_mut() {
-            if !map {
-                assert!(
-                    !flight.is_arc49() && !flight.is_quad(),
-                    "SKYARC_DEV_QUADPERF2 requires fixed Arc07"
+        for n in 0..=frames {
+            if moving && !map && n > 0 {
+                flight.update(
+                    std::time::Duration::from_secs_f64(1. / 60.),
+                    Default::default(),
                 );
             }
-            let period_name = match period {
-                TimeOfDay::Day => "day",
-                TimeOfDay::Dusk => "dusk",
-                TimeOfDay::Sunset => "sunset",
-                TimeOfDay::Night => "night",
-            };
-            let camera_name = if map {
-                "map"
-            } else if camera == 7 {
-                "cabin"
+            let settings = if map && moving {
+                Settings {
+                    orbit: orbit
+                        + 24f32.to_radians() * (n as f32 * std::f32::consts::TAU / 240.).sin(),
+                    ..settings
+                }
             } else {
-                "ext"
+                settings
             };
-            let mut head_sum = 0.0f64;
-            let mut tail_sum = 0.0f64;
-            for (step_idx, &(phase, group, cfg)) in QUADPERF2_STEPS.iter().enumerate() {
-                scene.test_coast_mask.set(cfg.coast_mask);
-                scene.test_quadperf2_sub.set(cfg.sub_mask);
-                scene.test_quadperf2_fs.set(cfg.fs);
-                let reps = if phase == "warmup" { 1 } else { quadcut_repeats };
-                for n in 0..reps {
-                    let t = Instant::now();
-                    let mut enc = gpu.device.create_command_encoder(&Default::default());
-                    if map {
-                        scene.draw_map(&gpu, &mut enc, &view, Sample::map(p, 1.), settings, None);
-                    } else {
-                        scene.draw(&gpu, &mut enc, &view, &flight, settings, None);
-                    }
-                    let cmd = enc.finish();
-                    let encode = t.elapsed().as_secs_f64() * 1e3;
-                    gpu.queue.submit(Some(cmd));
-                    gpu.device.poll(w::Maintain::Wait);
-                    let total = t.elapsed().as_secs_f64() * 1e3;
-                    let st = scene.test_quadperf2_stats.get();
-                    writeln!(
-                        qp2,
-                        "{msaa},{id:02},{period_name},{camera_name},{step_idx:02},{phase},{group},0x{:02x},0x{:02x},{},{n},{encode:.5},{total:.5},{},{},{},{},{},{},{},{},{},{},{}",
-                        cfg.coast_mask,
-                        cfg.sub_mask,
-                        cfg.fs.as_str(),
-                        st.city0_draws,
-                        st.city0_tris,
-                        st.cityf_draws,
-                        st.cityf_tris,
-                        st.traffic_tris,
-                        st.ridge_scenery_draws,
-                        st.ridge_scenery_tris,
-                        st.ridge_far_draws,
-                        st.ridge_far_tris,
-                        st.near_tiles,
-                        st.near_tris
-                    )
-                    .unwrap();
-                    match group {
-                        "full_head" => head_sum += total,
-                        "full_tail" => tail_sum += total,
-                        _ => {}
-                    }
-                }
-                if phase == "warmup" {
-                    let settle = Instant::now();
-                    while scene.map_pending() {
-                        let (focus, velocity) = if map {
-                            (p, Vec3::ZERO)
-                        } else {
-                            flight.sample().streaming_focus(camera, Vec3::ZERO)
-                        };
-                        scene.terrain.borrow_mut().advance(
-                            &gpu.device,
-                            &scene.land.tiles,
-                            focus,
-                            velocity,
-                            true,
-                        );
-                        assert!(
-                            settle.elapsed().as_secs() < 30,
-                            "post-warmup settle timeout {id}"
-                        );
-                    }
-                }
-                if quadcut_png && phase != "warmup" {
-                    save(
-                        &gpu,
-                        &target,
-                        &dir.join(format!("{id:02}-{step_idx:02}-{group}.png")),
-                    );
-                }
-            }
-            scene.test_coast_mask.set(COAST_ALL);
-            scene.test_quadperf2_sub.set(SUB_ALL);
-            scene.test_quadperf2_fs.set(QuadPerf2Fs::Real);
-            qp2.flush().unwrap();
-            let denom = f64::from(quadcut_repeats);
-            eprintln!(
-                "quadperf2[DIAG-ONLY] view {id:02} ({period_name}/{camera_name}) samples={msaa} full_head={:.2}ms full_tail={:.2}ms {}",
-                head_sum / denom,
-                tail_sum / denom,
-                scene.stats()
-            );
-        } else if let Some(cut) = cut_csv.as_mut() {
-            if !map {
-                assert!(
-                    !flight.is_arc49() && !flight.is_quad(),
-                    "SKYARC_DEV_QUADCUT requires fixed Arc07"
-                );
-            }
-            let period_name = match period {
-                TimeOfDay::Day => "day",
-                TimeOfDay::Dusk => "dusk",
-                TimeOfDay::Sunset => "sunset",
-                TimeOfDay::Night => "night",
-            };
-            let camera_name = if map {
-                "map"
-            } else if camera == 7 {
-                "cabin"
+            let t = Instant::now();
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            if map {
+                scene.draw_map(&gpu, &mut enc, &view, Sample::map(p, 1.), settings, None);
             } else {
-                "ext"
-            };
-            let mut head_sum = 0.0f64;
-            let mut tail_sum = 0.0f64;
-            let mut clear_sum = 0.0f64;
-            for (step_idx, &(phase, group, mask)) in QUADCUT_STEPS.iter().enumerate() {
-                scene.test_coast_mask.set(mask);
-                let reps = if phase == "warmup" { 1 } else { quadcut_repeats };
-                for n in 0..reps {
-                    let t = Instant::now();
-                    let mut enc = gpu.device.create_command_encoder(&Default::default());
-                    if map {
-                        scene.draw_map(&gpu, &mut enc, &view, Sample::map(p, 1.), settings, None);
-                    } else {
-                        scene.draw(&gpu, &mut enc, &view, &flight, settings, None);
-                    }
-                    let cmd = enc.finish();
-                    let encode = t.elapsed().as_secs_f64() * 1e3;
-                    gpu.queue.submit(Some(cmd));
-                    gpu.device.poll(w::Maintain::Wait);
-                    let total = t.elapsed().as_secs_f64() * 1e3;
-                    writeln!(
-                        cut,
-                        "{msaa},{id:02},{period_name},{camera_name},{step_idx:02},{phase},{group},0x{mask:02x},{n},{encode:.5},{total:.5}"
-                    )
-                    .unwrap();
-                    match group {
-                        "full_head" => head_sum += total,
-                        "full_tail" => tail_sum += total,
-                        "clear" => clear_sum += total,
-                        _ => {}
-                    }
-                }
-                if phase == "warmup" {
-                    let settle = Instant::now();
-                    while scene.map_pending() {
-                        let (focus, velocity) = if map {
-                            (p, Vec3::ZERO)
-                        } else {
-                            flight.sample().streaming_focus(camera, Vec3::ZERO)
-                        };
-                        scene.terrain.borrow_mut().advance(
-                            &gpu.device,
-                            &scene.land.tiles,
-                            focus,
-                            velocity,
-                            true,
-                        );
-                        assert!(
-                            settle.elapsed().as_secs() < 30,
-                            "post-warmup settle timeout {id}"
-                        );
-                    }
-                }
-                if quadcut_png && phase != "warmup" {
-                    save(
-                        &gpu,
-                        &target,
-                        &dir.join(format!("{id:02}-{step_idx:02}-{group}.png")),
-                    );
-                }
+                scene.draw(&gpu, &mut enc, &view, &flight, settings, None);
             }
-            scene.test_coast_mask.set(COAST_ALL);
-            cut.flush().unwrap();
-            let denom = f64::from(quadcut_repeats);
-            eprintln!(
-                "quadcut[DIAG-ONLY] view {id:02} ({period_name}/{camera_name}) samples={msaa} full_head={:.2}ms clear={:.2}ms full_tail={:.2}ms {}",
-                head_sum / denom,
-                clear_sum / denom,
-                tail_sum / denom,
-                scene.stats()
-            );
-        } else {
-            let times = times.as_mut().unwrap();
-            for n in 0..=frames {
-                if moving && !map && n > 0 {
-                    flight.update(
-                        std::time::Duration::from_secs_f64(1. / 60.),
-                        Default::default(),
-                    );
-                }
-                let settings = if map && moving {
-                    Settings {
-                        orbit: orbit
-                            + 24f32.to_radians() * (n as f32 * std::f32::consts::TAU / 240.).sin(),
-                        ..settings
-                    }
+            let cmd = enc.finish();
+            let encode = t.elapsed().as_secs_f64() * 1e3;
+            gpu.queue.submit(Some(cmd));
+            gpu.device.poll(w::Maintain::Wait);
+            let total = t.elapsed().as_secs_f64() * 1e3;
+            writeln!(times, "{id:02},{n},{encode:.5},{total:.5}").unwrap();
+            if frames == 0
+                || (moving && n % 30 == 0 && std::env::var_os("SKYARC_DEV_SAMPLES").is_some())
+            {
+                let name = if moving {
+                    format!("{id:02}-{n:04}.png")
                 } else {
-                    settings
+                    format!("{}{id:02}.png", if tw {"TW"} else {""})
                 };
-                let t = Instant::now();
-                let mut enc = gpu.device.create_command_encoder(&Default::default());
-                if map {
-                    scene.draw_map(&gpu, &mut enc, &view, Sample::map(p, 1.), settings, None);
-                } else {
-                    scene.draw(&gpu, &mut enc, &view, &flight, settings, None);
-                }
-                let cmd = enc.finish();
-                let encode = t.elapsed().as_secs_f64() * 1e3;
-                gpu.queue.submit(Some(cmd));
-                gpu.device.poll(w::Maintain::Wait);
-                let total = t.elapsed().as_secs_f64() * 1e3;
-                writeln!(times, "{id:02},{n},{encode:.5},{total:.5}").unwrap();
-                if frames == 0
-                    || (moving && n % 30 == 0 && std::env::var_os("SKYARC_DEV_SAMPLES").is_some())
-                {
-                    let name = if moving {
-                        format!("{id:02}-{n:04}.png")
-                    } else {
-                        format!("{}{id:02}.png", if tw {"TW"} else {""})
-                    };
-                    save(&gpu, &target, &dir.join(name));
-                }
+                save(&gpu, &target, &dir.join(name));
             }
-            eprintln!("view {id:02} {profile} samples={msaa} {}", scene.stats());
         }
+        eprintln!("view {id:02} {profile} samples={msaa} {}", scene.stats());
     }
 }
