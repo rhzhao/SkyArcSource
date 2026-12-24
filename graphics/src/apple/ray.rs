@@ -57,7 +57,31 @@ impl Rays {
         }
         // Descriptors, NSArray and command buffers are autoreleased; a worker
         // thread has no ambient pool, so drain one around the whole build.
-        objc::rc::autoreleasepool(|| build_inner(d, q, points, triangles))
+        objc::rc::autoreleasepool(|| {
+            let vertices = super::render::buffer(d, bytemuck::cast_slice(points))
+                .ok_or("ray: vertex buffer allocation failed")?;
+            build_inner(d, q, vertices, triangles)
+        })
+    }
+
+    /// Same as `build`, but takes an already filled shared buffer of packed
+    /// `float3` triangle-soup vertices (`triangles * 3` of them), so callers
+    /// can stream geometry straight into Metal memory without a CPU copy.
+    /// Coordinates must already be finite.
+    pub(super) fn build_buffer(
+        d: &DeviceRef,
+        q: &CommandQueueRef,
+        vertices: Buffer,
+        triangles: usize,
+    ) -> Result<Self, String> {
+        support(d)?;
+        if triangles == 0 || triangles > u32::MAX as usize {
+            return Err(format!("ray: unusable triangle count {triangles}"));
+        }
+        if vertices.length() < (triangles * 36) as u64 {
+            return Err("ray: vertex buffer shorter than triangle count".into());
+        }
+        objc::rc::autoreleasepool(|| build_inner(d, q, vertices, triangles))
     }
 
     pub(super) fn bind(&self, encoder: &RenderCommandEncoderRef) {
@@ -71,8 +95,14 @@ impl Rays {
     }
 }
 
+/// True when hardware ray tracing from render pipelines is usable.
+#[allow(dead_code)]
+pub(super) fn supported(d: &DeviceRef) -> bool {
+    support(d).is_ok()
+}
+
 /// Hardware + OS + non-simulator gate.
-fn support(d: &DeviceRef) -> Result<(), String> {
+pub(super) fn support(d: &DeviceRef) -> Result<(), String> {
     if cfg!(all(
         target_os = "ios",
         any(target_abi = "sim", target_arch = "x86_64")
@@ -121,12 +151,10 @@ fn responds(obj: *mut Object, s: objc::runtime::Sel) -> bool {
 fn build_inner(
     d: &DeviceRef,
     q: &CommandQueueRef,
-    points: &[[f32; 3]],
+    vertices: Buffer,
     triangles: usize,
 ) -> Result<Rays, String> {
     let stride = std::mem::size_of::<[f32; 3]>() as u64; // packed_float3
-    let vertices = super::render::buffer(d, bytemuck::cast_slice(points))
-        .ok_or("ray: vertex buffer allocation failed")?;
     let geometry = AccelerationStructureTriangleGeometryDescriptor::descriptor();
     geometry.set_vertex_buffer(Some(&vertices));
     geometry.set_vertex_buffer_offset(0);
