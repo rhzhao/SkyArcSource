@@ -18,6 +18,7 @@ use std::{ops::Range, sync::Arc};
 use wgpu::{self as w, util::DeviceExt};
 #[cfg(not(any(target_os = "ios", target_os = "visionos")))]
 use winit::window::Window;
+mod terrain;
 const SCENE: &str = concat!(
     include_str!("../shaders/waves.wgsl"),
     include_str!("../shaders/common.wgsl"),
@@ -425,8 +426,6 @@ struct Geometry {
     len: u32,
     cut: u32,
     glass_start: u32,
-    /// What a streamed tile was charged on admission, returned on eviction.
-    charge: u64,
     casters: Range<u32>,
 
     tiles: Vec<Tile>,
@@ -451,7 +450,7 @@ impl Geometry {
             array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX)
         };
         let stems = crowns::stems(&m);
-        let small = Self::small_indices(&m);
+        let small = m.vertices.len() <= 65536;
         drop(m.vertices);
         let (i, index_format) = if small {
             (
@@ -474,17 +473,11 @@ impl Geometry {
             len: m.indices.len() as u32,
             cut: m.cut,
             glass_start: m.glass_start,
-            charge: 0,
             casters: m.casters,
 
             tiles: m.tiles,
             scenery: m.scenery,
         }
-    }
-    /// Matches Dev235 `<= 65536` except when index 65535 (Metal's u16 restart marker) is used.
-    fn small_indices(m: &Mesh) -> bool {
-        m.vertices.len() < 65536
-            || (m.vertices.len() == 65536 && m.indices.iter().all(|&i| i < 65535))
     }
     fn bind(&self, p: &mut w::RenderPass) {
         p.set_vertex_buffer(0, self.v.slice(..));
@@ -860,7 +853,7 @@ impl Renderer {
         let d = &gpu.device;
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Arc daylight"),
-            source: w::ShaderSource::Wgsl(scene_source()),
+            source: w::ShaderSource::Wgsl(terrain::variant(scene_source())),
         });
         let (msaa, depth) = targets(gpu, size, samples);
         let shadow = view(&attachment(
