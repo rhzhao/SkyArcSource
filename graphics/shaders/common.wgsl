@@ -399,5 +399,9 @@ fn aerial_clouds(c:vec3f,p:vec3f,ray:vec3f)->vec3f{
  let coverage=mix(.66,.997,sat(g.climate.x));
  let limit=g.atmosphere.x;
  let blanket=select(0.,1.-smoothstep(.015,.185+min(1.,max(0.,p.y)/max(1.,limit)),rd.y),limit>0.);
- return tonemap(mix(col*layer.a+layer.rgb,marine_scatter(rd),max(coverage*veil,blanket)));
+ // Alpha 0 marks open sky in the planar mirror only (sea_fs reads it as
+ // "nothing blocks this reflection"). Mirror geometry and the main view
+ // keep alpha 1; every mirror pipeline writes without blending.
+ let mirrorSky=select(1.,0.,g.origin.w>.5);
+ return vec4f(tonemap(mix(col*layer.a+layer.rgb,marine_scatter(rd),max(coverage*veil,blanket))).rgb,mirrorSky);
 }

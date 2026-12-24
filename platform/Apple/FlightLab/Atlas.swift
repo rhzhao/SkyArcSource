@@ -135,6 +135,7 @@
     let queue = DispatchQueue(label: "skyarc.atlas", qos: .userInitiated)
     private var fx: FlightFX?
     private var attempted: [CGSize] = []
+    private var directPreview = false
     private var retryAfter = 0.0
     private var retryCount = 0
     init() { layer.device = MTLCreateSystemDefaultDevice() }
@@ -143,6 +144,7 @@
     func reset() {
       fx = nil
       attempted = []
+      directPreview = false
       retryAfter = 0
       retryCount = 0
       if let ptr { closeMap(ptr); self.ptr = nil }
@@ -185,11 +187,14 @@
         }
       }
       guard let ptr else { return -2 }
+      // Retain the scaler across drags. Only the output path changes in
+      // economy preview, so a gesture cannot bypass the failure backoff.
+      directPreview = preview && economy
       let plan =
-        !(preview && economy) && output.width > input.width && output.height > input.height
+        output.width > input.width && output.height > input.height
         ? [input, output] : []
       if fx?.failed == true { deferFX() }
-      if attempted != plan || (retryAfter > 0 && CACurrentMediaTime() >= retryAfter) {
+      if !directPreview && (attempted != plan || (retryAfter > 0 && CACurrentMediaTime() >= retryAfter)) {
         if attempted != plan { retryCount = 0 }
         retryAfter = 0
         attempted = plan
@@ -199,6 +204,7 @@
           MapTrace.shared.event(fx == nil ? "fxUnsupported" : "fxReady")
         }
       }
+      let presenter = directPreview ? nil : fx
       var handles = ArcFXFrame()
       let code = samples.withUnsafeMutableBufferPointer { buffer in
         withUnsafeMutablePointer(to: &handles) { result in
@@ -206,7 +212,7 @@
             renderMap(
             ptr, w, h, UInt8(choice.period), Float(eye.x), Float(eye.y), Float(eye.z),
             Float(eye.heading), Float(eye.tilt), Float(eye.fov), time, (economy ? 1 : 0) | (preview ? 2 : 0),
-            buffer.baseAddress, UInt32(buffer.count / 3), fx == nil ? nil : result,
+            buffer.baseAddress, UInt32(buffer.count / 3), presenter == nil ? nil : result,
             { raw in
               guard let raw else { return false }
               return Unmanaged<MapLease>.fromOpaque(raw).takeUnretainedValue().active
@@ -215,7 +221,7 @@
         }
       }
       guard lease.active else { return -5 }
-      if let fx, code == 1 {
+      if let fx = presenter, code == 1 {
         if layer.drawableSize != output { layer.drawableSize = output }
         switch fx.present(handles, layer, active: { lease.active }) {
         case .presented: break
@@ -228,8 +234,12 @@
       }
       return code
     }
-    var fxState: String { fx != nil ? "MetalFX" : attempted.isEmpty ? "直出" : "FX 回退" }
-    deinit { if let ptr { closeMap(ptr) } }
+    var fxState: String {
+      directPreview ? "直出" : fx != nil ? "MetalFX" : attempted.isEmpty ? "直出" : "FX 回退"
+    }
+    // The last owner always releases on this queue, including the layer.
+    func dispose() { queue.async { [self] in reset() } }
+    deinit { assert(ptr == nil) }
   }
   private final class MapHost: ObservableObject {
     let engine = Engine()
@@ -237,7 +247,30 @@
     @Published private(set) var failure: String?
     private var lease = MapLease()
     private var transientFailures = 0
-    deinit { lease.revoke(); clock?.invalidate() }
+    private var retryOnResume = false
+    deinit {
+      lease.revoke()
+      clock?.invalidate()
+      engine.dispose()
+    }
+    func close() {
+      configure(choice, economy, false)
+      displayed = nil
+      presented = nil
+      remaining = 0
+      engine.dispose()
+    }
+    // An in-flight upload can be rejected as the OS backgrounds the app.
+    // Recreate that scene at most once, without reusing any depth samples.
+    private func recoverOrFail() {
+      guard retryOnResume else { fail(); return }
+      retryOnResume = false
+      displayed = nil
+      remaining = 0
+      transientFailures = 0
+      MapTrace.shared.event("resumeRebuild")
+      invalidate()
+    }
     private func fail() {
       stop()
       presented = nil
@@ -252,6 +285,7 @@
       engine.queue.async { [engine] in engine.reset() }
     }
     func retry() {
+      retryOnResume = false
       failure = nil
       displayed = nil
       transientFailures = 0
@@ -315,6 +349,7 @@
         lease.revoke()
         epoch += 1
         if enabled {
+          retryOnResume = displayed != nil
           lease = MapLease()
           engine.queue.async { [engine] in engine.resumeFX() }
         }
@@ -394,8 +429,13 @@
             DispatchQueue.main.async { [weak self] in
               guard let self else { return }
               self.busy = false
+              if status == 255 {
+                self.displayed = nil
+                if lease.active { self.recoverOrFail() }
+                return
+              }
               guard lease.active else { return }
-              if status == 255 { self.fail(); return }
+              if status & 2 == 0 { self.retryOnResume = false }
               self.remaining = status
               if pump && status & 1 == 0 || status == 4 { self.presented = nil }
             }
@@ -441,6 +481,7 @@
         DispatchQueue.main.async { [weak self] in
           guard let self else { return }
           self.busy = false
+          if ok == -4 || ok == -5 { self.displayed = nil }
           guard lease.active else {
             if let request { self.locating = false; request.completion(nil) }
             return
@@ -450,16 +491,18 @@
             self.transientFailures = 0
             self.presented = frame
             self.remaining = terrain
+            if terrain & 2 == 0 { self.retryOnResume = false }
             if terrain == 4 { self.presented = nil }
             if self.displayed != choice { self.displayed = choice }
           } else {
             self.presented = nil
             self.transientFailures += 1
-            if ok == -4 || ok == -2 || self.transientFailures >= 8 { self.fail() }
+            if ok == -4 { self.recoverOrFail() }
+            else if ok == -2 || ok == -5 || self.transientFailures >= 8 { self.fail() }
           }
           if let request {
             self.locating = false
-            request.completion(request.viewport == self.viewport ? hits : nil)
+            request.completion(request.viewport == self.viewport && frame.epoch == self.epoch && self.choice == choice ? hits : nil)
           }
         }
       }
@@ -1121,7 +1164,7 @@
           }
         }
 
-        .onDisappear { host.configure(choice, economy, false) }
+        .onDisappear { host.close() }
         #if os(iOS)
           .onChange(of: presentation, initial: true) { old, state in
             if state.phase != old.phase {

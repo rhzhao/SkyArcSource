@@ -414,7 +414,8 @@ impl crate::Queue for Queue {
             let extra_command_buffer = {
                 let completed_value = Arc::clone(&signal_fence.completed_value);
                 let block = block::ConcreteBlock::new(move |_cmd_buf| {
-                    completed_value.store(signal_value, atomic::Ordering::Release);
+                    // SkyArc: the fence only moves forward, whatever the callback order.
+                    completed_value.fetch_max(signal_value, atomic::Ordering::AcqRel);
                 })
                 .copy();
 
@@ -880,15 +881,56 @@ impl crate::DynFence for Fence {}
 unsafe impl Send for Fence {}
 unsafe impl Sync for Fence {}
 
+/// SkyArc: a failed buffer is retired too. Its resources are no longer in use.
+/// This says nothing about success, see `flight_time::track_submission`.
+fn retired(status: metal::MTLCommandBufferStatus) -> bool {
+    matches!(
+        status,
+        metal::MTLCommandBufferStatus::Completed | metal::MTLCommandBufferStatus::Error
+    )
+}
+
+/// Never below `completed`, which the callback may have advanced past entries
+/// that are still listed.
+fn latest_retired(
+    completed: crate::FenceValue,
+    pending: impl Iterator<Item = (crate::FenceValue, metal::MTLCommandBufferStatus)>,
+) -> crate::FenceValue {
+    pending
+        .filter(|&(_, status)| retired(status))
+        .fold(completed, |latest, (value, _)| latest.max(value))
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::{latest_retired, retired};
+    use metal::MTLCommandBufferStatus::{Committed, Completed, Error, Scheduled};
+
+    #[test]
+    fn failed_work_retires_and_never_moves_the_fence_back() {
+        // Callback still outstanding, then already delivered.
+        for completed in [0, 5] {
+            let pending = [(4, Completed), (5, Error)];
+            assert_eq!(latest_retired(completed, pending.into_iter()), 5);
+        }
+        // The callback is ahead of an older entry that is still listed.
+        assert_eq!(latest_retired(5, [(4, Completed)].into_iter()), 5);
+        assert_eq!(
+            latest_retired(3, [(4, Scheduled), (5, Committed)].into_iter()),
+            3
+        );
+        assert!(retired(Error) && retired(Completed) && !retired(Scheduled));
+    }
+}
+
 impl Fence {
     fn get_latest(&self) -> crate::FenceValue {
-        let mut max_value = self.completed_value.load(atomic::Ordering::Acquire);
-        for &(value, ref cmd_buf) in self.pending_command_buffers.iter() {
-            if cmd_buf.status() == metal::MTLCommandBufferStatus::Completed {
-                max_value = value;
-            }
-        }
-        max_value
+        latest_retired(
+            self.completed_value.load(atomic::Ordering::Acquire),
+            self.pending_command_buffers
+                .iter()
+                .map(|(value, cmd_buf)| (*value, cmd_buf.status())),
+        )
     }
 
     fn maintain(&mut self) {

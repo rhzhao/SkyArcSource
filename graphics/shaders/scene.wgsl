@@ -937,9 +937,15 @@ fn landscape(s:Surface)->vec4f{
  return tonemap(fog(lit,s.p));
 }
 
+// One envelope for the displaced sea and every shading term derived
+// from it. Horizontal range fade, then the damping over shallow beds.
+fn swell_fade(dist:f32)->f32{return 1.-smoothstep(690.,1008.,dist);}
+fn swell_depth(depth:f32)->f32{
+ return mix(select(.15,.26,period_has(PERIOD_STRONG_WAVES)),1.,smoothstep(-.8,7.,depth));
+}
 fn ocean(p:vec2f,dist:f32)->vec3f{
  if dist>=1008.{return vec3f(0.);}
- return surface_swell(p)*(1.-smoothstep(690.,1008.,dist));
+ return surface_swell(p)*swell_fade(dist);
 }
 fn grid_axis(v:f32)->f32{return v*(65.+v*v*(850.+v*v*v*v*35000.));}
 @vertex fn sea_vs(@builtin(vertex_index) i:u32)->Surface{
@@ -949,8 +955,7 @@ fn grid_axis(v:f32)->f32{return v*(65.+v*v*(850.+v*v*v*v*35000.));}
  let d=length(xz-g.eye.xz);
  let water=ocean(xy,d);
  let depth=-bed(xy);
- let k=smoothstep(-.8,7.,depth);
- let p=vec3f(xz.x,water.x*mix(select(.15,.26,period_has(PERIOD_STRONG_WAVES)),1.,k)-g.origin.y,xz.y);
+ let p=vec3f(xz.x,water.x*swell_depth(depth)-g.origin.y,xz.y);
  let norm=vec3f(-water.y,1.,-water.z);
  return Surface(g.vp*vec4f(p,1.),p,norm,vec4f(depth,0.,0.,0.),vec3f(xy,water.x),0.,vec2f(water_shadow(vec3f(xy.x,0.,xy.y)),sun_visibility(vec3f(xy.x,0.,xy.y))));
 }
@@ -968,6 +973,14 @@ fn gradient(u:vec2f)->vec2f{
  // Keep its averaged tone there. Skimming views (low v.y) are unchanged,
  // and the short ripples, catspaws and shore foam are not attenuated.
  let aerial=smoothstep(.14,.42,v.y)*smoothstep(150.,430.,dist);
+ // Far islands and ridges cover only a few rows in the mirror. Keep their
+ // silhouettes coherent; the near water keeps the full distortion.
+ let steady=1.-.55*smoothstep(1200.,5200.,dist);
+ // Relative swell amplitude at this pixel, exactly as sea_vs displaced it
+ // (range fade, shallow damping, strong-wave gain). 0 on the flat far sea
+ // and on the beach, so the averaged tone never exceeds the real one.
+ let swellAmp=swell_fade(length(s.p.xz-g.eye.xz))*swell_depth(s.paint.x)*select(1.,1.38,period_has(PERIOD_STRONG_WAVES));
+ let swellSq=swellAmp*swellAmp;
  let drift=vec2f(-.737,.166)*g.eye.w;
  let broad=fbm(xz*.023);
  let w=(xz+drift+vec2f(.31,.51)*broad);
@@ -992,7 +1005,7 @@ fn gradient(u:vec2f)->vec2f{
  let sky=skyBase(vec3f(r.x,max(.018,r.y),r.z));
  let light=g.sun.xyz;let foamNoise=fbm(w*.52);
  if at_night(){
-    let uv=clamp(s.clip.xy/g.size.xy+chop*.065,vec2f(.002),vec2f(.998));
+    let uv=clamp(s.clip.xy/g.size.xy+chop*.065*steady,vec2f(.002),vec2f(.998));
     let shimmer=glint*pow(fetch,4.)*(.3+broad);
     let sea=moon_water(r,nv)+vec3f(.004,.006,.009)*shimmer;
     let surface=tonemap(fog(sea,s.p)).rgb;
@@ -1031,7 +1044,9 @@ fn gradient(u:vec2f)->vec2f{
  let basin=mix(vec3f(.004,.035,.048),vec3f(.011,.062,.066),shelf);
  let absorb=mix(basin,bottom*vec3f(.87,.77,.63),shallows);
  let fres=.022+.955*pow(1.-nv,4.35);
- let crest=mix(smoothstep(-.22,.92,s.local.z),.34,aerial);
+ // Mean of smoothstep(-.22,.92,h) over the swell field at that amplitude
+ // (offline fit of waves.wgsl, max error .001): .097 flat, .336 full swell.
+ let crest=mix(smoothstep(-.22,.92,s.local.z),.097+.336*swellSq/(swellSq+.4),aerial);
  let scattering=vec3f(.005,.087,.066)*crest*(.38+sat(dot(v,-light)));
  // The setting sun also shades the reflected environment and foam.
  var vis=flight_sun(s.p)*(1.-.97*s.occlusion.x);
@@ -1051,36 +1066,33 @@ fn gradient(u:vec2f)->vec2f{
     // same body on scene-ray hits, even when no planar mirror is present.
     let deep=mix(vec3f(.016,.011,.031),vec3f(.037,.021,.045),shelf);
     let sandGlow=mix(vec3f(.041,.023,.049),vec3f(.113,.064,.078),kelp*.72+sand*.28);
-    let through=vec3f(.047,.016,.025)*mix(smoothstep(.26,1.95,s.local.z),.08,aerial);
+    // Mean of smoothstep(.26,1.95,h): 0 on flat water, .10 at full swell.
+    let through=vec3f(.047,.016,.025)*mix(smoothstep(.26,1.95,s.local.z),.093*swellSq,aerial);
     body=(mix(deep,sandGlow,shallows)*(.76+.43*swellTone)+through)*mix(.34,1.,direct);
     whitecap=mix(vec3f(.050,.034,.076),vec3f(.63,.43,.50),direct);
     specular=.104+.855*pow(1.-nv,3.6);
     mirrorTint=vec3f(.92,.83,.89);
  }
- var c=mix(body,sky*(.36+.177*broad)*exposure,specular);
+ var c=mix(body,sky*(.36+.177*swellTone)*exposure,specular);
  // In RT mode the planar pass has no player aircraft. Keep its sky,
  // small boats and distant scenery only as fallback for missed rays.
  let uv=s.clip.xy/g.size.xy;
  let warp=vec2f(dot(chop,vec2f(g.vp[0].x,g.vp[2].x)),dot(chop,vec2f(g.vp[0].y,g.vp[2].y)));
- // Far islands and ridges cover only a few rows in the mirror. Keep their
- // silhouettes coherent; the near water keeps the full distortion.
- let steady=1.-.55*smoothstep(1200.,5200.,dist);
  let lookup=clamp(uv+warp*vec2f(.079,.134)*steady+vec2f(0.,s.local.z*.009*(1.-aerial)),vec2f(.002),vec2f(.998));
  var reflection=vec3f(0.);
  let shine=sat(dot(r,light));
- // Fraction of the sun path hidden behind a mirrored island or ridge.
+ // Fraction of the sun path hidden behind a mirrored island, ridge, hull or
+ // building. The mirror pass writes alpha 1 for geometry and 0 for its sky
+ // (clouds and haze included), so open sea in any weather keeps the glint.
  var blocked=0.;
  if g.atmosphere.w>0. {
- let mirror=textureSampleLevel(reflected,repeat_samp,lookup,0.).rgb;
+ let mirror=textureSampleLevel(reflected,repeat_samp,lookup,0.);
  let smudge=vec2f(.0005,.0018+.0017*broad);
- let blur=.5*(textureSampleLevel(reflected,repeat_samp,lookup+smudge,0.).rgb+
-      textureSampleLevel(reflected,repeat_samp,lookup-smudge,0.).rgb);
- reflection=mix(mirror,blur,.61*glint);
- if shine>.9 {
-    let weights=vec3f(.2126,.7152,.0722);
-    let open=dot(tonemap(sky).rgb,weights);
-    blocked=g.atmosphere.w*(1.-smoothstep(.28,.62,dot(reflection,weights)/max(.02,open)));
- }
+ let blur=.5*(textureSampleLevel(reflected,repeat_samp,lookup+smudge,0.)+
+      textureSampleLevel(reflected,repeat_samp,lookup-smudge,0.));
+ let mixed=mix(mirror,blur,.61*glint);
+ reflection=mixed.rgb;
+ blocked=g.atmosphere.w*sat(mixed.a);
  }
  let sunpath=glint*(.12+.88*fetch)*(.38+.62*broad);
  c+=sunColor()*direct*(1.-blocked)*select(1.,smoothstep(.04,.46,vis),period_has(PERIOD_LIT_WATER))*(pow(shine,41.)*.22*sunpath+pow(shine,210.)*.63+pow(shine,950.)*4.78+pow(shine,5500.)*14.);

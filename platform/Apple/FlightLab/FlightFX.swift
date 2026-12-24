@@ -9,12 +9,24 @@
     private let spatial: MTLFXSpatialScaler
     private let target: MTLTexture
     private let display: MTLRenderPipelineState
-    private var lastSubmission: MTLCommandBuffer?
-    var failed: Bool { lastSubmission?.status == .error }
-    var inFlight: Bool {
-      guard let status = lastSubmission?.status else { return false }
-      return status != .completed && status != .error
+    // Every committed buffer is counted, not only the latest. At 60 fps an
+    // earlier frame may fail after a later one was submitted. Completion
+    // handlers run on a Metal thread, so the counters are locked.
+    private let lock = NSLock()
+    private var pending = 0
+    private var errors = 0
+    private var interruptions = 0
+    private func locked<T>(_ body: () -> T) -> T {
+      lock.lock()
+      defer { lock.unlock() }
+      return body()
     }
+    // Sticky: any committed upscale failed, including background rejections.
+    var failed: Bool { locked { errors > 0 } }
+    // Every failure so far was iOS refusing GPU work in the background, not
+    // a fault of the scaler. Callers can rebuild without counting a failure.
+    var interrupted: Bool { locked { errors > 0 && errors == interruptions } }
+    var inFlight: Bool { locked { pending > 0 } }
 
     init?(device: MTLDevice, input: CGSize, output: CGSize, format: MTLPixelFormat) {
       guard MTLFXSpatialScalerDescriptor.supportsDevice(device),
@@ -77,12 +89,24 @@
       enc.endEncoding()
       guard active() else { return .noDrawable }
       cmd.present(drawable)
-      lastSubmission = cmd
-      cmd.addCompletedHandler { buffer in
-        if let error = buffer.error {
-          MapTrace.shared.event("metalFXError", error.localizedDescription)
+      cmd.addCompletedHandler { [weak self] buffer in
+        let error = buffer.status == .error ? buffer.error as NSError? : nil
+        let background = error.map {
+          $0.domain == MTLCommandBufferErrorDomain
+            && $0.code == Int(MTLCommandBufferError.Code.notPermitted.rawValue)
+        } ?? false
+        self?.locked {
+          self?.pending -= 1
+          if buffer.status == .error {
+            self?.errors += 1
+            if background { self?.interruptions += 1 }
+          }
+        }
+        if let error {
+          MapTrace.shared.event(background ? "metalFXInterrupted" : "metalFXError", error.localizedDescription)
         }
       }
+      locked { pending += 1 }
       cmd.commit()
       return .presented
     }
@@ -110,6 +134,7 @@
   final class FlightFX {
     init?(device: MTLDevice, input: CGSize, output: CGSize, format: MTLPixelFormat) { return nil }
     var failed: Bool { true }
+    var interrupted: Bool { false }
     var inFlight: Bool { false }
     func submit(_ frame: ArcFXFrame, _ layer: CAMetalLayer) -> Bool { false }
     enum Outcome { case presented, noDrawable, failed }

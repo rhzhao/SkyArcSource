@@ -223,7 +223,8 @@ enum DetailLevel: String, CaseIterable {
     }
     if requestedPeriod != 0 { input.period = requestedPeriod }
     loadingPeriod = last.status != 0
-      ? (requestedPeriod != 0 ? FlightChoice.names[Int(requestedPeriod) - 1] : "飞行场景") : nil
+      ? (FlightChoice.names.indices.contains(Int(requestedPeriod) - 1)
+        ? FlightChoice.names[Int(requestedPeriod) - 1] : "飞行场景") : nil
     error = ""
     attempt += 1
     NSLog("SkyArc flight retry %d", attempt)
@@ -501,6 +502,11 @@ final class RenderSurface: UIView {
   private var afterLoad = false
   private var loadingSince: CFTimeInterval?
   private var stalledSince: CFTimeInterval?
+  // The time of day the current game has accepted (1 day … 4 sunset, as in
+  // ArcInput.period). A replayed request carrying this value is not a switch.
+  private var gamePeriod: UInt32 = 0
+  // True only while a time-of-day reload is building, for the error text.
+  private var switchingPeriod = false
   // Consecutive "no drawable" results while the scene is prepared. wgpu
   // already waits up to a second for each, so a few seconds means stuck.
   private let stallLimit: CFTimeInterval = 8
@@ -626,6 +632,9 @@ final class RenderSurface: UIView {
     waiting = false
     loadingSince = nil
     stalledSince = nil
+    gamePeriod = 0
+    switchingPeriod = false
+    previousQuality = nil
   }
   @objc func drawFrame(_ link: CADisplayLink) {
     guard active, window != nil, let deck, bounds.width > 8, bounds.height > 8,
@@ -680,7 +689,19 @@ final class RenderSurface: UIView {
             buildFX(metal, plan, now)
             refresh = true
           }
-          if fx?.failed == true { dropFX("commandBuffer", now) }
+          if let current = fx, current.failed {
+            if current.interrupted {
+              // iOS rejected in-flight work while backgrounded. Rebuild on
+              // the next frame without counting toward the backoff.
+              fx = nil
+              fxRecovering = true
+              fxRetryAt = 0
+              refresh = true
+              NSLog("SkyArc FX interrupted in background, rebuilding")
+            } else {
+              dropFX("commandBuffer", now)
+            }
+          }
           if fx == nil && deck.fxStatus != "FX 回退" { deck.fxStatus = "FX 回退" }
         } else if attempted != nil {
           discardFX()
@@ -695,6 +716,11 @@ final class RenderSurface: UIView {
         deck.profile?.engineStart = CACurrentMediaTime()
       #endif
       game = arcgame_open(Unmanaged.passUnretained(metal).toOpaque(), w, h, deck.input)
+      if game != nil {
+        // arcgame_open consumed the period (0 means day in mobile.rs).
+        gamePeriod = deck.input.period == 0 ? 1 : deck.input.period
+        deck.input.period = 0
+      }
     }
     guard let game else {
       fail("Metal 初始化失败")
@@ -713,18 +739,19 @@ final class RenderSurface: UIView {
       case 2:
         let now = CACurrentMediaTime()
         if let since = loadingSince {
-          if now - since > loadLimit { fail("加载超时，可重试") }
+          if now - since > loadLimit { fail(switchingPeriod ? "切换时段超时，可重试" : "加载超时，可重试") }
         } else {
           loadingSince = now
         }
         return
       case 1:
         prepared = true
+        switchingPeriod = false
         loadingSince = nil
         timestamp = 0
         if deck.idleTest { deck.testFrame += 1 }
       default:
-        fail(deck.loadingPeriod != nil ? "无法切换时段，可重试" : "无法准备飞行场景")
+        fail(switchingPeriod ? "无法切换时段，可重试" : "无法准备飞行场景")
         return
       }
     }
@@ -761,7 +788,17 @@ final class RenderSurface: UIView {
       }
       let start = deck.profile == nil ? 0 : CACurrentMediaTime()
     #endif
-    var out: ArcInfo
+    var out = ArcInfo()
+    // False when an upscaled frame reached Rust but never the screen. The
+    // input was consumed, so only a plain redraw follows, never a replay.
+    var presented = true
+    var stalled = false
+    #if targetEnvironment(simulator)
+      // Fake a drawable timeout before Rust sees the request, as mobile.rs
+      // would, so the replay below never applies an input twice.
+      if let at = deck.fault.stall, deck.frame >= at { stalled = true; out.status = 2 }
+    #endif
+    if !stalled {
     #if canImport(MetalFX)
       if let fx {
         if metal.drawableSize != fx.output { metal.drawableSize = fx.output }
@@ -791,9 +828,11 @@ final class RenderSurface: UIView {
             if deck.fxStatus != status { deck.fxStatus = status }
           case .noDrawable:
             // Drop this frame only. The scene keeps its last presentation.
+            presented = false
             fxMisses += 1
             if fxMisses >= 30 { dropFX("noDrawable", CACurrentMediaTime()) }
           case .failed:
+            presented = false
             dropFX("submit", CACurrentMediaTime())
           }
         }
@@ -801,12 +840,12 @@ final class RenderSurface: UIView {
     #else
       out = arcgame_draw(game, req)
     #endif
+    }
     #if targetEnvironment(simulator)
       if out.status == 1, let at = deck.fault.draw, deck.frame >= at {
         deck.fault.draw = nil
         out = ArcInfo()
       }
-      if out.status == 1, let at = deck.fault.stall, deck.frame >= at { out.status = 2 }
     #endif
     #if targetEnvironment(simulator)
       if let profile = deck.profile {
@@ -814,8 +853,14 @@ final class RenderSurface: UIView {
       }
     #endif
     if out.status == 2 {
-      if req.period != 0 && prepared {
-        deck.loadingPeriod = FlightChoice.names[Int(req.period) - 1]
+      // Rust returned before applying this request: either it accepted a new
+      // time of day and is building it, or the drawable was unavailable.
+      if req.period != 0 && req.period != gamePeriod && prepared {
+        if FlightChoice.names.indices.contains(Int(req.period) - 1) {
+          deck.loadingPeriod = FlightChoice.names[Int(req.period) - 1]
+        }
+        gamePeriod = req.period
+        switchingPeriod = true
         prepared = false
         stalledSince = nil
       } else {
@@ -830,8 +875,11 @@ final class RenderSurface: UIView {
           stalledSince = now
         }
       }
+      // Replay the unapplied gestures and one-shot actions exactly once. The
+      // period is already accepted (or unchanged) and must not re-trigger.
       deck.input = req
-      deck.input.flags &= ~UInt32(3072)
+      deck.input.flags &= ~UInt32(3072 | (1 << 28))
+      deck.input.period = 0
       waiting = true
       refresh = true
       return
@@ -839,15 +887,18 @@ final class RenderSurface: UIView {
     lastSize = (w, h)
     waiting = false
     stalledSince = nil
-    refresh = false
+    // A paused scene only redraws on demand. Keep asking until a frame is
+    // actually on screen (direct path after a drop, or a rebuilt scaler).
+    refresh = !presented
     deck.pausedStill = out.pressed & 2 != 0
     if out.status == 0 {
       fail("渲染已停止")
       return
     }
     if out.status == 1 {
+      if req.period != 0 { gamePeriod = req.period }
       if deck.loadingPeriod != nil { deck.loadingPeriod = nil }
-      if deck.debugging || deck.verify { deck.sample(arcgame_gpu_us(game), drawn: true) }
+      if deck.debugging || deck.verify { deck.sample(arcgame_gpu_us(game), drawn: presented) }
       let stationJump = deck.info.camera != out.camera && (out.camera >= 8 || deck.info.camera >= 8)
       afterLoad = starting || req.preset != 0 || req.seek != 0 || stationJump
       deck.received(out, timestamp, req)

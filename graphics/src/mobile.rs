@@ -92,13 +92,13 @@ struct Game {
     size: [u32; 2],
 }
 impl Game {
-    fn draw(&mut self, i: ArcInput) -> ArcInfo {
+    fn draw(&mut self, i: ArcInput, restore_layer: bool) -> ArcInfo {
         let dim = [i.width, i.height];
         #[cfg(target_os = "ios")]
-        let leaving_fx = self.fx.take().is_some();
-        #[cfg(not(target_os = "ios"))]
-        let leaving_fx = false;
-        if leaving_fx || dim != self.size {
+        {
+            self.fx = None;
+        }
+        if restore_layer || dim != self.size {
             self.gpu.resize(dim);
         }
         if dim != self.size {
@@ -404,6 +404,9 @@ struct Opening {
     // Dropping the host cancels this without waiting for the worker.
     pending: Job<Renderer>,
     game: Option<Game>,
+    // MetalFX presentation resizes the layer behind wgpu. The layer outlives
+    // each Game, so a new period must still restore it on the next direct draw.
+    layer_upscaled: bool,
 }
 impl Opening {
     // Leave the last drawable on screen. Release the old period's renderer
@@ -486,6 +489,7 @@ pub unsafe extern "C" fn arcgame_open(
             pending,
             size,
             game: None,
+            layer_upscaled: false,
         }))
         .cast()
     })
@@ -516,9 +520,10 @@ unsafe fn draw_impl(p: *mut c_void, i: ArcInput, _fx: *mut c_void) -> ArcInfo {
         if let (1, Some(g)) = (status, opening.game.as_mut()) {
             #[cfg(target_os = "ios")]
             if let Some(frame) = unsafe { _fx.cast::<fx::Frame>().as_mut() } {
+                opening.layer_upscaled = true;
                 return g.draw_fx(i, frame);
             }
-            g.draw(i)
+            g.draw(i, std::mem::take(&mut opening.layer_upscaled))
         } else {
             ArcInfo {
                 status,

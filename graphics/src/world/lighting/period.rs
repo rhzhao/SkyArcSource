@@ -19,7 +19,16 @@ pub(crate) struct Fade {
     pub end: f32,
 }
 impl Fade {
+    /// A usable range is finite and strictly increasing.
+    pub fn is_valid(self) -> bool {
+        self.start.is_finite() && self.end.is_finite() && self.end > self.start
+    }
+    /// Non-finite heights and degenerate or reversed ranges return 0 (no
+    /// planar reflection) instead of NaN, which would reach `atmosphere.w`.
     pub fn weight(self, height: f32) -> f32 {
+        if !height.is_finite() || !self.is_valid() {
+            return 0.;
+        }
         let a = ((self.end - height) / (self.end - self.start)).clamp(0., 1.);
         a * a * (3. - 2. * a)
     }
@@ -179,5 +188,185 @@ mod tests {
             assert_eq!(l.intensity == 0., t == TimeOfDay::Night);
         }
         assert_eq!(look(TimeOfDay::Sunset).bits(), 31);
+    }
+
+    // Unit sun as uploaded to `g.sun.xyz` (same arithmetic as glam's
+    // Vec3::normalize: multiply by 1/length). None if non-finite or zero.
+    fn sun_unit(l: &Look) -> Option<[f32; 3]> {
+        let [x, y, z] = l.sun;
+        let len = (x * x + y * y + z * z).sqrt();
+        let inv = 1. / len;
+        (len.is_finite() && len > 1e-6).then(|| [x * inv, y * inv, z * inv])
+    }
+    // Every uploaded field is finite and in range.
+    fn valid(l: &Look) -> bool {
+        sun_unit(l).is_some()
+            && (0.0..=1.).contains(&l.intensity)
+            && (0.0..=1.).contains(&l.purple_sky)
+            && l.mirror_with_rays.is_valid()
+            && l.mirror_fallback.is_valid()
+    }
+
+    fn name(t: TimeOfDay) -> &'static str {
+        match t {
+            TimeOfDay::Day => "day",
+            TimeOfDay::Dusk => "dusk",
+            TimeOfDay::Sunset => "sunset",
+            TimeOfDay::Night => "night",
+        }
+    }
+    fn ridge_name(b: Bake) -> &'static str {
+        match b {
+            Bake::Survey => "survey",
+            Bake::Sun(true) => "sun_day",
+            Bake::Sun(false) => "sun_low",
+            Bake::Sunset => "sunset",
+            Bake::Night => "night",
+        }
+    }
+
+    // Build158 lock: the current table, field by field. Changing a period
+    // value must update this test and the exported CSV deliberately.
+    #[test]
+    fn four_periods_are_locked() {
+        type Row = (TimeOfDay, [f32; 3], f32, Bake, f32, [bool; 3], (f32, f32), (f32, f32), u32);
+        let rows: [Row; 4] = [
+            (TimeOfDay::Day, DAY_SUN, 1., Bake::Sun(true), 0., [false; 3], (540., 1050.), (1180., 1900.), 0),
+            (TimeOfDay::Dusk, LOW_SUN, 0.24, Bake::Sun(false), 0., [false; 3], (540., 1050.), (1180., 1900.), 0),
+            (TimeOfDay::Sunset, SUNSET_SUN, 0.12, Bake::Sunset, 1., [true; 3], (540., 1050.), (1180., 1900.), 31),
+            (TimeOfDay::Night, LOW_SUN, 0., Bake::Night, 0., [false; 3], (540., 1050.), (540., 1050.), 0),
+        ];
+        assert_eq!(DAY_SUN, [0.63, 0.92, 0.42]);
+        assert_eq!(LOW_SUN, [-0.46, 0.162, -1.]);
+        assert_eq!(SUNSET_SUN, [-0.285, 0.086, -1.]);
+        for (t, sun, intensity, ridges, purple, [lit, waves, spray], rays, fallback, bits) in rows {
+            let l = look(t);
+            assert_eq!(l.sun, sun, "{t:?}");
+            assert_eq!(l.intensity, intensity, "{t:?}");
+            assert_eq!(l.ridges, ridges, "{t:?}");
+            assert_eq!(l.purple_sky, purple, "{t:?}");
+            assert_eq!([l.lit_water, l.strong_waves, l.coast_spray], [lit, waves, spray], "{t:?}");
+            assert_eq!((l.mirror_with_rays.start, l.mirror_with_rays.end), rays, "{t:?}");
+            assert_eq!((l.mirror_fallback.start, l.mirror_fallback.end), fallback, "{t:?}");
+            assert_eq!(l.bits(), bits, "{t:?}");
+            assert!(valid(&l), "{t:?}");
+        }
+    }
+
+    // The shader reads the same bits from canopy_origin.w (common.wgsl).
+    #[test]
+    fn bits_match_common_wgsl() {
+        let wgsl = include_str!("../../../shaders/common.wgsl");
+        let constant = |name: &str| -> u32 {
+            let key = format!("const {name}=");
+            let line = wgsl.lines().find(|l| l.trim_start().starts_with(&key))
+                .unwrap_or_else(|| panic!("{name} missing in common.wgsl"));
+            line.trim_start()[key.len()..].trim_end_matches(';').trim().trim_end_matches('u')
+                .parse().unwrap_or_else(|_| panic!("{name}: {line}"))
+        };
+        let expected = [
+            ("PERIOD_PURPLE_SKY", bits::PURPLE_SKY),
+            ("PERIOD_LIT_WATER", bits::LIT_WATER),
+            ("PERIOD_COAST_SPRAY", bits::COAST_SPRAY),
+            ("PERIOD_SUNSET_RIDGES", bits::SUNSET_RIDGES),
+            ("PERIOD_STRONG_WAVES", bits::STRONG_WAVES),
+        ];
+        let mut all = 0;
+        for (name, bit) in expected {
+            assert_eq!(constant(name), bit, "{name}");
+            assert_eq!(bit.count_ones(), 1, "{name}");
+            assert_eq!(all & bit, 0, "{name} overlaps");
+            all |= bit;
+        }
+        // No shader-side period bit without a Rust counterpart.
+        let declared = wgsl.lines().filter(|l| l.trim_start().starts_with("const PERIOD_")).count();
+        assert_eq!(declared, expected.len());
+        let compact: String = wgsl.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(compact.contains("fnperiod_has(bit:u32)->bool{return(u32(g.canopy_origin.w)&bit)!=0u;}"));
+        assert!(compact.contains("fnsunset()->bool{returnperiod_has(PERIOD_PURPLE_SKY);}"));
+        // Every table entry fits exactly in the f32 the uniform carries.
+        for t in ALL {
+            assert_eq!(look(t).bits() as f32 as u32, look(t).bits());
+        }
+    }
+
+    #[test]
+    fn non_finite_and_degenerate_inputs_are_contained() {
+        for h in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(MIRROR_WITH_RAYS.weight(h), 0.);
+        }
+        for fade in [
+            Fade { start: 1050., end: 540. },
+            Fade { start: 540., end: 540. },
+            Fade { start: f32::NAN, end: 1050. },
+            Fade { start: 540., end: f32::INFINITY },
+        ] {
+            assert!(!fade.is_valid());
+            for h in [0., 540., 800., 2000.] {
+                assert_eq!(fade.weight(h), 0., "{fade:?} at {h}");
+            }
+        }
+        for h in [-1e30, -1., 0., 539.9, 777.7, 1049.9, 1e30, f32::MAX] {
+            let w = MIRROR_WITH_RAYS.weight(h);
+            assert!(w.is_finite() && (0.0..=1.).contains(&w), "{h}: {w}");
+        }
+        let mut bad = look(TimeOfDay::Day);
+        bad.sun = [0.; 3];
+        assert!(sun_unit(&bad).is_none() && !valid(&bad));
+        bad.sun = [f32::NAN, 1., 0.];
+        assert!(sun_unit(&bad).is_none());
+        let mut bad = look(TimeOfDay::Dusk);
+        bad.intensity = f32::NAN;
+        assert!(!valid(&bad));
+        for t in ALL {
+            let [x, y, z] = sun_unit(&look(t)).unwrap();
+            assert!(((x * x + y * y + z * z) - 1.).abs() < 1e-6);
+        }
+    }
+
+    /// Machine-readable export of the live table. Run on demand:
+    /// `SKYARC_LOOK_CSV=out.csv cargo test -p sky-arc --lib export_looks -- --ignored`
+    /// sun_x/y/z are the unit vector uploaded to `g.sun.xyz`. Elevation is
+    /// asin(sun_y); azimuth is atan2(sun_x, -sun_z) in [0, 360), measured
+    /// from -Z toward +X. Both stay empty at night, where intensity is 0.
+    #[test]
+    #[ignore]
+    fn export_looks() {
+        let path = std::env::var_os("SKYARC_LOOK_CSV")
+            .expect("set SKYARC_LOOK_CSV to the output file");
+        let mut csv = String::from(
+            "time,sun_x,sun_y,sun_z,intensity,elevation_deg,azimuth_deg,ridges,purple_sky,\
+             lit_water,strong_waves,coast_spray,sunset_ridges,bits,\
+             mirror_rays_start_m,mirror_rays_end_m,mirror_fallback_start_m,mirror_fallback_end_m\n",
+        );
+        for t in ALL {
+            let l = look(t);
+            assert!(valid(&l), "{t:?}");
+            let [x, y, z] = sun_unit(&l).unwrap();
+            let (elevation, azimuth) = if t == TimeOfDay::Night {
+                (String::new(), String::new())
+            } else {
+                let az = x.atan2(-z).to_degrees().rem_euclid(360.);
+                (format!("{:.4}", y.asin().to_degrees()), format!("{az:.4}"))
+            };
+            let flag = |b: bool| u8::from(b);
+            let b = l.bits();
+            csv += &format!(
+                "{},{x},{y},{z},{},{elevation},{azimuth},{},{},{},{},{},{},{b},{},{},{},{}\n",
+                name(t),
+                l.intensity,
+                ridge_name(l.ridges),
+                l.purple_sky,
+                flag(l.lit_water),
+                flag(l.strong_waves),
+                flag(l.coast_spray),
+                flag(b & bits::SUNSET_RIDGES != 0),
+                l.mirror_with_rays.start,
+                l.mirror_with_rays.end,
+                l.mirror_fallback.start,
+                l.mirror_fallback.end,
+            );
+        }
+        std::fs::write(&path, csv).expect("write SKYARC_LOOK_CSV");
     }
 }
