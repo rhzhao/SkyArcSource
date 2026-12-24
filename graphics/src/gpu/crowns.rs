@@ -1179,13 +1179,18 @@ mod flight {
 fn crown_rebuild_cpu() {
     use crate::period::TimeOfDay;
     use std::time::Instant;
+    impl Casters for (Stems,) {
+        fn casters(&self) -> &Stems {
+            &self.0
+        }
+    }
     let start = Vec3::new(-1536., 300., -1024.);
     let mut tiles = Tiles::new();
     for j in -5..=2 {
         for i in -6..=2 {
             let id = (world::SIDE as i32 / 2 + j) * world::SIDE as i32 + world::SIDE as i32 / 2 + i;
             let m = world::detailed_map(id as usize, TimeOfDay::Day.bake(), Some(127));
-            tiles.insert(id as usize, stems(&m));
+            tiles.insert(id as usize, (stems(&m),));
         }
     }
     for time in [TimeOfDay::Day, TimeOfDay::Dusk] {

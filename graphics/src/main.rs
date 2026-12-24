@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 use sky_arc::{capture, gpu, hud, session};
 mod window_test;
-mod flight_limit;
 use gpu::{FlightRenderer, Gpu, Settings};
 use session::Session;
 use sky_sim::{Event, PilotInput, Profile};
@@ -24,7 +23,7 @@ use winit::event_loop::EventLoopProxy;
 enum Notice {
     Show,
     Resize(LogicalSize<u32>),
-    Finished(std::thread::Result<bool>),
+    Finished(std::thread::Result<()>),
 }
 struct Host {
     args: Vec<String>,
@@ -33,19 +32,7 @@ struct Host {
     input: Option<Sender<WindowEvent>>,
     visible: bool,
 }
-impl Host {
-    fn request_close(&mut self, el: &ActiveEventLoop) {
-        if let Some(tx) = self.input.take() {
-            // An already closed channel means the worker is finishing. Let
-            // Finished deliver its real result before exiting the event loop.
-            let _ = tx.send(WindowEvent::CloseRequested);
-        } else if self.window.is_none() {
-            el.exit();
-        }
-    }
-}
 struct Display {
-    limit: flight_limit::Limit,
     dirty: bool,
     destination: Option<(usize, u8)>,
     hidden: bool,
@@ -63,7 +50,6 @@ struct Display {
     fps: u32,
 }
 struct Game {
-    gpu_stalled: bool,
     d: Option<Display>,
     s: Session,
     // The quad always flies live. Restore the jet lesson/replay when cycling back.
@@ -130,7 +116,6 @@ impl Game {
                 },
                 ..Default::default()
             },
-            gpu_stalled: false,
             keys: HashSet::new(),
             hud: !flags("--clean"),
             fast: !flags("--quality"),
@@ -352,14 +337,9 @@ impl Game {
         output: &EventLoopProxy<Notice>,
     ) -> bool {
         let d = self.d.as_mut().unwrap();
-        if (d.period != self.opt.time_of_day || d.dim != d.wanted)
-            && !flight_limit::drain(&d.gpu, "reconfigure", self.smoke)
-        {
-            self.gpu_stalled = true;
-            return false;
-        }
         if d.period != self.opt.time_of_day {
             drop(d.renderer.take());
+            let _ = d.gpu.device.poll(wgpu::Maintain::Wait);
             d.period = self.opt.time_of_day;
             d.destination = None;
             let renderer = FlightRenderer::new(&d.gpu, d.dim, if self.fast { 1 } else { 4 }, d.period, self.s.is_quad());
@@ -371,34 +351,6 @@ impl Game {
             d.gpu.resize(d.dim);
             d.renderer.as_mut().unwrap().resize(&d.gpu, d.dim);
         }
-        // Keep the ordinary 1x flight loop free of callbacks. During
-        // high-quality backpressure handle input before acquiring a drawable.
-        if !self.fast && d.limit.full() {
-            let start = Instant::now();
-            loop {
-                for event in input_rx.try_iter() {
-                    if matches!(event, WindowEvent::CloseRequested) {
-                        return false;
-                    }
-                    self.handle(event);
-                }
-                let d = self.d.as_ref().unwrap();
-                if d.period != self.opt.time_of_day || d.dim != d.wanted || d.hidden {
-                    return true;
-                }
-                let _ = d.gpu.device.poll(wgpu::Maintain::Poll);
-                match flight_limit::wait(start, !d.limit.full()) {
-                    Ok(true) => break,
-                    Ok(false) => continue,
-                    Err(()) => {
-                        eprintln!("Flight GPU retirement timed out while waiting for a slot");
-                        self.gpu_stalled = true;
-                        return false;
-                    }
-                }
-            }
-        }
-        let d = self.d.as_ref().unwrap();
         let request = Instant::now();
         let frame = d.gpu.surface.as_ref().unwrap().get_current_texture();
         let acquired = Instant::now();
@@ -429,10 +381,6 @@ impl Game {
             Err(wgpu::SurfaceError::OutOfMemory) => panic!("surface out of memory"),
             Err(wgpu::SurfaceError::Timeout) => return true,
             Err(_) => {
-                if !flight_limit::drain(&d.gpu, "recover", self.smoke) {
-                    self.gpu_stalled = true;
-                    return false;
-                }
                 d.gpu.resize(d.dim);
                 return true;
             }
@@ -459,9 +407,6 @@ impl Game {
         let measured = wgpu::hal::metal::flight_time::track_submission(|| {
             d.gpu.queue.submit(Some(e.finish()));
         });
-        if !self.fast {
-            d.gpu.queue.on_submitted_work_done(d.limit.mark());
-        }
         let submitted = Instant::now();
         // On macOS winit 0.30 synchronously dispatches even the empty
         // pre-present hook to AppKit. Only other backends need this hook.
@@ -543,10 +488,28 @@ impl Game {
     }
     fn open(&mut self, _window: Arc<Window>, gpu: Gpu, dim: [u32; 2], start: Instant) {
         let renderer = FlightRenderer::new(&gpu, dim, if self.fast { 1 } else { 4 }, self.opt.time_of_day, self.s.is_quad());
+        renderer.prime_view(&gpu, &self.s, self.opt.camera);
         let hud = hud::Hud::new(&gpu);
-        // Own the device and renderer before warmup can submit to the queue.
+        {
+            let target = gpu::attachment(
+                &gpu.device,
+                dim,
+                gpu.format,
+                1,
+                wgpu::TextureUsages::empty(),
+            );
+            let view = target.create_view(&Default::default());
+            let mut e = gpu.device.create_command_encoder(&Default::default());
+            let overlay = Some(hud.prepare(&gpu, &self.s, self.opt, (dim, 0)));
+            renderer.draw(&gpu, &mut e, &view, &self.s, self.opt, overlay);
+            gpu.queue.submit(Some(e.finish()));
+            let _ = gpu.device.poll(wgpu::Maintain::Wait);
+        }
+        eprintln!(
+            "hidden initialization + offscreen warmup {:.2} ms",
+            start.elapsed().as_secs_f64() * 1000.
+        );
         self.d = Some(Display {
-            limit: flight_limit::Limit::default(),
             dirty: true,
             destination: Some((self.s.demo, if self.opt.camera >= 8 { self.opt.camera } else { 0 })),
             hidden: false,
@@ -563,29 +526,6 @@ impl Game {
             drawn: 0,
             fps: 0,
         });
-        let d = self.d.as_ref().unwrap();
-        let gpu = &d.gpu;
-        let renderer = d.renderer.as_ref().unwrap();
-        renderer.prime_view(gpu, &self.s, self.opt.camera);
-        {
-            let target = gpu::attachment(
-                &gpu.device,
-                dim,
-                gpu.format,
-                1,
-                wgpu::TextureUsages::empty(),
-            );
-            let view = target.create_view(&Default::default());
-            let mut e = gpu.device.create_command_encoder(&Default::default());
-            let overlay = Some(d.hud.prepare(gpu, &self.s, self.opt, (dim, 0)));
-            renderer.draw(gpu, &mut e, &view, &self.s, self.opt, overlay);
-            gpu.queue.submit(Some(e.finish()));
-            self.gpu_stalled = !flight_limit::drain(gpu, "warmup", self.smoke);
-        }
-        eprintln!(
-            "hidden initialization + offscreen warmup {:.2} ms",
-            start.elapsed().as_secs_f64() * 1000.
-        );
     }
 
     fn run(&mut self, input_rx: &Receiver<WindowEvent>, output: &EventLoopProxy<Notice>) {
@@ -753,65 +693,18 @@ impl ApplicationHandler<Notice> for Host {
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut game = Game::new(&args);
-                    // Complete GPU shutdown outside stack unwinding, even if a
-                    // surface or the render loop failed. Preserve the failure.
-                    let flight = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        frame_scope(|| game.open(window, gpu, dim, start));
-                        if !game.gpu_stalled && output.send_event(Notice::Show).is_ok() {
-                            game.run(&rx, &output);
-                        }
-                    }));
-                    // No display existed yet if renderer creation itself failed.
-                    if game.d.is_none() {
-                        if let Err(payload) = flight {
-                            std::panic::resume_unwind(payload);
-                        }
-                        return false;
-                    }
-                    // Keep the session alive if the final poll itself panics.
-                    // Metal draw commands can use unretained resource references.
-                    let game = std::mem::ManuallyDrop::new(game);
-                    let clean = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        frame_scope(|| {
-                            let d = game.d.as_ref().unwrap();
-                            // Always drain, including after an earlier timeout. Late
-                            // retirement permits destruction but never counts as success.
-                            use flight_limit::Drain;
-                            let end = flight_limit::finish(&d.gpu, "shutdown", game.smoke);
-                            if end == Drain::Pending {
-                                // Fatal, not a recoverable scene switch. Keep the device
-                                // and its resources alive until this process exits.
-                                eprintln!("Flight shutdown: pending GPU work, retaining session");
-                                return false;
-                            }
-                            let ok = !game.gpu_stalled && end == Drain::Complete && d.limit.done();
+                    frame_scope(|| game.open(window, gpu, dim, start));
+                    if output.send_event(Notice::Show).is_ok() {
+                        game.run(&rx, &output);
                         let start=Instant::now();
+                        if let Some(d)=&game.d{let poll=d.gpu.device.poll(wgpu::Maintain::Wait);eprintln!("POLL {}",poll.is_queue_empty());}
                         OBSERVED.with(|o|{
                          for(i,stamp,commands) in o.take(){
                           eprintln!("TAIL {i} {:.3} {} {:?}",stamp.elapsed().as_secs_f64()*1000.,commands.len(),commands.iter().map(|c|c.status()).collect::<Vec<_>>());
                          }
                         });
                         eprintln!("DRAIN {:.3}",start.elapsed().as_secs_f64()*1000.);
-                            let trace = game.smoke && ok && flight.is_ok();
-                            let limited = !game.fast;
-                            // Drop without unwinding. A device failure in Queue::drop
-                            // is caught independently from the render loop.
-                            drop(std::mem::ManuallyDrop::into_inner(game));
-                            if trace {
-                                eprintln!("Flight queue drained cap_active={limited} pending=0");
-                            }
-                            ok
-                        })
-                    }));
-                    // Preserve the original failure even if cleanup also failed.
-                    match (flight, clean) {
-                        (Err(first), Err(secondary)) => {
-                            // Panic payloads can panic themselves when dropped.
-                            std::mem::forget(secondary);
-                            std::panic::resume_unwind(first)
-                        }
-                        (Err(first), _) | (_, Err(first)) => std::panic::resume_unwind(first),
-                        (Ok(()), Ok(complete)) => complete,
+
                     }
                 }));
                 let _ = output.send_event(Notice::Finished(result));
@@ -823,7 +716,6 @@ impl ApplicationHandler<Notice> for Host {
             return;
         };
         match event {
-            Notice::Show | Notice::Resize(_) if self.input.is_none() => return,
             Notice::Show => {
                 self.visible = true;
                 window.set_visible(true);
@@ -834,21 +726,16 @@ impl ApplicationHandler<Notice> for Host {
             Notice::Resize(size) => {
                 let _ = window.request_inner_size(size);
             }
-            Notice::Finished(Ok(true)) => el.exit(),
-            Notice::Finished(Ok(false)) => panic!("flight GPU queue stalled at shutdown"),
+            Notice::Finished(Ok(())) => el.exit(),
             Notice::Finished(Err(payload)) => std::panic::resume_unwind(payload),
         }
     }
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, e: WindowEvent) {
-        if matches!(e, WindowEvent::CloseRequested) {
-            self.request_close(el);
-            return;
-        }
         if let WindowEvent::KeyboardInput { event, .. } = &e {
             if event.state == ElementState::Pressed && !event.repeat {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     if key == Key::Escape {
-                        self.request_close(el);
+                        el.exit();
                         return;
                     }
                     if key == Key::F11 {
@@ -864,7 +751,7 @@ impl ApplicationHandler<Notice> for Host {
                 }
             }
         }
-        if !self.visible {
+        if !self.visible && !matches!(e, WindowEvent::CloseRequested) {
             return;
         }
         if let Some(tx) = &self.input {
