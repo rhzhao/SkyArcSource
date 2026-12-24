@@ -15,7 +15,7 @@ export const skies=[
 ]
 export class Lighting{
   constructor(){
-    this.u={uMist:{value:0},uTrace:{value:0},uTerrain:{value:null},uCityDepth:{value:null},uCityMatrix:{value:new T.Matrix4()},uShadowOn:{value:0},uLightMatrix:{value:new T.Matrix4()},uOcclusion:{value:null},uTime:{value:0},uNoise:{value:tex(tile,512,T.RGBAFormat,true)},uShade:{value:tex(mask,1024,T.RedFormat)},
+    this.u={uLow:{value:0},uFlow:{value:new T.Vector4()},uMist:{value:0},uTrace:{value:0},uTerrain:{value:null},uCityDepth:{value:null},uCityMatrix:{value:new T.Matrix4()},uShadowOn:{value:0},uLightMatrix:{value:new T.Matrix4()},uOcclusion:{value:null},uTime:{value:0},uNoise:{value:tex(tile,512,T.RGBAFormat,true)},uShade:{value:tex(mask,1024,T.RedFormat)},
       uPlane:{value:new T.Vector3()},uClouds:{value:1}}
     this.set(0)
   }
@@ -34,7 +34,8 @@ export class Lighting{
   }
 }
 export const common=`
-uniform float uTime,uStrength,uAir,uClouds,uMist;
+uniform vec4 uFlow;
+uniform float uLow,uTime,uStrength,uAir,uClouds,uMist;
 uniform vec3 uDeep,uHorizon,uRadiance,uSun,uWarm,uPlane;
 uniform sampler2D uNoise,uShade;
 float sat(float x){return clamp(x,0.,1.);}

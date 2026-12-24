@@ -1,7 +1,7 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
-import {atmosphere,dt,Body,Flight,gates,liftCoefficient,runway} from '../src/physics.js'
+import {dt,Flight,gates,runway} from '../src/physics.js'
 import {groundSource} from '../src/ground.js'
 const {floor,ground,node}=groundSource(readFileSync(new URL('../assets/terrain.bin',import.meta.url)))
 const advance=(f,seconds,input={})=>{for(let i=0;i<seconds/dt;i++)f.step(input);return f}
@@ -14,23 +14,27 @@ test('SkyArc original geometry is complete and addressable',()=>{
   assert.ok(Math.max(...new Uint16Array(b.buffer,b.byteOffset+8+32*n,ni))<n)
  }
 })
-test('Atmosphere and smooth stall transition',()=>{
- assert.ok(Math.abs(atmosphere(0).rho-1.225)<1e-4)
- assert.ok(Math.abs(atmosphere(11000).rho-.36392)<1e-4)
- assert.ok(Math.abs(atmosphere(11000).rho-atmosphere(11000.1).rho)<.00001)
+test('Native ISA and continuous lift through the smooth stall transition',()=>{
+ const {api}=new Flight(floor)
+ assert.ok(Math.abs(api.density(0)-1.225)<1e-4)
+ assert.ok(Math.abs(api.density(11000)-.36392)<1e-4)
+ assert.ok(Math.abs(api.density(11000)-api.density(11000.1))<.00001)
+ // The new game wing is cambered, so its zero-angle lift is nonzero.
+ const zero=api.lift(0)
  for(let i=0;i<=500;i++){
    const a=i/1000
-   assert.ok(Math.abs(liftCoefficient(a)+liftCoefficient(-a))<1e-6)
-   assert.ok(Math.abs(liftCoefficient(a+.001)-liftCoefficient(a))<.02)
+   assert.ok(api.lift(a)>=zero&&api.lift(-a)<=zero)
+   for(const dir of [-1,1])assert.ok(Math.abs(api.lift(dir*a+.001)-api.lift(dir*a))<12000)
  }
+ assert.ok(api.lift(.4)>api.lift(.5))
 })
-test('Semi-implicit free fall and normalized quaternion',()=>{
- const b=new Body()
- b.w.set(.23,.11,-.2)
- for(let i=0;i<120;i++){b.force.setScalar(0);b.moment.setScalar(0);b.integrate(dt)}
- assert.ok(Math.abs(b.v.y+9.80665)<1e-7)
- assert.ok(Math.abs(b.p.y+9.80665*(1+dt)/2)<1e-6)
- assert.ok(Math.abs(b.q.length()-1)<1e-8)
+test('RK4 free fall from rest and normalized quaternion',()=>{
+ const f=new Flight(floor,2)
+ f.p.y=500;f.gear=0;f.setPose()
+ advance(f,.1)
+ assert.ok(Math.abs(f.v.y+.980665)<.001)
+ assert.ok(Math.abs(f.p.y-(500-9.80665*.005))<.001)
+ assert.ok(Math.abs(f.q.length()-1)<1e-8)
 })
 test('One source for terrain triangles and runway contact',()=>{
  for(let x=1101;x<=1219;x+=7)for(let z=4571;z<7830;z+=12){
@@ -47,14 +51,14 @@ test('One source for terrain triangles and runway contact',()=>{
 })
 test('Cruise holds speed and remains close to initial altitude',()=>{
  const f=advance(new Flight(floor),60)
- assert.ok(Math.abs(f.p.y-1940)<25);assert.ok(Math.abs(f.speed-153)<2);assert.equal(f.ended,'')
+ assert.ok(Math.abs(f.p.y-1940)<25);assert.ok(Math.abs(f.speed-275)<2);assert.equal(f.ended,'')
 })
 test('Controls pull and push, turn both ways, throttle holds and clamps',()=>{
  for(const dir of [-1,1]){
    const f=advance(new Flight(floor),2,{pitch:dir})
    assert.ok((f.p.y-1940)*dir>10)
    const j=advance(new Flight(floor),3,{roll:dir})
-   assert.ok((j.p.x-1420)*dir>12)
+   assert.ok((j.p.x-1420)*dir>3 && j.w.z*dir< -2)
  }
  const f=advance(new Flight(floor),.6,{power:1})
  const t=f.throttle
@@ -64,23 +68,39 @@ test('Controls pull and push, turn both ways, throttle holds and clamps',()=>{
 })
 test('Takeoff, ground lock, auto and reversible manual gear',()=>{
  const f=new Flight(floor,2);assert.equal(f.setGear('up'),false)
- advance(f,45);assert.equal(f.ground,false);assert.equal(f.gear,0)
+ f.setGear('auto')
+ let maxJump=0
+ for(let i=0;i<18/dt;i++){
+   const vy=f.v.y
+   f.step({power:1,pitch:f.speed>80&&f.agl<4?.45:0})
+   if(f.speed>60)maxJump=Math.max(maxJump,Math.abs(vy-f.v.y))
+ }
+ assert.equal(f.ended,'');assert.equal(f.ground,false);assert.equal(f.gear,0)
+ assert.ok(maxJump<.5,'no fake upward velocity at rotation')
  assert.equal(f.setGear('down'),true);advance(f,.55)
  assert.ok(f.gear>0&&f.gear<1);f.setGear('up');advance(f,1.3);assert.equal(f.gear,0)
- f.setGear('down');advance(f,1.4);assert.equal(f.gear,1)
+ f.setGear('down');advance(f,1.6);assert.equal(f.gear,1)
 })
 test('Landing and reset, missed gates and leaving the map',()=>{
- const f=new Flight(floor)
- f.p.set(1160,26.01,7300);f.v.set(0,-2,-87);f.gear=1
- f.step();assert.equal(f.ended,'平稳着陆')
+ const f=advance(new Flight(floor,7),4.5)
+ assert.ok(f.touchdown&&f.ground&&f.speed>90&&f.touchdown.vs<0)
+ assert.equal(f.ended,'');assert.ok(f.compression.every(c=>c>0))
+ f.throttle=0
+ advance(f,22,{wheelBrake:true})
+ assert.equal(f.ended,'平稳着陆');assert.ok(f.speed<1.5)
+ f.reset(7);f.v.y=-15;f.setPose()
+ advance(f,3);assert.equal(f.ended,'重着陆')
  f.reset(3);advance(f,27);assert.equal(f.ended,'错过光环')
- f.reset(0);f.p.x=15410;f.step();assert.equal(f.ended,'已飞出航区')
+ f.reset(0);f.p.x=15410;f.setPose();f.step();assert.equal(f.ended,'已飞出航区')
 })
 test('Entire timed course can be flown using just the game inputs',()=>{
  const f=new Flight(floor,3)
  for(let i=0;i<75/dt&&!f.ended;i++){
    const [x,y,z]=gates[f.gate]
-   f.step({roll:((x-f.p.x)/Math.max(2,(f.p.z-z)/f.speed)-f.v.x)/13,pitch:.009*(y-f.p.y)-f.v.y/33})
+   const t=Math.max(1.9,(f.p.z-z)/f.speed)
+   const ax=(x-f.p.x-f.v.x*t)*2/(t*t),ay=(y-f.p.y-f.v.y*t)*2/(t*t)
+   const bank=Math.max(-1,Math.min(1,Math.atan2(ax,9.81+ay)))
+   f.step({roll:(bank-f.bank)*.85+f.w.z*.08,pitch:.009*Math.max(-7,Math.min(9,ay+(1-Math.cos(f.bank))*10))})
  }
  assert.equal(f.ended,'挑战完成');assert.equal(f.gate,8)
 })

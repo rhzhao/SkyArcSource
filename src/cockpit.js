@@ -257,7 +257,7 @@ export class Cockpit{
       const a=this.displays[0].c,c=this.displays[1].c,e=this.displays[2].c
       const flags=this.flags.c
       flags.fillStyle='#06121a';flags.fillRect(0,0,768,64)
-      for(const [i,txt] of [f.sas?'STAB':'MAN',f.gearCmd?'DOWN':'UP',f.airbrake?'BRK':'NAV',Math.round(f.throttle*100)+'%'].entries()){
+      for(const [i,txt] of [f.activeAcro?'ACRO':f.sas?'STAB':'MAN',f.gearCmd?'DOWN':'UP',f.airbrake?'BRK':'NAV',Math.round(f.throttle*100)+'%'].entries()){
         flags.fillStyle='#1b2a38';flags.fillRect(192*i+2,4,188,56)
         words(flags,96+192*i,47,txt,43,(i===1&&f.gearCmd)||(i===2&&f.airbrake)?'#ffc048':'#88f7db')
       }
@@ -309,7 +309,7 @@ export class Cockpit{
       for(const d of [-1,1])line(c,256+d*20,177,256+d*84,177,'#ffbc31',7)
       e.fillStyle='#081723';e.fillRect(0,0,512,352)
       e.fillStyle='#122c3c';e.fillRect(0,0,512,43);e.fillRect(0,295,512,57)
-      words(e,106,30,'ENG  1 + 2',21);words(e,416,30,f.sas?'STAB':'MANUAL',21,'#79f1d7')
+      words(e,106,30,'ENG  1 + 2',21);words(e,416,30,f.activeAcro?'ACRO':f.sas?'STAB':'MANUAL',21,'#79f1d7')
       for(let i of [0,1])dial(e,133+246*i,160,74,f.power,'PWR '+(i+1))
       line(e,256,57,256,278,'#294654',2)
       words(e,130,272,'THR '+Math.round(f.throttle*100)+'%',22,'#97dade')

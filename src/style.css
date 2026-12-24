@@ -163,7 +163,8 @@ body.cockpit .tape{top:36%}
 body:not(.virtual) #touchPower,body:not(.virtual) #stick{display:none}
 body:not(.virtual) #power{display:block;max-width:18vw}
 #instruments{z-index:1}
-#flightMode{position:absolute;top:23%;left:50%;transform:translateX(-50%);font-size:13px;color:#fff1c1;letter-spacing:.08em}
+#flightMode{position:absolute;top:27%;left:50%;transform:translateX(-50%);font-size:13px;color:#fff1c1;letter-spacing:.06em;white-space:nowrap;font-variant-numeric:tabular-nums;background:#0d1b2aa6;border:1px solid #ffffff30;border-radius:7px;padding:4px 10px}
+#flightMode:empty{display:none}
 .virtual{--bottom:max(31px,env(safe-area-inset-bottom));--pad:clamp(92px,26vh,136px);--lever:clamp(100px,28vh,155px);--hand-edge:max(32px,env(safe-area-inset-right));--power-edge:max(34px,env(safe-area-inset-left))}
 .virtual #touchArea{display:block;position:absolute;right:0;bottom:var(--bottom);width:calc(var(--hand-edge) + var(--pad));height:var(--pad);touch-action:none;pointer-events:auto}
 .floating #touchArea{width:70%;bottom:0;height:84%}
@@ -222,3 +223,33 @@ body:not(.virtual) #power{display:block;max-width:18vw}
   #gearValue{display:none}
   #gear button{width:40px}
 }
+.telemetry{align-self:flex-start}
+.readout{display:flex;margin-top:8px;align-items:center;font:600 13px/1.3 Menlo,monospace;text-shadow:0 1px 4px #081429cf;gap:11px}
+#mach{color:#ffcf74}
+#flowState{font:500 12px system-ui;letter-spacing:.1em}
+#pedals{display:none}
+.virtual #pedals{position:absolute;display:flex;gap:10px;pointer-events:auto;left:50%;transform:translateX(-50%);bottom:max(74px,calc(env(safe-area-inset-bottom) + 66px));z-index:1}
+#pedals button{font-size:12px;font-weight:500;width:66px;height:34px;touch-action:none;background:#0e20396b;border:1px solid #d9f3ff85;border-radius:12px;text-shadow:0 1px 6px #0018;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
+#pedals button.held{background:#ffb437;color:#092238;text-shadow:none}
+@media(pointer:coarse),(max-width:760px){
+ .readout{font-size:11px;gap:7px;margin-top:5px}
+ #flowState{font-size:10px}
+ .virtual #pedals{bottom:max(65px,calc(env(safe-area-inset-bottom) + 50px))}
+ .virtual.cockpit #pedals{width:min(68%,560px);justify-content:space-between;pointer-events:none}
+ .virtual.cockpit #pedals button{pointer-events:auto}
+}
+@media(max-width:690px) and (orientation:portrait){
+ .virtual #pedals,.virtual.cockpit #pedals{bottom:calc(65px + env(safe-area-inset-bottom));width:auto}
+ .virtual #pedals button{height:32px;width:56px}
+ #flowState{position:absolute;top:48px}
+}
+@media(max-height:490px){
+ .virtual #pedals,.virtual.cockpit #pedals{bottom:max(13px,env(safe-area-inset-bottom));pointer-events:none;width:min(61vw,449px);justify-content:space-between}
+ .virtual #pedals button{pointer-events:auto;height:39px;width:60px}
+ #flightMode{top:13%;font-size:11px}
+}
+@media(max-height:490px) and (max-width:740px){
+ .virtual #pedals,.virtual.cockpit #pedals{bottom:max(66px,calc(env(safe-area-inset-bottom) + 52px));width:36vw}
+}
+
+@media(max-height:600px) and (orientation:landscape){#flightMode{top:34%;font-size:11px}}

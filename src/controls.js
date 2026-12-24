@@ -18,12 +18,12 @@ export function preferences(){
 export class Controls{
   tilt=new Tilt()
   keys=new Set()
-  touch={pitch:0,roll:0,brake:false}
+  touch={pitch:0,roll:0,yaw:0,brake:false}
   out={}
   constructor(options){this.opts=options;this.clear()}
   clear(){
     this.keys.clear();this.tilt.reset()
-    this.touch.pitch=this.touch.roll=this.x=this.y=this.z=0
+    this.touch.pitch=this.touch.roll=this.touch.yaw=this.x=this.y=this.z=0
     this.touch.brake=false
     this.pad=null
     this.lastButtons=0
@@ -53,7 +53,7 @@ export class Controls{
       orbit.angle-=rx*1.8*h
       orbit.elevation=clamp(orbit.elevation-ry*1.4*h,-.35,1.35)
     }
-    out.yaw=axis(this.z+(orbit?0:rx))
+    out.yaw=axis(this.z+t.yaw+(orbit?0:rx))
     const plus=pressed(k,'ShiftLeft','ShiftRight')||k.has('Equal')
     const minus=pressed(k,'ControlLeft','ControlRight')||k.has('Minus')
     const rt=p?.buttons[7]?.value||0,lt=p?.buttons[6]?.value||0
@@ -114,7 +114,24 @@ export function connectTouch(controls,f){
     node.onpointerdown=down;node.onpointermove=move
     node.onlostpointercapture=node.onpointercancel=node.onpointerup=up
   }
-  controls.release=up
+  const held=new Map()
+  for(const id of ['yawLeft','yawRight']){
+    const button=get(id)
+    button.onpointerdown=e=>{
+      e.preventDefault();button.setPointerCapture(e.pointerId)
+      held.set(e.pointerId,id==='yawLeft'?-1:1)
+      button.classList.add('held');t.yaw=[...held.values()].at(-1)
+    }
+    button.onlostpointercapture=button.onpointerup=button.onpointercancel=e=>{
+      if(!held.delete(e.pointerId))return
+      button.classList.remove('held');t.yaw=[...held.values()].at(-1)||0
+    }
+  }
+  controls.release=()=>{
+    up();held.clear()
+    get('yawLeft').classList.remove('held')
+    get('yawRight').classList.remove('held')
+  }
 }
 
 // Optional, local motion input. A fresh neutral attitude is taken when the

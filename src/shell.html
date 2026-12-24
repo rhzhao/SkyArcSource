@@ -7,7 +7,8 @@
     <svg viewBox="0 0 64 45" width="60" aria-hidden="true"><path fill="currentColor" d="M0 29 64 0 39 42 32 31 48 13 23 31Z"/><path fill="#ffac35" d="m6 35 18-1 14-11-13 19Z"/></svg>
     <div><strong>SKYARC</strong><small>FLIGHT SIMULATOR</small></div>
   </div>
-  <div id="inFlight"><i></i><span id="place"></span><b id="timer">00:00</b></div>
+  <div class="telemetry"><div id="inFlight"><i></i><span id="place"></span><b id="timer">00:00</b></div>
+    <div class="readout flying"><b id="mach">M 0.00</b><span id="gforce">1.0 G</span><span id="flowState"></span></div></div>
   <nav>
     <button id="sound" class="round" data-icon="mute" aria-label="开启声音"></button>
     <button id="map" class="round flying" data-icon="map" aria-label="区域地图 G"></button>
@@ -20,7 +21,7 @@
 </header>
 <div id="menu" class="menu">
   <div class="select">
-    <div class="overline"><span id="mode">自由飞行</span><em></em><span><b id="num">01</b><span class="muted"> / 05</span></span></div>
+    <div class="overline"><span id="mode">自由飞行</span><em></em><span><b id="num">01</b><span class="muted"> / 09</span></span></div>
     <div class="chooser"><h1 id="title">雪岭海湾</h1><button id="prev" class="round" data-icon="prev" aria-label="上一个场景"></button><button id="next" class="round" data-icon="next" aria-label="下一个场景"></button></div>
     <div class="metadata">
       <div><i data-icon="mountain"></i><span id="elevation"></span></div><s></s>
@@ -43,6 +44,7 @@
     <small id="gearValue"></small>
   </div>
   <div id="readings"><label>离地 <b id="agl"></b> m</label><label>垂速 <b id="vs"></b> m/s</label></div>
+  <div id="pedals"><button id="yawLeft" aria-label="向左偏航">‹ 左舵</button><button id="yawRight" aria-label="向右偏航">右舵 ›</button></div>
   <div id="touchArea"><div id="stick"><div></div></div></div>
   <button id="touchBrake" aria-label="按住减速或刹车">减速</button>
   <div id="flightMode"></div>
@@ -54,6 +56,6 @@
 <div id="content"></div>
 </section></div>
 <div id="loading"><span>SKYARC</span><small>正在载入飞行场景</small></div>
-<script>window.addEventListener('error',function(){const box=document.querySelector('#loading small');if(box)box.textContent='请使用支持 WebGL 2 的浏览器，并开启硬件加速'})</script>
+<script>window.addEventListener('error',function(){const box=document.querySelector('#loading small');if(box)box.textContent='请使用支持 WebGL 2 和 WebAssembly 的浏览器，并开启硬件加速'})</script>
 <script>/* JS */</script>
 </body></html>

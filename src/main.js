@@ -1,10 +1,12 @@
+import {Chase} from './chase.js'
+import {Atmospherics} from './vapour.js'
 import {Controls,connectTouch,preferences} from './controls.js'
 import * as T from 'three'
 import {Lighting,skies} from './lighting.js'
 import {mapView} from './map.js'
 import {Plane} from './model.js'
 import {World,floor} from './world.js'
-import {Flight,routes,dt,clamp,gates} from './physics.js'
+import {Flight,routes,clamp,gates} from './physics.js'
 import {Scenery} from './scenery.js'
 import {AircraftShadow,CityShadow} from './shadow.js'
 import {Cockpit} from './cockpit.js'
@@ -15,12 +17,15 @@ const renderer=new T.WebGLRenderer({canvas,antialias:true,alpha:false,powerPrefe
 const scene=new T.Scene(),camera=new T.PerspectiveCamera(43,1,.38,42000)
 const light=new Lighting(),world=new World(scene,light),plane=new Plane(scene,light),f=new Flight(floor)
 const shadow=new AircraftShadow(plane,light)
+const airFX=new Atmospherics(scene,light,plane.root),chase=new Chase()
+let orbitStart=0
 const scenery=new Scenery(scene,light),audio=new EngineSound()
 const cityShadow=new CityShadow(scenery,light)
 const orbit={angle:0,elevation:0,distance:1}
 const prefs=preferences(),controls=new Controls(prefs),keys=controls.keys,mouse=new Map()
 connectTouch(controls,f)
 const isAgy=()=>!prefs.profile
+const coarse=matchMedia('(pointer:coarse)').matches
 const touchDevice=coarse||navigator.maxTouchPoints>0
 const touchUI=()=>prefs.show===1||prefs.show===0&&(touchDevice||innerWidth<=760)
 function layout(){
@@ -34,7 +39,6 @@ function stickHint(){
   return (prefs.hand?'左侧摇杆 · 右侧油门':'左侧油门 · 右侧摇杆')+(prefs.reverse?' · 上推抬头':' · 下拉抬头')
 }
 const vec=new T.Vector3(),focus=new T.Vector3()
-const coarse=matchMedia('(pointer:coarse)').matches
 let gamepads=navigator.getGamepads?.bind(navigator)
 try{gamepads?.()}catch{gamepads=null}
 const track=[]
@@ -56,6 +60,7 @@ function resize(){
   const pixels=quality===2?5000000:quality===1?1220000:touchDevice?1710000:2960000
   scale=Math.min(ratio,Math.sqrt(pixels/(innerWidth*innerHeight)))*(quality===0?adapt:1)
   world.low=quality===1||quality===0&&(touchDevice||adapt<.9)
+  light.u.uLow.value=+world.low
   light.u.uTrace.value=+(prefs.trace===2||prefs.trace===0&&!world.low)
   document.body.dataset.trace=String(light.u.uTrace.value)
   renderer.setPixelRatio(scale);renderer.setSize(innerWidth,innerHeight,false)
@@ -89,10 +94,12 @@ function close(){
 }
 function resetAircraft(){
   f.reset(route)
-  if(isAgy()){
-    f.setGear(f.ground?'down':'up')
-    if(f.ground)f.throttle=f.power=0
+  if(!isAgy()){
+    if(route!==7)f.setGear('auto')
+    if(f.ground)f.throttle=.86
   }
+  chase.reset(f.q);airFX.reset()
+  orbitStart=-f.heading
 }
 function state(hangar){
   intro=!hangar&&menu&&!matchMedia('(prefers-reduced-motion: reduce)').matches?1:0
@@ -107,8 +114,12 @@ function state(hangar){
   document.activeElement?.blur()
   if(!menu){
     updateHud()
-    if(route===2)toast(isAgy()?(touchUI()?'油门推至顶部 · '+(prefs.reverse?'上推抬头':'下拉抬头'):'按住 Shift 增加油门 · S 抬头'):'保持油门即可辅助起飞')
+    if(route===2)toast(isAgy()?(touchUI()?'油门推至顶部 · '+(prefs.reverse?'上推抬头':'下拉抬头'):'按住 Shift 增加油门 · S 抬头'):'保持油门 · 下方向键抬头')
     else if(route===3)toast('依次飞过 8 个光环')
+    else if(route===5)toast('保持油门 · 观察马赫数与翼身凝结云')
+    else if(route===6)toast('向前穿云 · 环绕视角可观察尾涡')
+    else if(route===8)toast('沿海湾低飞 · 拖动画面观察水面')
+    else if(route===7)toast(touchUI()?'轻拉摇杆 · 接地后收油并刹车':'轻拉抬头 · 接地后收油并按空格刹车')
     else toast(touchUI()?stickHint():isAgy()?'W / S 俯仰 · A / D 滚转 · Shift / Ctrl 调油门':'方向键操控 · W / S 调油门 · C 切换视角')
   }else el('toast').classList.remove('show')
 }
@@ -116,6 +127,8 @@ function toggleCam(){
   if(menu||dialog)return
   intro=0;cam=(cam+(isAgy()?2:1))%3;resetView()
   document.body.classList.toggle('cockpit',cam===1)
+  if(cam===2)orbitStart=-f.heading
+  if(cam===0)chase.reset(f.q)
   if(cam===1){cockpit??=new Cockpit();cockpit.last=-1}
   toast(['跟随视角','座舱视角','环绕视角'][cam])
 }
@@ -124,7 +137,13 @@ function setGear(mode){
   else toast(({up:'正在收轮',down:'正在放轮',auto:'自动起落架'})[mode])
 }
 function toggleGear(){setGear(f.gearCmd?'up':'down')}
-function toggleAssist(){f.sas=!f.sas;toast(f.sas?'增稳已开启':'手动模式 · 松杆保留倾角')}
+function toggleAssist(){
+  f.acro=false;f.sas=!f.sas;toast(f.sas?'agy 增稳已开启':'agy 手动操纵')
+}
+function toggleAcro(){
+  f.acro=!f.acro
+  toast(f.acro?(f.agl<=8?'离地 8 米后启用三轴特技':'三轴特技 · 允许连续 360° 旋转'):'已恢复 agy 飞行物理')
+}
 function toggleVectors(){plane.vectors.visible=!plane.vectors.visible;toast(plane.vectors.visible?'显示气动力方向':'隐藏气动力方向')}
 function padAction(button){
   if(button===0)toggleGear()
@@ -158,8 +177,8 @@ function openDialog(type){
       (isAgy()?row('低头 / 抬头','W ↑','S ↓')+row('左倾 / 右倾','A ←','D →')+row('增加 / 减少油门','Shift 或 =','Ctrl 或 −')+
       row('减速板 / 轮刹','X','B 或空格')+row('起落架 / 增稳 / 力向量','G','F','V')+row('视角 / 地图 / 暂停','C','Tab','Esc')+row('跑道 / 巡航 / 低空','1','2','3'):
       row('俯仰 / 滚转','↑ ↓','← →')+row('增加 / 减少油门','W','S')+row('满推 / 怠速 / 制动','=','−','B')+row('收轮 / 放轮 / 自动','U','J','A')+row('视角 / 地图 / 暂停','C','G','Esc'))+
-      row('左转 / 右转','Q','E')+
-      '<p>外部视角可拖动旋转，滚轮或双指缩放。选择海岛机场从跑道起飞。标准手柄用左杆操纵、右杆转向，扳机调油门。</p>'+btn('ok','知道了',true)
+      row('左舵 / 右舵','Q','E')+row('三轴特技 / 恢复常规','Z')+row('破音 / 穿云 / 进近 / 掠海','6','7','8','9')+
+      '<p>常规模式保留 agy 的气动阻尼。飞行中按 Z 或在暂停菜单开启三轴特技，可持续俯仰、滚转和偏航。环绕视角可从侧面看完整翻转。</p>'+btn('ok','知道了',true)
     el('ok').onclick=close
   }else if(type==='settings'){
     text('dTitle','飞行设置')
@@ -206,19 +225,20 @@ function openDialog(type){
   }else{
     const finished=type==='finish'
     text('dTitle',finished?f.ended:'飞行暂停')
-    let score=''
+    let score=f.touchdown?' · 接地垂速 '+f.touchdown.vs.toFixed(1)+' m/s':''
     if(f.ended==='挑战完成'){
       try{
         const best=Math.min(Number(localStorage.getItem('skyarc.best'))||Infinity,f.time)
         localStorage.setItem('skyarc.best',String(best));score=' · 最佳 '+best.toFixed(2)+' 秒'
       }catch{}
     }
-    dialogContent.innerHTML='<p>'+routes[route].name+'　·　'+(route===3?f.gate+' / 8 环　·　'+f.time.toFixed(2)+' 秒'+score:clock(f.time))+'</p>'+
-       (finished?'':btn('resume','继续飞行',true)+btn('options','画面与操纵设置')+btn('assist',f.sas?'关闭增稳':'开启增稳'))+btn('retry','重新开始',finished)+btn('pick','返回选景')
+    dialogContent.innerHTML='<p>'+routes[route].name+'　·　'+(route===3?f.gate+' / 8 环　·　'+f.time.toFixed(2)+' 秒'+score:clock(f.time)+score)+'</p>'+
+       (finished?'':btn('resume','继续飞行',true)+btn('options','画面与操纵设置')+btn('acro',f.acro?'恢复 agy 飞行物理':'开启三轴特技 · 360°')+btn('assist',f.sas?'关闭增稳':'开启增稳'))+btn('retry','重新开始',finished)+btn('pick','返回选景')
     if(!finished){
       el('resume').onclick=close
       el('options').onclick=()=>openDialog('settings')
       el('assist').onclick=()=>{close();toggleAssist()}
+      el('acro').onclick=()=>{close();toggleAcro()}
     }
     el('retry').onclick=()=>state(false);el('pick').onclick=()=>state(true)
   }
@@ -262,6 +282,7 @@ window.addEventListener('keydown',e=>{
   if(k.startsWith('Arrow')||k==='Space'||!menu&&isAgy()&&k==='Tab')e.preventDefault()
   if(e.repeat)return
   keys.add(k)
+  if(['Digit6','Digit7','Digit8','Digit9'].includes(k)){select(Number(k.at(-1))-1);state(false);return}
   if(k==='KeyH')openDialog('help')
   if(k==='KeyM')el('sound').click()
   if(k==='KeyF'&&(menu||!isAgy()))full()
@@ -272,6 +293,7 @@ window.addEventListener('keydown',e=>{
     if(k==='Space'||k==='Enter'&&document.activeElement===document.body)state(false)
   }else{
     if(k==='Escape'||(!isAgy()&&k==='Space')||k==='KeyP')openDialog('pause')
+    if(k==='KeyZ')toggleAcro()
     if(k==='KeyC')toggleCam()
     if(k==='KeyU')setGear('up')
     if(k==='KeyJ')setGear('down')
@@ -356,8 +378,14 @@ function updateHud(){
   }
   text('timer',clock(f.time)+(route===3?' · '+f.gate+'/8':''));text('agl',Math.round(f.agl));text('vs',Math.round(f.v.y))
   text('touchBrake',f.ground?'刹车':'减速')
-  text('flightMode',(!f.sas?'手动  ':'')+(f.airbrake&&!f.ground?'减速板':f.wheelBrake&&f.ground?'轮刹':''))
-  text('alerts',Math.max(Math.abs(f.p.x),Math.abs(f.p.z))>13400?'接近航区边界，请转向':f.ground?'跑道滑行':f.agl<61&&f.v.y<0?'注意离地高度':f.speed<63?'速度过低':'')
+  text('mach','M '+f.mach.toFixed(2))
+  text('gforce',f.load.toFixed(1)+' G')
+  text('flowState',airFX.label)
+  const arc=f.axisName&&f.time-f.axisTime<1.5?' · '+f.axisName+' '+Math.round(Math.abs(f.axisArc))+'°':''
+  const mode=f.acro?(f.activeAcro?'三轴特技'+arc:'特技待命'):!f.sas?'手动':''
+  const braking=f.airbrake&&!f.ground?'减速板':f.wheelBrake&&f.ground?'轮刹':''
+  text('flightMode',[mode,braking].filter(Boolean).join(' · '))
+  text('alerts',Math.max(Math.abs(f.p.x),Math.abs(f.p.z))>13400?'接近航区边界，请转向':f.ground?(f.touchdown?'已接地 · 收油刹车':f.speed>78?'轻拉抬头':'跑道滑行'):f.agl<61&&f.v.y<0?'注意离地高度':f.speed<63?'速度过低':'')
 }
 function follow(delta){
   const ar=camera.aspect,portrait=ar<.9
@@ -382,15 +410,19 @@ function follow(delta){
   }else{
     const ease=intro*intro*(3-2*intro)
     camera.fov=cam===2?45:57-14*ease
-    const theta=-f.heading+orbit.angle+(cam===2?.93:0)+previewAngle*ease
-    const elv=clamp((cam===2?.215:.269)-f.pitch*.72+orbit.elevation+ease*(t+previewEl-.269),-.85,1.43)
-    const d=((cam===2?24:38)*orbit.distance/Math.max(zooming,.482))*(1-ease)+ease*23.6/(portrait?Math.min(ar*.86,.73):Math.min(ar/1.6,1.14))
+    const theta=orbit.angle+(cam===2?orbitStart+.93:0)+previewAngle*ease
+    const elv=clamp((cam===2?.215:.269)+orbit.elevation+ease*(t+previewEl-.269),-.85,1.43)
+    const d=((cam===2?(f.acro?30:24):38)*orbit.distance/Math.max(zooming,.482))*(1-ease)+ease*23.6/(portrait?Math.min(ar*.86,.73):Math.min(ar/1.6,1.14))
     vec.set(Math.sin(theta)*Math.cos(elv),Math.sin(elv),Math.cos(theta)*Math.cos(elv))
+    camera.up.set(0,1,0)
+    if(cam===0){
+      const rot=chase.follow(f.q,delta)
+      vec.applyQuaternion(rot);camera.up.applyQuaternion(rot)
+    }
     camera.position.copy(f.p).addScaledVector(vec,d)
     camera.position.y=Math.max(floor(camera.position.x,camera.position.z)+1.65,camera.position.y)
-    focus.copy(f.p);focus.y+=cam===2?0:d*(.088*(1-ease)-ease*(portrait?.084:.026))
-    camera.up.set(0,1,0);camera.lookAt(focus)
-    if(cam===0)camera.rotateZ(-f.bank*.26)
+    focus.copy(f.p).addScaledVector(camera.up,cam===2?0:d*(.088*(1-ease)-ease*(portrait?.084:.026)))
+    camera.lookAt(focus)
   }
   camera.updateProjectionMatrix();camera.updateMatrixWorld()
 }
@@ -417,14 +449,14 @@ function render(now){
     if(!menu){
       const pads=gamepads?.()
       controls.poll(pads?.[0]||pads?.[1],padAction)
-      carry+=delta
-      while(carry>=dt){f.step(controls.sample(dt,cam===2?orbit:null));carry-=dt}
+      carry=f.frame(controls,cam===2?orbit:null,delta,carry)
     }
   }
   plane.root.visible=menu||cam!==1;plane.pose(f,menu||intro>0,menu?1:intro*intro*(3-2*intro))
   follow(dialog?0:delta)
   light.u.uPlane.value.copy(f.p);light.u.uTime.value=skyTime
-  world.update(camera.position);scenery.update(f,world.low)
+  world.update(camera.position,f.p);scenery.update(f,world.low)
+  airFX.update(f,dialog?0:delta,world.low,world.cloudContact,weather,!menu&&intro<.18,cam===1)
   if(!menu){
     if(now-uiTime>45){updateHud();uiTime=now}
     const point=track[track.length-1]
@@ -437,6 +469,7 @@ function render(now){
   if(scenery.city.visible)cityShadow.update(renderer,scene)
   shadow.update(renderer,scene,plane.root.visible&&!world.low)
   renderer.render(scene,camera)
+  airFX.refract(renderer,camera)
   if(!menu&&cam===1)cockpit.paint(renderer,f,camera.aspect,light,touchUI())
   if(audio.ctx)audio.sync(f,!menu&&!dialog)
   if(!menu&&!dialog&&quality===0&&elapsed>0){

@@ -1,3 +1,4 @@
+import {ocean} from './water.js'
 import * as T from 'three'
 import data from '../assets/terrain.bin'
 import {CloudVolume} from './volume.js'
@@ -83,41 +84,6 @@ void main(){
   }
   col*=1.-planeShadow(p)-cityShade(p)*.42;
   col*=1.-.14*smoothstep(.54,.79,noise(p.xz*.000115+uTime*.00049))*uClouds;
-  gl_FragColor=vec4(air(col,p),1.);
-}
-`
-const ocean=`
-varying vec3 vP;
-
-void main(){
-  vec3 p=vP;vec3 delta=cameraPosition-p;
-  vec3 eye=normalize(delta);float dist=length(delta);
-  vec2 q=p.xz;
-  float t=uTime;
-  vec4 swell=texture2D(uNoise,q*vec2(.00058,.00114)+vec2(.023,.31)+.00067*t);
-  vec4 a=texture2D(uNoise,q*vec2(.006,.012)+vec2(.003,-.0022)*t);
-  vec4 b=texture2D(uNoise,q*vec2(.011,.029)+vec2(.002,.003)*t+.087*swell.rr);
-  vec4 c=texture2D(uNoise,q*vec2(.029,.069)-vec2(.007,.004)*t);
-  float lines=(a.r-.49)*.4+(swell.g-.51)*.32+(b.r-.5)*.22+(c.r-.5)*.19;
-  vec3 norm=normalize(vec3((a.g+b.g+swell.r-1.47)*.096,1.,lines*.36));
-  vec3 ray=reflect(-eye,norm);
-  float f=pow5(1.-max(0.,dot(eye,norm)));
-  float spec=clamp(dot(ray,uSun),0.,1.);
-  float land=sat((altitude(q)+140.)/140.);
-  vec3 water=mix(vec3(.026,.227,.316),vec3(.028,.55,.556),smoothstep(.28,.986,land));
-  water+=vec3(.018,.055,.064)*(swell.r-.5)*1.8;
-  water*=.56+.42*uWarm.b;
-  float glint=clamp(dot(normalize(eye+uSun),norm),0.,1.);
-  vec3 reflection=atmosphere(vec3(ray.x,max(.15,ray.y),ray.z));
-  reflection=mix(reflection,vec3(.168,.31,.354),land*.71);
-  if(uTrace>.5&&dist<10500.&&ray.y>.001){
-    vec3 traced=bounce(p+vec3(0,2.,0),ray,reflection);
-    reflection=mix(reflection,traced,smoothstep(.001,.035,ray.y)*(1.-smoothstep(6500.,10500.,dist)));
-  }
-  vec3 col=mix(water,reflection,.235+f*.54)+vec3(.4,.52,.51)*lines;
-  col+=uRadiance*(.17*pow(spec,21.)+.46*pow(spec,108.)+2.15*pow(glint,680.));
-  col+=vec3(.4,.57,.55)*smoothstep(.888,1.,land)*smoothstep(.25,.73,b.r+lines);
-  col*=1.-planeShadow(p);
   gl_FragColor=vec4(air(col,p),1.);
 }
 `
@@ -255,6 +221,9 @@ export class World{
       if(Math.hypot(x-740,z-1790)<4100 || y<ground(x,z)-220)continue
       this.cloudData.push({x,y,z,n:i%2,w,h:w*(.112+rand()*.23)})
     }
+    // A real volumetric crossing, aligned with the cloud-corridor start.
+    this.corridor={x:-500,y:2190,z:-5890,n:1,w:1690,h:515}
+    this.cloudData.push(this.corridor)
     this.cloudData.push({x:-2020,y:1170,z:740,n:1,w:3320,h:438},{x:-4250,y:1480,z:-3900,n:0,w:3990,h:715},{x:-1660,y:450,z:-3530,n:0,w:2150,h:279})
     const n=g.instanceCount=this.cloudData.length
     this.volume=new CloudVolume(scene,light,n)
@@ -263,7 +232,7 @@ export class World{
     this.clouds=new T.Mesh(g,light.material('uniform float uTime;'+cloudVertex,cloudFrag,{uVapour:{value:tex(vapour,512,T.RGFormat)}},{transparent:true,depthWrite:false,side:T.FrontSide}))
     this.clouds.frustumCulled=false;this.clouds.renderOrder=4;scene.add(this.clouds)
   }
-  update(eye){
+  update(eye,aircraft){
     this.sky.position.copy(eye)
     for(const p of this.patches){
       const d=Math.hypot(p.position.x-eye.x,p.position.z-eye.z)
@@ -274,11 +243,16 @@ export class World{
     const on=this.clouds.visible=this.light.u.uClouds.value>.01
     this.volume.obj.visible=on
     this.light.u.uMist.value=0
+    this.cloudContact=0
     if(!on)return
     for(const c of this.cloudData){
-      c.wx=((c.x+23000+this.light.u.uTime.value*2.8)%46000)-23000
+      const wind=this.light.u.uTime.value*2.8
+      c.wx=c===this.corridor?c.x+48*Math.sin(wind/48):((c.x+23000+wind)%46000)-23000
       c.d=(eye.x-c.wx)**2+(eye.y-c.y)**2+(eye.z-c.z)**2
-      if(c.d<c.w*c.w)this.light.u.uMist.value=Math.max(this.light.u.uMist.value,this.volume.haze(c,eye)*.978*this.light.u.uClouds.value)
+      if(c.d<(c.w+250)**2){
+        this.cloudContact=Math.max(this.cloudContact,this.volume.haze(c,aircraft)*this.light.u.uClouds.value)
+        this.light.u.uMist.value=Math.max(this.light.u.uMist.value,this.volume.haze(c,eye)*.93*this.light.u.uClouds.value)
+      }
     }
     this.cloudData.sort((p,q)=>q.d-p.d)
     // The settled, distant layer is sorted separately from the near volumes.

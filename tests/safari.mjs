@@ -18,15 +18,39 @@ const script=`<script>
  el('cam').click(); el('cam').click()
  await wait(2400)
  await fetch('/instruments?d='+encodeURIComponent([document.body.className,el('scene').getContext('webgl2').getError(),document.body.dataset.trace].join(' / ')))
+ const trace=async(n,label,name)=>{
+   window.dispatchEvent(new KeyboardEvent('keydown',{code:'Digit'+n}))
+   el('cam').click()
+   const until=Date.now()+30000
+   // Sample deep inside the cloud, not a momentary wisp at its edge.
+   // Give WebKit two actual frames to present and recheck, even at low FPS.
+   const match=()=>el('flowState').textContent===label&&(n===6?
+     parseFloat(el('mach').textContent.slice(2))>=.99:
+     parseInt(el('timer').textContent.slice(-2),10)>=7)
+   while(Date.now()<until){
+     if(match()){
+       await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))
+       if(match())break
+     }
+     await wait(70)
+   }
+   await fetch('/'+name+'?d='+encodeURIComponent([el('place').textContent,el('flowState').textContent,el('mach').textContent,el('scene').getContext('webgl2').getError()].join(' / ')))
+ }
+ await trace(6,'凝结云','transonic')
+ await trace(7,'穿云','cloud')
 })()
 </script>`
 const page=readFileSync('dist/index.html','utf8').replace('</body>',()=>script+'</body>')
-const timeout=setTimeout(()=>{console.log('Timed out');process.exit(1)},55000)
+const timeout=setTimeout(()=>{console.log('Timed out');process.exit(1)},100000)
+const names={flight:'13-safari-flight',instruments:'14-safari-cockpit',transonic:'35-safari-transonic',cloud:'36-safari-cloud'}
+const expected={flight:/flight.*已放下/,instruments:/cockpit.* \/ 0 \/ [01]/,transonic:/凝结云.* \/ 0$/,cloud:/穿云.* \/ 0$/}
 const server=createServer((req,res)=>{
  if(req.url==='/'){res.writeHead(200,{'content-type':'text/html;charset=utf-8'});res.end(page);return}
- if(req.url.startsWith('/flight?')||req.url.startsWith('/instruments?')){
-   const final=req.url.startsWith('/instruments?')
-   const file=resolve('.build/qa/'+(final?'14-safari-cockpit.png':'13-safari-flight.png'))
+ const key=req.url.split('?')[0].slice(1)
+ if(Object.hasOwn(names,key)){
+   const final=key==='cloud'
+   const file=resolve('.build/qa/'+names[key]+'.png')
+   if(!expected[key].test(decodeURIComponent(req.url)))process.exitCode=1
    console.log(decodeURIComponent(req.url))
    execFileSync('xcrun',['simctl','io',udid,'screenshot',file],{stdio:'inherit'})
    if(final){clearTimeout(timeout);setTimeout(()=>{server.close();server.closeAllConnections()},500)}

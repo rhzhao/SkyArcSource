@@ -152,29 +152,27 @@ void main(){
     colour+=vec3(.093,.047,.016)*exp(-abs(R.y)*9.4)*(.45+max(0.,dot(R,L)));
     colour=min(colour,vec3(.795)+.225*(1.-exp(-max(vec3(0.),colour-.795)*4.44)));
   }
+  colour=mix(colour,vec3(.77,.845,.914),uMist*.23);
   gl_FragColor=vec4(colour,glass>.5?.49+.49*fres:1.);
 }`
-function streak(light,side){
-  const g=new T.PlaneGeometry(1,1,2,48)
-  const pos=g.attributes.position,uv=g.attributes.uv
-  for(let i=0;i<pos.count;i++){
-    const t=uv.getY(i),x=uv.getX(i)-.5
-    pos.setXYZ(i,side*(7.44-.64*t)+x*(.045+t*.86),-.21-.58*t-2.9*t*t,3.3+t*43)
+// Keep the vertex streams shared while actuating the three struts independently.
+function wheels(hull,material){
+  const ix=hull.index.array, pos=hull.attributes.position
+  const parts=[[],[],[]],group=new T.Group()
+  for(let i=0;i<ix.length;i+=3){
+    const a=ix[i],b=ix[i+1],c=ix[i+2]
+    const which=pos.getZ(a)<-1?0:pos.getX(a)<0?1:2
+    parts[which].push(a,b,c)
   }
-  g.computeBoundingSphere()
-  const mat=light.material(`
-    varying vec2 vUv;
-    void main(){vUv=uv;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}
-  `,`
-    varying vec2 vUv;
-    uniform float strength;
-    void main(){
-      float t=vUv.y;
-      float a=pow(max(0.,sin(vUv.x*3.141593)),2.)*pow(1.-t,2.)*(.39+noise(vec2(t*.84-uTime*.23,vUv.x*.3)));
-      gl_FragColor=vec4(1.,.962,.9,a*strength);
-    }
-  `,{strength:{value:0}},{transparent:true,depthWrite:false})
-  const mesh=new T.Mesh(g,mat);mesh.renderOrder=7;return mesh
+  for(const [i,part] of parts.entries()){
+    const geo=new T.BufferGeometry()
+    geo.attributes={...hull.attributes};geo.setIndex(part)
+    const wheel=new T.Mesh(geo,material)
+    wheel.position.set([0,-.30,.30][i],0,i?-1.33:-.48)
+    wheel.layers.enable(1)
+    group.add(wheel)
+  }
+  return group
 }
 function splitGlass(hull){
   const paint=hull.attributes.paint,ix=hull.index.array
@@ -208,9 +206,8 @@ export class Plane {
     this.drag=new T.ArrowHelper(new T.Vector3(0,0,1),new T.Vector3(0,.51,6.45),4,0xffb22f,.72,.42)
     this.vectors.add(this.drag)
     this.root.add(glazing,this.details,this.vectors)
-    this.gear=new T.Mesh(convert(gear),m)
-    this.trails=[-1,1].map(s=>streak(light,s))
-    this.root.add(this.model,this.gear,...this.trails)
+    this.gear=wheels(convert(gear),m)
+    this.root.add(this.model,this.gear)
     const n=96,img=new Uint8Array(n*n)
     for(let j=0;j<n;j++)for(let i=0;i<n;i++){
       let d=Math.hypot(i-47.5,j-47.5)/48
@@ -238,7 +235,7 @@ export class Plane {
     }
     const heat=f.power*(f.ground?.17:1)
     this.material.uniforms.uHeat.value=heat
-    this.material.uniforms.uStick.value.set(f.stickRoll,f.stickPitch,+f.airbrake)
+    this.material.uniforms.uStick.value.set(f.stickRoll,f.stickPitch,f.brakeRatio)
     if(this.vectors.visible){
       for(let i=0;i<2;i++){
         const arrow=this.vectors.children[i]
@@ -249,7 +246,11 @@ export class Plane {
       this.drag.setLength(.35+Math.min(7,Math.abs(f.dragForce)*.00015),.65,.34)
     }
     for(const g of this.glows)g.material.uniforms.power.value=.14+heat*.92
-    for(const w of this.trails)w.material.uniforms.strength.value=f.ground?0:preview?.77:Math.min(1,.14+Math.abs(f.bank)*.78)
+    for(let i=0;i<3;i++){
+      const leg=this.gear.children[i]
+      leg.scale.y=1-(f.compression[i]-(i?0:.10))/1.75
+      leg.position.y=-.25*(1-leg.scale.y)
+    }
     this.gear.visible=f.gear>.01
     this.gear.scale.y=Math.max(.01,f.gear)
     this.gear.position.y=-.24*(1-f.gear)
