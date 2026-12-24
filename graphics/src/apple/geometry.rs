@@ -92,7 +92,7 @@ impl Geometry {
             .iter()
             .chain(&m.scenery)
             .filter(|t| {
-                m.indices[t.far.start as usize..t.far.end as usize]
+                !t.far.is_empty() && m.indices[t.far.start as usize..t.far.end as usize]
                     .iter()
                     .all(|&i| {
                         let v = &m.vertices[i as usize];

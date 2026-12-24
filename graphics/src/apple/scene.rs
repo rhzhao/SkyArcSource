@@ -595,15 +595,9 @@ impl Scene {
                 });
             }
 
+            e.set_render_pipeline_state(&pipes.mirror_ridge);
             for tiles in [&self.land.scenery, &self.land.tiles] {
-                reflected_runs(
-                    &self.land,
-                    e,
-                    tiles,
-                    &pipes.ridge,
-                    &pipes.mirror_ridge,
-                    |t| visible(&sides, t),
-                );
+                subset(&self.land, e, tiles, |t| visible(&sides, t));
             }
             e.set_depth_stencil_state(&self.alpha);
             triangle(e, &pipes.sky, 3);
