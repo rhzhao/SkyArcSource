@@ -152,21 +152,6 @@ fn strikes(b: &Battle) -> Vec<Strike> {
     }
     out
 }
-impl Order {
-    /// Until the missile lands, Blue 2 is lost or its run times out (ai.rs).
-    pub fn open(&self, b: &Battle) -> bool {
-        b.snap.time < self.time + 120.
-            && b.snap
-                .plane(WINGMAN)
-                .is_some_and(|p| p.status == Status::Flying)
-            && !b.snap.events.iter().any(|e| {
-                e.source == WINGMAN
-                    && e.time > self.time
-                    && e.weapon == Kind::Ground
-                    && matches!(e.kind, EventKind::BuildingHit | EventKind::Impact)
-            })
-    }
-}
 pub fn wingman_refusal(b: &Battle) -> Option<&'static str> {
     match b.snap.plane(WINGMAN) {
         Some(p) if p.status == Status::Flying => {
