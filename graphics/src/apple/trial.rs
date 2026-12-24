@@ -116,7 +116,7 @@ impl Trial {
                 .unwrap_or(1)
                 .clamp(1, 61);
             if !matches!(mode, "stages" | "photos" | "timing")
-                || !arms.bytes().all(|v| b"ABCDEFGHKLMNOP".contains(&v))
+                || !arms.bytes().all(|v| b"ANTBCZY".contains(&v))
                 || arms.len() > 24
                 || (!photos && series != 1)
             {
@@ -136,7 +136,8 @@ impl Trial {
                     }
                 } else {
                     for x in arms.bytes() {
-                        for (slot, v) in [b'A', x, x, b'A'].into_iter().enumerate() {
+                        let abba = if arg("--reverse").is_some() {[x,b'A',b'A',x]} else {[b'A',x,x,b'A']};
+                        for (slot, v) in abba.into_iter().enumerate() {
                             order.push(id - 1);
                             plan.push((v, x, slot as u8, 0));
                         }
@@ -166,7 +167,7 @@ impl Trial {
             photos,
             fixed: !plan.is_empty(),
             plan,
-            iso: b'A',
+            iso: arg("--flight-arm").and_then(|s|s.bytes().next()).unwrap_or(b'A'),
             seconds,
             samples,
             segment: 0.,
@@ -367,7 +368,7 @@ impl Trial {
             .plan
             .get(self.cursor)
             .copied()
-            .unwrap_or((b'A', b'A', 0, 0));
+            .unwrap_or((self.iso, self.iso, 0, 0));
         let prefix = format!(
             "{prefix},{},{},{},{},{},{},{:.6}",
             self.cursor, arm as char, block as char, slot, self.repeat, k, self.segment

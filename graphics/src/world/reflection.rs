@@ -61,14 +61,6 @@ impl super::Mesh {
             tint,
         });
     }
-    pub(crate) fn isolation_boxes(
-        &self,
-    ) -> impl Iterator<Item = (Vec3, Vec3, Vec2, [f32; 4])> + '_ {
-        self.shells
-            .iter()
-            .chain(&self.screens)
-            .map(|s| (s.center, s.extent, s.axis, s.tint))
-    }
     pub fn reflection_grid(&self) -> Vec<[f32; 4]> {
         assert_eq!(super::SPAN * 2., STEP * SIDE as f32);
         let mut data = vec![[0f32; 4]; CELLS];

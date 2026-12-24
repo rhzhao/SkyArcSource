@@ -44,9 +44,7 @@ impl LeafKey {
     }
 }
 pub(super) struct Scene {
-    pub(super) iso: u8,
-    boxes: Option<super::trace::Proxy>,
-    diagnostic: Vec<(u8, u8, Programs)>,
+    pub(super) iso:u8, diagnostic: Vec<(u8,u8,Programs)>,
     pub(super) mist_test: MistTest,
     pub(super) full_mirror: bool,
     cover: super::mirror_crop::Cover,
@@ -238,6 +236,11 @@ fn skin(d: &DeviceRef, m: world::Mesh) -> Result<Geometry, String> {
     Geometry::upload(d, m)
 }
 impl Scene {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn swap_experiment(&mut self, programs: &mut Programs) {
+        std::mem::swap(&mut self.rt.as_mut().expect("hardware RT").0, programs);
+    }
+
     pub fn build(d: &DeviceRef, q: &CommandQueueRef, gate: Gate) -> Result<Self, String> {
         let start = Instant::now();
         let bake = Bake::Survey;
@@ -259,29 +262,10 @@ impl Scene {
         let avenues = buffer(d, bytemuck::cast_slice(&city.street_trees));
         let mut blocks = city.reflection_grid();
         let block_count = blocks.len();
-        let flags = std::env::args().collect::<Vec<_>>();
-        let option = |name: &str| {
-            flags
-                .windows(2)
-                .find(|w| w[0] == name)
-                .map_or("", |w| w[1].as_str())
-        };
-        let arms = option("--isolate");
-        let mut proxy_grid = Vec::new();
-        let mut proxy = arms.contains('G').then(|| {
-            let mut b = TraceBuilder::new(d);
-            b.boxes(&city);
-            b
-        });
         pages.insert(0, Geometry::upload(d, city)?);
         let (terrain, heights) = world::terrain_for(bake);
         if let Some(b) = builder.as_mut() {
             b.add(&terrain, true);
-            if let Some(alt) = proxy.as_mut() {
-                alt.keep_rocks(b);
-                proxy_grid = blocks.clone();
-                alt.sun_bounds(&mut proxy_grid);
-            }
             b.sun_bounds(&mut blocks);
         }
         let land = Geometry::upload(d, terrain)?;
@@ -301,10 +285,6 @@ impl Scene {
         })()
         .map_err(|reason| eprintln!("SkyArc A1 RT OFF • {reason}"))
         .ok();
-        let boxes = proxy
-            .map(|v| v.proxy(d, q, &gate, &proxy_grid))
-            .transpose()?;
-        drop(proxy_grid);
         // Each channel uses the same horizon integral as the Dev survey. At
         // sea bake at the waterline, never at the height of the submerged bed.
         let side = world::lighting::RIDGE_SIDE;
@@ -363,29 +343,19 @@ impl Scene {
             .map_err(|reason| eprintln!("SkyArc A1 RT OFF • {reason}"))
             .ok()
             .flatten();
-        let mut diagnostic = Vec::new();
-        for x in arms.bytes() {
-            if x == b'A' || x == b'G' {
-                continue;
-            }
-            for period in 0..4u8 {
-                if x != b'N' && period > 0 {
-                    continue;
-                }
-                if x == b'N'
-                    && !option("--shots")
-                        .split(',')
-                        .filter_map(|n| n.parse::<u8>().ok())
-                        .any(|n| n > 0 && (n - 1) / 14 == period)
-                {
-                    continue;
-                }
-                if diagnostic.iter().any(|&(a, p, _)| a == x && p == period) {
-                    continue;
-                }
-                let pipes = objc::rc::autoreleasepool(|| Programs::isolation(d, x, period))?;
-                diagnostic.push((x, period, pipes));
-                eprintln!("ISO ready {} period={}", x as char, period);
+
+        let flags=std::env::args().collect::<Vec<_>>();
+        let option=|name:&str| flags.windows(2).find(|w| w[0]==name).map_or("",|w|w[1].as_str());
+        let mut diagnostic=Vec::new();
+        for x in option("--isolate").bytes().chain(option("--flight-arm").bytes()){
+            if x==b'A'{continue}
+            for period in 0..4u8{
+                if !b"NT".contains(&x) && period>0 {continue}
+                if b"NT".contains(&x) && !option("--shots").is_empty() && !option("--shots").split(',').filter_map(|n| n.parse::<u8>().ok()).any(|n|n>0&&(n-1)/14==period) {continue}
+                if diagnostic.iter().any(|&(a,p,_)|a==x&&p==period){continue}
+                let pipes=objc::rc::autoreleasepool(||Programs::diagnostic(d,x,period))?;
+                diagnostic.push((x,period,pipes));
+                eprintln!("ISO ready {} period={}",x as char,period);
             }
         }
         let sampler = SamplerDescriptor::new();
@@ -399,10 +369,7 @@ impl Scene {
             start.elapsed()
         );
         Ok(Self {
-            iso: b'A',
-            boxes,
-            diagnostic,
-            mist_test: MistTest::Normal,
+            iso:b'A',diagnostic, mist_test: MistTest::Normal,
             full_mirror: false,
             cover: super::mirror_crop::Cover::new(heights),
             rects: Vec::new(),
@@ -490,9 +457,6 @@ impl Scene {
             let quad = u.flap[3] > 0.5;
             accel.bind(e, quad);
             sizes = accel.sizes(self.block_count, quad);
-            if self.iso == b'G' {
-                sizes[1] = self.boxes.as_ref().unwrap().bind(e);
-            }
         }
         // Naga's buffer size table follows the original runtime array declarations.
         e.set_fragment_bytes(20, 12, sizes.as_ptr().cast());
@@ -581,16 +545,11 @@ impl Scene {
             .rt
             .as_ref()
             .filter(|_| v.rays && v.quality != 0 && !v.preview);
-        let pipes = if self.iso == b'A' || self.iso == b'G' {
-            hardware.map_or(&self.raster, |(p, _)| p)
-        } else {
+        let pipes=if self.iso==b'A' {
+            hardware.map_or(&self.raster,|(p,_)|p)
+        }else{
             assert!(hardware.is_some());
-            &self
-                .diagnostic
-                .iter()
-                .find(|(x, p, _)| *x == self.iso && (*x != b'N' || *p == v.period))
-                .unwrap()
-                .2
+            &self.diagnostic.iter().find(|(x,p,_)|*x==self.iso && (!b"NT".contains(x)||*p==v.period)).unwrap().2
         };
         let quality = if v.preview || v.quality == 0 {
             -1
@@ -599,6 +558,11 @@ impl Scene {
         };
         let mut u = frame::make(v.vp, eye, &s, session, t.size, time, quality, v.camera);
         u.page = [7.3, 0., 0., 1.];
+        if self.iso!=b'A'{
+            assert_eq!(u.optics[..2],[1.,1.]);
+            assert_eq!(u.sun[3],[1.,0.24,0.12,0.][v.period as usize]);
+            assert_eq!(u.canopy_origin[3],if v.period==2 {31.} else {0.});
+        }
         if self.mist_test == MistTest::Clear {
             u.aero[0] = 0.;
             u.pulse = [0.; 4];
@@ -702,7 +666,7 @@ impl Scene {
             e.end_encoding();
             self.cell = Some(cell);
         }
-        if self.iso != b'F' && !night && quality >= 0 {
+        if !night && quality >= 0 {
             let mut key = LeafKey {
                 center: u.leaf_center,
                 time,

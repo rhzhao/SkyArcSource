@@ -538,3 +538,207 @@ fn duo_pulse() {
         }
     });
 }
+
+/// Offline Metal comparisons only. No experimental source is linked into the client.
+#[test]
+#[ignore = "Mac GPU, requires the frozen Metal variants"]
+fn shader_cycle() {
+    use super::{pipeline::Programs, route};
+    use std::{env, fs, io::Write, path::PathBuf};
+    assert!(super::mobile_profile());
+    let root = PathBuf::from(env::var_os("SKYARC_VARIANTS").unwrap());
+    let dst = PathBuf::from(env::var_os("SKYARC_TRIAL_DIR").unwrap());
+    let mode = env::var("SKYARC_TRIAL_MODE").unwrap();
+    assert!(matches!(
+        mode.as_str(),
+        "time" | "stages" | "image" | "motion"
+    ));
+    let counters = mode == "stages";
+    assert_eq!(counters, env::var_os("SKYARC_STAGE_TIMES").is_some());
+    let cases = env::var("SKYARC_DUO_VIEWS").unwrap();
+    let mut ids = cases
+        .split(',')
+        .map(|x| x.parse::<usize>().unwrap())
+        .collect::<Vec<_>>();
+    assert!(ids.iter().all(|n| (1..=56).contains(n)));
+    ids.sort();
+    ids.dedup();
+    let variants = env::var("SKYARC_CANDIDATES").unwrap();
+    assert!(!variants.is_empty());
+    if mode != "time" {
+        assert_eq!(variants.len(), 1, "one sweep per process to match terrain history");
+    }
+    let reps = if mode == "time" { 4 } else { 1 };
+    let frames = if mode == "time" {
+        12
+    } else if counters {
+        8
+    } else {
+        1
+    };
+    assert_eq!(
+        fs::read_to_string(root.join("A.metal")).unwrap(),
+        include_str!(concat!(std::env!("OUT_DIR"), "/hardware.metal"))
+    );
+    fs::create_dir(&dst).unwrap();
+    let mut raw = std::io::BufWriter::new(fs::File::create(dst.join("raw.csv")).unwrap());
+    writeln!(
+        raw,
+        "id,pair,rep,slot,variant,frame,thermal,gpu_ms,cpu_ms,bytes"
+    )
+    .unwrap();
+    objc::rc::autoreleasepool(|| {
+        let d = Device::system_default().unwrap();
+        eprintln!("Device: {}", d.name());
+        let q = d.new_command_queue();
+        let mut scene = Scene::build(&d, &q, Default::default()).unwrap();
+        assert!(scene.supports_rt());
+        let t = Targets::new(&d, [1536, 1081]).unwrap();
+        if counters {
+            setup_passes(&d);
+        }
+        for period in 0..4 {
+            let selected = ids
+                .iter()
+                .copied()
+                .filter(|n| (n - 1) / 14 == period)
+                .collect::<Vec<_>>();
+            if selected.is_empty() {
+                continue;
+            }
+            for candidate in variants.chars() {
+                assert!("ANTCBHXZY".contains(candidate));
+                let name = if "NT".contains(candidate) {
+                    format!("{candidate}{period}")
+                } else {
+                    candidate.to_string()
+                };
+                let mut other = (candidate != 'A' || mode == "time").then(|| {
+                    let src = fs::read_to_string(root.join(format!("{name}.metal"))).unwrap();
+                    let start = Instant::now();
+                    let program =
+                        objc::rc::autoreleasepool(|| Programs::experiment(&d, &src).unwrap());
+                    eprintln!(
+                        "period={period} variant={name} pipeline={:?} allocated={}",
+                        start.elapsed(),
+                        d.current_allocated_size()
+                    );
+                    program
+                });
+                let folder = dst.join(candidate.to_string());
+                if mode == "image" || mode == "motion" {
+                    fs::create_dir_all(&folder).unwrap();
+                }
+                for &id in &selected {
+                    let leg = (id - 1) % 14;
+                    let mut flight = Session::new(10, true);
+                    let photo = route::LEGS[leg].photo;
+                    let samples = if mode == "motion" {
+                        (0..16).map(|i| photo + (i as f32 - 8.) / 30.).collect()
+                    } else if mode == "image" && leg == 13 {
+                        vec![
+                            7.55, 7.8, 7.85, 7.96, 8.07, 8.2, 8.33, 8.55, 8.73, 8.86, 9.1,
+                        ]
+                    } else {
+                        vec![photo]
+                    };
+                    for local in samples {
+                        route::fly(&mut flight, leg, local);
+                        let (eye, vp) = route::at(leg, local).camera(1536. / 1081.);
+                        let v = View {
+                            eye,
+                            vp,
+                            pose: flight.sample(),
+                            camera: 0,
+                            period: period as u8,
+                            quality: 1,
+                            preview: false,
+                            map: false,
+                            rays: true,
+                        };
+                        let time = [
+                            crate::period::TimeOfDay::Day,
+                            crate::period::TimeOfDay::Dusk,
+                            crate::period::TimeOfDay::Sunset,
+                            crate::period::TimeOfDay::Night,
+                        ][period];
+                        let u =
+                            super::frame::make(vp, eye, &v.pose, Some(&flight), t.size, time, 1, 0);
+                        assert_eq!(u.optics[..2], [1., 1.]);
+                        assert_eq!(u.sun[3], [1., 0.24, 0.12, 0.][period]);
+                        assert_eq!(u.canopy_origin[3], if period == 2 { 31. } else { 0. });
+                        for rep in 0..reps {
+                            let order: &[bool] = if mode != "time" {
+                                &[true]
+                            } else if rep % 2 == 0 {
+                                &[false, true, true, false]
+                            } else {
+                                &[true, false, false, true]
+                            };
+                            for (slot, &use_other) in order.iter().enumerate() {
+                                let tag = if use_other { candidate } else { 'A' };
+                                if let Some(o) = other.as_mut().filter(|_| use_other) {
+                                    scene.swap_experiment(o);
+                                }
+                                let warm: usize = if frames == 1 { 0 } else { 3 };
+                                for idx in 0..(warm + frames) {
+                                    objc::rc::autoreleasepool(|| {
+                                        let now = Instant::now();
+                                        let cmd = q.new_command_buffer();
+                                        scene.encode(
+                                            &d,
+                                            cmd,
+                                            &t,
+                                            &v,
+                                            Some(&flight),
+                                            idx == 0 && rep == 0 && slot == 0,
+                                        );
+                                        let cpu = now.elapsed().as_secs_f64() * 1e3;
+                                        assert!(!scene.streaming(), "unsettled terrain at {id}");
+                                        let read = (frames == 1).then(|| {
+                                            SampledFrame::take(
+                                                &d,
+                                                cmd,
+                                                &t,
+                                                &folder,
+                                                id as u32,
+                                                (local * 1000.).round() as u32,
+                                            )
+                                        });
+                                        cmd.commit();
+                                        cmd.wait_until_completed();
+                                        assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+                                        if counters {
+                                            record(id as u8, (idx + 1).saturating_sub(warm), cpu);
+                                        }
+                                        if let Some(sample) = read {
+                                            sample.save();
+                                            return;
+                                        }
+                                        if idx < warm {
+                                            return;
+                                        }
+                                        unsafe {
+                                            let start: f64 = msg_send![cmd, GPUStartTime];
+                                            let end: f64 = msg_send![cmd, GPUEndTime];
+                                            let info: *mut objc::runtime::Object =
+                                                msg_send![objc::class!(NSProcessInfo), processInfo];
+                                            let heat: isize = msg_send![info, thermalState];
+                                            let gpu = (end - start) * 1e3;
+                                            assert!(gpu > 0.);
+                                            writeln!(raw,"{id:02},A{candidate},{rep},{slot},{tag},{idx},{heat},{gpu:.6},{cpu:.6},{}",d.current_allocated_size()).unwrap();
+                                        }
+                                    });
+                                }
+                                if let Some(o) = other.as_mut().filter(|_| use_other) {
+                                    scene.swap_experiment(o);
+                                }
+                            }
+                        }
+                    }
+                    raw.flush().unwrap();
+                }
+            }
+        }
+    });
+}

@@ -164,27 +164,31 @@ impl Programs {
         };
         Self::compile(d, rt, src)
     }
-    pub(super) fn isolation(d: &DeviceRef, arm: u8, period: u8) -> Result<Self, String> {
-        let src = match (arm, period) {
-            (b'B', _) => include_str!("isoB.metal"),
-            (b'C', _) => include_str!("isoC.metal"),
-            (b'D', _) => include_str!("isoD.metal"),
-            (b'E', _) => include_str!("isoE.metal"),
-            (b'F', _) => include_str!("isoF.metal"),
-            (b'H', _) => include_str!("isoH.metal"),
-            (b'K', _) => include_str!("isoK.metal"),
-            (b'L', _) => include_str!("isoL.metal"),
-            (b'M', _) => include_str!("isoM.metal"),
-            (b'N', 0) => include_str!("isoN0.metal"),
-            (b'N', 1) => include_str!("isoN1.metal"),
-            (b'N', 2) => include_str!("isoN2.metal"),
-            (b'N', 3) => include_str!("isoN3.metal"),
-            (b'O', _) => include_str!("isoO.metal"),
-            (b'P', _) => include_str!("isoP.metal"),
 
-            _ => return Err("unknown diagnostic pipeline".into()),
-        };
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn experiment(d: &DeviceRef, src: &str) -> Result<Self, String> {
+        assert_eq!(src.matches("tracer.intersect(").count(), 5);
         Self::compile(d, true, src)
+    }
+
+
+    pub(super) fn diagnostic(d:&DeviceRef, arm:u8, period:u8)->Result<Self,String>{
+        let src=match (arm,period){
+            (b'N', 0) => include_str!("N0.metal"),
+(b'N', 1) => include_str!("N1.metal"),
+(b'N', 2) => include_str!("N2.metal"),
+(b'N', 3) => include_str!("N3.metal"),
+(b'T', 0) => include_str!("T0.metal"),
+(b'T', 1) => include_str!("T1.metal"),
+(b'T', 2) => include_str!("T2.metal"),
+(b'T', 3) => include_str!("T3.metal"),
+(b'B', 0) => include_str!("B.metal"),
+(b'C', 0) => include_str!("C.metal"),
+(b'Z', 0) => include_str!("Z.metal"),
+(b'Y', 0) => include_str!("Y.metal"),
+            _=>return Err("unknown diagnostic pipeline".into()),
+        };
+        Self::compile(d,true,src)
     }
     fn compile(d: &DeviceRef, rt: bool, src: &str) -> Result<Self, String> {
         let opt = CompileOptions::new();

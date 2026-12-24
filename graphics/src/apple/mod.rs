@@ -599,12 +599,6 @@ impl Client {
             self.ui.period = t.period;
         }
         let input = self.controls();
-        #[cfg(target_os = "macos")]
-        let (w, h) = if self.trial.as_ref().is_some_and(|a| a.fixed) {
-            (2853.0 / scale, 2007.0 / scale)
-        } else {
-            (w, h)
-        };
         let out = [w, h].map(|x| (x * scale).round().clamp(1., 8192.) as u32);
         let elapsed = self.start.elapsed().as_secs_f32();
         let mut v = View {
@@ -742,10 +736,6 @@ impl Client {
 /// Exercise the iOS scene budget and cloud sample count in host GPU tests.
 /// Production builds always use their compiled target.
 fn mobile_profile() -> bool {
-    #[cfg(target_os = "macos")]
-    if std::env::var_os("ISO_MOBILE").is_some() {
-        return true;
-    }
     #[cfg(test)]
     if std::env::var_os("SKYARC_MOBILE_BUDGET").is_some() {
         return true;
