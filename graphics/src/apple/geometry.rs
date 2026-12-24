@@ -32,7 +32,9 @@ struct SurveyVertex {
     vw: [i16; 2],
     info: f32,
 }
-const _: () = assert!(std::mem::size_of::<SurveyVertex>() == 28 && STRIDE == 44);
+pub(super) const SURVEY_STRIDE: u64 = std::mem::size_of::<SurveyVertex>() as u64;
+const _: () =
+    assert!(SURVEY_STRIDE == 28 && std::mem::offset_of!(SurveyVertex, xyz) == 0 && STRIDE == 44);
 impl SurveyVertex {
     fn quantize(v: &Vertex) -> Self {
         let [nx, ny, nz] = if v.n == [0.6, -0.8, 0.] {

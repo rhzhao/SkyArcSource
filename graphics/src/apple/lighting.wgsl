@@ -29,7 +29,7 @@ fn building_eclipse(p:vec3f)->f32{
  if ground<=0. || g.optics.x<.5{return ground;}
  let rise=p.y-max(0.,bed(p.xz));
  if rise<=1.5{return ground;}
- let hit=reliefHit(p+vec3f(0.,1.55,0.),g.sun.xyz,12741.,16.);
+ let hit=reliefAny(p+vec3f(0.,1.55,0.),g.sun.xyz,12741.,16.);
  let shadow=select(0.,1.,hit.y>=0.);
  return mix(ground,shadow,smoothstep(1.5,7.5,rise));
 }
@@ -124,7 +124,7 @@ fn detail_sun(p:vec3f,dist:f32)->f32{
          all(abs(q-vec2f(2175.,-8190.))<vec2f(490.,490.))) {return 1.;}
  }
  let sun=g.sun.xyz;
- let t=nativeHit(p+sun*.017,sun,select(190.,495.,field),select(.07,.58,field));
+ let t=nativeAny(p+sun*.017,sun,select(190.,495.,field),select(.07,.58,field));
  return 1.-.97*select(0.,1.,t.y>=0.)*(1.-smoothstep(1180.,1650.,dist));
 }
 // Bound each transformed aircraft ray to the local model before entering

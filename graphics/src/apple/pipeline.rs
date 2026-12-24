@@ -199,7 +199,8 @@ fn apple_pipelines() {
 fn native_programs_never_trace_in_software() {
     let hardware = include_str!(concat!(env!("OUT_DIR"), "/hardware.metal"));
     let raster = include_str!(concat!(env!("OUT_DIR"), "/apple.metal"));
-    assert_eq!(hardware.matches("tracer.intersect(").count(), 3);
+    assert_eq!(hardware.matches("tracer.intersect(").count(), 5);
+    assert_eq!(hardware.matches("accept_any_intersection(true)").count(), 2);
     for name in ["nativeScene", "nativeRelief", "nativeVehicle"] {
         assert!(hardware.contains(&format!("primitive_acceleration_structure {name}")));
         assert!(!raster.contains(name));

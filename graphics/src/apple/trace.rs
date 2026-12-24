@@ -55,6 +55,7 @@ impl Store {
 pub(super) struct TraceBuilder {
     classes: [Store; CLASSES],
     terrain: Vec<[f32; 3]>,
+    indices: Vec<u32>,
     /// Number of building classes still accepted (finest dropped first).
     open: usize,
     cap: usize,
@@ -65,6 +66,7 @@ impl TraceBuilder {
         Self {
             classes: Default::default(),
             terrain: Vec::new(),
+            indices: Vec::new(),
             open: CLASSES,
             cap: device_cap(d),
         }
@@ -201,7 +203,7 @@ impl TraceBuilder {
             self.mobile_relief(crate::world::lighting::heights());
             m.cut as usize
         } else {
-            self.terrain.reserve(m.indices.len());
+            self.indices.reserve(m.indices.len());
             0
         };
         for tri in m.indices[first..].chunks_exact(3) {
@@ -216,6 +218,8 @@ impl TraceBuilder {
             }
             if rock(v[0].part) {
                 self.classes[0].push(p, rock_surface(&v, p));
+            } else if self.cap >= 7_500_000 {
+                self.indices.extend_from_slice(tri);
             } else {
                 self.terrain.extend(p.map(|a| a.to_array()));
             }
@@ -312,8 +316,8 @@ impl TraceBuilder {
 
     /// Drops whole detail classes, finest first, until under `cap`.
     fn fit(&mut self, cap: usize) {
-        let reserve = if !self.terrain.is_empty() {
-            self.terrain.len() / 3
+        let reserve = if !self.terrain.is_empty() || !self.indices.is_empty() {
+            (self.terrain.len() + self.indices.len()) / 3
         } else {
             if self.cap < 7_500_000 {
                 2_000_000
@@ -335,12 +339,13 @@ impl TraceBuilder {
         d: &metal::DeviceRef,
         q: &metal::CommandQueueRef,
         gate: &super::render::Gate,
+        survey: &metal::BufferRef,
         proxy: &Mesh,
         drone: &Mesh,
     ) -> Result<Trace, String> {
         super::ray::support(d)?;
         self.fit(self.cap);
-        let count = self.terrain.len() / 3;
+        let count = (self.terrain.len() + self.indices.len()) / 3;
         let total = self.buildings();
         if count + total > self.cap {
             return Err(format!(
@@ -349,48 +354,38 @@ impl TraceBuilder {
                 self.cap
             ));
         }
-        // Release the CPU staging vector before allocating the AS scratch.
-        let positions = super::render::buffer(d, bytemuck::cast_slice(&self.terrain))
-            .ok_or("relief buffer allocation")?;
-        drop(self.terrain);
-        let terrain = Rays::build_buffer(d, q, gate, positions, count)?;
-        eprintln!(
-            "A1 RT detail levels {:?} · relief {} · target {}",
-            self.classes.each_ref().map(Store::len),
-            terrain.triangles(),
-            self.cap
-        );
+        let levels = self.classes.each_ref().map(Store::len);
         if total == 0 {
             return Err("trace: no static triangles".into());
         }
         if total > (1 << 24) {
             return Err(format!("trace: {total} triangles exceed Metal limits"));
         }
-        let points = shared(d, (total * 36) as u64)?;
-        let surfaces = shared(d, (total * 16) as u64)?;
-        let (mut tp, mut ts) = (0usize, 0usize);
-        let stores = self.classes.iter_mut();
-        for store in stores {
-            unsafe {
-                let src: &[u8] = bytemuck::cast_slice(&store.points);
-                std::ptr::copy_nonoverlapping(
-                    src.as_ptr(),
-                    (points.contents() as *mut u8).add(tp),
-                    src.len(),
-                );
-                tp += src.len();
-                let src: &[u8] = bytemuck::cast_slice(&store.surfaces);
-                std::ptr::copy_nonoverlapping(
-                    src.as_ptr(),
-                    (surfaces.contents() as *mut u8).add(ts),
-                    src.len(),
-                );
-                ts += src.len();
-            }
-            store.clear();
-        }
-        debug_assert_eq!((tp, ts), (total * 36, total * 16));
+        // Build the largest AS before any other structures are resident.
+        // Each input class is consumed in the original primitive order.
+        let points = concatenate(
+            d,
+            total * 3,
+            self.classes
+                .each_mut()
+                .map(|v| std::mem::take(&mut v.points)),
+        )?;
         let rays = Rays::build_buffer(d, q, gate, points, total)?;
+        let surfaces = concatenate(d, total, self.classes.map(|v| v.surfaces))?;
+        let terrain = if self.cap >= 7_500_000 {
+            Rays::survey(d, q, gate, survey, &self.indices)?
+        } else {
+            let positions = super::render::buffer(d, bytemuck::cast_slice(&self.terrain))
+                .ok_or("relief buffer allocation")?;
+            drop(self.terrain);
+            Rays::build_buffer(d, q, gate, positions, count)?
+        };
+        eprintln!(
+            "A1 RT detail levels {:?} · relief {} · target {}",
+            levels,
+            terrain.triangles(),
+            self.cap
+        );
         let aircraft = [
             Vehicle::new(d, q, gate, proxy)?,
             Vehicle::new(d, q, gate, drone)?,
@@ -402,6 +397,34 @@ impl TraceBuilder {
             aircraft,
         })
     }
+}
+
+fn concatenate<T: bytemuck::Pod>(
+    d: &DeviceRef,
+    count: usize,
+    chunks: [Vec<T>; CLASSES],
+) -> Result<Buffer, String> {
+    let bytes = count
+        .checked_mul(std::mem::size_of::<T>())
+        .ok_or("ray: allocation overflow")?;
+    let out = shared(d, bytes as u64)?;
+    let mut offset = 0;
+    for chunk in chunks {
+        let src: &[u8] = bytemuck::cast_slice(&chunk);
+        assert!(src.len() <= bytes - offset);
+        // SAFETY: the new Shared allocation has no GPU users. The checked
+        // range belongs to this chunk only, and the sources are distinct.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src.as_ptr(),
+                out.contents().cast::<u8>().add(offset),
+                src.len(),
+            );
+        }
+        offset += src.len();
+    }
+    assert_eq!(offset, bytes);
+    Ok(out)
 }
 
 /// Triangle budget from the device's recommended working set (about a fifth

@@ -224,6 +224,22 @@ impl Scene {
             b.add(&terrain, true)
         }
         let land = Geometry::upload(d, terrain)?;
+        let outfit = world::outfit();
+        let airframe = world::aircraft_proxy(&outfit);
+        let drone = world::quad::model();
+        let trace = (|| -> Result<_, String> {
+            ray::support(d)?;
+            let trace = builder
+                .ok_or("RT unavailable")?
+                .finish(d, q, &gate, &land.v, &airframe, &drone)?;
+            eprintln!(
+                "SkyArc A1 Metal hardware RT • {} triangles",
+                trace.triangles()
+            );
+            Ok(trace)
+        })()
+        .map_err(|reason| eprintln!("SkyArc A1 RT OFF • {reason}"))
+        .ok();
         // Each channel uses the same horizon integral as the Dev survey. At
         // sea bake at the waterline, never at the height of the submerged bed.
         let side = world::lighting::RIDGE_SIDE;
@@ -260,9 +276,6 @@ impl Scene {
         drop(ridge);
         let (indices, water) = world::water::grid();
         let grid = buffer(d, bytemuck::cast_slice(&indices)).ok_or("water grid allocation")?;
-        let outfit = world::outfit();
-        let airframe = world::aircraft_proxy(&outfit);
-        let drone = world::quad::model();
         let cars = crate::traffic::for_map(true)
             .models
             .iter()
@@ -279,20 +292,12 @@ impl Scene {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let raster = Programs::new(d, false)?;
-        let rt = (|| -> Result<_, String> {
-            ray::support(d)?;
-            let pipes = Programs::new(d, true)?;
-            let trace = builder
-                .ok_or("RT unavailable")?
-                .finish(d, q, &gate, &airframe, &drone)?;
-            eprintln!(
-                "SkyArc A1 Metal hardware RT • {} triangles",
-                trace.triangles()
-            );
-            Ok((pipes, trace))
-        })()
-        .map_err(|reason| eprintln!("SkyArc A1 RT OFF • {reason}"))
-        .ok();
+        let rt = trace
+            .map(|trace| Programs::new(d, true).map(|pipes| (pipes, trace)))
+            .transpose()
+            .map_err(|reason| eprintln!("SkyArc A1 RT OFF • {reason}"))
+            .ok()
+            .flatten();
         let sampler = SamplerDescriptor::new();
         sampler.set_min_filter(MTLSamplerMinMagFilter::Linear);
         sampler.set_mag_filter(MTLSamplerMinMagFilter::Linear);
@@ -572,9 +577,15 @@ impl Scene {
                 });
             }
 
-            e.set_render_pipeline_state(&pipes.mirror_ridge);
             for tiles in [&self.land.scenery, &self.land.tiles] {
-                subset(&self.land, e, tiles, |t| visible(&sides, t));
+                reflected_runs(
+                    &self.land,
+                    e,
+                    tiles,
+                    &pipes.ridge,
+                    &pipes.mirror_ridge,
+                    |t| visible(&sides, t),
+                );
             }
             e.set_depth_stencil_state(&self.alpha);
             triangle(e, &pipes.sky, 3);

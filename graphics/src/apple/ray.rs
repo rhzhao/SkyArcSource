@@ -58,7 +58,7 @@ impl Rays {
         objc::rc::autoreleasepool(|| {
             let vertices = super::render::buffer(d, bytemuck::cast_slice(points))
                 .ok_or("ray: vertex buffer allocation failed")?;
-            build_inner(d, q, gate, vertices, triangles)
+            build_inner(d, q, gate, vertices, triangles, None)
         })
     }
 
@@ -80,9 +80,35 @@ impl Rays {
         if vertices.length() < (triangles * 36) as u64 {
             return Err("ray: vertex buffer shorter than triangle count".into());
         }
-        objc::rc::autoreleasepool(|| build_inner(d, q, gate, vertices, triangles))
+        objc::rc::autoreleasepool(|| build_inner(d, q, gate, vertices, triangles, None))
     }
 
+    /// Reuse the survey's unmodified position stream and keep only the
+    /// opaque terrain indices. The filter operates on whole source faces.
+    pub(super) fn survey(
+        d: &DeviceRef,
+        q: &CommandQueueRef,
+        gate: &super::render::Gate,
+        vertices: &metal::BufferRef,
+        indices: &[u32],
+    ) -> Result<Self, String> {
+        let stride = super::geometry::SURVEY_STRIDE;
+        if indices.is_empty()
+            || indices.len() % 3 != 0
+            || indices.len() / 3 > u32::MAX as usize
+            || indices
+                .iter()
+                .any(|&i| u64::from(i) >= vertices.length() / stride)
+        {
+            return Err("ray: invalid survey indices".into());
+        }
+        let triangles = indices.len() / 3;
+        let index = super::render::buffer(d, bytemuck::cast_slice(indices))
+            .ok_or("ray: survey index allocation")?;
+        objc::rc::autoreleasepool(|| {
+            build_inner(d, q, gate, vertices.to_owned(), triangles, Some(index))
+        })
+    }
     pub(super) fn bind(&self, encoder: &RenderCommandEncoderRef, slot: u64) {
         // setFragmentAccelerationStructure also makes it resident for the pass.
         encoder.set_fragment_acceleration_structure(slot, Some(&self.structure));
@@ -151,59 +177,72 @@ fn build_inner(
     gate: &super::render::Gate,
     vertices: Buffer,
     triangles: usize,
+    indices: Option<Buffer>,
 ) -> Result<Rays, String> {
-    let stride = std::mem::size_of::<[f32; 3]>() as u64; // packed_float3
-    let geometry = AccelerationStructureTriangleGeometryDescriptor::descriptor();
-    geometry.set_vertex_buffer(Some(&vertices));
-    geometry.set_vertex_buffer_offset(0);
-    geometry.set_vertex_stride(stride);
-    geometry.set_triangle_count(triangles as u64);
-    geometry.set_opaque(true);
-    let gobj = geometry.as_ptr() as *mut Object;
-    if responds(gobj, sel!(setVertexFormat:)) {
-        // macOS 13 / iOS 16; Float3 (packed) is also the default before that.
-        geometry.set_vertex_format(MTLAttributeFormat::Float3);
-    }
-    let geometry: AccelerationStructureGeometryDescriptor = geometry.into();
-    let primitive = PrimitiveAccelerationStructureDescriptor::descriptor();
-    primitive.set_geometry_descriptors(Array::from_slice(&[&*geometry]));
-
-    let sizes = d.acceleration_structure_sizes_with_descriptor(&primitive);
-    if sizes.acceleration_structure_size == 0 {
-        return Err("ray: Metal reported a zero-sized acceleration structure".into());
-    }
-    let full = new_structure(d, sizes.acceleration_structure_size)?;
-    let allocate = |size: u64, options: MTLResourceOptions| unsafe {
-        let raw: *mut Object = msg_send![d, newBufferWithLength:size options:options.bits()];
-        if raw.is_null() {
-            Err("ray: scratch allocation failed")
+    // Drain descriptor and command-buffer references before allocating the
+    // compacted structure. A Rust drop alone does not drain autoreleases.
+    let (full, capacity, size) = objc::rc::autoreleasepool(|| -> Result<_, String> {
+        let stride = std::mem::size_of::<[f32; 3]>() as u64; // packed_float3
+        let geometry = AccelerationStructureTriangleGeometryDescriptor::descriptor();
+        geometry.set_vertex_buffer(Some(&vertices));
+        geometry.set_vertex_buffer_offset(0);
+        if let Some(index) = indices.as_ref() {
+            geometry.set_index_buffer(Some(index));
+            geometry.set_index_type(metal::MTLIndexType::UInt32);
+            geometry.set_vertex_stride(super::geometry::SURVEY_STRIDE);
         } else {
-            Ok(Buffer::from_ptr(raw.cast()))
+            geometry.set_vertex_stride(stride);
         }
-    };
-    let scratch = allocate(
-        sizes.build_scratch_buffer_size.max(1),
-        MTLResourceOptions::StorageModePrivate,
-    )?;
-    let compacted = allocate(4, MTLResourceOptions::StorageModeShared)?;
-    // Pass 1: build + query compacted size.
-    let cb = q.new_command_buffer();
-    cb.set_label("SkyArc ray build");
-    let enc = cb.new_acceleration_structure_command_encoder();
-    enc.build_acceleration_structure(&full, &primitive, &scratch, 0);
-    enc.write_compacted_acceleration_structure_size(&full, &compacted, 0);
-    enc.end_encoding();
-    gate.commit(cb)?;
-    finished(cb, "build")?;
-    // The structure owns its copy now; release inputs before compaction so
-    // they never coexist with the compacted allocation.
-    drop(primitive);
-    drop(geometry);
-    drop(vertices);
-    drop(scratch);
+        geometry.set_triangle_count(triangles as u64);
+        geometry.set_opaque(true);
+        let gobj = geometry.as_ptr() as *mut Object;
+        if responds(gobj, sel!(setVertexFormat:)) {
+            // macOS 13 / iOS 16; Float3 (packed) is also the default before that.
+            geometry.set_vertex_format(MTLAttributeFormat::Float3);
+        }
+        let geometry: AccelerationStructureGeometryDescriptor = geometry.into();
+        let primitive = PrimitiveAccelerationStructureDescriptor::descriptor();
+        primitive.set_geometry_descriptors(Array::from_slice(&[&*geometry]));
 
-    let size = unsafe { *(compacted.contents() as *const u32) } as u64;
-    if size == 0 || size >= sizes.acceleration_structure_size {
+        let sizes = d.acceleration_structure_sizes_with_descriptor(&primitive);
+        if sizes.acceleration_structure_size == 0 {
+            return Err("ray: Metal reported a zero-sized acceleration structure".into());
+        }
+        let full = new_structure(d, sizes.acceleration_structure_size)?;
+        let allocate = |size: u64, options: MTLResourceOptions| unsafe {
+            let raw: *mut Object = msg_send![d, newBufferWithLength:size options:options.bits()];
+            if raw.is_null() {
+                Err("ray: scratch allocation failed")
+            } else {
+                Ok(Buffer::from_ptr(raw.cast()))
+            }
+        };
+        let scratch = allocate(
+            sizes.build_scratch_buffer_size.max(1),
+            MTLResourceOptions::StorageModePrivate,
+        )?;
+        let compacted = allocate(4, MTLResourceOptions::StorageModeShared)?;
+        // Pass 1: build + query compacted size.
+        let cb = q.new_command_buffer();
+        cb.set_label("SkyArc ray build");
+        let enc = cb.new_acceleration_structure_command_encoder();
+        enc.build_acceleration_structure(&full, &primitive, &scratch, 0);
+        enc.write_compacted_acceleration_structure_size(&full, &compacted, 0);
+        enc.end_encoding();
+        gate.commit(cb)?;
+        finished(cb, "build")?;
+        // The structure owns its copy now; release inputs before compaction so
+        // they never coexist with the compacted allocation.
+        drop(primitive);
+        drop(geometry);
+        drop(vertices);
+        drop(scratch);
+        drop(indices);
+
+        let size = unsafe { *(compacted.contents() as *const u32) } as u64;
+        Ok((full, sizes.acceleration_structure_size, size))
+    })?;
+    if size == 0 || size >= capacity {
         // Compaction would not help; keep the full structure.
         return Ok(Rays {
             structure: full,
@@ -211,7 +250,7 @@ fn build_inner(
         });
     }
 
-    // Pass 2: compact into a tight allocation; `full`/`scratch` drop after.
+    // Pass 2: only the full and compacted structures must coexist.
     let structure = new_structure(d, size)?;
     let cb = q.new_command_buffer();
     cb.set_label("SkyArc ray compact");

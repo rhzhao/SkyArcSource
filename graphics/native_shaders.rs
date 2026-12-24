@@ -37,6 +37,8 @@ fn scene(rt: bool) -> String {
  @group(0) @binding(12) var<uniform> nativeRelief:vec4f;
  @group(0) @binding(13) var<uniform> nativeVehicle:vec4f;
  @group(0) @binding(14) var<storage,read> vehicleColors:array<vec4f>;
+ fn reliefAny(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return nativeRelief.xy;}
+ fn nativeAny(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return nativeScene.xy;}
  fn reliefHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return nativeRelief.xy;}
  fn airHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return nativeVehicle.xy;}
  fn vehiclePaint(index:f32)->vec4f{return vehicleColors[u32(index)];}
@@ -49,6 +51,8 @@ fn scene(rt: bool) -> String {
         source.push_str(r#"
  fn nativeHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
  fn material(index:f32)->vec4f{return vec4f(0.);}
+ fn reliefAny(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
+ fn nativeAny(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
  fn reliefHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
  fn airHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
  fn vehiclePaint(index:f32)->vec4f{return vec4f(0.);}
@@ -216,9 +220,13 @@ fn compile(source: &str, rt: bool) -> String {
             ("nativeScene", "nativeHit"),
             ("nativeRelief", "reliefHit"),
             ("nativeVehicle", "airHit"),
+            ("nativeScene", "nativeAny"),
+            ("nativeRelief", "reliefAny"),
         ] {
             let ty = format!("constant metal::float4& {symbol}");
-            assert!(out.contains(&ty), "native argument {symbol} was removed");
+            if !query.ends_with("Any") {
+                assert!(out.contains(&ty), "native argument {symbol} was removed");
+            }
             out = out.replace(
                 &ty,
                 &format!("metal::raytracing::primitive_acceleration_structure {symbol}"),
@@ -240,6 +248,12 @@ fn compile(source: &str, rt: bool) -> String {
             assert_eq!(args.len(), 5);
             assert_eq!(args[4], symbol);
             let mut implementation = include_str!("src/apple/intersection.metal").to_string();
+            if query.ends_with("Any") {
+                implementation = implementation.replace(
+                    "auto hit = tracer.intersect",
+                    "tracer.accept_any_intersection(true);\n    auto hit = tracer.intersect",
+                );
+            }
             for (key, value) in [
                 "rayStart",
                 "rayVector",
