@@ -164,7 +164,11 @@
 
     func pendingTerrain(_ eye: Camera, pump: Bool) -> UInt8 {
       guard let ptr else { return 255 }
-      return mapPending(ptr, pump ? 1 : 0, Float(eye.x), Float(eye.y), Float(eye.z))
+      let status = mapPending(ptr, pump ? 1 : 0, Float(eye.x), Float(eye.y), Float(eye.z))
+      if status == 255 { return status }
+      // Signal a final direct frame if the last upscale failed asynchronously.
+      if fx?.failed == true { deferFX(); return 4 }
+      return fx?.inFlight == true ? status | 2 : status
     }
     // Only accessed from the serial render queue. Retry unsupported plans only
     // after a quality or size change. Both paths use identical depth coordinates.
@@ -237,7 +241,7 @@
     private func fail() {
       stop()
       presented = nil
-      remaining = false
+      remaining = 0
       if let request = pending {
         pending = nil
         locating = false
@@ -276,7 +280,7 @@
     private var presented: Frame?
     private var epoch = 0
     private var lastMotion = -Double.infinity
-    private var remaining = false
+    private var remaining: UInt8 = 0
     private var clock: Timer?
     private var active = false
     private var choice = Selection(period: 0)
@@ -380,19 +384,20 @@
                         output: screen, preview: preview, epoch: epoch)
       if pending == nil && presented == frame {
         if preview || !keys.isEmpty { return }
-        if remaining {
+        if remaining != 0 {
+          let pump = remaining & 1 != 0
           // Advance the worker queue without redrawing all architecture for each pair of tiles.
           busy = true
           engine.queue.async { [weak self, engine] in
-            let status = lease.active ? engine.pendingTerrain(eye, pump: true) : 0
+            let status = lease.active ? engine.pendingTerrain(eye, pump: pump) : 0
             if status == 255 { engine.reset() }
             DispatchQueue.main.async { [weak self] in
               guard let self else { return }
               self.busy = false
               guard lease.active else { return }
               if status == 255 { self.fail(); return }
-              self.remaining = status != 0
-              if status == 0 { self.presented = nil }
+              self.remaining = status
+              if pump && status & 1 == 0 || status == 4 { self.presented = nil }
             }
           }
           return
@@ -444,7 +449,8 @@
           if ok == 1 {
             self.transientFailures = 0
             self.presented = frame
-            self.remaining = terrain != 0
+            self.remaining = terrain
+            if terrain == 4 { self.presented = nil }
             if self.displayed != choice { self.displayed = choice }
           } else {
             self.presented = nil

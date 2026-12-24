@@ -10,6 +10,7 @@ use std::{
 };
 
 thread_local! {
+    static TRACKED: RefCell<Option<Vec<metal::CommandBuffer>>> = const { RefCell::new(None) };
     static NEXT: RefCell<Option<Arc<AtomicU32>>> = const { RefCell::new(None) };
 }
 
@@ -17,6 +18,25 @@ thread_local! {
 /// Receives elapsed microseconds between first and last GPU commands.
 pub fn sample_next(target: Option<Arc<AtomicU32>>) {
     NEXT.with(|slot| *slot.borrow_mut() = target);
+}
+
+/// Retain the Metal commands for a single synchronous queue submission.
+/// Unlike a wgpu fence, each status distinguishes success from retirement
+/// after an error. The caller releases these as soon as each frame retires.
+pub fn track_submission(submit: impl FnOnce()) -> Vec<metal::CommandBuffer> {
+    struct Scope;
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            TRACKED.with(|slot| slot.take());
+        }
+    }
+    TRACKED.with(|slot| {
+        assert!(slot.borrow().is_none());
+        *slot.borrow_mut() = Some(Vec::new());
+    });
+    let _scope = Scope;
+    submit();
+    TRACKED.with(|slot| slot.take().unwrap_or_default())
 }
 
 struct Interval {
@@ -30,6 +50,11 @@ pub(super) fn attach(commands: &[&super::CommandBuffer]) {
     if commands.is_empty() {
         return;
     }
+    TRACKED.with(|slot| {
+        if let Some(buffers) = slot.borrow_mut().as_mut() {
+            buffers.extend(commands.iter().map(|c| c.raw.to_owned()));
+        }
+    });
     let Some(target) = NEXT.with(|slot| slot.borrow_mut().take()) else {
         return;
     };

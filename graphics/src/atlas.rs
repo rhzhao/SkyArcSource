@@ -9,7 +9,7 @@
 //! - `atlas_draw`: 1 drawn; 0 transient surface or layout state, retry later;
 //!   -1 picking readback failed (the frame was submitted); -4 fatal, close the
 //!   instance; -5 cancelled because the host is no longer active.
-//! - `atlas_pending`: 0 settled, 1 pending, 255 failed.
+//! - `atlas_pending`: bit 0 terrain, bit 1 GPU still busy, 255 failed.
 //! - `atlas_gpu_us`: 0 when unavailable or failed.
 use crate::{
     gpu::{Gpu, Renderer, Settings, TimeOfDay},
@@ -67,6 +67,24 @@ struct Atlas {
     /// Set by a caught panic or a wgpu error/device-loss callback, from any
     /// thread. Never cleared.
     dead: Arc<AtomicBool>,
+    // Serial map queue only. A failed initial upload poisons the whole scene.
+    submitted: std::cell::RefCell<Vec<metal::CommandBuffer>>,
+}
+
+impl Atlas {
+    fn gpu_pending(&self) -> bool {
+        use metal::MTLCommandBufferStatus::{Completed, Error};
+        let mut commands = self.submitted.borrow_mut();
+        commands.retain(|cmd| match cmd.status() {
+            Completed => false,
+            Error => {
+                self.dead.store(true, Ordering::Release);
+                false
+            }
+            _ => true,
+        });
+        !commands.is_empty()
+    }
 }
 
 // Runs `f` and converts a panic into `fallback`, marking the instance dead so
@@ -170,6 +188,7 @@ unsafe extern "C" fn atlas_open(
             timer: timing::Timing::default(),
             size,
             dead: dead.clone(),
+            submitted: Default::default(),
         })))
     }));
     match opened {
@@ -226,7 +245,7 @@ unsafe extern "C" fn atlas_pending(ptr: *const Atlas, pump: u8, x: f32, y: f32, 
         } else {
             scene.map_pending()
         };
-        u8::from(pending)
+        u8::from(pending) | (u8::from(a.gpu_pending()) << 1)
     });
     // Tile uploads may have raised an uncaptured device error.
     if a.dead.load(Ordering::Acquire) {
@@ -381,6 +400,10 @@ fn draw(
         frame.queue = std::ptr::null_mut();
         frame.color = std::ptr::null_mut();
     }
+    a.gpu_pending();
+    if a.dead.load(Ordering::Acquire) {
+        return FATAL;
+    }
     // Before any heavy work.
     if !gate.open() {
         return CANCELLED;
@@ -527,9 +550,22 @@ fn draw(
         frame.queue = queue;
     }
     let cmd = encoder.finish();
+    if !gate.open() {
+        return CANCELLED;
+    }
     a.timer.start(true);
-    a.gpu.queue.submit(Some(cmd));
+    let submitted = w::hal::metal::flight_time::track_submission(|| {
+        a.gpu.queue.submit(Some(cmd));
+    });
     a.timer.finish();
+    if submitted.is_empty() {
+        a.dead.store(true, Ordering::Release);
+        return FATAL;
+    }
+    a.submitted.get_mut().extend(submitted);
+    if !gate.open() {
+        return CANCELLED;
+    }
     if let Some(frame) = present {
         frame.present();
     }
@@ -537,7 +573,9 @@ fn draw(
         return FATAL;
     }
     if let (Some(p), Some(samples)) = (pick, picks) {
-        if !p.resolve(&a.gpu, samples) {
+        // Wait for the copy, then check real Metal status before accepting a hit.
+        let resolved = p.resolve(&a.gpu, samples);
+        if a.gpu_pending() || !resolved {
             return PICK_FAILED;
         }
     }
@@ -607,6 +645,8 @@ fn atlas_review() {
         TimeOfDay::Night
     } else if std::env::var_os("ATLAS_SUNSET").is_some() {
         TimeOfDay::Sunset
+    } else if std::env::var_os("ATLAS_DUSK").is_some() {
+        TimeOfDay::Dusk
     } else {
         TimeOfDay::Day
     };
@@ -625,6 +665,14 @@ fn atlas_review() {
             .split_whitespace()
             .map(|s| s.parse().unwrap())
             .collect();
+        if std::env::var_os("ATLAS_SETTLE").is_some() {
+            let eye = Vec3::new(v[1], v[2], v[3]);
+            let start = std::time::Instant::now();
+            while scene.pump_map(&gpu, eye) {
+                assert!(start.elapsed().as_secs() < 30, "map did not settle");
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+        }
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         let view = target.create_view(&Default::default());
         scene.draw_map(

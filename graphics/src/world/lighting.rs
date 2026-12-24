@@ -5,15 +5,12 @@ use super::NODES;
 #[cfg(test)]
 use super::SPAN;
 use glam::Vec3;
+/// Build157 per-period look table (sun vectors, late-light switches, mirror fades).
+pub(crate) mod period;
 const RADIUS: f32 = (NODES / 2) as f32;
 
 pub fn light(day: bool) -> Vec3 {
-    if day {
-        Vec3::new(0.63, 0.92, 0.42)
-    } else {
-        Vec3::new(-0.46, 0.162, -1.)
-    }
-    .normalize()
+    Vec3::from_array(if day { period::DAY_SUN } else { period::LOW_SUN }).normalize()
 }
 
 pub fn heights() -> &'static [f32] {
@@ -69,7 +66,7 @@ impl Bake {
     // vector drives terrain, skyline bounds, canopy bins and visible sun.
     pub fn direction(self, day: bool) -> Vec3 {
         if self == Self::Sunset && !day {
-            Vec3::new(-0.285, 0.086, -1.).normalize()
+            Vec3::from_array(period::SUNSET_SUN).normalize()
         } else {
             light(day)
         }

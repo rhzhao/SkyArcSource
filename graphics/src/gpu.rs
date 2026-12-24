@@ -31,25 +31,21 @@ const SCENE: &str = concat!(
     include_str!("../shaders/spray.wgsl"),
     include_str!("../shaders/deck.wgsl")
 );
-fn mirror_weight(height: f32, night: bool, rays: bool) -> f32 {
-    // Day rays already resolve local geometry. Night and fallback keep
-    // the planar texture longer because it carries the city lights.
-    let (start, end) = if night {
-        (540., 1050.)
-    } else if rays {
-        (105., 200.)
-    } else {
-        (1180., 1900.)
-    };
-    let a = ((end - height) / (end - start)).clamp(0., 1.);
-    a * a * (3. - 2. * a)
+// Planar sea reflection by eye height. Ranges live in the period table:
+// one 540→1050 m fade for every period with scene rays (Build157), and
+// the Build156 RT-off flight ranges otherwise. Economy and map drag pass 0.
+fn mirror_weight(height: f32, time: TimeOfDay, rays: bool) -> f32 {
+    let look = time.look();
+    (if rays { look.mirror_with_rays } else { look.mirror_fallback }).weight(height)
 }
 
 #[test]
 fn mirror_fades_before_the_pass_stops() {
-    for night in [true, false] {
+    for time in [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset, TimeOfDay::Night] {
+        assert_eq!(mirror_weight(800., time, true), mirror_weight(800., TimeOfDay::Night, true));
+        assert!(mirror_weight(1051., time, true) == 0. && mirror_weight(539., time, true) == 1.);
         for rays in [true, false] {
-            let w = |h| mirror_weight(h, night, rays);
+            let w = |h| mirror_weight(h, time, rays);
             assert_eq!(w(0.), 1.);
             assert_eq!(w(2171.), 0.);
             for h in 0..2200 {
@@ -525,24 +521,18 @@ impl TimeOfDay {
     pub fn daylight(self) -> bool {
         self == Self::Day
     }
+    /// Central per-period look (world/lighting/period.rs).
+    pub(crate) fn look(self) -> world::lighting::period::Look {
+        world::lighting::period::look(self)
+    }
     fn bake(self) -> world::lighting::Bake {
-        use world::lighting::Bake;
-        match self {
-            Self::Night => Bake::Night,
-            Self::Sunset => Bake::Sunset,
-            _ => Bake::Sun(self.daylight()),
-        }
+        self.look().ridges
     }
     fn sun(self) -> Vec3 {
         self.bake().direction(self.daylight())
     }
     fn intensity(self) -> f32 {
-        match self {
-            Self::Day => 1.,
-            Self::Dusk => 0.24,
-            Self::Sunset => 0.12,
-            Self::Night => 0.,
-        }
+        self.look().intensity
     }
 }
 impl From<bool> for TimeOfDay {
@@ -1321,7 +1311,12 @@ impl Renderer {
         let map = session.is_none();
         let preview = map && !settings.fx;
         let rays = session.is_none_or(|v| v.rays) && !settings.economy && !preview;
-        let district_shadows = map || !rays;
+        // Build157: the settled map lights the ground exactly like balanced
+        // flight (scene rays, no raster district cache). Economy and drag
+        // keep the shared raster path, as economy flight does.
+        let district_shadows = !rays;
+        // Shader flag (canopy_origin.z): raster district cache, no aircraft.
+        let map_raster = map && !rays;
         // Freeze tile residency across a stereo pair and any companion display.
         let (focus, drift) = s.streaming_focus(settings.camera, eye);
         if advance_terrain {
@@ -1370,7 +1365,7 @@ impl Renderer {
         let main_planes = planes(vp);
         // The normal non-RT fallback draws a second scene out to 1.9 km.
         // Economy uses the analytic water shading without a mirror pass.
-        let mirror_mix = if settings.economy || preview { 0. } else { mirror_weight(s.p.y + eye.y, night, rays) };
+        let mirror_mix = if settings.economy || preview { 0. } else { mirror_weight(s.p.y + eye.y, settings.time_of_day, rays) };
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
         let mirror_mix = if std::env::args().any(|a| a == "--profile-simulator")
             && std::env::args().any(|a| a == "--skip-mirror")
@@ -1382,6 +1377,7 @@ impl Renderer {
         let empty=sky_sim::Frame{tick:0,side_g:0.,state:[0.;76],extra:[0.;20],end:sky_sim::End::Flying};
         let f = session.map_or(&empty,Session::cur);
         let quad=session.is_some_and(Session::is_quad);
+        let look = settings.time_of_day.look();
         let sun = settings.time_of_day.sun();
         let light = Mat4::orthographic_rh(-12., 12., -12., 12., 0.01, 2250.)
             * Mat4::look_at_rh(sun * 32., Vec3::ZERO, Vec3::Y);
@@ -1393,7 +1389,7 @@ impl Renderer {
             (focus.z / 192.).round() as i32,
             settings.time_of_day,
         );
-        // Map mode shares a detailed raster shadow across quality modes and gestures.
+        // Economy and map drag share the detailed raster shadow cache.
         let changed = self
             .shadow_cell
             .replace((district_shadows && !night).then_some(cell))
@@ -1438,7 +1434,7 @@ impl Renderer {
             ],
             atmosphere: [
                 visibility,
-                u8::from(settings.time_of_day == TimeOfDay::Sunset) as f32,
+                look.purple_sky,
                 if night || settings.economy || preview { 0. } else { world::lighting::eclipse(s.p, sun) },
                 mirror_mix,
             ],
@@ -1477,8 +1473,8 @@ impl Renderer {
             district: district.to_cols_array(),
             eye: eye.extend(s.time).to_array(),
             origin: s.p.extend(0.).to_array(),
-            canopy_origin: [crown_origin.x, crown_origin.y, u8::from(map) as f32, 0.],
-            sun: sun.extend(settings.time_of_day.intensity()).to_array(),
+            canopy_origin: [crown_origin.x, crown_origin.y, u8::from(map_raster) as f32, look.bits() as f32],
+            sun: sun.extend(look.intensity).to_array(),
             controls: s.act,
             flap: [s.flap[0], s.flap[1], 0., u8::from(quad) as f32],
             tail: [s.tail[0], s.tail[1], -0.012, 5.52],
@@ -1526,7 +1522,7 @@ impl Renderer {
             count += 1;
         }
         let mut spray_count = count;
-        if settings.fx && settings.time_of_day == TimeOfDay::Sunset {
+        if settings.fx && look.coast_spray {
             spray_count += self.coast.borrow_mut().gather(
                 s.p + eye,
                 s.p,
@@ -1586,7 +1582,7 @@ impl Renderer {
             (false, &self.shadow, &self.shade_pipe),
             (true, &self.district, &self.district_pipe),
         ] {
-            if night || (is_scene && (!district_shadows || !changed)) || (!is_scene && map) {
+            if night || (is_scene && (!district_shadows || !changed)) || (!is_scene && map_raster) {
                 continue;
             }
             let mut p = encoder.begin_render_pass(&w::RenderPassDescriptor {
@@ -1600,6 +1596,11 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            // The settled map has no aircraft: the cleared depth keeps
+            // flight_sun unshadowed while it shares the flight shader path.
+            if !is_scene && map {
+                continue;
+            }
             if rays && !is_scene {
                 p.set_pipeline(&self.solar_pipe);
                 p.set_bind_group(0, &self.group, &[]);

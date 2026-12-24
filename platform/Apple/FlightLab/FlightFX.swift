@@ -11,6 +11,10 @@
     private let display: MTLRenderPipelineState
     private var lastSubmission: MTLCommandBuffer?
     var failed: Bool { lastSubmission?.status == .error }
+    var inFlight: Bool {
+      guard let status = lastSubmission?.status else { return false }
+      return status != .completed && status != .error
+    }
 
     init?(device: MTLDevice, input: CGSize, output: CGSize, format: MTLPixelFormat) {
       guard MTLFXSpatialScalerDescriptor.supportsDevice(device),
@@ -106,6 +110,7 @@
   final class FlightFX {
     init?(device: MTLDevice, input: CGSize, output: CGSize, format: MTLPixelFormat) { return nil }
     var failed: Bool { true }
+    var inFlight: Bool { false }
     func submit(_ frame: ArcFXFrame, _ layer: CAMetalLayer) -> Bool { false }
     enum Outcome { case presented, noDrawable, failed }
     func present(_ frame: ArcFXFrame, _ layer: CAMetalLayer, active: () -> Bool = { true }) -> Outcome { .failed }
