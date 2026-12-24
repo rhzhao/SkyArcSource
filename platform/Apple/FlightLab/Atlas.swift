@@ -997,7 +997,7 @@
       }.buttonStyle(.plain).preferredColorScheme(.dark)
         .fileExporter(
           isPresented: $showingExport, document: exportFile, contentType: .json,
-          defaultFilename: exportingTrace ? "SkyArc-运行诊断-151" : "SkyArc-地图标注-151"
+          defaultFilename: exportingTrace ? "SkyArc-运行诊断-152" : "SkyArc-地图标注-152"
         ) {
           result in
           switch result {

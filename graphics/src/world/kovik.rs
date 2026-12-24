@@ -433,7 +433,7 @@ fn atlas_cell(x: f32, z: f32) -> Option<usize> {
 }
 
 pub(crate) fn zone(x: f32, z: f32) -> u8 {
-    let zones: &[u8; 1280 * 1280] = atlas!("zones.bin");
+    let zones: &[u8; 1280 * 1280] = include_bytes!("../../assets/atlas152/zones.bin");
     atlas_cell(x, z).map_or(0, |i| zones[i])
 }
 
@@ -466,7 +466,7 @@ fn fractional_positions_on_the_south_edge_stay_in_the_last_row() {
 
 pub(super) fn components(m: &mut Mesh, instance: bool) {
     // The fused packet excludes every superseded 143 site, including shared sites.
-    let mut pack = Pack::open(atlas!("fused.z"));
+    let mut pack = Pack::open(include_bytes!("../../assets/atlas152/fused.z"));
     append_region(m, instance, &mut pack);
     pack.append(&mut m.lights);
     assert!(pack.done());
@@ -499,21 +499,21 @@ pub(crate) fn districts(m: &mut Mesh, mut emit: impl FnMut(Mesh)) {
         return;
     }
     macro_rules! district {
-        ($n:literal) => {
+        ($dir:literal, $n:literal) => {
             (
-                include_bytes!(concat!("../../assets/atlas150/", $n, ".z")),
-                include_bytes!(concat!("../../assets/atlas150/", $n, ".lights")),
+                include_bytes!(concat!("../../assets/", $dir, "/", $n, ".z")),
+                include_bytes!(concat!("../../assets/", $dir, "/", $n, ".lights")),
             )
         };
     }
     let layers: [(&[u8], &[u8]); 7] = [
-        district!("01"),
-        district!("02"),
-        district!("03"),
-        district!("04"),
-        district!("05"),
-        district!("06"),
-        district!("07"),
+        district!("atlas150", "01"),
+        district!("atlas150", "02"),
+        district!("atlas152", "03"),
+        district!("atlas152", "04"),
+        district!("atlas150", "05"),
+        district!("atlas152", "06"),
+        district!("atlas150", "07"),
     ];
     for (bytes, lights) in layers {
         append_city(m, true, bytes, Some(&mut emit));

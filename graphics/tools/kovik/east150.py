@@ -508,6 +508,9 @@ def _build(m,site,access,number):
     distance,k,w,d,door,curb,slope = access
     f = r.docks.Frame(m,x,z,yaw+k*pi/2)
     family = choose(m,g,tuple(_TYPES))
+    if getattr(m,'revision152',False):
+        # Keep the surveyed addresses and neighbours' 151 silhouettes.
+        family = m.east_styles[round(x,3),round(z,3)]
     style = _TYPES[family]
     use,year,wall,metal,*_,change = style
     rng = random.Random(zlib.crc32(g.wkb))
@@ -563,7 +566,17 @@ def eastside(m):
     obstacles = [site[0] for site in sites]
     high = sum(site[-2] for site in sites)
     assert (len(sites),high)==(114,30)
+    if getattr(m,'revision152',False):
+        import csv
+        with (r.ROOT/'reports/world150/inventory.csv').open(encoding='utf-8-sig') as f:
+            m.east_styles={(float(b['x']),float(b['z'])):b['family'] for b in csv.DictReader(f)}
     for index,site in enumerate(sites,1):
+        if getattr(m,'revision152',False):
+            key = round(site[1]), round(site[2])
+            if key in {(3189,-3193),(3186,-3154),(3181,-3113),(3119,-3129),(3101,-3388),(3079,-3550)}:
+                continue
+            if key in {(3183,-3327),(3190,-3290)}:
+                site=(*site[:-1],(site[-1]+1)//2)
         access = _front(site,roads,obstacles)
         if not access:
             access = min(opt for s in range(-35,36) if s and

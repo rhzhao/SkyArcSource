@@ -1235,6 +1235,10 @@ def sports(m, revision=None):
 
     hard = unary_union([arena_site, INDOOR, st_site, OUTDOOR])
     blocked = [hard.buffer(-0.5), drive.buffer(5.5), *[c.buffer(0.5) for c in courts]]
+    if revised:
+        lawn = unary_union([LineString([plan.marks[i][0],plan.marks[i][-1]]).buffer(13,cap_style=2)
+                            for i in (43,44)])
+        blocked.append(lawn.buffer(4))
     paths = []
     margin = []
 
@@ -1261,7 +1265,7 @@ def sports(m, revision=None):
     # 147 links to the streets, then the 147 paths 11-13.
     for w in walk_lines:
         walk(w, 7.5, lamps=22)
-    for i in (11, 12, 13):
+    for i in (() if revised else (11, 12, 13)):
         walk(G(r.P["paths"][i]), 3.4, "c1b79e")
     a0 = promenade.coords[0]
     westdoor = nearest_points(INDOOR, Point(1700, -3650))[0]
@@ -1272,9 +1276,14 @@ def sports(m, revision=None):
     # West walk passes between the second and third 147 sculptures to the edge road.
     gap = (1576, -3431.5)
     join = nearest_points(r.edge_road, Point(gap))[0]
-    walk(LineString([(1717,-3414) if revised else entry, (1640, -3414), gap, (join.x, join.y)]), 6.0, lamps=22)
+    if revised:
+        walk(LineString([(1644,-3414),gap,(join.x,join.y)]),6,lamps=22)
+        walk(LineString([(1710,-3526),(1798,-3526),(1770,-3250),(1621,-3250)]),5,lamps=25)
+        walk(LineString([(1710,-3526),(1683,-3250)]),5,lamps=25)
+    else:
+        walk(LineString([entry, (1640, -3414), gap, (join.x, join.y)]), 6.0, lamps=22)
     a1 = promenade.coords[-1]
-    walk(LineString([a1, (1672, -3440)]), 4.2, lamps=20)
+    walk(LineString([a1,(1613,-3528),(1604,-3450),(1596,-3414)] if revised else [a1,(1672,-3440)]), 4.2, lamps=20)
 
     # 147 sculpture walk and 148 flower beds.
     discs = []
@@ -1342,9 +1351,8 @@ def sports(m, revision=None):
     # Receiver for the spill footprint on sand outside the playing lines.
     from landscape150 import drape as sand_drape
     if revised:
-        lawn = unary_union([LineString([plan.marks[i][0],plan.marks[i][-1]]).buffer(13,cap_style=2)
-                            for i in (43,44)])
         surface = plan.park.union(st_site.buffer(4)).difference(cut)
+        assert surface.buffer(.01).covers(lawn), lawn.difference(surface).area
         lawn = surface.intersection(lawn)
         sand_drape(m,lawn,'72964c',50,.14)
         sand_drape(m,surface.difference(lawn),'c0bfb9',65,.12)

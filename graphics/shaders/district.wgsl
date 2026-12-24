@@ -127,6 +127,18 @@ fn district_paving(a:vec4f,p:vec3f,fp:f32,n:vec3f,light:f32)->vec3f{
  if k==50. {
    return park_turf(p.xz);
  }
+ if k==66. || k==65. {
+    let uv=rotate(p.xz,.13)*.24;
+    let gap=abs(fract(uv)-.5);
+    let joint=curb_line(min(gap.x,gap.y),.009,fp*.24);
+    return c*(.93+.09*noise(floor(uv))+.05*noise(p.xz*1.35)-.23*joint*(1.-smoothstep(.15,1.6,fp)));
+ }
+ if k==67. {
+    var uv=rotate(p.xz,.06)*vec2f(1.14,2.6);
+    uv.x+=.5*(floor(uv.y)%2.);
+    let gap=abs(fract(uv+.5)-.5);
+    return c*(.83+.27*noise(floor(uv))-.28*curb_line(min(gap.x,gap.y),.042,fp)*(1.-smoothstep(.1,.65,fp)));
+ }
  if k==48. {
    let grain=mix(noise(p.xz*13.),.5,smoothstep(.026,.15,fp));
    return c*(.79+.24*noise(p.xz*.36)+.19*grain);

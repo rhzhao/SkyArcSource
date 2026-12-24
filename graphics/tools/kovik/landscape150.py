@@ -1056,6 +1056,9 @@ def island(m):
     m.trees = [t for t in m.trees
                if not ground.intersects(Point(t[0], t[2])) and r.island_road.distance(Point(t[0], t[2])) > 15]
     land = r.area(18).difference(r.unite(r.a.lake.buffer(13), r.island_road.buffer(9.8), r.channels))
+    if getattr(m,'revision152',False):
+        from revision152 import course as boundary
+        ground = boundary.difference(r.a.lake.buffer(5))
     course = golf(m, ground, [((2322, -2642), (2454, -2723)), ((2460, -2681), (2604, -2750)),
                               ((2617, -2756), (2780, -2805)), ((2582, -2796), (2334, -2762))],
                   18, access=r.island_road, land=land, reach=9.3)
