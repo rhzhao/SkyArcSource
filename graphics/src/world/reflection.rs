@@ -15,6 +15,31 @@ pub(super) struct Shell {
     tint: [f32; 4],
 }
 
+/// One entry of the grid and every place it was written to, in vec4 units. A volume
+/// spanning several cells is repeated in each of them.
+#[allow(dead_code)] // read by gpu/demolition.rs
+pub(crate) struct Placed<T> {
+    pub(crate) record: T,
+    pub(crate) at: Vec<u32>,
+}
+/// Same order and length as Mesh::shells and Mesh::lamps. Market screens are left out.
+#[allow(dead_code)]
+#[derive(Default)]
+pub(crate) struct Sites {
+    pub(crate) shells: Vec<Placed<[[f32; 4]; 3]>>,
+    pub(crate) lamps: Vec<Placed<[f32; 4]>>,
+}
+
+impl Shell {
+    fn record(&self) -> [[f32; 4]; 3] {
+        [
+            self.center.extend(self.axis.x).to_array(),
+            self.extent.extend(self.axis.y).to_array(),
+            self.tint,
+        ]
+    }
+}
+
 #[cfg(all(test, feature = "survey143"))]
 impl Shell {
     pub(super) fn is_market_counter(&self) -> bool {
@@ -61,12 +86,18 @@ impl super::Mesh {
             tint,
         });
     }
-    pub fn reflection_grid(&self) -> Vec<[f32; 4]> {
+    /// Where reflection_grid() puts the boxes and lamps, for editing its buffer in place.
+    #[allow(dead_code)]
+    pub(crate) fn reflection_sites(&self) -> Sites {
+        self.reflection_records().1
+    }
+    /// Cell headers and the records they point to, without the solar bounds and tail.
+    fn reflection_records(&self) -> (Vec<[f32; 4]>, Sites) {
         assert_eq!(super::SPAN * 2., STEP * SIDE as f32);
         let mut data = vec![[0f32; 4]; CELLS];
         let bin = |v: f32| (((v + super::SPAN) / STEP).floor() as usize).min(SIDE - 1);
-        let visit = |f: &mut dyn FnMut(usize, Shell)| {
-            for &shell in self.shells.iter().chain(&self.screens) {
+        let visit = |f: &mut dyn FnMut(usize, usize, Shell)| {
+            for (id, &shell) in self.shells.iter().chain(&self.screens).enumerate() {
                 let a = shell.axis.abs();
                 // Include the contact falloff strip in adjacent cells. The ray
                 // traversal still intersects the original, unexpanded box.
@@ -74,23 +105,23 @@ impl super::Mesh {
                 let p = shell.center;
                 for z in bin(p.z - e.y)..=bin(p.z + e.y) {
                     for x in bin(p.x - e.x)..=bin(p.x + e.x) {
-                        f(z * SIDE + x, shell);
+                        f(z * SIDE + x, id, shell);
                     }
                 }
             }
         };
-        visit(&mut |i, b| {
+        visit(&mut |i, _, b| {
             data[i][1] += 1.;
             data[i][2] = data[i][2].max(b.center.y + b.extent.y);
         });
         // Store local light positions immediately after the oriented boxes.
         // The fraction of header.y is count / 256, leaving floor(y) as
         // the original box count. No additional bindings or full-map grid.
-        let mut lamps = std::collections::BTreeMap::<usize, Vec<glam::Vec4>>::new();
-        for &light in &self.lamps {
+        let mut lamps = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+        for (id, light) in self.lamps.iter().enumerate() {
             for z in bin(light.z - 35.)..=bin(light.z + 35.) {
                 for x in bin(light.x - 35.)..=bin(light.x + 35.) {
-                    lamps.entry(z * SIDE + x).or_default().push(light);
+                    lamps.entry(z * SIDE + x).or_default().push(id);
                 }
             }
         }
@@ -106,18 +137,38 @@ impl super::Mesh {
         }
         assert!(end < 1 << 24);
         data.resize(end, [0.; 4]);
-        visit(&mut |i, b| {
+        let mut sites = Sites {
+            shells: self
+                .shells
+                .iter()
+                .map(|b| Placed {
+                    record: b.record(),
+                    at: vec![],
+                })
+                .collect(),
+            lamps: self
+                .lamps
+                .iter()
+                .map(|p| Placed {
+                    record: p.to_array(),
+                    at: vec![],
+                })
+                .collect(),
+        };
+        visit(&mut |i, id, b| {
             let at = (data[i][0] + 3. * data[i][3]) as usize;
             data[i][3] += 1.;
-            data[at] = b.center.extend(b.axis.x).to_array();
-            data[at + 1] = b.extent.extend(b.axis.y).to_array();
-            data[at + 2] = b.tint;
+            data[at..at + 3].copy_from_slice(&b.record());
+            if let Some(shell) = sites.shells.get_mut(id) {
+                shell.at.push(at as u32);
+            }
         });
         for (i, lights) in lamps {
             let h = data[i];
             let first = h[0] as usize + 3 * h[1] as usize;
-            for (j, p) in lights.into_iter().enumerate() {
-                data[first + j] = p.to_array();
+            for (j, id) in lights.into_iter().enumerate() {
+                data[first + j] = self.lamps[id].to_array();
+                sites.lamps[id].at.push((first + j) as u32);
             }
         }
         // The fourth header word is scratch while filling, then bounds
@@ -125,6 +176,10 @@ impl super::Mesh {
         for h in &mut data[..CELLS] {
             h[3] = 0.;
         }
+        (data, sites)
+    }
+    pub fn reflection_grid(&self) -> Vec<[f32; 4]> {
+        let (mut data, _) = self.reflection_records();
         // Conservative height bounds for real-time ray queries. The survey
         // shares a grid across both sun directions, flights only need one.
         for day in [true, false] {
@@ -217,6 +272,42 @@ fn sun_corridors_cover_receivers_in_empty_cells() {
     }
     m.bake = super::lighting::Bake::Night;
     assert!(m.reflection_grid()[..CELLS].iter().all(|h| h[3] == 0.));
+}
+
+#[test]
+fn sites_name_every_copy_of_a_box_or_lamp() {
+    let mut m = super::Mesh::default();
+    // One box in a corner of four cells, one alone, a market screen, two lamps.
+    m.reflector(
+        Vec3::new(0., 9., 0.),
+        Vec3::new(20., 18., 12.),
+        Vec3::X,
+        [1.; 4],
+    );
+    m.reflector(Vec3::new(288., 9., 288.), Vec3::splat(8.), Vec3::Z, [2.; 4]);
+    m.market_screen(
+        Vec3::new(9., 3., 9.),
+        Vec3::new(4., 1., 4.),
+        Vec3::X,
+        [3.; 4],
+    );
+    m.lamps.push(glam::Vec4::new(3., 28., 3., 22.));
+    m.lamps.push(glam::Vec4::new(290., 28., 290., 22.));
+    let (sites, grid) = (m.reflection_sites(), m.reflection_grid());
+    assert_eq!((sites.shells.len(), sites.lamps.len()), (2, 2));
+    assert_eq!((sites.shells[0].at.len(), sites.shells[1].at.len()), (4, 1));
+    for shell in &sites.shells {
+        for &at in &shell.at {
+            assert_eq!(grid[at as usize..at as usize + 3], shell.record);
+        }
+    }
+    for lamp in &sites.lamps {
+        assert!(!lamp.at.is_empty());
+        assert!(lamp.at.iter().all(|&at| grid[at as usize] == lamp.record));
+    }
+    let copies = |r: &[f32; 4]| grid.iter().filter(|v| *v == r).count();
+    assert_eq!(copies(&sites.shells[0].record[0]), 4);
+    assert_eq!(copies(&sites.lamps[0].record), sites.lamps[0].at.len());
 }
 
 #[cfg(all(test, feature = "survey143"))]
