@@ -752,7 +752,7 @@ impl Trial {
             ext.flush()?;
         }
         let mut ext = io::BufWriter::new(fs::File::create(self.path.join("route218.csv"))?);
-        writeln!(ext,"serial,arm,library,uploads,charged,planar,hidden_sea,batches,candidates,tris,candidate_tris,requested,actual,library_sha256,resources,library_origin")?;
+        writeln!(ext,"serial,arm,library,uploads,charged,planar,hidden_sea,batches,candidates,tris,candidate_tris,requested,actual,library_sha256,resources,library_origin,used231,skipped231,base_tiles,base_tris,base_draws,half_base_tiles,half_base_tris,half_base_draws,face_tiles,face_tris,face_draws,half_face_tiles,half_face_tris,half_face_draws")?;
         let arm=super::lab218::arm();
         let requested=super::lab218::requested();
         let requested=if requested.bytes().all(|b|b.is_ascii_alphanumeric()) {requested} else {"INVALID"};
@@ -762,8 +762,11 @@ impl Trial {
             let (s,(n,b,m))=r.sample218;
             let sha=super::lab218::lib_sha(s.library);
             let origin=super::lab218::lib_origin(s.library);
-            writeln!(ext,"{},{arm:?},{},{n},{b},{},{},{},{},{},{},{requested},{actual},{sha},{resources},{origin}",i+1,s.library,m as u8,
+            write!(ext,"{},{arm:?},{},{n},{b},{},{},{},{},{},{},{requested},{actual},{sha},{resources},{origin}",i+1,s.library,m as u8,
                 s.hidden_sea as u8,s.batches,s.rejected,s.selected,s.triangles)?;
+            write!(ext,",{},{}",s.used231,s.skip231 as u8)?;
+            for x in s.city231.iter().flatten(){write!(ext,",{}",x)?;}
+            writeln!(ext)?;
         }
         ext.flush()?;
         self.write_rows(self.path.join("flight.csv"), &self.frames, &stamps)?;

@@ -1365,6 +1365,19 @@ impl Scene {
             && sea.peek().is_some()
             && self.proof218.as_ref().is_some_and(|r|r.hidden(v.vp, eye, absolute, cutoff));
         self.planar_encoded = u.atmosphere[3] > 0. && sea.peek().is_some() && !self.experiment218.hidden_sea;
+        let ablate231=super::lab218::ablate231();
+        let act231=if ablate231!=0 && measured && !map && !v.map && !v.preview && !quad && !arc49
+            && v.period==0 && time==TimeOfDay::Day && v.quality==1 && hardware.is_some() && u.origin[3]==0.
+            && self.experiment218.library==2 && super::lab218::actual_for(2)=="F" && !self.v3_active
+            && (!matches!(ablate231,2|4|5) || pipes.diag231.is_some()) {
+            ablate231
+        } else {0};
+        // Overwrite the exact same mirror surface even on an otherwise skipped frame.
+        if act231==6 {
+            self.experiment218.skip231=self.planar_encoded;
+            self.planar_encoded=false;
+            pass("Planar placeholder",Some(&t.mirror),None).end_encoding();
+        }
         if self.planar_encoded {
             let rev = u.mirror();
             let sides = planes(Mat4::from_cols_array(&rev.vp));
@@ -1764,9 +1777,50 @@ impl Scene {
                 for ix in draws { m.draw(e, ix.clone()); }
             }
         } else {
+            if act231!=0 && mode219.is_none() {
+            let main231=if matches!(act231,2|4|5) {pipes.diag231.as_ref().unwrap_or(&pipes.facade)} else {&pipes.facade};
+            let half231=act231==3;
+            // Caller supplies the diagnostic flight selector (H or KH only).
+            let applied231 = half231 && measured && !map && !v.map && !v.preview
+                && !quad && !arc49 && v.period == 0 && v.quality == 1
+                && hardware.is_some() && u.origin[3] == 0. && mode219.is_none();
+            // Rows: base, facade. Columns: F tiles/tris/draws, H tiles/tris/draws.
+            // Compute both on the same selected tiles, independent of the arm.
+            let mut city231 = [[0u64; 6]; 2];
+            for m in &self.city {
+                e.set_render_pipeline_state(if m.facade { main231 } else { town });
+                let counts231 = &mut city231[usize::from(m.facade)];
+                let mut full_end231 = None;
+                let mut half_end231 = None;
+                subset(m, e, &m.scenery, |t| {
+                    if !visible(&clip, t) || !range(t, detail) {
+                        return false;
+                    }
+                    // Page-local IDs. Alternate within each group of eight,
+                    // reversing the phase in the next group (omit IDs 7 and 8).
+                    let keep231 = ((t.id ^ (t.id >> 3)) & 1) == 0;
+                    let tris231 = u64::from((t.far.end - t.far.start) / 3);
+                    counts231[0] += 1;
+                    counts231[1] += tris231;
+                    counts231[2] += u64::from(full_end231 != Some(t.far.start));
+                    full_end231 = Some(t.far.end);
+                    if keep231 {
+                        counts231[3] += 1;
+                        counts231[4] += tris231;
+                        counts231[5] += u64::from(half_end231 != Some(t.far.start));
+                        half_end231 = Some(t.far.end);
+                    }
+                    !applied231 || keep231
+                });
+            }
+
+            self.experiment218.used231=if applied231==half231 {act231} else {0};
+            self.experiment218.city231=city231;
+            } else {
             for m in &self.city {
                 e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
                 subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
+            }
             }
         }
         if v3_tap {

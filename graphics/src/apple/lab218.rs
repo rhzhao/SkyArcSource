@@ -61,6 +61,24 @@ impl Arm {
         (ARMS.into_iter().find(|x| x.name() == raw).unwrap_or(Self::A), raw)
     }
 }
+
+static ABLATE231: OnceLock<u8> = OnceLock::new();
+// No preference, map, menu or photo entry. Invalid or unknown combinations are inactive.
+fn select231(args: &[String], valid: bool) -> u8 {
+    if !valid { return 0; }
+    let raw: Vec<_> = args.iter().filter(|s|s.starts_with("--")).collect();
+    if raw.len()!=6 {return 0;}
+    let value=|key:&str| args.windows(2).find(|p|p[0]==key).map(|p|p[1].as_str());
+    if value("--duo")!=Some("nora") || value("--only-period")!=Some("0")
+        || value("--quality")!=Some("1") || value("--experiment219")!=Some("F")
+        || !value("--run").is_some_and(|r|r.starts_with("ArcF231-")) { return 0; }
+    match value("--ablate") {
+        Some("f")=>1,Some("facade-color")=>2,Some("half-blocks")=>3,
+        Some("wall-constant")=>4,Some("facade-no-rt")=>5,Some("no-planar")=>6,
+        _=>0,
+    }
+}
+pub(super) fn ablate231() -> u8 { ABLATE231.get().copied().unwrap_or(0) }
 static ACTIVE: OnceLock<Arm> = OnceLock::new();
 static REQUESTED: OnceLock<String> = OnceLock::new();
 static TRIAL: OnceLock<bool> = OnceLock::new();
@@ -73,6 +91,8 @@ pub(super) fn init(args:&[String], trial:bool) {
     TRIAL.get_or_init(|| trial);
     RT_OFF.get_or_init(|| args.iter().any(|s| s == "--rt-off"));
     RECOVER.get_or_init(|| args.iter().any(|s| s == "--meter-recover"));
+    let a231=*ABLATE231.get_or_init(||select231(args, trial && arm==Arm::F && table::STATE=="on"));
+    if a231!=0 { eprintln!("Duo231 selected={a231}"); }
     diag_init(args);
     if trial {
         eprintln!("Duo219 arm={arm:?} requested={} libraries={} table={}",
@@ -85,6 +105,9 @@ pub(super) fn arm()->Arm { ACTIVE.get().copied().unwrap_or_default() }
 pub(super) struct Stats {
     pub library: u8,
     pub hidden_sea: bool,
+    pub used231: u8,
+    pub skip231: bool,
+    pub city231: [[u64;6];2],
     pub batches: u32,
     pub rejected: u32,
     pub triangles: u64,
@@ -102,6 +125,24 @@ pub(super) fn reject(b:&[f32;6], origin:Vec3, planes:&[Vec4;6])->bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nora_231_only() {
+        let s="--run ArcF231-F-test --duo nora --only-period 0 --quality 1 --experiment219 F --ablate ";
+        let pick=|a:&str, ok|select231(&a.split_whitespace().map(str::to_string).collect::<Vec<_>>(),ok);
+        for (i,key) in ["f","facade-color","half-blocks","wall-constant","facade-no-rt","no-planar"].iter().enumerate() {
+            let ok=format!("{s}{key}");
+            assert_eq!(pick(&ok,true), (i+1) as u8);
+            assert_eq!(pick(&ok,false),0);
+            for tail in [" --ablate f"," --map"," --arc49"," --rt-off"," --meter"," --diag219 use"," --preview"," --motion219 1-30"] {
+                assert_eq!(pick(&(ok.clone()+tail),true),0);
+            }
+            for (a,b) in [("nora","nora-photos"),("period 0","period 1"),("quality 1","quality 2"),("219 F","219 A"),("ArcF231-", "old")] {
+                assert_eq!(pick(&ok.replace(a,b),true),0);
+            }
+        }
+        assert_eq!(pick(s,true),0);
+        assert_eq!(pick(&(s.to_string()+"unknown"),true),0);
+    }
     #[test]
     fn normal_launch_cannot_override() {
         let args = |name:&str| vec!["--experiment219".to_string(), name.to_string()];
