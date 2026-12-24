@@ -633,6 +633,7 @@ pub struct Renderer {
     land: Geometry,
     places: Vec<Geometry>,
     shore: mirror_gate::Shore,
+    mirror_pace: std::cell::Cell<mirror_gate::Pace>,
     terrain: std::cell::RefCell<stream::Stream>,
     vehicles: Vec<Vehicle>,
     canopy: w::RenderPipeline,
@@ -1303,6 +1304,7 @@ impl Renderer {
             land,
             places,
             shore,
+            mirror_pace: Default::default(),
             terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
             vehicles,
             canopy,
@@ -1895,19 +1897,23 @@ impl Renderer {
             // Flight with scene rays only. The map, RT-off flight and night
             // keep their original submission.
             let started = std::time::Instant::now();
-            let gate = (rays && !night && session.is_some() && mirror_gate::enabled()).then(|| {
+            let pace = self.mirror_pace.get();
+            let flight = rays && !night && session.is_some();
+            let budget = if flight { pace.budget() } else { 0 };
+            let gate = (budget > 0).then(|| {
                 mirror_gate::Gate::new(&self.shore, &mirror_gate::View {
                     vp, eye, origin: s.p, cutoff,
                     strong_waves: look.strong_waves,
                     screen: self.dim,
                     mirror: mirror_size(self.dim),
-                })
+                }, budget)
             }).flatten();
+            let sky = gate.as_ref().map(mirror_gate::Gate::bands);
             let mask_us = started.elapsed().as_micros();
             let mut original = 0;
             let mut sees = |bounds: &[Option<[Vec3; 2]>], i: usize, t: &Tile| {
                 original += t.far.len() as u32 / 3;
-                gate.as_ref().is_none_or(|g| g.sees(bounds[i].as_ref()))
+                gate.as_ref().is_none_or(|g| g.sees(bounds.get(i).and_then(Option::as_ref)))
             };
             let mut sent = [0; 2];
             for page in &self.places {
@@ -1928,10 +1934,15 @@ impl Renderer {
                     |i, t| in_view(&reflection_planes, t) && sees(bounds, i, t));
                 sent = [sent[0] + n[0], sent[1] + n[1]];
             }
-            mirror_gate::log(sent[0], original, sent[1], mask_us);
+            let sky_saved = sky.as_ref().map_or(0., |s| s.1);
+            if flight && (gate.is_some() || budget == 0) {
+                let tris_saved = 1. - sent[0] as f32 / original.max(1) as f32;
+                self.mirror_pace.set(pace.next(tris_saved, sky_saved));
+            }
+            mirror_gate::log(gate.as_ref(), sent, original, sky_saved, mask_us);
             r.set_pipeline(&self.reflected[1]);
-            if let Some(gate) = &gate {
-                for [x, y, w, h] in gate.bands() {
+            if let Some((bands, _)) = &sky {
+                for &[x, y, w, h] in bands {
                     r.set_scissor_rect(x, y, w, h);
                     r.draw(0..3, 0..1);
                 }
