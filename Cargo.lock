@@ -1491,6 +1491,7 @@ dependencies = [
  "pollster",
  "serde",
  "serde_json",
+ "sky-lod",
  "sky-replay",
  "sky-sim",
  "sky-view",
@@ -1507,6 +1508,10 @@ dependencies = [
  "sky-sim",
  "sky-view",
 ]
+
+[[package]]
+name = "sky-lod"
+version = "0.1.0"
 
 [[package]]
 name = "sky-replay"

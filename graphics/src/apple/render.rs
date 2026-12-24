@@ -148,6 +148,8 @@ pub(super) struct View {
     pub preview: bool,
     pub map: bool,
     pub rays: bool,
+    /// How far the city may deviate where it is far away.
+    pub detail: super::distant::Detail,
 }
 pub(super) fn texture(
     d: &DeviceRef,
@@ -320,6 +322,10 @@ pub(super) struct Renderer {
     pub disable_rt: bool,
     submitted: VecDeque<CommandBuffer>,
     no_fx: bool,
+    /// GPU seconds and number of finished frames since the last readout.
+    spent: (f64, u32),
+    /// Until when that is counted. Frames overlap on the GPU.
+    counted: f64,
 }
 impl Renderer {
     pub fn new(layer: MetalLayer) -> Result<Self, String> {
@@ -377,6 +383,8 @@ impl Renderer {
             disable_rt: false,
             submitted: VecDeque::new(),
             no_fx: false,
+            spent: (0., 0),
+            counted: 0.,
         })
     }
     pub(super) fn abort_v3(&mut self,why:&str) {
@@ -431,7 +439,15 @@ impl Renderer {
                     self.surface = None;
                     changed = true;
                 }
-                MTLCommandBufferStatus::Completed => {}
+                MTLCommandBufferStatus::Completed => {
+                    // SAFETY: plain properties of a finished command buffer.
+                    let (a, b): (f64, f64) = unsafe { (msg_send![&**c, GPUStartTime], msg_send![&**c, GPUEndTime]) };
+                    if a > 0. && b > a {
+                        self.spent.0 += (b - a.max(self.counted)).max(0.);
+                        self.spent.1 += 1;
+                        self.counted = self.counted.max(b);
+                    }
+                }
                 _ => break,
             }
             self.submitted.pop_front();
@@ -472,6 +488,32 @@ impl Renderer {
     }
     pub fn ready(&self) -> bool {
         self.scene.is_some()
+    }
+    /// Mean GPU milliseconds per frame since the last call, and what the far
+    /// city looks like right now.
+    /// Other pages or another setting than the numbers on the screen tell?
+    pub fn changed_over(&self, shown: &mut super::distant::Readout) -> bool {
+        let Some(s) = &self.scene else { return false };
+        let r = super::distant::Readout { gpu_ms: shown.gpu_ms, ..s.distant.readout() };
+        let other = (r.on, r.ready, r.expected, r.tolerance > 0.) != (shown.on, shown.ready, shown.expected, shown.tolerance > 0.)
+            || (r.tolerance - shown.tolerance).abs() > 0.05;
+        if other {
+            *shown = r;
+        }
+        other
+    }
+    /// Another flight begins: the menu and the map before it do not count.
+    pub fn start_over(&mut self) {
+        self.spent = (0., 0);
+        if let Some(s) = &self.scene {
+            s.distant.forget();
+        }
+    }
+    pub fn readout(&mut self) -> super::distant::Readout {
+        let (s, n) = std::mem::take(&mut self.spent);
+        let mut r = self.scene.as_ref().map(|s| s.distant.readout()).unwrap_or_default();
+        r.gpu_ms = if n > 0 { (s * 1e3 / f64::from(n)) as f32 } else { 0. };
+        r
     }
     pub fn supports_rt(&self) -> bool {
         !self.disable_rt && self.scene.as_ref().is_some_and(|s| s.supports_rt())

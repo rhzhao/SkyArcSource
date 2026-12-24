@@ -1,6 +1,7 @@
 //! Apple client. The host only forwards events and lends its Metal layer.
 #![allow(unexpected_cfgs)]
 mod camera;
+mod distant;
 mod effects;
 mod frame;
 mod fx;
@@ -96,6 +97,8 @@ enum Action {
     Quad(bool),
     /// 158 「天气与反射」: 0 clear, 1 sea mist, 2 gusts.
     Weather(u8),
+    /// 远处简化: index into `Detail::ALL`.
+    Distant(u8),
     /// 158 「能见度」: 0 follows weather, 1 16 km, 2 8 km, 3 3.5 km.
     Visibility(u8),
     /// 158 route menu (`deck.choose`): preset 1–20 = `DEMOS` index + 1.
@@ -169,6 +172,9 @@ struct Ui {
     mode: u8,
     period: u8,
     quality: u8,
+    /// How far away the city is simplified. See distant.rs.
+    detail: distant::Detail,
+    far: distant::Readout,
     rt: bool,
     fps: u32,
 
@@ -309,6 +315,10 @@ impl Client {
         solar219::init(&args, trial.is_some() && lab218::arm() == lab218::Arm::A);
         let trial=if v3::init(&args,trial.is_some()){trial}else{None};
         let drone = trial.is_none() && args.iter().any(|s| s == "--drone");
+        // Trials, captures and gauges keep the shipping meshes they were made
+        // with, and nothing else may run beside them.
+        let plain = trial.is_some() || args.iter().any(|s| matches!(s.as_str(), "--verify" | "--verify-tour" | "--duo" | "--map-cut219"));
+        distant::WANTED.store(!plain, std::sync::atomic::Ordering::Relaxed);
         let arc49 = cfg!(any()) && !drone && trial.as_ref().map_or_else(
             || args.iter().any(|s| s == "--arc49"), |t| t.inspecting_arc49());
         let mut c = Self {
@@ -350,6 +360,13 @@ impl Client {
             preview: None,
             toast: None,
         };
+        if !plain {
+            #[cfg(target_os = "ios")]
+            let n = host::distant_default(None);
+            #[cfg(not(target_os = "ios"))]
+            let n = 0u8;
+            c.ui.detail = distant::Detail::ALL[usize::from(n).min(3)].0;
+        }
         #[cfg(target_os = "ios")]
         if c.trial.is_none() && !c.verify {
             c.ui.left = host::control_default(true, None);
@@ -374,6 +391,7 @@ impl Client {
         }
         self.active = on;
         self.frames = 0;
+        self.gpu.readout();
         self.last_fps = Instant::now();
         if cfg!(target_os = "ios") {
             self.gpu.foreground(on);
@@ -513,6 +531,13 @@ impl Client {
                     self.ui.weather = s.weather;
                 }
             }
+            Distant(n) => {
+                self.ui.detail = distant::Detail::ALL[usize::from(n).min(3)].0;
+                #[cfg(target_os = "ios")]
+                if self.trial.is_none() && !self.verify {
+                    host::distant_default(Some(n));
+                }
+            }
             Visibility(range) => {
                 if let Some(s) = self.session.as_mut() {
                     s.visibility = range.min(3);
@@ -545,6 +570,9 @@ impl Client {
                     s.paused = !s.paused;
                     self.ui.paused = s.paused;
                     self.last = Instant::now();
+                    self.frames = 0;
+                    self.last_fps = self.last;
+                    self.gpu.readout();
                     if s.paused {
                         self.release_controls()
                     }
@@ -606,6 +634,8 @@ impl Client {
         }
         self.ui.mode = 2;
         self.frames = 0;
+        self.gpu.start_over();
+        self.ui.far = Default::default();
         self.last_fps = Instant::now();
         self.ui.fps = 0;
         self.ui.paused = false;
@@ -1119,6 +1149,7 @@ impl Client {
             quality: self.ui.quality,
             preview: self.preview.is_some(),
             map: self.ui.mode == 1,
+            detail: if self.trial.is_some() || self.verify { Default::default() } else { self.ui.detail },
             rays: self.gpu.supports_rt()
                 && self.rt
                 && self.ui.quality != 0
@@ -1192,7 +1223,8 @@ impl Client {
                 self.ui.fps =
                     (self.frames as f32 / (now - self.last_fps).as_secs_f32()).round() as u32;
                 self.last_fps = now;
-                self.frames = 0
+                self.frames = 0;
+                self.ui.far = self.gpu.readout();
             }
         }
         if self.ui.rt != v.rays {
@@ -1267,7 +1299,11 @@ impl Client {
             }
         }
         if !self.redraw {
-            self.frames += 1
+            self.frames += 1;
+            // Paused, the numbers would stay those of the frame before.
+            if !fly && self.ui.mode == 2 && self.gpu.changed_over(&mut self.ui.far) {
+                self.dirty = true;
+            }
         }
     }
 }

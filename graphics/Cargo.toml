@@ -11,6 +11,7 @@ sky-view={ path="../crates/sky-view" }
 sky-replay = { path = "../apps/sky-replay" }
 sky-sim = { path = "../crates/sky-sim" }
 sky-world = { path = "../crates/sky-world" }
+sky-lod = { path = "../crates/sky-lod" }
 wgpu = { optional=true, version = "24.0", default-features = false, features = ["metal","wgsl"] }
 glam = "0.29"
 bytemuck = {version = "1", features = ["derive"]}

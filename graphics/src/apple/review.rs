@@ -47,7 +47,7 @@ fn capture(d: &DeviceRef, q: &CommandQueueRef, s: &mut Scene, dir: &Path) {
                 quality: if economy { 0 } else { 1 },
                 preview: false,
                 map: n <= 32 || n >= 45,
-                rays: rays && !economy,
+                rays: rays && !economy, detail: Default::default(),
             };
             let mut session = None;
             if tw {
@@ -210,7 +210,7 @@ thread_local! {
     static PASSES: std::cell::RefCell<Option<PassTimes>> = const { std::cell::RefCell::new(None) };
 }
 
-fn setup_passes(d: &DeviceRef) {
+pub(super) fn setup_passes(d: &DeviceRef) {
     let Some(path) = std::env::var_os("SKYARC_STAGE_TIMES") else {
         return;
     };
@@ -265,7 +265,7 @@ pub(super) fn observe(pass: &RenderPassDescriptorRef, name: &str) {
         }
     });
 }
-fn record(n: u8, idx: usize, cpu_ms: f64) {
+pub(super) fn record(n: u8, idx: usize, cpu_ms: f64) {
     use std::io::Write;
     PASSES.with(|p| {
         let mut p = p.borrow_mut();
@@ -394,7 +394,7 @@ fn moving_camera() {
                 quality: 1,
                 preview: false,
                 map: id == 3,
-                rays: true,
+                rays: true, detail: Default::default(),
             };
             type Submitted = (CommandBuffer, u32, f64, Vec3, Option<SampledFrame>);
             let mut live = VecDeque::new();
@@ -507,7 +507,7 @@ fn duo_pulse() {
                     quality: 1,
                     preview: false,
                     map: false,
-                    rays: true,
+                    rays: true, detail: Default::default(),
                 };
                 let ms = (local * 1000.).round() as u32;
                 let mut times = Vec::new();
@@ -715,7 +715,7 @@ fn shader_cycle() {
                             quality: 1,
                             preview: false,
                             map: false,
-                            rays: true,
+                            rays: true, detail: Default::default(),
                         };
                         let time = [
                             crate::period::TimeOfDay::Day,

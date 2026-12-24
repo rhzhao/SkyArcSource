@@ -77,7 +77,7 @@ fn review_conditions() {
                             quality: 1,
                             preview: false,
                             map: false,
-                            rays: rt,
+                            rays: rt, detail: Default::default(),
                         };
                         let time = [
                             crate::period::TimeOfDay::Day,
@@ -212,7 +212,7 @@ fn compare_night_libraries() {
                 route::fly(&mut flight, leg, tm);
                 let v = View {
                     eye, vp, pose: flight.sample(), camera: 0, period: 3,
-                    quality: 1, preview: false, map: false, rays: true,
+                    quality: 1, preview: false, map: false, rays: true, detail: Default::default(),
                 };
                 let order = if (leg + pose) % 2 == 0 { "ANNA" } else { "NAAN" };
                 for (slot, arm) in order.chars().enumerate() {
@@ -275,7 +275,7 @@ fn review_airport() {
             pose.wheel= if i==7 {[0.;4]} else {[0.08,0.16,0.16,0.]};
             let vp = Mat4::perspective_infinite_reverse_rh(43f32.to_radians(),1536./1081.,0.55)
                 * Mat4::look_at_rh(eye, Vec3::new(0.,-0.35,0.),Vec3::Y);
-            let v=View{eye,vp,pose,camera:0,period,quality,preview:false,map:false,rays:rt};
+            let v=View{eye,vp,pose,camera:0,period,quality,preview:false,map:false,rays:rt,detail:Default::default()};
             for frame in 0..3 {
                 objc::rc::autoreleasepool(||{
                     if frame==2 {scene.invalidate_shadows();}

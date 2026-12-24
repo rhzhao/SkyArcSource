@@ -40,6 +40,7 @@ fn pack<S, T: Pod>(
     input: &[S],
     convert: impl Fn(&S) -> T,
     gp219_out: &mut u32,
+    spare: u64,
 ) -> Result<Buffer, String> {
     let bytes = input
         .len()
@@ -50,7 +51,7 @@ fn pack<S, T: Pod>(
         *gp219_out=super::gp219::crc(&[0u32]);
         return store(d, &[0_u32]);
     }
-    let dst = super::render::shared(d, bytes as u64)?;
+    let dst = super::render::shared(d, bytes as u64 + spare)?;
     let ptr = dst.contents().cast::<T>();
     if ptr.is_null() {
         return Err("unmapped Metal buffer".into());
@@ -92,16 +93,22 @@ pub(super) struct Geometry {
     generation219: u64,
     witness219: Option<Buffer>,
     cuts219: Option<Box<([usize; 3], v219::Page)>>,
+    /// Bytes behind the vertices of this mesh, see distant.rs.
+    spare: u64,
 }
 impl Geometry {
     pub fn upload(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
-        Self::page(d, m, false)
+        Self::page(d, m, false, 0)
     }
-    pub fn district(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
+    /// With room behind the vertices for `spare` more bytes. See distant.rs.
+    pub fn base(d: &DeviceRef, m: Mesh, spare: u64) -> Result<Self, String> {
+        Self::page(d, m, false, spare)
+    }
+    pub fn district(d: &DeviceRef, m: Mesh, spare: u64) -> Result<Self, String> {
         let compact = FacadeVertex::supports(&m);
-        Self::page(d, m, compact)
+        Self::page(d, m, compact, spare)
     }
-    fn page(d: &DeviceRef, m: Mesh, facade: bool) -> Result<Self, String> {
+    fn page(d: &DeviceRef, m: Mesh, facade: bool, spare: u64) -> Result<Self, String> {
         let gp219_input = super::gp219::mesh(&m);
         let count = m.vertices.len();
         use super::lab218::Arm;
@@ -121,17 +128,24 @@ impl Geometry {
             None
         };
         let (mut gp_v,mut gp_i)=(0u32,0u32);
-        let v = if facade {
-            pack(d,&m.vertices,FacadeVertex::encode,&mut gp_v)?
+        let mut fill = |spare: u64| if facade {
+            pack(d,&m.vertices,FacadeVertex::encode,&mut gp_v,spare)
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
-            pack(d,&m.vertices,SurveyVertex::quantize,&mut gp_v)?
+            pack(d,&m.vertices,SurveyVertex::quantize,&mut gp_v,spare)
         } else {
             gp_v=if m.vertices.is_empty(){super::gp219::crc(&[0u32])}else{gp219_input[0]};
-            store(d, &m.vertices)?
+            store(d, &m.vertices)
         };
+        // The coarser versions are an extra. Without room for them the page
+        // is made as ever, and distant.rs leaves it alone.
+        let (v, spare) = match fill(spare) {
+            Err(_) if spare > 0 => (fill(0)?, 0),
+            v => (v?, spare),
+        };
+        let spare = if facade || !m.tiles.is_empty() || !m.scenery.is_empty() { spare } else { 0 };
         drop(m.vertices);
         let (i, index_type) = if count <= 65536 {
-            (pack(d,&m.indices,|&i| i as u16,&mut gp_i)?, MTLIndexType::UInt16)
+            (pack(d,&m.indices,|&i| i as u16,&mut gp_i,0)?, MTLIndexType::UInt16)
         } else {
             gp_i=if m.indices.is_empty(){super::gp219::crc(&[0u32])}else{gp219_input[1]};
             (store(d, &m.indices)?, MTLIndexType::UInt32)
@@ -142,7 +156,7 @@ impl Geometry {
         });
         Ok(Self {
             gp219_input,
-            gp219_packed: [v.length(),gp_v as u64,i.length(),gp_i as u64,
+            gp219_packed: [v.length()-spare,gp_v as u64,i.length(),gp_i as u64,
                 if index_type==MTLIndexType::UInt16 {2} else {4},facade as u64],
             v,
             i,
@@ -159,6 +173,7 @@ impl Geometry {
             generation219,
             witness219,
             cuts219,
+            spare,
         })
     }
     pub(super) fn cuts219(&self) -> Option<&v219::Page> {
@@ -169,7 +184,7 @@ impl Geometry {
             && self.witness_indices219().1.length() == u64::from(self.len) * u64::from(self.index_bytes219())
             && !buffers.contains(&0)
             && table.matches(&self.scenery, self.len, self.generation219, self.main_index_bytes219(),
-                             [self.v.length(), self.i.length()]))
+                             [self.v.length() - self.spare, self.i.length()]))
             .then_some(table)
     }
 

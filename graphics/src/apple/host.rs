@@ -65,6 +65,22 @@ pub(super) fn control_default(hand: bool, change: Option<bool>) -> bool {
     })
 }
 
+/// 「远处简化」 as an index into `Detail::ALL`. Never set means the first.
+#[cfg(target_os = "ios")]
+pub(super) fn distant_default(change: Option<u8>) -> u8 {
+    // SAFETY: as above.
+    autoreleasepool(|| unsafe {
+        let defaults: Id = msg_send![class!(NSUserDefaults), standardUserDefaults];
+        let key: Id = msg_send![class!(NSString), stringWithUTF8String: c"skyarc.distant".as_ptr()];
+        if let Some(n) = change.filter(|_| !super::render::map_cut219::read_only()) {
+            let _: () = msg_send![defaults, setInteger: n as isize forKey: key];
+            return n;
+        }
+        let n: isize = msg_send![defaults, integerForKey: key];
+        n.clamp(0, 3) as u8
+    })
+}
+
 /// Report one transition onto the dry-thrust stop, matching the old slider.
 #[cfg(target_os = "ios")]
 pub(super) fn throttle_click() {

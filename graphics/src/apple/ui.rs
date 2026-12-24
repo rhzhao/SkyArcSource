@@ -2033,6 +2033,19 @@ fn monitor(c: &mut Canvas, s: &Ui, lay: &Layout) {
             format!("RT  {}", if s.rt { "SCENE" } else { "OFF" }),
             if s.rt { SEA } else { SECONDARY },
         ),
+        (if s.far.gpu_ms > 0. { format!("GPU {:.1} ms", s.far.gpu_ms) } else { "GPU —".into() }, WHITE),
+        (
+            if s.far.tolerance > 0. {
+                format!("远处 {:.2}px {:.1}M", s.far.tolerance, s.far.triangles as f32 / 1e6)
+            } else if !s.far.on {
+                "远处 关闭".into()
+            } else if s.far.ready < s.far.expected {
+                format!("远处 载入 {}/{}", s.far.ready, s.far.expected)
+            } else {
+                "远处 无数据".into()
+            },
+            if s.far.tolerance > 0. { SEA } else { SECONDARY },
+        ),
     ];
     let lh = 14.0;
     let ph = 12.0 + lh * lines.len() as f32 + 2.0 * (lines.len() - 1) as f32;
@@ -2306,7 +2319,7 @@ fn left_page(flyout: u8) -> bool {
 
 /// Title, parent page and rows of a flyout page.
 /// Pages: 1 飞行场景, 2 飞行设置, 3 画质, 4 天气与反射, 5 触控布局,
-/// 6 能见度, 7 观景机位, 8 机场与山海, 9 飞行演示.
+/// 6 能见度, 7 观景机位, 8 机场与山海, 9 飞行演示, 10 远处简化.
 fn pages(s: &Ui) -> (&'static str, Option<u8>, Vec<Row>) {
     use Action::*;
     let seated = !s.drone && s.view == 7;
@@ -2393,6 +2406,15 @@ fn pages(s: &Ui) -> (&'static str, Option<u8>, Vec<Row>) {
                 })
                 .collect(),
         ),
+        10 => (
+            "远处简化",
+            Some(2),
+            super::distant::Detail::ALL
+                .iter()
+                .enumerate()
+                .map(|(i, d)| check(d.1, Glyph::Building, s.detail.number() == i, Distant(i as u8)))
+                .collect(),
+        ),
         5 => (
             "触控布局",
             Some(2),
@@ -2434,6 +2456,7 @@ fn pages(s: &Ui) -> (&'static str, Option<u8>, Vec<Row>) {
                     RANGE[(s.range as usize).min(3)],
                     6,
                 ),
+                page("远处简化", Glyph::Building, super::distant::Detail::ALL[s.detail.number()].1, 10),
             ];
             if s.drone {
                 rows.push(item(
@@ -2738,7 +2761,7 @@ fn apple_hit_regions() {
             ..Ui::default()
         });
     }
-    for flyout in 1..=9 {
+    for flyout in 1..=10 {
         for drone in [false, true] {
             states.push(Ui {
                 mode: 2,
@@ -3132,7 +3155,7 @@ fn legacy_route_menus() {
 #[test]
 fn every_menu_row_is_reachable() {
     let mut states = vec![];
-    for flyout in 1..=9u8 {
+    for flyout in 1..=10u8 {
         for (drone, live, route, view) in [
             (false, false, 14, 7),
             (false, true, 1, 0),

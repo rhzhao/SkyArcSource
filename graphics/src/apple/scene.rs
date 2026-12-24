@@ -47,7 +47,7 @@ fn daylight_matches_only_validated_periods_and_frames() {
     let mut u = Uniforms::zeroed();
     let mut v = View { pose: crate::session::Sample::map(Vec3::ZERO, 1.),
         eye: Vec3::ZERO, vp: Mat4::IDENTITY, quality: 1, period: 0,
-        preview: false, rays: true, map: false, camera: 0 };
+        preview: false, rays: true, map: false, camera: 0, detail: Default::default() };
     u.optics[0] = 1.;
     for t in [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset, TimeOfDay::Night] {
         u.sun = t.sun().extend(t.look().intensity).to_array();
@@ -192,6 +192,7 @@ pub(super) struct Scene {
     inputs: Inputs,
     block_count: usize,
     city: Vec<Geometry>,
+    pub(super) distant: super::distant::Distant,
     land: Geometry,
     stream: Stream,
     settle_at: Option<(Vec3, Vec3)>,
@@ -517,12 +518,23 @@ impl Scene {
         let mut builder = can_trace.then(|| TraceBuilder::new(d));
         let mut city = world::map_settlements(true, bake, Some(127));
         let mut pages = vec![];
+        // Coarser versions of the same pages, unpacked while the first
+        // frames are already on screen.
+        let mut distant = vec![];
+        let sealed = |page: usize, m: &world::Mesh| super::distant::Distant::sealed(page).filter(|f| f.matches(page, &m.vertices, &m.indices));
         world::kovik::districts(&mut city, |m| {
             super::lab218::digest_mesh(1, &m);
             if let Some(b) = builder.as_mut() {
                 b.add(&m, false)
             }
-            pages.push(Geometry::district(d, m));
+            let (page, count) = (pages.len() + 1, m.vertices.len());
+            let file = sealed(page, &m);
+            let g = Geometry::district(d, m, file.as_ref().map_or(0, |f| f.extra()));
+            if let (Some(file), Ok(g)) = (file, &g) {
+                let stride = if g.facade { geometry::FACADE_STRIDE } else { geometry::SURVEY_STRIDE } as usize;
+                distant.push(super::distant::Job { page, file, v: g.v.clone(), stride, shipping: count * stride });
+            }
+            pages.push(g);
         });
         let mut pages = pages.into_iter().collect::<Result<Vec<_>, _>>()?;
         if let Some(b) = builder.as_mut() {
@@ -538,7 +550,13 @@ impl Scene {
         super::lab218::digest_mesh(2, &city);
         let mut blocks = city.reflection_grid();
         let block_count = blocks.len();
-        pages.insert(0, Geometry::upload(d, city)?);
+        let (file, count) = (sealed(0, &city), city.vertices.len());
+        pages.insert(0, Geometry::base(d, city, file.as_ref().map_or(0, |f| f.extra()))?);
+        if let Some(file) = file {
+            let stride = geometry::SURVEY_STRIDE as usize;
+            distant.push(super::distant::Job { page: 0, file, v: pages[0].v.clone(), stride, shipping: count * stride });
+        }
+        let distant = super::distant::Distant::new(d, distant);
         let (terrain, heights) = world::terrain_for(bake);
         super::lab218::digest_mesh(3, &terrain);
         if let Some(b) = builder.as_mut() {
@@ -748,6 +766,7 @@ impl Scene {
             inputs,
             block_count,
             city: pages,
+            distant,
             land,
             stream: Stream::new(bake),
             settle_at: None,
@@ -836,9 +855,13 @@ impl Scene {
         ids
     }
     pub fn streaming(&self) -> bool {
-        self.stream.pending()
+        self.stream.pending() || self.distant.busy()
     }
     pub fn pump(&mut self, d: &DeviceRef) -> bool {
+        // A paused picture changes over as well.
+        if self.distant.poll(&self.city) {
+            return true;
+        }
         let Some((focus, drift)) = self.settle_at else {
             return false;
         };
@@ -1378,6 +1401,10 @@ impl Scene {
             self.planar_encoded=false;
             pass("Planar placeholder",Some(&t.mirror),None).end_encoding();
         }
+        // Everything that is not a flight keeps the shipping meshes.
+        self.distant.poll(&self.city);
+        let far = self.distant.begin(if map || v.map || v.preview { Default::default() } else { v.detail }, night);
+        let sharp = |vp: &Mat4, size: [u32; 2]| 0.5 * vp.row(1).truncate().length() * size[1] as f32;
         if self.planar_encoded {
             let rev = u.mirror();
             let sides = planes(Mat4::from_cols_array(&rev.vp));
@@ -1417,7 +1444,17 @@ impl Scene {
                 proxy.draw(e, 0..end);
             }
 
-            for m in &self.city {
+            if let Some(tolerance) = far {
+                let vp = Mat4::from_cols_array(&rev.vp);
+                let eye = super::distant::Eye { sides: &sides, origin: s.p, at: absolute * Vec3::new(1., -1., 1.), centre: absolute, cutoff, scale: sharp(&vp, mirror_size(t.size)) };
+                self.distant.draw(e, &self.city, &eye, tolerance, true, |facade, dry| e.set_render_pipeline_state(match (facade, dry) {
+                    (true, true) => &pipes.facade,
+                    (true, false) => &pipes.facade_mirror,
+                    (false, true) => &pipes.town,
+                    (false, false) => &pipes.mirror_land,
+                }));
+            }
+            for (_, m) in self.city.iter().enumerate().filter(|x| far.is_none() || !self.distant.has(x.0, x.1)) {
                 let (opaque, clipped) = if m.facade {
                     (&pipes.facade, &pipes.facade_mirror)
                 } else {
@@ -1817,7 +1854,11 @@ impl Scene {
             self.experiment218.used231=if applied231==half231 {act231} else {0};
             self.experiment218.city231=city231;
             } else {
-            for m in &self.city {
+            if let Some(tolerance) = far {
+                let eye = super::distant::Eye { sides: &clip, origin: s.p, at: absolute, centre: absolute, cutoff, scale: sharp(&v.vp, t.size) };
+                self.distant.draw(e, &self.city, &eye, tolerance, false, |facade, _| e.set_render_pipeline_state(if facade { &pipes.facade } else { town }));
+            }
+            for (_, m) in self.city.iter().enumerate().filter(|x| far.is_none() || !self.distant.has(x.0, x.1)) {
                 e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
                 subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
             }

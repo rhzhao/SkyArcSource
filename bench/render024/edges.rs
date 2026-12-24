@@ -49,7 +49,7 @@ fn review_canopy_transitions() {
                     quality: 1,
                     preview: false,
                     map: false,
-                    rays: true,
+                    rays: true, detail: Default::default(),
                 };
                 for j in 0..2 {
                     objc::rc::autoreleasepool(|| {
