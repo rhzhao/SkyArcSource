@@ -66,6 +66,7 @@ fn parse_motion219(args: &[String], mode: &str) -> Result<Option<(usize, usize)>
 pub(super) struct Trial {
     motion219: Option<(usize, usize)>,
     pub photos: bool,
+    settled_photos225: bool,
     nora: Option<u8>,
     nora_throttle: f64,
     pub nora_stats: (u32, u64, bool),
@@ -236,6 +237,7 @@ impl Trial {
         Some(Self {
             motion219,
             photos,
+            settled_photos225: mode=="nora-photos" && args.iter().any(|a|a=="--settle-photos225"),
             airframe,
             photo_weather,
             nora,
@@ -308,7 +310,15 @@ impl Trial {
     }
     pub fn inspecting_arc49(&self) -> bool { self.airframe }
     pub fn settle(&self) -> bool {
-        self.nora.is_none() && (self.photos || self.diagnostic)
+        self.settled_photos225 || (self.nora.is_none() && (self.photos || self.diagnostic))
+    }
+    pub(super) fn record_tiles225(&self, scene: &super::scene::Scene) {
+        if self.photos && (self.capture() || self.motion_index219(self.frames.len()).is_some()) {
+            let cold=self.nora.is_none() && self.cursor==0 && self.cold_photo.is_none();
+            let (n,b)=scene.uploaded();
+            eprintln!("S07Tiles shot={:02} cold={cold} t={:.5} settled={} pending={} uploads={n} charged={b} active={:?}",
+                self.id, self.local, self.settle(), scene.streaming(), scene.photo_tiles225());
+        }
     }
     pub(super) fn wants_gp219(&self) -> bool {
         !self.interrupted && (self.capture() ||

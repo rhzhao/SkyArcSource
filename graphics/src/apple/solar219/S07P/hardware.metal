@@ -3009,6 +3009,9 @@ float town_sun(
     }
     const float vis223 = 1.0 - ((0.94 * (1.0 - metal::smoothstep(0.84 * 1150.0, 1150.0, _e60.d))) * (1.0 - metal::smoothstep(2250.0, 3250.0, dist_5)));
     // Independent call at the same origin, gain, range and fade. Never alter the returned value.
+    // PHOTO PROOF ONLY. 2 = no atomics and no RT oracle. 1 = feed a
+    // known wrong answer into the comparator, never into the scene.
+    if (k07.pad1 == 2u) return vis223;
     const uint lane223 = g.origin.w > 0.5f ? 16u : 0u;
     const bool hit223 = c07 == 1 || c07 == 2;
     uint hash223 = as_type<uint>(o07.x) * 0x9e3779b1u ^ as_type<uint>(o07.z) * 0x7f4a7c15u ^ as_type<uint>(o07.y);
@@ -3022,12 +3025,14 @@ float town_sun(
             S4Head07 head223 = {};
             S4Work07 work223 = {};
             metal::uint2 coarse223 = metal::uint2(0u);
-            if (s4_prepare07(dir07,o07,_e57.xyz,k07.frame,head223,coarse223,work223)==4) {
+            if (s4_binding07(dir07,k07.frame,k07.version) &&
+                s4_prepare07(dir07,o07,_e57.xyz,k07.frame,head223,coarse223,work223)==4 &&
+                head223.columns.y==0u && k07.version==0x07219001u) {
                 work223.readRows = false;
                 const bool day223 = head223.columns.w == 1u;
                 const int stage223 = s4_coarse07(dir07,pool07,head223.grid.y,head223.columns.x,head223.columns.z != 0u,work223,day223);
                 uint unused223=0u;
-                const int replay223 = stage223==4 ? s4_fine07(pool07,work223,unused223,day223) : stage223;
+                const int replay223 = s4_public07(stage223==4 ? s4_fine07(pool07,work223,unused223,day223) : stage223);
                 uint bucket223 = replay223!=c07 ? 7u : (stage223==4 ? 6u : 5u);
                 metal::atomic_fetch_add_explicit(audit07 + lane223 + bucket223, 1u, metal::memory_order_relaxed);
             } else {
@@ -3038,9 +3043,13 @@ float town_sun(
     if (hit223) {
         const CityHit ref223 = city_query(o07, _e57.xyz, 1150.0, true, g, nativeScene, surfaceColors, _buffer_sizes);
         const float a223 = 1.0 - ((0.94 * (1.0 - metal::smoothstep(0.84 * 1150.0, 1150.0, ref223.d))) * (1.0 - metal::smoothstep(2250.0, 3250.0, dist_5)));
-        if (as_type<uint>(vis223) != as_type<uint>(a223)) {
+        // This is a count of invocations in the instrumented library,
+        // including any extra overdraw. It is not a visible-pixel count.
+        metal::atomic_fetch_add_explicit(audit07 + lane223 + 13u, 1u, metal::memory_order_relaxed);
+        const float compared225 = k07.pad1==1u ? (vis223>0.5f ? 0.0f : 1.0f) : vis223;
+        if (as_type<uint>(compared225) != as_type<uint>(a223)) {
             metal::atomic_fetch_add_explicit(audit07 + lane223 + 8u, 1u, metal::memory_order_relaxed);
-            if (metal::abs(vis223-a223) > 1.0e-5f) {
+            if (metal::abs(compared225-a223) > 1.0e-5f) {
                 const uint rank223 = metal::atomic_fetch_add_explicit(audit07 + lane223 + 12u, 1u, metal::memory_order_relaxed);
                 if (rank223==0u) {
                     const uint base223 = 32u + lane223;
@@ -3049,7 +3058,7 @@ float town_sun(
                     metal::atomic_store_explicit(audit07 + base223 + 2u, as_type<uint>(o07.y), metal::memory_order_relaxed);
                     metal::atomic_store_explicit(audit07 + base223 + 3u, as_type<uint>(o07.z), metal::memory_order_relaxed);
                     metal::atomic_store_explicit(audit07 + base223 + 4u, as_type<uint>(ref223.d), metal::memory_order_relaxed);
-                    metal::atomic_store_explicit(audit07 + base223 + 5u, as_type<uint>(vis223), metal::memory_order_relaxed);
+                    metal::atomic_store_explicit(audit07 + base223 + 5u, as_type<uint>(compared225), metal::memory_order_relaxed);
                     metal::atomic_store_explicit(audit07 + base223 + 6u, as_type<uint>(a223), metal::memory_order_relaxed);
                 }
             }

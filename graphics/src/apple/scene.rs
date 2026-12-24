@@ -830,6 +830,11 @@ impl Scene {
     // While the camera is stationary, accept completed uploads without
     // submitting frames. Present once when the new terrain set has settled.
     pub(super) fn uploaded(&self) -> (u32, u64) { self.stream.uploaded }
+    pub(super) fn photo_tiles225(&self) -> Vec<usize> {
+        let mut ids:Vec<_>=self.stream.active.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
     pub fn streaming(&self) -> bool {
         self.stream.pending()
     }

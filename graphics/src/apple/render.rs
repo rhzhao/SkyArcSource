@@ -641,6 +641,7 @@ impl Renderer {
         enc.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
         enc.end_encoding();
         if let Some(t) = trial.as_mut() {
+            if t.photos {if let Some(scene)=self.scene.as_ref(){t.record_tiles225(scene);}}
             t.observe(
                 cmd,
                 drawable,

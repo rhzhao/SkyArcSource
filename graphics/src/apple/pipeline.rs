@@ -224,7 +224,8 @@ impl Programs {
         let kind = if proof_mode().0 {"S07P"} else if src==split {"S07S"} else {"S07"};
         let (sha,code) = identify(lib as u8,kind);
         if sha.is_empty() || (kind!="S07P" && code!=src) || (kind=="S07P" && identify(lib as u8,"S07").1!=src) {
-            return Err("unregistered solar library".into());
+            super::solar219::compile_failed(s07,"unregistered solar library");
+            return Self::library(d, rt, lib, a);
         }
         match Self::compile(d, rt, code) {
             Ok(p) => {

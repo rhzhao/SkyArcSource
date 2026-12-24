@@ -95,6 +95,8 @@ const _: () = assert!(
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
 static PROBE: OnceLock<(bool,bool)> = OnceLock::new();
+static PHOTO_CONTROL: OnceLock<u32> = OnceLock::new();
+static PHOTO_TRACE: OnceLock<bool> = OnceLock::new();
 pub(crate) fn proof_mode() -> (bool,bool) { PROBE.get().copied().unwrap_or_default() }
 
 /// A diagnostic command owns this array until its GPU completion callback.
@@ -102,13 +104,15 @@ pub(crate) fn proof_mode() -> (bool,bool) { PROBE.get().copied().unwrap_or_defau
 fn diagnostic(cmd: &CommandBufferRef, buf: &BufferRef, serial: u64) -> Option<Buffer> {
     use block2::RcBlock;
     use objc::{msg_send, runtime::Object, sel, sel_impl};
-    let page = super::super::render::buffer(buf.device(), &[0;256])?;
+    const N:usize=64;
+    let page = super::super::render::buffer(buf.device(), &[0;N*std::mem::size_of::<u32>()])?;
+    if page.length() < (N*std::mem::size_of::<u32>()) as u64 {return None;}
     let readback = page.clone();
     let done = RcBlock::new(move |raw: *mut std::ffi::c_void| {
         let status: usize = unsafe { msg_send![raw.cast::<Object>(),status] };
         if status == MTLCommandBufferStatus::Completed as usize {
             // The callback exclusively owns the CPU read. No subsequent GPU writer.
-            let words = unsafe { std::slice::from_raw_parts(readback.contents().cast::<u32>(),64) };
+            let words = unsafe { std::slice::from_raw_parts(readback.contents().cast::<u32>(),N) };
             // Same command times as Trial::observe. This matches an individual
             // capture with no reliance on callback order or warm-up counts.
             let gpu_begin: f64 = unsafe { msg_send![raw.cast::<Object>(), GPUStartTime] };
@@ -171,6 +175,15 @@ pub(crate) fn init(args: &[String], arm_a: bool) {
     let photos=args.windows(2).any(|a|a[0]=="--duo" && matches!(&*a[1],"photos"|"nora-photos"));
     let permitted=arm_a && (!proof || photos) && (!negative || proof);
     let _=PROBE.set((permitted && proof,permitted && negative));
+    let _=PHOTO_TRACE.set(permitted && photos);
+    // Do not alter the real visibility. Manipulate ONLY the extra comparison
+    // input, or suppress the entire instrumentation block (same probe library).
+    let control=if permitted && proof && !negative && photos {
+        if args.iter().any(|a|a=="--solar07-canary") {1}
+        else if args.iter().any(|a|a=="--solar07-inert") {2}
+        else {0}
+    } else {0};
+    let _=PHOTO_CONTROL.set(control);
     let cfg = *CONFIG.get_or_init(|| Config::from_args(args, &env, permitted));
     if cfg != Config::default() {
         eprintln!("SkyArc 07 solar219 {cfg:?}");
@@ -1158,6 +1171,7 @@ impl Slot {
                 let bound = Bound { sun: p.sun, period: p.period, binding, abi: if abi_good { p.abi } else { 0 } };
                 let mut control = core::control(cfg.mode, barred, &bound, *sun, optics);
                 if proof_mode().1 {control.flags=0;}
+                if proof_mode().0 {control.pad[0]=*PHOTO_CONTROL.get().unwrap_or(&0);}
                 let reason = match (blocked, admit, binding, control.flags) {
                     _ if no_commit => Reason::NoCommit,
                     // R19 (N07-R4-02): a scene that must hold its previous frame is
@@ -1212,6 +1226,10 @@ impl Slot {
                 now.0, frame.control.flags, frame.control.version, now.1[0], now.1[1]
             );
             s.last = Some(now);
+        }
+        if *PHOTO_TRACE.get().unwrap_or(&false) {
+            eprintln!("S07Bind serial={serial} flags={} variant={} control={} snapshot={} epoch={} dir={} pool={}",
+              frame.control.flags, proof_mode().0, frame.control.pad[0],frame.stamp[0],frame.stamp[1],frame.dir.length(),frame.pool.length());
         }
         s.current = Some(frame);
     }
