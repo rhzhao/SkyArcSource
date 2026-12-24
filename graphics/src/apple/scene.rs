@@ -696,6 +696,9 @@ impl Scene {
                 send(e, &u);
                 self.inputs.bind(e);
                 e.set_render_pipeline_state(&pipes.foliage);
+                if self.urban_arm==b'C' {
+                    e.set_scissor_rect(MTLScissorRect{x:64,y:64,width:1408,height:1408});
+                }
                 if let Some(a) = &self.avenues {
                     e.set_vertex_buffer(0, Some(a), 0);
                     e.draw_primitives_instanced(TRI, 0, 12, a.length() / 44);

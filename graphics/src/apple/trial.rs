@@ -30,6 +30,7 @@ pub(super) struct Trial {
     pub photos: bool,
     pub iso: u8,
     pub fixed: bool,
+    pub sweep: bool,
     segment: f32,
     seconds: f32,
     samples: usize,
@@ -75,6 +76,7 @@ impl Trial {
             return None;
         }
         let photos = mode == "photos";
+        let sweep=arg("--moving-counters").is_some() && mode=="stages";
         let mut order: Vec<_> = (0..4 * LEGS.len())
             .filter(|i| match mode {
                 "city" => matches!(i % LEGS.len(), 5 | 6),
@@ -116,7 +118,7 @@ impl Trial {
                 .unwrap_or(1)
                 .clamp(1, 61);
             if !matches!(mode, "stages" | "photos" | "timing")
-                || !arms.bytes().all(|v| b"AFGSMBL".contains(&v))
+                || !arms.bytes().all(|v| b"AFGSMBLC".contains(&v))
                 || arms.len() > 24
                 || (!photos && series != 1)
             {
@@ -164,7 +166,7 @@ impl Trial {
         }
         eprintln!("Duo start mode={mode} run={label} legs={}", order.len());
         Some(Self {
-            photos,
+            photos, sweep,
             fixed: !plan.is_empty(),
             plan,
             iso: arg("--flight-arm").and_then(|s|s.bytes().next()).unwrap_or(b'A'),
@@ -244,7 +246,7 @@ impl Trial {
                     );
                 }
                 l.photo + (index as f32) / 45.
-            } else if self.photos || self.diagnostic {
+            } else if self.sweep { elapsed - warm } else if self.photos || self.diagnostic {
                 l.photo
             } else {
                 elapsed - warm
@@ -390,6 +392,7 @@ impl Trial {
             super::stages::finish(if self.fixed { self.cursor } else { self.id }, self.repeat);
         }
         self.repeat += 1;
+        if self.sweep{return}
         if self.repeat >= if self.fixed { self.samples } else { 9 } {
             self.repeat = 0;
             self.cursor += 1;

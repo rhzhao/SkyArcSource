@@ -209,7 +209,7 @@ pub(super) struct Stream {
 impl Stream {
     pub fn new(bake: world::lighting::Bake) -> Self {
         let (request, rx) = sync_channel(5);
-        let (tx, complete) = sync_channel(2);
+        let (tx, complete) = sync_channel(6);
         let worker = std::thread::Builder::new()
             .name("skyarc-terrain".into())
             .spawn(move || {
@@ -308,7 +308,7 @@ impl Stream {
         });
         let mut rejected = HashSet::new();
         // At most two uploads per frame. Settling waits for every queued job.
-        let takes = if settle { self.jobs.len() } else { 2 };
+        let takes = if settle {self.jobs.len()} else if std::env::args().any(|a|a=="--burst") {6} else {2};
         for _ in 0..takes {
             let tile = if settle {
                 self.complete.recv().map_err(|_| TryRecvError::Disconnected)

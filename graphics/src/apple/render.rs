@@ -536,7 +536,7 @@ impl Renderer {
                 session,
                 trial
                     .as_ref()
-                    .is_some_and(|t| t.photos || t.diagnostic || t.fixed),
+                    .is_some_and(|t| t.photos || (t.diagnostic && !t.sweep) || t.fixed),
             );
             if let Some(t) = trial.as_mut() {
                 t.enc = before.elapsed().as_secs_f64() * 1e3;
