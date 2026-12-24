@@ -1,0 +1,40 @@
+--- /Volumes/SkyArcStorage/Diagnostics/Sprint217/lab/graphics/src/apple/scene.rs	2026-12-19 13:06:44
++++ copy/graphics/src/apple/scene.rs	2026-12-19 13:08:38
+@@ -1555,6 +1555,11 @@
+         // Lower bound of the rendered terrain over a world x/z box. Uses a
+         // superset of cells, so the result never exceeds the true minimum.
+         pub(crate) fn lowest(&self, lo: Vec2, hi: Vec2) -> f32 {
++            self.scan::<false>(lo, hi, 0.)
++        }
++
++        // T08: exact minimum for coverage, strict threshold for level probes.
++        fn scan<const ABOVE: bool>(&self, lo: Vec2, hi: Vec2, limit: f32) -> f32 {
+             if !lo.is_finite() || !hi.is_finite() || lo.cmpgt(hi).any() {
+                 return f32::NEG_INFINITY;
+             }
+@@ -1570,7 +1575,14 @@
+                     let mut m = f32::INFINITY;
+                     for z in a.y..=b.y {
+                         for x in a.x..=b.x {
+-                            m = m.min(data[z as usize * s + x as usize]);
++                            let sample = data[z as usize * s + x as usize];
++                            if ABOVE {
++                                if sample <= limit {
++                                    return f32::NEG_INFINITY;
++                                }
++                            } else {
++                                m = m.min(sample);
++                            }
+                         }
+                     }
+                     return m;
+@@ -1734,7 +1746,8 @@
+                 if !(far < p.cutoff) {
+                     continue;
+                 }
+-                if self.lowest(xz + lo - 2., xz + hi + 2.) > h + 0.5 {
++                let limit = h + 0.5;
++                if self.scan::<true>(xz + lo - 2., xz + hi + 2., limit) > limit {
+                     return true;
+                 }
+             }

@@ -1,0 +1,114 @@
+--- /Volumes/SkyArcStorage/Temp/JET03/trace.rs	2026-12-19 13:12:07
++++ trace.rs	2026-12-19 13:13:07
+@@ -103,7 +103,10 @@
+     rays: Rays,
+     terrain: Rays,
+     surfaces: Buffer,
+-    aircraft: [Vehicle; 2],
++    // JET03: one Vehicle BLAS per loaded airframe type (Arc07 at 0, Arc49
++    // at 1 when present) plus the quadcopter. Selected per bind, no global.
++    jets: Vec<Vehicle>,
++    drone: Vehicle,
+ }
+ 
+ struct Vehicle {
+@@ -181,22 +184,40 @@
+ }
+ 
+ impl Trace {
++    /// Arc07 (or the only loaded type) when Arc49 is absent.
++    fn vehicle(&self, quad: bool, arc49: bool) -> &Vehicle {
++        if quad {
++            &self.drone
++        } else {
++            self.jets.get(usize::from(arc49)).unwrap_or(&self.jets[0])
++        }
++    }
++    /// Legacy entry: the first airframe given to `finish`/`finish_fleet`.
++    #[allow(dead_code)] // JET03 legacy callers
+     pub fn bind(&self, enc: &RenderCommandEncoderRef, quad: bool) {
++        self.bind_for(enc, quad, false)
++    }
++    pub fn bind_for(&self, enc: &RenderCommandEncoderRef, quad: bool, arc49: bool) {
+         self.rays.bind(enc, 2);
+         enc.set_fragment_buffer(SURFACE_INDEX, Some(&self.surfaces), 0);
+         self.terrain.bind(enc, 5);
+-        let plane = &self.aircraft[quad as usize];
++        let plane = self.vehicle(quad, arc49);
+         plane.rays.bind(enc, 6);
+         enc.set_fragment_buffer(7, Some(&plane.paint), 0);
+     }
+     pub fn triangles(&self) -> usize {
+         self.rays.triangles() + self.terrain.triangles()
+     }
++    #[allow(dead_code)] // JET03 legacy callers
+     pub fn sizes(&self, block_count: usize, quad: bool) -> [u32; 3] {
++        self.sizes_for(block_count, quad, false)
++    }
++    /// Must use the same (quad, arc49) as the paired `bind_for`.
++    pub fn sizes_for(&self, block_count: usize, quad: bool, arc49: bool) -> [u32; 3] {
+         [
+             block_count,
+             self.rays.triangles(),
+-            self.aircraft[quad as usize].rays.triangles() + 18,
++            self.vehicle(quad, arc49).rays.triangles() + 18,
+         ]
+         .map(|n| n as u32 * 16)
+     }
+@@ -461,8 +482,9 @@
+     /// Streams everything into shared Metal buffers (no intermediate CPU
+     /// concatenation) and builds the hardware structure. Blocks; call from a
+     /// worker. Errors are final: the caller renders without ray tracing.
++    #[allow(dead_code)] // JET03 legacy callers
+     pub fn finish(
+-        mut self,
++        self,
+         d: &metal::DeviceRef,
+         q: &metal::CommandQueueRef,
+         gate: &super::render::Gate,
+@@ -470,6 +492,22 @@
+         proxy: &Mesh,
+         drone: &Mesh,
+     ) -> Result<Trace, String> {
++        self.finish_fleet(d, q, gate, survey, std::slice::from_ref(proxy), drone)
++    }
++    /// `proxies[i]` is the ray proxy of airframe type i (0 = Arc07,
++    /// 1 = Arc49), in the same order the scene's raster fleet uses.
++    pub fn finish_fleet(
++        mut self,
++        d: &metal::DeviceRef,
++        q: &metal::CommandQueueRef,
++        gate: &super::render::Gate,
++        survey: &metal::BufferRef,
++        proxies: &[Mesh],
++        drone: &Mesh,
++    ) -> Result<Trace, String> {
++        if proxies.is_empty() {
++            return Err("trace: no airframe proxy".into());
++        }
+         super::ray::support(d)?;
+         self.fit(self.cap);
+         let count = (self.terrain.len() + self.indices.len()) / 3;
+@@ -513,15 +551,17 @@
+             terrain.triangles(),
+             self.cap
+         );
+-        let aircraft = [
+-            Vehicle::new(d, q, gate, proxy)?,
+-            Vehicle::new(d, q, gate, drone)?,
+-        ];
++        let jets = proxies
++            .iter()
++            .map(|proxy| Vehicle::new(d, q, gate, proxy))
++            .collect::<Result<Vec<_>, _>>()?;
++        let drone = Vehicle::new(d, q, gate, drone)?;
+         Ok(Trace {
+             rays,
+             terrain,
+             surfaces,
+-            aircraft,
++            jets,
++            drone,
+         })
+     }
+ }

@@ -1,0 +1,2679 @@
+{
+  "scope": "static MSL source only",
+  "baseline": "/Volumes/SkyArcStorage/Diagnostics/Sprint217/baseline",
+  "inventory": {
+    "apple.metal": {
+      "sha256": "367b5f913f8654938b5677161b3617a81c3b6f221dd2f57b26b38702b9e9f698",
+      "stages": {
+        "vertex": 23,
+        "fragment": 29
+      },
+      "slots": {
+        "buffer": 79,
+        "texture": 115,
+        "sampler": 42
+      },
+      "providers": 6,
+      "intersections": 0,
+      "paint_samples": 2,
+      "entries": {
+        "sky_vs": {
+          "stage": "vertex",
+          "line": 6121,
+          "bindings": 0,
+          "targets": []
+        },
+        "cloud_fs": {
+          "stage": "fragment",
+          "line": 6141,
+          "bindings": 4,
+          "targets": []
+        },
+        "sky_fs": {
+          "stage": "fragment",
+          "line": 6171,
+          "bindings": 5,
+          "targets": []
+        },
+        "grove_vs": {
+          "stage": "vertex",
+          "line": 6277,
+          "bindings": 3,
+          "targets": []
+        },
+        "tree_fs": {
+          "stage": "fragment",
+          "line": 6395,
+          "bindings": 12,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "leaf_vs": {
+          "stage": "vertex",
+          "line": 6522,
+          "bindings": 1,
+          "targets": []
+        },
+        "leaf_fs": {
+          "stage": "fragment",
+          "line": 6556,
+          "bindings": 2,
+          "targets": []
+        },
+        "mist_fs": {
+          "stage": "fragment",
+          "line": 6581,
+          "bindings": 4,
+          "targets": []
+        },
+        "eddy_vs": {
+          "stage": "vertex",
+          "line": 6614,
+          "bindings": 1,
+          "targets": []
+        },
+        "eddy_fs": {
+          "stage": "fragment",
+          "line": 6645,
+          "bindings": 3,
+          "targets": []
+        },
+        "air_vs": {
+          "stage": "vertex",
+          "line": 6688,
+          "bindings": 1,
+          "targets": []
+        },
+        "shadow_vs": {
+          "stage": "vertex",
+          "line": 6708,
+          "bindings": 1,
+          "targets": []
+        },
+        "air_fs": {
+          "stage": "fragment",
+          "line": 6741,
+          "bindings": 11,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "canopy_fs": {
+          "stage": "fragment",
+          "line": 7154,
+          "bindings": 7,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "rotor_fs": {
+          "stage": "fragment",
+          "line": 7225,
+          "bindings": 1,
+          "targets": []
+        },
+        "district_vs": {
+          "stage": "vertex",
+          "line": 7262,
+          "bindings": 1,
+          "targets": []
+        },
+        "ridge_vs": {
+          "stage": "vertex",
+          "line": 7291,
+          "bindings": 3,
+          "targets": []
+        },
+        "ridge_fs": {
+          "stage": "fragment",
+          "line": 7327,
+          "bindings": 7,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "mirror_ridge_fs": {
+          "stage": "fragment",
+          "line": 7355,
+          "bindings": 7,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "settlement_vs": {
+          "stage": "vertex",
+          "line": 7388,
+          "bindings": 5,
+          "targets": []
+        },
+        "land_vs": {
+          "stage": "vertex",
+          "line": 7419,
+          "bindings": 5,
+          "targets": []
+        },
+        "mirror_land_fs": {
+          "stage": "fragment",
+          "line": 7459,
+          "bindings": 13,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "land_fs": {
+          "stage": "fragment",
+          "line": 7498,
+          "bindings": 13,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "sea_vs": {
+          "stage": "vertex",
+          "line": 7525,
+          "bindings": 7,
+          "targets": []
+        },
+        "sea_fs": {
+          "stage": "fragment",
+          "line": 7584,
+          "bindings": 14,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefHit"
+          ]
+        },
+        "traffic_vs": {
+          "stage": "vertex",
+          "line": 7940,
+          "bindings": 1,
+          "targets": []
+        },
+        "traffic_fs": {
+          "stage": "fragment",
+          "line": 7986,
+          "bindings": 11,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "headlights_vs": {
+          "stage": "vertex",
+          "line": 8074,
+          "bindings": 1,
+          "targets": []
+        },
+        "headlights_fs": {
+          "stage": "fragment",
+          "line": 8125,
+          "bindings": 0,
+          "targets": []
+        },
+        "spray_vs": {
+          "stage": "vertex",
+          "line": 8164,
+          "bindings": 3,
+          "targets": []
+        },
+        "plume_vs": {
+          "stage": "vertex",
+          "line": 8272,
+          "bindings": 1,
+          "targets": []
+        },
+        "plume_fs": {
+          "stage": "fragment",
+          "line": 8327,
+          "bindings": 3,
+          "targets": []
+        },
+        "spray_fs": {
+          "stage": "fragment",
+          "line": 8400,
+          "bindings": 2,
+          "targets": []
+        },
+        "crest_vs": {
+          "stage": "vertex",
+          "line": 8436,
+          "bindings": 1,
+          "targets": []
+        },
+        "crest_fs": {
+          "stage": "fragment",
+          "line": 8486,
+          "bindings": 3,
+          "targets": []
+        },
+        "obstruction_vs": {
+          "stage": "vertex",
+          "line": 8520,
+          "bindings": 1,
+          "targets": []
+        },
+        "obstruction_fs": {
+          "stage": "fragment",
+          "line": 8561,
+          "bindings": 0,
+          "targets": []
+        },
+        "deck_vs": {
+          "stage": "vertex",
+          "line": 8589,
+          "bindings": 1,
+          "targets": []
+        },
+        "deck_fs": {
+          "stage": "fragment",
+          "line": 8642,
+          "bindings": 8,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "glass_vs": {
+          "stage": "vertex",
+          "line": 8791,
+          "bindings": 1,
+          "targets": []
+        },
+        "glass_fs": {
+          "stage": "fragment",
+          "line": 8817,
+          "bindings": 3,
+          "targets": []
+        },
+        "windscreen_vs": {
+          "stage": "vertex",
+          "line": 8897,
+          "bindings": 1,
+          "targets": []
+        },
+        "windscreen_fs": {
+          "stage": "fragment",
+          "line": 8931,
+          "bindings": 5,
+          "targets": []
+        },
+        "facade_vs": {
+          "stage": "vertex",
+          "line": 9024,
+          "bindings": 5,
+          "targets": []
+        },
+        "facade_depth_vs": {
+          "stage": "vertex",
+          "line": 9046,
+          "bindings": 1,
+          "targets": []
+        },
+        "shock_fs": {
+          "stage": "fragment",
+          "line": 9066,
+          "bindings": 3,
+          "targets": []
+        },
+        "skin_fs": {
+          "stage": "fragment",
+          "line": 9106,
+          "bindings": 11,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "covered_vs": {
+          "stage": "vertex",
+          "line": 9498,
+          "bindings": 0,
+          "targets": []
+        },
+        "covered_fs": {
+          "stage": "fragment",
+          "line": 9510,
+          "bindings": 0,
+          "targets": []
+        },
+        "facade_fs": {
+          "stage": "fragment",
+          "line": 9542,
+          "bindings": 13,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "facade_clip_fs": {
+          "stage": "fragment",
+          "line": 9580,
+          "bindings": 13,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "terrain_fs": {
+          "stage": "fragment",
+          "line": 9622,
+          "bindings": 13,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        }
+      },
+      "protected_lines": {
+        "airHit": 1420,
+        "air_fs": 6741,
+        "air_intersection": 1461,
+        "air_vs": 6688,
+        "arcJetTurn": 3421,
+        "arcSocket": 3412,
+        "articulate": 3435,
+        "flying": 1529,
+        "nativeAny": 1605,
+        "nativeHit": 1614,
+        "plume_fs": 8327,
+        "plume_vs": 8272,
+        "reflectedHit": 1623,
+        "reliefAny": 2248,
+        "reliefHit": 1730,
+        "shadow_vs": 6708,
+        "skin_fs": 9106
+      }
+    },
+    "clear_dusk.metal": {
+      "sha256": "ed4ff94992441004721b5b80ce08256fc3e2dbfd322ba5035c64becb4c5e6777",
+      "stages": {
+        "vertex": 23,
+        "fragment": 30
+      },
+      "slots": {
+        "buffer": 129,
+        "texture": 115,
+        "sampler": 42
+      },
+      "providers": 6,
+      "intersections": 6,
+      "paint_samples": 2,
+      "entries": {
+        "sky_vs": {
+          "stage": "vertex",
+          "line": 6272,
+          "bindings": 0,
+          "targets": []
+        },
+        "cloud_fs": {
+          "stage": "fragment",
+          "line": 6292,
+          "bindings": 4,
+          "targets": []
+        },
+        "sky_fs": {
+          "stage": "fragment",
+          "line": 6322,
+          "bindings": 5,
+          "targets": []
+        },
+        "grove_vs": {
+          "stage": "vertex",
+          "line": 6428,
+          "bindings": 3,
+          "targets": []
+        },
+        "tree_fs": {
+          "stage": "fragment",
+          "line": 6548,
+          "bindings": 14,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "solar_depth": {
+          "stage": "fragment",
+          "line": 6674,
+          "bindings": 4,
+          "targets": [
+            "airHit"
+          ]
+        },
+        "leaf_vs": {
+          "stage": "vertex",
+          "line": 6806,
+          "bindings": 1,
+          "targets": []
+        },
+        "leaf_fs": {
+          "stage": "fragment",
+          "line": 6840,
+          "bindings": 2,
+          "targets": []
+        },
+        "mist_fs": {
+          "stage": "fragment",
+          "line": 6865,
+          "bindings": 4,
+          "targets": []
+        },
+        "eddy_vs": {
+          "stage": "vertex",
+          "line": 6898,
+          "bindings": 1,
+          "targets": []
+        },
+        "eddy_fs": {
+          "stage": "fragment",
+          "line": 6929,
+          "bindings": 3,
+          "targets": []
+        },
+        "air_vs": {
+          "stage": "vertex",
+          "line": 6972,
+          "bindings": 1,
+          "targets": []
+        },
+        "shadow_vs": {
+          "stage": "vertex",
+          "line": 6992,
+          "bindings": 1,
+          "targets": []
+        },
+        "air_fs": {
+          "stage": "fragment",
+          "line": 7027,
+          "bindings": 13,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "canopy_fs": {
+          "stage": "fragment",
+          "line": 7442,
+          "bindings": 9,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "rotor_fs": {
+          "stage": "fragment",
+          "line": 7513,
+          "bindings": 1,
+          "targets": []
+        },
+        "district_vs": {
+          "stage": "vertex",
+          "line": 7550,
+          "bindings": 1,
+          "targets": []
+        },
+        "ridge_vs": {
+          "stage": "vertex",
+          "line": 7579,
+          "bindings": 3,
+          "targets": []
+        },
+        "ridge_fs": {
+          "stage": "fragment",
+          "line": 7617,
+          "bindings": 9,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "mirror_ridge_fs": {
+          "stage": "fragment",
+          "line": 7647,
+          "bindings": 9,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "settlement_vs": {
+          "stage": "vertex",
+          "line": 7680,
+          "bindings": 5,
+          "targets": []
+        },
+        "land_vs": {
+          "stage": "vertex",
+          "line": 7711,
+          "bindings": 5,
+          "targets": []
+        },
+        "mirror_land_fs": {
+          "stage": "fragment",
+          "line": 7756,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "land_fs": {
+          "stage": "fragment",
+          "line": 7800,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "sea_vs": {
+          "stage": "vertex",
+          "line": 7827,
+          "bindings": 7,
+          "targets": []
+        },
+        "sea_fs": {
+          "stage": "fragment",
+          "line": 7891,
+          "bindings": 19,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefHit"
+          ]
+        },
+        "traffic_vs": {
+          "stage": "vertex",
+          "line": 8247,
+          "bindings": 1,
+          "targets": []
+        },
+        "traffic_fs": {
+          "stage": "fragment",
+          "line": 8295,
+          "bindings": 13,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "headlights_vs": {
+          "stage": "vertex",
+          "line": 8383,
+          "bindings": 1,
+          "targets": []
+        },
+        "headlights_fs": {
+          "stage": "fragment",
+          "line": 8434,
+          "bindings": 0,
+          "targets": []
+        },
+        "spray_vs": {
+          "stage": "vertex",
+          "line": 8473,
+          "bindings": 3,
+          "targets": []
+        },
+        "plume_vs": {
+          "stage": "vertex",
+          "line": 8581,
+          "bindings": 1,
+          "targets": []
+        },
+        "plume_fs": {
+          "stage": "fragment",
+          "line": 8636,
+          "bindings": 3,
+          "targets": []
+        },
+        "spray_fs": {
+          "stage": "fragment",
+          "line": 8709,
+          "bindings": 2,
+          "targets": []
+        },
+        "crest_vs": {
+          "stage": "vertex",
+          "line": 8745,
+          "bindings": 1,
+          "targets": []
+        },
+        "crest_fs": {
+          "stage": "fragment",
+          "line": 8795,
+          "bindings": 3,
+          "targets": []
+        },
+        "obstruction_vs": {
+          "stage": "vertex",
+          "line": 8829,
+          "bindings": 1,
+          "targets": []
+        },
+        "obstruction_fs": {
+          "stage": "fragment",
+          "line": 8870,
+          "bindings": 0,
+          "targets": []
+        },
+        "deck_vs": {
+          "stage": "vertex",
+          "line": 8898,
+          "bindings": 1,
+          "targets": []
+        },
+        "deck_fs": {
+          "stage": "fragment",
+          "line": 8953,
+          "bindings": 10,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "glass_vs": {
+          "stage": "vertex",
+          "line": 9102,
+          "bindings": 1,
+          "targets": []
+        },
+        "glass_fs": {
+          "stage": "fragment",
+          "line": 9128,
+          "bindings": 3,
+          "targets": []
+        },
+        "windscreen_vs": {
+          "stage": "vertex",
+          "line": 9208,
+          "bindings": 1,
+          "targets": []
+        },
+        "windscreen_fs": {
+          "stage": "fragment",
+          "line": 9242,
+          "bindings": 5,
+          "targets": []
+        },
+        "facade_vs": {
+          "stage": "vertex",
+          "line": 9335,
+          "bindings": 5,
+          "targets": []
+        },
+        "facade_depth_vs": {
+          "stage": "vertex",
+          "line": 9357,
+          "bindings": 1,
+          "targets": []
+        },
+        "shock_fs": {
+          "stage": "fragment",
+          "line": 9377,
+          "bindings": 3,
+          "targets": []
+        },
+        "skin_fs": {
+          "stage": "fragment",
+          "line": 9419,
+          "bindings": 13,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "covered_vs": {
+          "stage": "vertex",
+          "line": 9811,
+          "bindings": 0,
+          "targets": []
+        },
+        "covered_fs": {
+          "stage": "fragment",
+          "line": 9823,
+          "bindings": 0,
+          "targets": []
+        },
+        "facade_fs": {
+          "stage": "fragment",
+          "line": 9860,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "facade_clip_fs": {
+          "stage": "fragment",
+          "line": 9903,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "terrain_fs": {
+          "stage": "fragment",
+          "line": 9950,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        }
+      },
+      "protected_lines": {
+        "airHit": 1423,
+        "air_fs": 7027,
+        "air_intersection": 1478,
+        "air_vs": 6972,
+        "arcJetTurn": 3561,
+        "arcSocket": 3552,
+        "articulate": 3575,
+        "flying": 1549,
+        "nativeAny": 1626,
+        "nativeHit": 1645,
+        "plume_fs": 8636,
+        "plume_vs": 8581,
+        "reflectedHit": 1663,
+        "reliefAny": 2356,
+        "reliefHit": 1809,
+        "shadow_vs": 6992,
+        "skin_fs": 9419
+      }
+    },
+    "daylight.metal": {
+      "sha256": "0d1b4bd286bfcf318a37f4cc5a9fa4479f897f887e6508e3709f6f6b21da1e76",
+      "stages": {
+        "vertex": 23,
+        "fragment": 30
+      },
+      "slots": {
+        "buffer": 129,
+        "texture": 115,
+        "sampler": 42
+      },
+      "providers": 6,
+      "intersections": 6,
+      "paint_samples": 2,
+      "entries": {
+        "sky_vs": {
+          "stage": "vertex",
+          "line": 6272,
+          "bindings": 0,
+          "targets": []
+        },
+        "cloud_fs": {
+          "stage": "fragment",
+          "line": 6292,
+          "bindings": 4,
+          "targets": []
+        },
+        "sky_fs": {
+          "stage": "fragment",
+          "line": 6322,
+          "bindings": 5,
+          "targets": []
+        },
+        "grove_vs": {
+          "stage": "vertex",
+          "line": 6428,
+          "bindings": 3,
+          "targets": []
+        },
+        "tree_fs": {
+          "stage": "fragment",
+          "line": 6548,
+          "bindings": 14,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "solar_depth": {
+          "stage": "fragment",
+          "line": 6674,
+          "bindings": 4,
+          "targets": [
+            "airHit"
+          ]
+        },
+        "leaf_vs": {
+          "stage": "vertex",
+          "line": 6806,
+          "bindings": 1,
+          "targets": []
+        },
+        "leaf_fs": {
+          "stage": "fragment",
+          "line": 6840,
+          "bindings": 2,
+          "targets": []
+        },
+        "mist_fs": {
+          "stage": "fragment",
+          "line": 6865,
+          "bindings": 4,
+          "targets": []
+        },
+        "eddy_vs": {
+          "stage": "vertex",
+          "line": 6898,
+          "bindings": 1,
+          "targets": []
+        },
+        "eddy_fs": {
+          "stage": "fragment",
+          "line": 6929,
+          "bindings": 3,
+          "targets": []
+        },
+        "air_vs": {
+          "stage": "vertex",
+          "line": 6972,
+          "bindings": 1,
+          "targets": []
+        },
+        "shadow_vs": {
+          "stage": "vertex",
+          "line": 6992,
+          "bindings": 1,
+          "targets": []
+        },
+        "air_fs": {
+          "stage": "fragment",
+          "line": 7027,
+          "bindings": 13,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "canopy_fs": {
+          "stage": "fragment",
+          "line": 7442,
+          "bindings": 9,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "rotor_fs": {
+          "stage": "fragment",
+          "line": 7513,
+          "bindings": 1,
+          "targets": []
+        },
+        "district_vs": {
+          "stage": "vertex",
+          "line": 7550,
+          "bindings": 1,
+          "targets": []
+        },
+        "ridge_vs": {
+          "stage": "vertex",
+          "line": 7579,
+          "bindings": 3,
+          "targets": []
+        },
+        "ridge_fs": {
+          "stage": "fragment",
+          "line": 7617,
+          "bindings": 9,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "mirror_ridge_fs": {
+          "stage": "fragment",
+          "line": 7647,
+          "bindings": 9,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "settlement_vs": {
+          "stage": "vertex",
+          "line": 7680,
+          "bindings": 5,
+          "targets": []
+        },
+        "land_vs": {
+          "stage": "vertex",
+          "line": 7711,
+          "bindings": 5,
+          "targets": []
+        },
+        "mirror_land_fs": {
+          "stage": "fragment",
+          "line": 7756,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "land_fs": {
+          "stage": "fragment",
+          "line": 7800,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "sea_vs": {
+          "stage": "vertex",
+          "line": 7827,
+          "bindings": 7,
+          "targets": []
+        },
+        "sea_fs": {
+          "stage": "fragment",
+          "line": 7891,
+          "bindings": 19,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefHit"
+          ]
+        },
+        "traffic_vs": {
+          "stage": "vertex",
+          "line": 8247,
+          "bindings": 1,
+          "targets": []
+        },
+        "traffic_fs": {
+          "stage": "fragment",
+          "line": 8295,
+          "bindings": 13,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "headlights_vs": {
+          "stage": "vertex",
+          "line": 8383,
+          "bindings": 1,
+          "targets": []
+        },
+        "headlights_fs": {
+          "stage": "fragment",
+          "line": 8434,
+          "bindings": 0,
+          "targets": []
+        },
+        "spray_vs": {
+          "stage": "vertex",
+          "line": 8473,
+          "bindings": 3,
+          "targets": []
+        },
+        "plume_vs": {
+          "stage": "vertex",
+          "line": 8581,
+          "bindings": 1,
+          "targets": []
+        },
+        "plume_fs": {
+          "stage": "fragment",
+          "line": 8636,
+          "bindings": 3,
+          "targets": []
+        },
+        "spray_fs": {
+          "stage": "fragment",
+          "line": 8709,
+          "bindings": 2,
+          "targets": []
+        },
+        "crest_vs": {
+          "stage": "vertex",
+          "line": 8745,
+          "bindings": 1,
+          "targets": []
+        },
+        "crest_fs": {
+          "stage": "fragment",
+          "line": 8795,
+          "bindings": 3,
+          "targets": []
+        },
+        "obstruction_vs": {
+          "stage": "vertex",
+          "line": 8829,
+          "bindings": 1,
+          "targets": []
+        },
+        "obstruction_fs": {
+          "stage": "fragment",
+          "line": 8870,
+          "bindings": 0,
+          "targets": []
+        },
+        "deck_vs": {
+          "stage": "vertex",
+          "line": 8898,
+          "bindings": 1,
+          "targets": []
+        },
+        "deck_fs": {
+          "stage": "fragment",
+          "line": 8953,
+          "bindings": 10,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "glass_vs": {
+          "stage": "vertex",
+          "line": 9102,
+          "bindings": 1,
+          "targets": []
+        },
+        "glass_fs": {
+          "stage": "fragment",
+          "line": 9128,
+          "bindings": 3,
+          "targets": []
+        },
+        "windscreen_vs": {
+          "stage": "vertex",
+          "line": 9208,
+          "bindings": 1,
+          "targets": []
+        },
+        "windscreen_fs": {
+          "stage": "fragment",
+          "line": 9242,
+          "bindings": 5,
+          "targets": []
+        },
+        "facade_vs": {
+          "stage": "vertex",
+          "line": 9335,
+          "bindings": 5,
+          "targets": []
+        },
+        "facade_depth_vs": {
+          "stage": "vertex",
+          "line": 9357,
+          "bindings": 1,
+          "targets": []
+        },
+        "shock_fs": {
+          "stage": "fragment",
+          "line": 9377,
+          "bindings": 3,
+          "targets": []
+        },
+        "skin_fs": {
+          "stage": "fragment",
+          "line": 9419,
+          "bindings": 13,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "covered_vs": {
+          "stage": "vertex",
+          "line": 9811,
+          "bindings": 0,
+          "targets": []
+        },
+        "covered_fs": {
+          "stage": "fragment",
+          "line": 9823,
+          "bindings": 0,
+          "targets": []
+        },
+        "facade_fs": {
+          "stage": "fragment",
+          "line": 9860,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "facade_clip_fs": {
+          "stage": "fragment",
+          "line": 9903,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "terrain_fs": {
+          "stage": "fragment",
+          "line": 9950,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        }
+      },
+      "protected_lines": {
+        "airHit": 1423,
+        "air_fs": 7027,
+        "air_intersection": 1478,
+        "air_vs": 6972,
+        "arcJetTurn": 3561,
+        "arcSocket": 3552,
+        "articulate": 3575,
+        "flying": 1549,
+        "nativeAny": 1626,
+        "nativeHit": 1645,
+        "plume_fs": 8636,
+        "plume_vs": 8581,
+        "reflectedHit": 1663,
+        "reliefAny": 2356,
+        "reliefHit": 1809,
+        "shadow_vs": 6992,
+        "skin_fs": 9419
+      }
+    },
+    "hardware.metal": {
+      "sha256": "59409cc46dd3db1ba3a0ac27b9ce96ac2ed3bc902ce6f4e5b469d8844b4730f6",
+      "stages": {
+        "vertex": 23,
+        "fragment": 30
+      },
+      "slots": {
+        "buffer": 129,
+        "texture": 115,
+        "sampler": 42
+      },
+      "providers": 6,
+      "intersections": 6,
+      "paint_samples": 2,
+      "entries": {
+        "sky_vs": {
+          "stage": "vertex",
+          "line": 6276,
+          "bindings": 0,
+          "targets": []
+        },
+        "cloud_fs": {
+          "stage": "fragment",
+          "line": 6296,
+          "bindings": 4,
+          "targets": []
+        },
+        "sky_fs": {
+          "stage": "fragment",
+          "line": 6326,
+          "bindings": 5,
+          "targets": []
+        },
+        "grove_vs": {
+          "stage": "vertex",
+          "line": 6432,
+          "bindings": 3,
+          "targets": []
+        },
+        "tree_fs": {
+          "stage": "fragment",
+          "line": 6552,
+          "bindings": 14,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "solar_depth": {
+          "stage": "fragment",
+          "line": 6678,
+          "bindings": 4,
+          "targets": [
+            "airHit"
+          ]
+        },
+        "leaf_vs": {
+          "stage": "vertex",
+          "line": 6810,
+          "bindings": 1,
+          "targets": []
+        },
+        "leaf_fs": {
+          "stage": "fragment",
+          "line": 6844,
+          "bindings": 2,
+          "targets": []
+        },
+        "mist_fs": {
+          "stage": "fragment",
+          "line": 6869,
+          "bindings": 4,
+          "targets": []
+        },
+        "eddy_vs": {
+          "stage": "vertex",
+          "line": 6902,
+          "bindings": 1,
+          "targets": []
+        },
+        "eddy_fs": {
+          "stage": "fragment",
+          "line": 6933,
+          "bindings": 3,
+          "targets": []
+        },
+        "air_vs": {
+          "stage": "vertex",
+          "line": 6976,
+          "bindings": 1,
+          "targets": []
+        },
+        "shadow_vs": {
+          "stage": "vertex",
+          "line": 6996,
+          "bindings": 1,
+          "targets": []
+        },
+        "air_fs": {
+          "stage": "fragment",
+          "line": 7031,
+          "bindings": 13,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "canopy_fs": {
+          "stage": "fragment",
+          "line": 7446,
+          "bindings": 9,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "rotor_fs": {
+          "stage": "fragment",
+          "line": 7517,
+          "bindings": 1,
+          "targets": []
+        },
+        "district_vs": {
+          "stage": "vertex",
+          "line": 7554,
+          "bindings": 1,
+          "targets": []
+        },
+        "ridge_vs": {
+          "stage": "vertex",
+          "line": 7583,
+          "bindings": 3,
+          "targets": []
+        },
+        "ridge_fs": {
+          "stage": "fragment",
+          "line": 7621,
+          "bindings": 9,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "mirror_ridge_fs": {
+          "stage": "fragment",
+          "line": 7651,
+          "bindings": 9,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "settlement_vs": {
+          "stage": "vertex",
+          "line": 7684,
+          "bindings": 5,
+          "targets": []
+        },
+        "land_vs": {
+          "stage": "vertex",
+          "line": 7715,
+          "bindings": 5,
+          "targets": []
+        },
+        "mirror_land_fs": {
+          "stage": "fragment",
+          "line": 7760,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "land_fs": {
+          "stage": "fragment",
+          "line": 7804,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "sea_vs": {
+          "stage": "vertex",
+          "line": 7831,
+          "bindings": 7,
+          "targets": []
+        },
+        "sea_fs": {
+          "stage": "fragment",
+          "line": 7895,
+          "bindings": 19,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefHit"
+          ]
+        },
+        "traffic_vs": {
+          "stage": "vertex",
+          "line": 8251,
+          "bindings": 1,
+          "targets": []
+        },
+        "traffic_fs": {
+          "stage": "fragment",
+          "line": 8299,
+          "bindings": 13,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "headlights_vs": {
+          "stage": "vertex",
+          "line": 8387,
+          "bindings": 1,
+          "targets": []
+        },
+        "headlights_fs": {
+          "stage": "fragment",
+          "line": 8438,
+          "bindings": 0,
+          "targets": []
+        },
+        "spray_vs": {
+          "stage": "vertex",
+          "line": 8477,
+          "bindings": 3,
+          "targets": []
+        },
+        "plume_vs": {
+          "stage": "vertex",
+          "line": 8585,
+          "bindings": 1,
+          "targets": []
+        },
+        "plume_fs": {
+          "stage": "fragment",
+          "line": 8640,
+          "bindings": 3,
+          "targets": []
+        },
+        "spray_fs": {
+          "stage": "fragment",
+          "line": 8713,
+          "bindings": 2,
+          "targets": []
+        },
+        "crest_vs": {
+          "stage": "vertex",
+          "line": 8749,
+          "bindings": 1,
+          "targets": []
+        },
+        "crest_fs": {
+          "stage": "fragment",
+          "line": 8799,
+          "bindings": 3,
+          "targets": []
+        },
+        "obstruction_vs": {
+          "stage": "vertex",
+          "line": 8833,
+          "bindings": 1,
+          "targets": []
+        },
+        "obstruction_fs": {
+          "stage": "fragment",
+          "line": 8874,
+          "bindings": 0,
+          "targets": []
+        },
+        "deck_vs": {
+          "stage": "vertex",
+          "line": 8902,
+          "bindings": 1,
+          "targets": []
+        },
+        "deck_fs": {
+          "stage": "fragment",
+          "line": 8957,
+          "bindings": 10,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "glass_vs": {
+          "stage": "vertex",
+          "line": 9106,
+          "bindings": 1,
+          "targets": []
+        },
+        "glass_fs": {
+          "stage": "fragment",
+          "line": 9132,
+          "bindings": 3,
+          "targets": []
+        },
+        "windscreen_vs": {
+          "stage": "vertex",
+          "line": 9212,
+          "bindings": 1,
+          "targets": []
+        },
+        "windscreen_fs": {
+          "stage": "fragment",
+          "line": 9246,
+          "bindings": 5,
+          "targets": []
+        },
+        "facade_vs": {
+          "stage": "vertex",
+          "line": 9339,
+          "bindings": 5,
+          "targets": []
+        },
+        "facade_depth_vs": {
+          "stage": "vertex",
+          "line": 9361,
+          "bindings": 1,
+          "targets": []
+        },
+        "shock_fs": {
+          "stage": "fragment",
+          "line": 9381,
+          "bindings": 3,
+          "targets": []
+        },
+        "skin_fs": {
+          "stage": "fragment",
+          "line": 9423,
+          "bindings": 13,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "covered_vs": {
+          "stage": "vertex",
+          "line": 9815,
+          "bindings": 0,
+          "targets": []
+        },
+        "covered_fs": {
+          "stage": "fragment",
+          "line": 9827,
+          "bindings": 0,
+          "targets": []
+        },
+        "facade_fs": {
+          "stage": "fragment",
+          "line": 9864,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "facade_clip_fs": {
+          "stage": "fragment",
+          "line": 9907,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "terrain_fs": {
+          "stage": "fragment",
+          "line": 9954,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        }
+      },
+      "protected_lines": {
+        "airHit": 1427,
+        "air_fs": 7031,
+        "air_intersection": 1482,
+        "air_vs": 6976,
+        "arcJetTurn": 3565,
+        "arcSocket": 3556,
+        "articulate": 3579,
+        "flying": 1553,
+        "nativeAny": 1630,
+        "nativeHit": 1649,
+        "plume_fs": 8640,
+        "plume_vs": 8585,
+        "reflectedHit": 1667,
+        "reliefAny": 2360,
+        "reliefHit": 1813,
+        "shadow_vs": 6996,
+        "skin_fs": 9423
+      }
+    },
+    "night.metal": {
+      "sha256": "6141bcf6aa485e406f43ca5984aedfa5bd216ff71a17277b79bc809ba657b797",
+      "stages": {
+        "vertex": 23,
+        "fragment": 30
+      },
+      "slots": {
+        "buffer": 129,
+        "texture": 115,
+        "sampler": 42
+      },
+      "providers": 6,
+      "intersections": 6,
+      "paint_samples": 2,
+      "entries": {
+        "sky_vs": {
+          "stage": "vertex",
+          "line": 6273,
+          "bindings": 0,
+          "targets": []
+        },
+        "cloud_fs": {
+          "stage": "fragment",
+          "line": 6293,
+          "bindings": 4,
+          "targets": []
+        },
+        "sky_fs": {
+          "stage": "fragment",
+          "line": 6323,
+          "bindings": 5,
+          "targets": []
+        },
+        "grove_vs": {
+          "stage": "vertex",
+          "line": 6429,
+          "bindings": 3,
+          "targets": []
+        },
+        "tree_fs": {
+          "stage": "fragment",
+          "line": 6549,
+          "bindings": 14,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "solar_depth": {
+          "stage": "fragment",
+          "line": 6675,
+          "bindings": 4,
+          "targets": [
+            "airHit"
+          ]
+        },
+        "leaf_vs": {
+          "stage": "vertex",
+          "line": 6807,
+          "bindings": 1,
+          "targets": []
+        },
+        "leaf_fs": {
+          "stage": "fragment",
+          "line": 6841,
+          "bindings": 2,
+          "targets": []
+        },
+        "mist_fs": {
+          "stage": "fragment",
+          "line": 6866,
+          "bindings": 4,
+          "targets": []
+        },
+        "eddy_vs": {
+          "stage": "vertex",
+          "line": 6899,
+          "bindings": 1,
+          "targets": []
+        },
+        "eddy_fs": {
+          "stage": "fragment",
+          "line": 6930,
+          "bindings": 3,
+          "targets": []
+        },
+        "air_vs": {
+          "stage": "vertex",
+          "line": 6973,
+          "bindings": 1,
+          "targets": []
+        },
+        "shadow_vs": {
+          "stage": "vertex",
+          "line": 6993,
+          "bindings": 1,
+          "targets": []
+        },
+        "air_fs": {
+          "stage": "fragment",
+          "line": 7028,
+          "bindings": 13,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "canopy_fs": {
+          "stage": "fragment",
+          "line": 7443,
+          "bindings": 9,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "rotor_fs": {
+          "stage": "fragment",
+          "line": 7514,
+          "bindings": 1,
+          "targets": []
+        },
+        "district_vs": {
+          "stage": "vertex",
+          "line": 7551,
+          "bindings": 1,
+          "targets": []
+        },
+        "ridge_vs": {
+          "stage": "vertex",
+          "line": 7580,
+          "bindings": 3,
+          "targets": []
+        },
+        "ridge_fs": {
+          "stage": "fragment",
+          "line": 7618,
+          "bindings": 9,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "mirror_ridge_fs": {
+          "stage": "fragment",
+          "line": 7648,
+          "bindings": 9,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "settlement_vs": {
+          "stage": "vertex",
+          "line": 7681,
+          "bindings": 5,
+          "targets": []
+        },
+        "land_vs": {
+          "stage": "vertex",
+          "line": 7712,
+          "bindings": 5,
+          "targets": []
+        },
+        "mirror_land_fs": {
+          "stage": "fragment",
+          "line": 7757,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "land_fs": {
+          "stage": "fragment",
+          "line": 7801,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "sea_vs": {
+          "stage": "vertex",
+          "line": 7828,
+          "bindings": 7,
+          "targets": []
+        },
+        "sea_fs": {
+          "stage": "fragment",
+          "line": 7892,
+          "bindings": 19,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefHit"
+          ]
+        },
+        "traffic_vs": {
+          "stage": "vertex",
+          "line": 8248,
+          "bindings": 1,
+          "targets": []
+        },
+        "traffic_fs": {
+          "stage": "fragment",
+          "line": 8296,
+          "bindings": 13,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "headlights_vs": {
+          "stage": "vertex",
+          "line": 8384,
+          "bindings": 1,
+          "targets": []
+        },
+        "headlights_fs": {
+          "stage": "fragment",
+          "line": 8435,
+          "bindings": 0,
+          "targets": []
+        },
+        "spray_vs": {
+          "stage": "vertex",
+          "line": 8474,
+          "bindings": 3,
+          "targets": []
+        },
+        "plume_vs": {
+          "stage": "vertex",
+          "line": 8582,
+          "bindings": 1,
+          "targets": []
+        },
+        "plume_fs": {
+          "stage": "fragment",
+          "line": 8637,
+          "bindings": 3,
+          "targets": []
+        },
+        "spray_fs": {
+          "stage": "fragment",
+          "line": 8710,
+          "bindings": 2,
+          "targets": []
+        },
+        "crest_vs": {
+          "stage": "vertex",
+          "line": 8746,
+          "bindings": 1,
+          "targets": []
+        },
+        "crest_fs": {
+          "stage": "fragment",
+          "line": 8796,
+          "bindings": 3,
+          "targets": []
+        },
+        "obstruction_vs": {
+          "stage": "vertex",
+          "line": 8830,
+          "bindings": 1,
+          "targets": []
+        },
+        "obstruction_fs": {
+          "stage": "fragment",
+          "line": 8871,
+          "bindings": 0,
+          "targets": []
+        },
+        "deck_vs": {
+          "stage": "vertex",
+          "line": 8899,
+          "bindings": 1,
+          "targets": []
+        },
+        "deck_fs": {
+          "stage": "fragment",
+          "line": 8954,
+          "bindings": 10,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "glass_vs": {
+          "stage": "vertex",
+          "line": 9103,
+          "bindings": 1,
+          "targets": []
+        },
+        "glass_fs": {
+          "stage": "fragment",
+          "line": 9129,
+          "bindings": 3,
+          "targets": []
+        },
+        "windscreen_vs": {
+          "stage": "vertex",
+          "line": 9209,
+          "bindings": 1,
+          "targets": []
+        },
+        "windscreen_fs": {
+          "stage": "fragment",
+          "line": 9243,
+          "bindings": 5,
+          "targets": []
+        },
+        "facade_vs": {
+          "stage": "vertex",
+          "line": 9336,
+          "bindings": 5,
+          "targets": []
+        },
+        "facade_depth_vs": {
+          "stage": "vertex",
+          "line": 9358,
+          "bindings": 1,
+          "targets": []
+        },
+        "shock_fs": {
+          "stage": "fragment",
+          "line": 9378,
+          "bindings": 3,
+          "targets": []
+        },
+        "skin_fs": {
+          "stage": "fragment",
+          "line": 9420,
+          "bindings": 13,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "covered_vs": {
+          "stage": "vertex",
+          "line": 9812,
+          "bindings": 0,
+          "targets": []
+        },
+        "covered_fs": {
+          "stage": "fragment",
+          "line": 9824,
+          "bindings": 0,
+          "targets": []
+        },
+        "facade_fs": {
+          "stage": "fragment",
+          "line": 9861,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "facade_clip_fs": {
+          "stage": "fragment",
+          "line": 9904,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "terrain_fs": {
+          "stage": "fragment",
+          "line": 9951,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        }
+      },
+      "protected_lines": {
+        "airHit": 1424,
+        "air_fs": 7028,
+        "air_intersection": 1479,
+        "air_vs": 6973,
+        "arcJetTurn": 3562,
+        "arcSocket": 3553,
+        "articulate": 3576,
+        "flying": 1550,
+        "nativeAny": 1627,
+        "nativeHit": 1646,
+        "plume_fs": 8637,
+        "plume_vs": 8582,
+        "reflectedHit": 1664,
+        "reliefAny": 2357,
+        "reliefHit": 1810,
+        "shadow_vs": 6993,
+        "skin_fs": 9420
+      }
+    },
+    "nocturnal.metal": {
+      "sha256": "b3ff7230d52a82eb586eb0172770faa726a029e3d8ac460d8a3b48d82761783d",
+      "stages": {
+        "vertex": 23,
+        "fragment": 30
+      },
+      "slots": {
+        "buffer": 129,
+        "texture": 115,
+        "sampler": 42
+      },
+      "providers": 6,
+      "intersections": 6,
+      "paint_samples": 2,
+      "entries": {
+        "sky_vs": {
+          "stage": "vertex",
+          "line": 6273,
+          "bindings": 0,
+          "targets": []
+        },
+        "cloud_fs": {
+          "stage": "fragment",
+          "line": 6293,
+          "bindings": 4,
+          "targets": []
+        },
+        "sky_fs": {
+          "stage": "fragment",
+          "line": 6323,
+          "bindings": 5,
+          "targets": []
+        },
+        "grove_vs": {
+          "stage": "vertex",
+          "line": 6429,
+          "bindings": 3,
+          "targets": []
+        },
+        "tree_fs": {
+          "stage": "fragment",
+          "line": 6549,
+          "bindings": 14,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "solar_depth": {
+          "stage": "fragment",
+          "line": 6675,
+          "bindings": 4,
+          "targets": [
+            "airHit"
+          ]
+        },
+        "leaf_vs": {
+          "stage": "vertex",
+          "line": 6807,
+          "bindings": 1,
+          "targets": []
+        },
+        "leaf_fs": {
+          "stage": "fragment",
+          "line": 6841,
+          "bindings": 2,
+          "targets": []
+        },
+        "mist_fs": {
+          "stage": "fragment",
+          "line": 6866,
+          "bindings": 4,
+          "targets": []
+        },
+        "eddy_vs": {
+          "stage": "vertex",
+          "line": 6899,
+          "bindings": 1,
+          "targets": []
+        },
+        "eddy_fs": {
+          "stage": "fragment",
+          "line": 6930,
+          "bindings": 3,
+          "targets": []
+        },
+        "air_vs": {
+          "stage": "vertex",
+          "line": 6973,
+          "bindings": 1,
+          "targets": []
+        },
+        "shadow_vs": {
+          "stage": "vertex",
+          "line": 6993,
+          "bindings": 1,
+          "targets": []
+        },
+        "air_fs": {
+          "stage": "fragment",
+          "line": 7028,
+          "bindings": 13,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "canopy_fs": {
+          "stage": "fragment",
+          "line": 7443,
+          "bindings": 9,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "rotor_fs": {
+          "stage": "fragment",
+          "line": 7514,
+          "bindings": 1,
+          "targets": []
+        },
+        "district_vs": {
+          "stage": "vertex",
+          "line": 7551,
+          "bindings": 1,
+          "targets": []
+        },
+        "ridge_vs": {
+          "stage": "vertex",
+          "line": 7580,
+          "bindings": 3,
+          "targets": []
+        },
+        "ridge_fs": {
+          "stage": "fragment",
+          "line": 7618,
+          "bindings": 9,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "mirror_ridge_fs": {
+          "stage": "fragment",
+          "line": 7648,
+          "bindings": 9,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "settlement_vs": {
+          "stage": "vertex",
+          "line": 7681,
+          "bindings": 5,
+          "targets": []
+        },
+        "land_vs": {
+          "stage": "vertex",
+          "line": 7712,
+          "bindings": 5,
+          "targets": []
+        },
+        "mirror_land_fs": {
+          "stage": "fragment",
+          "line": 7757,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "land_fs": {
+          "stage": "fragment",
+          "line": 7801,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "sea_vs": {
+          "stage": "vertex",
+          "line": 7828,
+          "bindings": 7,
+          "targets": []
+        },
+        "sea_fs": {
+          "stage": "fragment",
+          "line": 7892,
+          "bindings": 19,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefHit"
+          ]
+        },
+        "traffic_vs": {
+          "stage": "vertex",
+          "line": 8248,
+          "bindings": 1,
+          "targets": []
+        },
+        "traffic_fs": {
+          "stage": "fragment",
+          "line": 8296,
+          "bindings": 13,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "headlights_vs": {
+          "stage": "vertex",
+          "line": 8384,
+          "bindings": 1,
+          "targets": []
+        },
+        "headlights_fs": {
+          "stage": "fragment",
+          "line": 8435,
+          "bindings": 0,
+          "targets": []
+        },
+        "spray_vs": {
+          "stage": "vertex",
+          "line": 8474,
+          "bindings": 3,
+          "targets": []
+        },
+        "plume_vs": {
+          "stage": "vertex",
+          "line": 8582,
+          "bindings": 1,
+          "targets": []
+        },
+        "plume_fs": {
+          "stage": "fragment",
+          "line": 8637,
+          "bindings": 3,
+          "targets": []
+        },
+        "spray_fs": {
+          "stage": "fragment",
+          "line": 8710,
+          "bindings": 2,
+          "targets": []
+        },
+        "crest_vs": {
+          "stage": "vertex",
+          "line": 8746,
+          "bindings": 1,
+          "targets": []
+        },
+        "crest_fs": {
+          "stage": "fragment",
+          "line": 8796,
+          "bindings": 3,
+          "targets": []
+        },
+        "obstruction_vs": {
+          "stage": "vertex",
+          "line": 8830,
+          "bindings": 1,
+          "targets": []
+        },
+        "obstruction_fs": {
+          "stage": "fragment",
+          "line": 8871,
+          "bindings": 0,
+          "targets": []
+        },
+        "deck_vs": {
+          "stage": "vertex",
+          "line": 8899,
+          "bindings": 1,
+          "targets": []
+        },
+        "deck_fs": {
+          "stage": "fragment",
+          "line": 8954,
+          "bindings": 10,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "glass_vs": {
+          "stage": "vertex",
+          "line": 9103,
+          "bindings": 1,
+          "targets": []
+        },
+        "glass_fs": {
+          "stage": "fragment",
+          "line": 9129,
+          "bindings": 3,
+          "targets": []
+        },
+        "windscreen_vs": {
+          "stage": "vertex",
+          "line": 9209,
+          "bindings": 1,
+          "targets": []
+        },
+        "windscreen_fs": {
+          "stage": "fragment",
+          "line": 9243,
+          "bindings": 5,
+          "targets": []
+        },
+        "facade_vs": {
+          "stage": "vertex",
+          "line": 9336,
+          "bindings": 5,
+          "targets": []
+        },
+        "facade_depth_vs": {
+          "stage": "vertex",
+          "line": 9358,
+          "bindings": 1,
+          "targets": []
+        },
+        "shock_fs": {
+          "stage": "fragment",
+          "line": 9378,
+          "bindings": 3,
+          "targets": []
+        },
+        "skin_fs": {
+          "stage": "fragment",
+          "line": 9420,
+          "bindings": 13,
+          "targets": [
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit"
+          ]
+        },
+        "covered_vs": {
+          "stage": "vertex",
+          "line": 9812,
+          "bindings": 0,
+          "targets": []
+        },
+        "covered_fs": {
+          "stage": "fragment",
+          "line": 9824,
+          "bindings": 0,
+          "targets": []
+        },
+        "facade_fs": {
+          "stage": "fragment",
+          "line": 9861,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "facade_clip_fs": {
+          "stage": "fragment",
+          "line": 9904,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        },
+        "terrain_fs": {
+          "stage": "fragment",
+          "line": 9951,
+          "bindings": 18,
+          "targets": [
+            "airHit",
+            "nativeAny",
+            "nativeHit",
+            "reflectedHit",
+            "reliefAny",
+            "reliefHit"
+          ]
+        }
+      },
+      "protected_lines": {
+        "airHit": 1424,
+        "air_fs": 7028,
+        "air_intersection": 1479,
+        "air_vs": 6973,
+        "arcJetTurn": 3562,
+        "arcSocket": 3553,
+        "articulate": 3576,
+        "flying": 1550,
+        "nativeAny": 1627,
+        "nativeHit": 1646,
+        "plume_fs": 8637,
+        "plume_vs": 8582,
+        "reflectedHit": 1664,
+        "reliefAny": 2357,
+        "reliefHit": 1810,
+        "shadow_vs": 6993,
+        "skin_fs": 9420
+      }
+    },
+    "post.metal": {
+      "sha256": "799513c3f15bac4a84bc4945ab5ab2f2aa2b573e6ee055007841c4dfada2e1e9",
+      "stages": {
+        "vertex": 1,
+        "fragment": 2
+      },
+      "slots": {
+        "texture": 2,
+        "sampler": 2
+      },
+      "providers": 0,
+      "intersections": 0,
+      "paint_samples": 0,
+      "entries": {
+        "vs": {
+          "stage": "vertex",
+          "line": 86,
+          "bindings": 0,
+          "targets": []
+        },
+        "fs": {
+          "stage": "fragment",
+          "line": 104,
+          "bindings": 2,
+          "targets": []
+        },
+        "color_only": {
+          "stage": "fragment",
+          "line": 122,
+          "bindings": 2,
+          "targets": []
+        }
+      },
+      "protected_lines": {}
+    }
+  },
+  "candidates": [
+    {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/Sprint217/baseline",
+      "status": "identical",
+      "extra_sources_not_checked": [],
+      "files": {
+        "apple.metal": {
+          "sha256": "367b5f913f8654938b5677161b3617a81c3b6f221dd2f57b26b38702b9e9f698",
+          "status": "identical"
+        },
+        "clear_dusk.metal": {
+          "sha256": "ed4ff94992441004721b5b80ce08256fc3e2dbfd322ba5035c64becb4c5e6777",
+          "status": "identical"
+        },
+        "daylight.metal": {
+          "sha256": "0d1b4bd286bfcf318a37f4cc5a9fa4479f897f887e6508e3709f6f6b21da1e76",
+          "status": "identical"
+        },
+        "hardware.metal": {
+          "sha256": "59409cc46dd3db1ba3a0ac27b9ce96ac2ed3bc902ce6f4e5b469d8844b4730f6",
+          "status": "identical"
+        },
+        "night.metal": {
+          "sha256": "6141bcf6aa485e406f43ca5984aedfa5bd216ff71a17277b79bc809ba657b797",
+          "status": "identical"
+        },
+        "nocturnal.metal": {
+          "sha256": "b3ff7230d52a82eb586eb0172770faa726a029e3d8ac460d8a3b48d82761783d",
+          "status": "identical"
+        },
+        "post.metal": {
+          "sha256": "799513c3f15bac4a84bc4945ab5ab2f2aa2b573e6ee055007841c4dfada2e1e9",
+          "status": "identical"
+        }
+      }
+    },
+    {
+      "path": "/Volumes/SkyArcStorage/Diagnostics/Sprint217/baseline",
+      "status": "identical",
+      "extra_sources_not_checked": [],
+      "files": {
+        "apple.metal": {
+          "sha256": "367b5f913f8654938b5677161b3617a81c3b6f221dd2f57b26b38702b9e9f698",
+          "status": "identical"
+        },
+        "clear_dusk.metal": {
+          "sha256": "ed4ff94992441004721b5b80ce08256fc3e2dbfd322ba5035c64becb4c5e6777",
+          "status": "identical"
+        },
+        "daylight.metal": {
+          "sha256": "0d1b4bd286bfcf318a37f4cc5a9fa4479f897f887e6508e3709f6f6b21da1e76",
+          "status": "identical"
+        },
+        "hardware.metal": {
+          "sha256": "59409cc46dd3db1ba3a0ac27b9ce96ac2ed3bc902ce6f4e5b469d8844b4730f6",
+          "status": "identical"
+        },
+        "night.metal": {
+          "sha256": "6141bcf6aa485e406f43ca5984aedfa5bd216ff71a17277b79bc809ba657b797",
+          "status": "identical"
+        },
+        "nocturnal.metal": {
+          "sha256": "b3ff7230d52a82eb586eb0172770faa726a029e3d8ac460d8a3b48d82761783d",
+          "status": "identical"
+        },
+        "post.metal": {
+          "sha256": "799513c3f15bac4a84bc4945ab5ab2f2aa2b573e6ee055007841c4dfada2e1e9",
+          "status": "identical"
+        }
+      }
+    }
+  ]
+}

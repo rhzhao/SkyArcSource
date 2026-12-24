@@ -1,0 +1,11 @@
+--- stock/graphics/Cargo.toml
++++ lab/graphics/Cargo.toml
+@@ -37,7 +37,7 @@
+ foreign-types = "0.5"
+ 
+ [dev-dependencies]
+-naga={version="24",features=["wgsl-in","spv-out"]}
++naga={version="24",features=["wgsl-in","spv-out","msl-out"]}
+ 
+ [features]
+ default=["dev","arc49"]

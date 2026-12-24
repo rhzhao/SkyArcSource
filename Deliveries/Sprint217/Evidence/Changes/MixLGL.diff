@@ -1,0 +1,23 @@
+--- a/graphics/shaders/scene.wgsl
++++ b/graphics/shaders/scene.wgsl
+@@ -660,13 +660,18 @@
+     if landing {jet=plane;}
+     vis=select(plane,1.,landing)*crown_sun(p,dist);
+     if base || s.part==1. || s.part==7. || s.part==86. || s.part==89. || s.part==90. || s.part==3. {vis*=detail_sun(p,dist);}
++    // LGL city-shadow skip glass32+glass37+glass63+glass59+glass8+dead47+dead49+dead51+dead52+dead53+dead4+dead90
++    let lglTag=round(s.paint.w);
++    let lglGlass=((s.part==3.5 && (lglTag==32.||lglTag==37.||lglTag==63.||lglTag==59.)) || s.part==8.) && dot(n,g.sun.xyz)< -.0001;
++    let lglDead=(s.part==3.5 && (s.paint.w==47.||s.paint.w==49.||s.paint.w==51.||s.paint.w==52.||s.paint.w==53.)) || s.part==4. || (s.part>=90. && s.paint.w==4.);
++    let lglSkip=lglGlass || lglDead;
+     if g.optics.x<.5 {
+        vis*=district_shadow(s.p);
+-    }else if g.origin.w<.5 {
++    }else if g.origin.w<.5 && !lglSkip {
+        vis*=town_sun(p,dist);
+     }
+     if s.part==7. || s.part==86. || s.part==89. {vis*=1.-.97*s.occlusion.x;}
+-    if architectural_surface(s.part) && vis>.04 && dot(n,g.sun.xyz)>.0 {
++    if architectural_surface(s.part) && vis>.04 && dot(n,g.sun.xyz)>.0 && !(s.part==3.5 && (s.paint.w==47.||s.paint.w==49.||s.paint.w==51.||s.paint.w==52.||s.paint.w==53.)) {
+       vis*=1.-.97*ridge_eclipse(p);
+     }
+  }

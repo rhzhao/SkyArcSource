@@ -1,0 +1,16 @@
+--- a/graphics/shaders/grove.wgsl
++++ b/graphics/shaders/grove.wgsl
+@@ -121,10 +121,11 @@
+     var mask=(1.-.96*s.paint.w)*sun_visibility(pos)*flight_sun(pos-g.origin.xyz);
+     if g.optics.x>.5 {mask*=town_sun(pos,d);}
+     else {mask*=district_shadow(pos-g.origin.xyz);}
+-    if d<620. {mask*=canopy_visibility(pos,d,s.local);}
++    if d<620. && mask!=0. {mask*=canopy_visibility(pos,d,s.local);}
+     let back=sat(dot(-normalize(toward),g.sun.xyz));
+     let larch=smoothstep(.69,.92,k)*smoothstep(.41,.76,height);
+-    let dapple=.76+.46*noise(pos.xz*.69+vec2f(.24*pos.y));
++    var dapple=1.;
++    if key!=0. {dapple=.76+.46*noise(pos.xz*.69+vec2f(.24*pos.y));}
+     let warm=mix(pigment,pigment*vec3f(1.42,1.06,.77),larch);
+     let rim=(.24+.76*sat(dot(lateral,lateral)))*back*back*height;
+     let dusk=twilight();

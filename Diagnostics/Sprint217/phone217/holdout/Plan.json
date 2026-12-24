@@ -1,0 +1,41 @@
+{
+  "build": 217,
+  "aircraft": "Arc07",
+  "order": [
+    1,
+    0,
+    0,
+    1
+  ],
+  "window_sec": [
+    [
+      6.18,
+      7.18
+    ],
+    [
+      8.6,
+      9.6
+    ],
+    [
+      13.12,
+      14.12
+    ],
+    [
+      14.3,
+      15.3
+    ],
+    [
+      16.3,
+      17.3
+    ],
+    [
+      17.8,
+      18.8
+    ]
+  ],
+  "first_pause": 240,
+  "rest": 240,
+  "short": 10,
+  "runs_per_period_block": 3,
+  "primary": "Within block compare last minus first mean real present interval at 14.30..15.30, using consecutive endpoint in window. Also report later minus first for whole route, W2, W3, W5 and W6. Descriptive only. Show all runs, thermal state and uploads; no temperature or causal claim."
+}

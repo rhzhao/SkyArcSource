@@ -1,0 +1,132 @@
+{
+  "aircraft": "Arc07",
+  "arms": {
+    "AA": [
+      "8f5d43c23fea7ab4a07bd8950d7f2bf2089d9186a606016ea982a692169e6e5c",
+      0
+    ],
+    "BB": [
+      "e4bd4144a9e6eaa157fb1fa76fc6a5fa5331e908572d4246f68710760ff590ba",
+      1
+    ],
+    "M03stable": [
+      "e4bd4144a9e6eaa157fb1fa76fc6a5fa5331e908572d4246f68710760ff590ba",
+      0
+    ],
+    "SEA": [
+      "8f5d43c23fea7ab4a07bd8950d7f2bf2089d9186a606016ea982a692169e6e5c",
+      1
+    ]
+  },
+  "binary": "10d0bdcc262f82c99ae29f86840a1d530f8e56be766ad0ed888a016a685d2fa8",
+  "build": 217,
+  "drift_limit_exclusive_pct": 10.0,
+  "ids": [
+    27,
+    20,
+    21,
+    28,
+    23,
+    24,
+    13,
+    6,
+    7,
+    14,
+    9,
+    10
+  ],
+  "min_processes_per_direction": 2,
+  "min_reps": 3,
+  "mirror_estimator": "equal mean of F and R medians of dual-order processes",
+  "mirrors_csv": "diagnostic combinations only, never independent replicates",
+  "noise": "max abs valid block per AA/BB stratum, including single-order processes",
+  "output_sha256": {
+    "blocks.csv": "75b05c09d3930c15f2becf60ccfc0831930dc4bd6950a94f59df72760768af82",
+    "directions.csv": "646c84f6ee33e1850ed97f143e9dc082d25e9fa02399478624cadfe592769909",
+    "gaps.csv": "bb0cc5654caea31ef243752667029996ca0d5f0b3163bfc83e43fd22f7cd28d6",
+    "mirrors.csv": "698a363a1413cb95d89688e48133e08d7e5662a85f6c851014d8c6775b90d441",
+    "processes.csv": "20748be99867478044cef28f2853c575b71e1170e883a5284f19e7f5dc689754",
+    "profile.csv": "fbcbb37884ca388e25ee6172580a5d70f96b561acb13e64bd6b433b252dd0d37",
+    "requests.csv": "71363405b05cb9b702a2e1b25923fd36dc4fd9fd85517b34dea741cc4c002853",
+    "runs.csv": "492db6fc468894690ae67ed5fe12182ebf5dd4807ecfc8a226e4276dd52c6094",
+    "scores.csv": "2b15c80f6aee3f5fec027931cfa36851af79517aac3f06321da2fae378c660bc",
+    "summary.md": "961e618c743f1f790a2785c39e893b7a3d1dd84d4dd9fbf6aaeffb46fc54a280"
+  },
+  "pairs": {
+    "B": [
+      "AA",
+      "BB"
+    ],
+    "M": [
+      "AA",
+      "M03stable"
+    ],
+    "M_on_S": [
+      "SEA",
+      "BB"
+    ],
+    "S": [
+      "AA",
+      "SEA"
+    ],
+    "S_on_M": [
+      "M03stable",
+      "BB"
+    ]
+  },
+  "percentile": "type 7",
+  "pixels": {
+    "1": [
+      1536,
+      1081
+    ],
+    "2": [
+      2853,
+      2007
+    ]
+  },
+  "process_estimator": "mean of logical ABBA and BAAB medians within run, q, id, heat, pair, direction, skip",
+  "quality": "unverified",
+  "requests": {
+    "AA": [
+      "AA"
+    ],
+    "B": [
+      "Checked",
+      "BBXvsXAA"
+    ],
+    "BB": [
+      "BBXvsXBB"
+    ],
+    "M": [
+      "M03stable",
+      "M03stableXvsXAA"
+    ],
+    "M_on_S": [
+      "SEAXvsXBB",
+      "BBXvsXSEA"
+    ],
+    "S": [
+      "SEA",
+      "SEAXvsXAA"
+    ],
+    "S_on_M": [
+      "M03stableXvsXBB",
+      "BBXvsXM03stable"
+    ]
+  },
+  "root": "/Volumes/SkyArcStorage/Diagnostics/Sprint217/stock/run",
+  "runner": "stock/replay",
+  "score_sha256": "1ddaad0ad41289fbe5bd1cfa95e9af637fd1405dcabfa25ad4eca57bd6e9e9c2",
+  "table_rows": {
+    "blocks": 584,
+    "directions": 99,
+    "gaps": 554,
+    "mirrors": 4,
+    "processes": 143,
+    "profile": 578,
+    "requests": 96,
+    "runs": 30,
+    "scores": 240
+  }
+}

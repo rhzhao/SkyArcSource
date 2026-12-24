@@ -1,0 +1,133 @@
+--- a/graphics/src/atlas.rs
++++ b/graphics/src/atlas.rs
+@@ -1288,3 +1288,130 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++#[test]
++#[ignore]
++fn flight159() {
++    let dir = std::path::PathBuf::from(std::env::var("ATLAS_SHOTS").unwrap());
++    let size = [1024, 640];
++    let gpu = pollster::block_on(Gpu::open(None, size));
++    let target =
++        crate::gpu::attachment(&gpu.device, size, gpu.format, 1, w::TextureUsages::COPY_SRC);
++    let period = if std::env::var_os("ATLAS_NIGHT").is_some() {
++        TimeOfDay::Night
++    } else if std::env::var_os("ATLAS_SUNSET").is_some() {
++        TimeOfDay::Sunset
++    } else if std::env::var_os("ATLAS_DUSK").is_some() {
++        TimeOfDay::Dusk
++    } else {
++        TimeOfDay::Day
++    };
++    let scene=Renderer::for_period(&gpu,size,1,period);
++ let flight=crate::session::Session::new(0,true);
++ let start_id=std::env::var("INDEX").unwrap().parse::<u32>().unwrap();
++    let buf = gpu.device.create_buffer(&w::BufferDescriptor {
++        label: None,
++        size: u64::from(size[0] * size[1] * 4),
++        usage: w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST,
++        mapped_at_creation: false,
++    });
++    for (i,camera) in [0_u8,7].into_iter().enumerate() {
++ let n=start_id+i as u32;
++ scene.prime_view(&gpu,&flight,camera);
++ let mut enc = gpu.device.create_command_encoder(&Default::default());
++ let view = target.create_view(&Default::default());
++ scene.draw(&gpu,&mut enc,&view,&flight,Settings{camera,time_of_day:period,..Default::default()},None);
++        enc.copy_texture_to_buffer(
++            target.as_image_copy(),
++            w::TexelCopyBufferInfo {
++                buffer: &buf,
++                layout: w::TexelCopyBufferLayout {
++                    offset: 0,
++                    bytes_per_row: Some(4 * size[0]),
++                    rows_per_image: None,
++                },
++            },
++            target.size(),
++        );
++        gpu.queue.submit(Some(enc.finish()));
++        let slice = buf.slice(..);
++        let (tx, rx) = std::sync::mpsc::channel();
++        slice.map_async(w::MapMode::Read, move |r| tx.send(r).unwrap());
++        gpu.device.poll(w::Maintain::Wait);
++        rx.recv().unwrap().unwrap();
++        let out = dir.join(format!("{:02}.png", n));
++        let mut png = png::Encoder::new(std::fs::File::create(out).unwrap(), size[0], size[1]);
++        png.set_color(png::ColorType::Rgba);
++        png.set_depth(png::BitDepth::Eight);
++        png.write_header()
++            .unwrap()
++            .write_image_data(&slice.get_mapped_range())
++            .unwrap();
++        buf.unmap();
++    }
++}
++
++// A1B 159
++#[test]
++#[ignore]
++fn timed_159() {
++    let dir = std::path::PathBuf::from(std::env::var("ATLAS_SHOTS").unwrap());
++    let size = [1024, 640];
++    let gpu = pollster::block_on(Gpu::open(None, size));
++    let target =
++        crate::gpu::attachment(&gpu.device, size, gpu.format, 1, w::TextureUsages::COPY_SRC);
++    let period = if std::env::var_os("ATLAS_NIGHT").is_some() {
++        TimeOfDay::Night
++    } else if std::env::var_os("ATLAS_SUNSET").is_some() {
++        TimeOfDay::Sunset
++    } else if std::env::var_os("ATLAS_DUSK").is_some() {
++        TimeOfDay::Dusk
++    } else {
++        TimeOfDay::Day
++    };
++    let scene = Renderer::atlas(&gpu, size, period);
++    for line in std::fs::read_to_string(dir.join("views.txt"))
++        .unwrap()
++        .lines()
++    {
++        let v: Vec<f32> = line
++            .split_whitespace()
++            .map(|s| s.parse().unwrap())
++            .collect();
++        if std::env::var_os("ATLAS_SETTLE").is_some() {
++            let eye = Vec3::new(v[1], v[2], v[3]);
++            let start = std::time::Instant::now();
++            while scene.pump_map(&gpu, eye) {
++                assert!(start.elapsed().as_secs() < 30, "map did not settle");
++                std::thread::sleep(std::time::Duration::from_millis(3));
++            }
++        }
++        let mut file=std::fs::OpenOptions::new().create(true).append(true).open("/tmp/sky163/time-159.csv").unwrap();
++        use std::io::Write;
++        for repeat in 0..=120 {
++        let now=std::time::Instant::now();
++        let mut enc = gpu.device.create_command_encoder(&Default::default());
++        let view = target.create_view(&Default::default());
++        scene.draw_map(
++            &gpu,
++            &mut enc,
++            &view,
++            Sample::map(Vec3::new(v[1], v[2], v[3]), 1.),
++            Settings {
++                orbit: v[4].to_radians(),
++                look: v[5].to_radians(),
++                time_of_day: period,
++                economy: std::env::var_os("ATLAS_ECO").is_some(),
++                fx: std::env::var_os("ATLAS_PREVIEW").is_none(),
++                ..Default::default()
++            },
++            None,
++        );
++        gpu.queue.submit(Some(enc.finish()));
++        gpu.device.poll(w::Maintain::Wait);
++        let ms=now.elapsed().as_secs_f64()*1000.;
++        if repeat>0 {writeln!(file,"{:02},{repeat},{ms:.4}",v[0] as u32).unwrap();}
++        }
++    }
++}

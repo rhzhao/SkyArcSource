@@ -1,0 +1,22 @@
+--- B/lighting.wgsl
++++ S10/lighting.wgsl
+@@ -139,15 +139,16 @@
+ // come from the same code as Dev's solar pass.
+ fn air_intersection(id:u32,o:vec3f,r:vec3f,sun:vec3f,best:Bounce,depthOnly:bool)->Bounce{
+  if g.flap.w>.5 && id>0u {return best;}
++ let group=select(id,id-5u,id>=8u);
++ // S10: empty submeshes (Arc49 tail slots) leave before any ray math.
++ let box=vehicleBox(2u*group);
++ if box.w<.5{return best;}
+  let center=-dot(o,r)/max(dot(r,r),.00001);
+  let start=max(0.,center-15.);
+  let span=min(center+15.,best.d)-start;
+  if span<=.035 {return best;}
+- let group=select(id,id-5u,id>=8u);
+  // Most texels of the 512² solar pass miss both moving tails.
+  // Avoid hardware queries when the actual bounded ray misses a part.
+- let box=vehicleBox(2u*group);
+- if box.w<.5{return best;}
+  let safe=select(r,vec3f(1e-7),abs(r)<vec3f(1e-7));
+  let a=(box.xyz-o)/safe;
+  let b=(vehicleBox(2u*group+1u).xyz-o)/safe;

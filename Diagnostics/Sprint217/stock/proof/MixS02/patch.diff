@@ -1,0 +1,14 @@
+--- a/graphics/shaders/city_rays.wgsl
++++ b/graphics/shaders/city_rays.wgsl
+@@ -137,8 +137,11 @@
+        result=mix(wall,finish*(vec3f(.15,.167,.215)+.95*sun*sunColor()),.64);
+     }
+     let filtered=mix(band.x*band.y,.35,smoothstep(.48,2.7,fp*(1.+hit.d/max(12.,dist))));
++    // S02 glazing: filtered==0 makes the mix below exactly `result`.
++    if filtered!=0. {
+     let glazing=vec3f(.022,.048,.072)+sky_from(q,reflect(ray,hit.face))*.19;
+     result=mix(result,glazing,filtered*select(.51,.91,hit.color.w>0.));
++    }
+  }else{
+     result=mix(wall,vec3f(.21,.236,.247)*(.29+.69*sun),.51);
+  }

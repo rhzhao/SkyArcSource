@@ -1,0 +1,21 @@
+--- a/graphics/shaders/district.wgsl
++++ b/graphics/shaders/district.wgsl
+@@ -349,12 +349,17 @@
+  if k==39.{span=vec2f(2.7,1.65);}
+  if k==40.{span=vec2f(.356,.132);}
+  if k==41.{span=vec2f(.84,1.21);}
++ // S01 masonry_zero_clarity
++ let clarity=1.-smoothstep(.23,.98,fp/span.y);
++ if clarity==0. {
++    let wearFar=noise(vec2f(horizontal*1.31,q.y*.078));
++    return colour*(1.+.12*(wearFar-.5));
++ }
+  let y=q.y/span.y;
+  let stagger=select(0.,.5*fract(floor(y)*.5)*2.,k==38.||k==40.);
+  let cell=vec2f(q.x/span.x+stagger,y);
+  let local=abs(fract(cell)-.5);
+  let seam=min((.5-local.x)*span.x,(.5-local.y)*span.y);
+- let clarity=1.-smoothstep(.23,.98,fp/span.y);
+  let joint=curb_line(seam,select(.019,.008,k==40.),fp)*clarity;
+  let vein=noise(floor(cell)+.23);
+  let lime=select(-.39,.44,k==40.);

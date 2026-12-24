@@ -1,0 +1,147 @@
+{
+  "source": "/Volumes/SkyArcStorage/Diagnostics/Sprint217/stock/nora",
+  "script_sha256": "6a776c256b12347915e6ec24b6ebcc080bd3081e60f9a53478a4c01b4edfe673",
+  "filters": {
+    "out": "dusk1",
+    "tag": [
+      "flight1",
+      "flight2",
+      "flight3"
+    ],
+    "arm": null,
+    "period": "1",
+    "quality": "1"
+  },
+  "accepted": [
+    {
+      "path": "A-1-1-stages-flight1",
+      "arm": "A",
+      "period": "1",
+      "quality": "1",
+      "lib": "clear_dusk",
+      "tag": "flight1",
+      "proof": 0,
+      "pose_sha256": "edd39c1bda78c94709c654208855e59b138157f32c0e93d902edb951b4532b6f",
+      "csv_sha256": {
+        "raw.csv": "21d5fcd28a2ff8e96aed487e8c60e074be5e48d441926f921ebe016c404ef7ff",
+        "stages.csv": "c674ed7d79ffa91dec9870643bdd095d1a0df7b7e42d515f88cd120d9da1879d",
+        "stream.csv": "6d38de93b5527890cef09d5a4cc9aa85abb27a20b9ae4372a1087023e587ec13"
+      },
+      "stage_rows": 3550
+    },
+    {
+      "path": "B-1-1-stages-flight1",
+      "arm": "B",
+      "period": "1",
+      "quality": "1",
+      "lib": "clear_dusk",
+      "tag": "flight1",
+      "proof": 1,
+      "pose_sha256": "edd39c1bda78c94709c654208855e59b138157f32c0e93d902edb951b4532b6f",
+      "csv_sha256": {
+        "raw.csv": "b112c1bc738bf36aa4407db4c057e1b2964445b4c05a62df15d8dcda30b4cf08",
+        "stages.csv": "3c9f2d83118d0b231a50abb7bf28f847e87b769c87c998aefe3a875e9cd59da0",
+        "stream.csv": "f2a13bcc73045b10bc3ffae882d469e82c7b99db7b5389506b2a101b5dd499f7"
+      },
+      "stage_rows": 3477
+    },
+    {
+      "path": "B-1-1-stages-flight2",
+      "arm": "B",
+      "period": "1",
+      "quality": "1",
+      "lib": "clear_dusk",
+      "tag": "flight2",
+      "proof": 1,
+      "pose_sha256": "edd39c1bda78c94709c654208855e59b138157f32c0e93d902edb951b4532b6f",
+      "csv_sha256": {
+        "raw.csv": "99dee788193d7d0737c47a41e458d7071fba82c1d26571ce5bd99f31affd6096",
+        "stages.csv": "655035ad8313fc9d5426c673c7a19c8632d97252a5c69b5c1841d0758234ffd3",
+        "stream.csv": "7a8ea97f5d1a57b828bf39feb019cc14c3519b9e8e0efa950b7510dc21115e9f"
+      },
+      "stage_rows": 3477
+    },
+    {
+      "path": "B-1-1-stages-flight3",
+      "arm": "B",
+      "period": "1",
+      "quality": "1",
+      "lib": "clear_dusk",
+      "tag": "flight3",
+      "proof": 1,
+      "pose_sha256": "edd39c1bda78c94709c654208855e59b138157f32c0e93d902edb951b4532b6f",
+      "csv_sha256": {
+        "raw.csv": "6cfbb44365b907fdca2625abeac6d9e57185c522324a4c146a314c4400bf20af",
+        "stages.csv": "8d503df9edf3663d5f9a75db2809d08da78f38584d56ac317f3d5a328e132faf",
+        "stream.csv": "f425c7be4a51a201449c98b6f1550cbff64cda260908bdea959ca157d5632eb4"
+      },
+      "stage_rows": 3477
+    },
+    {
+      "path": "Lake-1-1-stages-flight1",
+      "arm": "Lake",
+      "period": "1",
+      "quality": "1",
+      "lib": "clear_dusk",
+      "tag": "flight1",
+      "proof": 0,
+      "pose_sha256": "edd39c1bda78c94709c654208855e59b138157f32c0e93d902edb951b4532b6f",
+      "csv_sha256": {
+        "raw.csv": "9dfec8c2fe20718e8dee9b6418e56adc1d92912cfa82044e84bd7eb2dbae391d",
+        "stages.csv": "bd884ffd2fad938ab33ff7488e7614c8b4619d8b446190a0b59c17925f924edd",
+        "stream.csv": "4e05952dbce10fcb43f2a167067e61d78d3e1f03a56bfcfb25fc4527aa8e56e8"
+      },
+      "stage_rows": 3550
+    },
+    {
+      "path": "MixPH2glass-1-1-stages-flight2",
+      "arm": "MixPH2glass",
+      "period": "1",
+      "quality": "1",
+      "lib": "clear_dusk",
+      "tag": "flight2",
+      "proof": 1,
+      "pose_sha256": "edd39c1bda78c94709c654208855e59b138157f32c0e93d902edb951b4532b6f",
+      "csv_sha256": {
+        "raw.csv": "f46675e2090864abaa321e1506b1416e2fa130644fd172854811d3f9b0da26d7",
+        "stages.csv": "fc3dde45b5e2c6c7e62d3ced788a169a1e00a01f777fb83623ce2440e164df3b",
+        "stream.csv": "8485aacee4a0dcd453efafe012cf41102db6b0c11f1f51fe0752cb7e52a6b42e"
+      },
+      "stage_rows": 3477
+    },
+    {
+      "path": "MixPH3all_shadow-1-1-stages-flight2",
+      "arm": "MixPH3all_shadow",
+      "period": "1",
+      "quality": "1",
+      "lib": "clear_dusk",
+      "tag": "flight2",
+      "proof": 1,
+      "pose_sha256": "edd39c1bda78c94709c654208855e59b138157f32c0e93d902edb951b4532b6f",
+      "csv_sha256": {
+        "raw.csv": "aaca8b0cbe6c118fb81acf3decd286bc055b5577fe53411ad555240919579245",
+        "stages.csv": "589e7dc478c237334bf5acfa06d4e42bb97b77d7c4d3ada779d21f776ea7bce8",
+        "stream.csv": "5776f61c1c7170b1a53eda701051ff8fa569636b64ed9149806372a54ca5c091"
+      },
+      "stage_rows": 3478
+    },
+    {
+      "path": "MixPH3city_rt-1-1-stages-flight2",
+      "arm": "MixPH3city_rt",
+      "period": "1",
+      "quality": "1",
+      "lib": "clear_dusk",
+      "tag": "flight2",
+      "proof": 1,
+      "pose_sha256": "edd39c1bda78c94709c654208855e59b138157f32c0e93d902edb951b4532b6f",
+      "csv_sha256": {
+        "raw.csv": "8cb720f9e9ff71440621f05fac529b2a7f788bb6036309c038caaabd76e4ba0d",
+        "stages.csv": "2a7e9092710e4b93a5b4aa8fb6f5dd78a3d487a2edd9df85187294e7d0504af0",
+        "stream.csv": "95c223d01a3494632e94611bbb2eb7c488f727592985346af6535b369a40c83e"
+      },
+      "stage_rows": 3477
+    }
+  ],
+  "excluded": [],
+  "warnings": []
+}

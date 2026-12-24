@@ -1,0 +1,23 @@
+--- 
++++ 
+@@ -29 +29 @@
+-fn crag_core(p:vec3f)->Crag{
++fn crag_core(p:vec3f,foot:f32)->Crag{
+@@ -38 +37,0 @@
+- let grain=noise3(p*vec3f(.67,.88,.59));
+@@ -41 +40,8 @@
+- let bands=noise(vec2f(.096*q.x,.37*q.y+1.18*scree));
++ // S05: fine layer gated by the exact crag_finish weight; .5 is a neutral
++ // centre, so the skipped term is exactly zero (explicit LOD 0, no derivative).
++ var grain=.5;
++ var bands=.5;
++ if 1.-smoothstep(.7,6.,foot)!=0. {
++  grain=noise3(p*vec3f(.67,.88,.59));
++  bands=noise(vec2f(.096*q.x,.37*q.y+1.18*scree));
++ }
+@@ -111 +117 @@
+-    if !k.crag_ok {core=crag_core(p);}
++    if !k.crag_ok {core=crag_core(p,scale);}
+@@ -807 +813 @@
+-      share.crag=crag_core(p);share.crag_ok=true;
++      share.crag=crag_core(p,footprint);share.crag_ok=smoothstep(.7,6.,footprint)!=1.;

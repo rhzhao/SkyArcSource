@@ -1,0 +1,39 @@
+--- M03stable/daylight.metal
++++ M2/daylight.metal
+@@ -86,24 +86,32 @@
+     float _e183 = sat(metal::dot(ray_9, _e180.xyz));
+     float gloss_1 = _e18 ? 0.0 : metal::pow(_e183, 1650.0 / (1.0 + (metal::min(fp_5, 3.0) * 2.0)));
+     float _e198 = g.sun.w;
+-    metal::float3 back = (tint_3 * (0.28 + (0.23 * _e198))) + metal::float3(0.009, 0.016, 0.021);
++    // M2 fp16 glass tail. Colour in half; weights, pow, spec and accumulation stay FP32.
++    metal::half3 back = (metal::half3(tint_3) * half(0.28 + (0.23 * _e198))) + metal::half3(0.009h, 0.016h, 0.021h);
+     float clear_3 = 1.0 - metal::smoothstep(0.049, 0.084, tint_3.x);
+     float _e226 = g.optics.x;
+     float faceWeight = (_e226 > 0.5) ? (0.25 + (0.39 * clear_3)) : (0.15 + (0.18 * clear_3));
+     float _e235 = twilight(g);
+     metal::float3 _e250 = sunColor(g);
+     metal::float4 _e257 = g.sun;
+-    metal::float3 glass_2 = metal::mix(back * (0.5 + (0.71 * exposure_2)), _e166 * (1.0 - (_e235 * (0.43 - (0.52 * metal::smoothstep(0.0, 0.46, exposure_2))))), metal::mix(faceWeight, 0.965, fresnel)) + (((((_e250 * gloss_1) * light) * metal::smoothstep(0.0, 0.07, metal::dot(n_11, _e257.xyz))) * (0.69 + (1.6 * fresnel))) * blend_1);
++    float m2_w = metal::mix(faceWeight, 0.965, fresnel);
++    float m2_k = 0.5 + (0.71 * exposure_2);
++    float m2_r = 1.0 - (_e235 * (0.43 - (0.52 * metal::smoothstep(0.0, 0.46, exposure_2))));
++    metal::half3 m2_env = metal::half3(metal::clamp(_e166, metal::float3(-32768.0), metal::float3(32768.0)));
++    metal::half3 m2_base = metal::mix(back * half(m2_k), m2_env * half(m2_r), half(m2_w));
++    metal::float3 glass_2 = metal::float3(m2_base) + (((((_e250 * gloss_1) * light) * metal::smoothstep(0.0, 0.07, metal::dot(n_11, _e257.xyz))) * (0.69 + (1.6 * fresnel))) * blend_1);
+     if (framed) {
+         float _e276 = g.sun.w;
+         float _e279 = sq(1.0 - _e276);
+         float occupied = metal::smoothstep(0.103, 0.131, tint_3.x) * _e279;
+-        return glass_2 + ((metal::float3(0.63, 0.34, 0.14) * occupied) * (1.0 - fresnel));
++        return glass_2 + metal::float3(metal::half3(0.63h, 0.34h, 0.14h) * half(occupied * (1.0 - fresnel)));
+     }
+     metal::float2 cells = metal::float2((metal::abs(n_11.x) > metal::abs(n_11.z)) ? p_41.z : p_41.x, p_41.y) / metal::float2(2.55, 3.35);
+     metal::float2 joint = metal::abs(metal::fract(cells) - metal::float2(0.5));
+     float _e313 = curb_line(joint.x, 0.009, fp_5 / 2.55);
+     float _e318 = curb_line(joint.y, 0.009, fp_5 / 3.35);
+     float mullion = metal::max(_e313, _e318);
+-    return metal::mix(glass_2, metal::float3(0.024, 0.036, 0.051), (0.67 * mullion) * (1.0 - metal::smoothstep(0.15, 0.56, fp_5)));
++    float m2_t = (0.67 * mullion) * (1.0 - metal::smoothstep(0.15, 0.56, fp_5));
++    metal::half3 m2_g = metal::half3(metal::clamp(glass_2, metal::float3(-65504.0), metal::float3(65504.0)));
++    return glass_2 + metal::float3((metal::half3(0.024h, 0.036h, 0.051h) - m2_g) * half(m2_t));
+ }

@@ -1,0 +1,196 @@
+--- lab/graphics/src/apple/scene.rs
++++ copy/graphics/src/apple/scene.rs
+@@ -165,6 +165,7 @@
+     pub(super) full_mirror: bool,
+     // SEA: proof switch (opt-in, static benchmark only) and last decision.
+     pub(super) sea_proof: bool,
++    pub(super) fx11: u8,
+     pub(super) sea_hidden: bool,
+     pub(super) test_clear_mirror: bool,
+     pub(super) nora_dark: bool,
+@@ -685,6 +686,12 @@
+             mist_test: MistTest::Normal,
+             full_mirror: false,
+             sea_proof: std::env::var_os("SKYARC_SEA_PROOF").is_some_and(|v| v == "1"),
++            fx11: match std::env::var("M217_FX11").as_deref() {
++                Ok("1") => 1,
++                Ok("2") => 2,
++                Ok("0") | Err(std::env::VarError::NotPresent) => 0,
++                _ => panic!("M217_FX11 expects 0, 1 or 2"),
++            },
+             sea_hidden: false,
+             test_clear_mirror: false,
+             nora_dark: false,
+@@ -1145,7 +1152,7 @@
+             && matches!(t.size,[2853,2007] | [1536,1081] | [2048,1440])
+             && u.atmosphere[3] > 0.
+             && sea.peek().is_some()
+-            && self.relief.hidden(v.vp, eye, absolute, cutoff);
++            && self.relief.hidden_mode(self.fx11, v.vp, eye, absolute, cutoff);
+ 
+         if self.nora_dark { self.sea_hidden = true; }
+         if self.sea_hidden && self.test_clear_mirror {
+@@ -1657,6 +1664,25 @@
+         /// `vp`, `local`: main-pass matrix and camera in its coordinates (as
+         /// Cover::mask). `eye`: world camera. `cutoff`: Scene terrain range.
+         pub(crate) fn hidden(&self, vp: Mat4, local: Vec3, eye: Vec3, cutoff: f32) -> bool {
++            self.hidden_impl::<0>(vp, local, eye, cutoff)
++        }
++
++        // FX11. 0 = original, 1 = grouped, 2 = grouped with per-block and frame checks.
++        pub(crate) fn hidden_mode(&self, mode: u8, vp: Mat4, local: Vec3, eye: Vec3, cutoff: f32) -> bool {
++            match mode {
++                0 => self.hidden(vp, local, eye, cutoff),
++                1 => self.hidden_impl::<1>(vp, local, eye, cutoff),
++                2 => {
++                    let original = self.hidden(vp, local, eye, cutoff);
++                    let checked = self.hidden_impl::<2>(vp, local, eye, cutoff);
++                    assert_eq!(original, checked, "FX11 frame mismatch eye={eye:?} cutoff={cutoff}");
++                    original
++                }
++                _ => panic!("invalid FX11 mode"),
++            }
++        }
++
++        fn hidden_impl<const MODE: u8>(&self, vp: Mat4, local: Vec3, eye: Vec3, cutoff: f32) -> bool {
+             if !vp.is_finite()
+                 || !local.is_finite()
+                 || !eye.is_finite()
+@@ -1713,6 +1739,9 @@
+             }
+             // A margin of 0.002 NDC covers raster rounding at the edges.
+             let (sx, sy) = (2.004 / W as f32, 2.004 / H as f32);
++            if MODE != 0 {
++                return self.grouped::<MODE>(&p, sx, sy);
++            }
+             for j in 0..H {
+                 for i in 0..W {
+                     let x = -1.002 + i as f32 * sx;
+@@ -1723,6 +1752,82 @@
+                 }
+             }
+             true
++        }
++
++        // Preserve every original x calculation, including x(last) + sx.
++        // A successful group implies a direct proof for ALL constituent cells.
++        // An unresolved group always goes through the original recursion.
++        fn grouped<const MODE: u8>(&self, p: &Probe, sx: f32, sy: f32) -> bool {
++            const GROUP: usize = 8;
++            const _: () = assert!(W % GROUP == 0);
++            let x = |i: usize| -1.002 + i as f32 * sx;
++            let mut hint = 0; // Only an ordering hint, local to this one invocation.
++            for j in 0..H {
++                let y = -1.002 + j as f32 * sy;
++                for i in (0..W).step_by(GROUP) {
++                    let end = i + GROUP;
++                    let passed = self.group_direct(p, x(i), x(end - 1) + sx, y, y + sy, &mut hint);
++                    if !passed || MODE == 2 {
++                        for k in i..end {
++                            if !self.cell(p, x(k), y, sx, sy, DEPTH) {
++                                assert!(!passed, "FX11 invalid group at {k},{j} eye={:?}", p.eye);
++                                return false;
++                            }
++                        }
++                    }
++                }
++            }
++            true
++        }
++
++        // At each of the two original y coordinates, each component of
++        // d + dx*u + dy*v is monotone in u, including FP32 rounding. Bound
++        // the component AND the scale separately. Cross products of the
++        // endpoint intervals include every projected interior corner even
++        // when dx.y != 0. No horizon or azimuth assumption is used here.
++        fn group_direct(&self, p: &Probe, x0: f32, x1: f32, y0: f32, y1: f32, hint: &mut usize) -> bool {
++            let at = |u: f32, v: f32| p.d + p.dx * u + p.dy * v;
++            let rows = [[at(x0, y0), at(x1, y0)], [at(x0, y1), at(x1, y1)]];
++            if !rows.iter().flatten().all(|v| v.is_finite()) {
++                return false;
++            }
++            if rows.iter().flatten().all(|v| v.y > 0.) {
++                return true;
++            }
++            if !rows.iter().flatten().all(|v| v.y < -1e-6) {
++                return false;
++            }
++            let xz = Vec2::new(p.eye.x, p.eye.z);
++            for offset in 0..LEVELS {
++                let k = (*hint + offset) % LEVELS;
++                let h = p.levels[k];
++                let drop = p.eye.y - h;
++                if !(drop > 0. && drop.is_finite()) {
++                    return false;
++                }
++                let mut lo = Vec2::splat(f32::INFINITY);
++                let mut hi = Vec2::splat(f32::NEG_INFINITY);
++                for [a, b] in rows {
++                    let u = Vec2::new(a.x, a.z);
++                    let v = Vec2::new(b.x, b.z);
++                    let sa = drop / -a.y;
++                    let sb = drop / -b.y;
++                    if !sa.is_finite() || !sb.is_finite() {
++                        return false;
++                    }
++                    lo = lo.min(u * sa).min(v * sa).min(u * sb).min(v * sb);
++                    hi = hi.max(u * sa).max(v * sa).max(u * sb).max(v * sb);
++                }
++                // A larger box can only increase far and select the same
++                // or a coarser pyramid level. Every parent is the minimum
++                // of all its children (missing entries are -infinity).
++                let far = lo.abs().max(hi.abs()).extend(drop).length();
++                if far < p.cutoff && self.lowest(xz + lo - 2., xz + hi + 2.) > h + 0.5 {
++                    *hint = k;
++                    return true;
++                }
++            }
++            false
+         }
+ 
+         fn cell(&self, p: &Probe, x: f32, y: f32, sx: f32, sy: f32, depth: u32) -> bool {
+--- lab/bench/render025/replay.rs
++++ copy/bench/render025/replay.rs
+@@ -73,13 +73,24 @@
+     let photos=!(timed||trace||stages_run);
+     let mut raw=fs::File::create(dst.join("raw.csv")).unwrap();
+     let mut delta=fs::File::create(dst.join("diff.csv")).unwrap();
+-    writeln!(raw,"id,ms,weather,vis,lib,quality,rep,slot,arm,frame,serial,heat,gpu_ms,encode_ms,allocated,pending,sea,skip").unwrap();
++    writeln!(raw,"id,ms,weather,vis,lib,quality,rep,slot,arm,frame,serial,heat,gpu_ms,encode_ms,allocated,pending,sea,skip,fx11").unwrap();
+     writeln!(delta,"id,ms,weather,vis,lib,quality,pair,n,gt8,gt32,peak,x,y,alpha").unwrap();
+     let started=Instant::now();
+     objc::rc::autoreleasepool(||{
+         let d=Device::system_default().unwrap();
+         let q=d.new_command_queue();
+         let mut scene=Scene::build(&d,&q,Default::default()).unwrap();
++        let fx11 = match env::var("M217_FX11_PAIR") {
++            Ok(pair) => {
++                assert_eq!(switches, "11", "FX11 pair requires M211_SEA=11");
++                assert_eq!(pair.len(), 2);
++                assert!(pair.bytes().all(|c| (b'0'..=b'2').contains(&c)));
++                [pair.as_bytes()[0] - b'0', pair.as_bytes()[1] - b'0']
++            }
++            Err(env::VarError::NotPresent) => [scene.fx11; 2],
++            Err(_) => panic!("invalid M217_FX11_PAIR"),
++        };
++        eprintln!("FX11 modes A={} B={}", fx11[0], fx11[1]);
+         assert!(scene.supports_rt());
+         let t=Targets::new(&d,[w,h]).unwrap();
+         eprintln!("211 {} {w}x{h} init={:?}",d.name(),started.elapsed());
+@@ -162,6 +173,7 @@
+                             // fresh, B2 reuses B1, A2 forces a full shadow recomputation.
+                             if !trace && !(photos && slot==2) {scene.invalidate_shadows();}
+                             let sea=switches.as_bytes()[usize::from(arm=='B')]==b'1';
++                            scene.fx11=fx11[usize::from(arm=='B')];
+                             scene.sea_proof=sea;scene.test_clear_mirror=photos; // SEA211
+                             let warm=if photos||trace {0} else {3};
+                             let count=if timed {8} else if stages_run {4} else {1};
+@@ -188,7 +200,7 @@
+                                         let heat:isize=msg_send![info,thermalState];
+                                         let gpu=(hi-lo)*1e3;
+                                         assert!(gpu>0.);
+-                                        writeln!(raw,"{id:02},{ms},{weather},{vis},{lib},{quality},{rep},{slot},{arm},{idx},{serial},{heat},{gpu:.6},{cpu:.6},{},{},{},{}",d.current_allocated_size(),scene.streaming(),scene.sea_proof as u8,scene.sea_hidden as u8).unwrap();
++                                        writeln!(raw,"{id:02},{ms},{weather},{vis},{lib},{quality},{rep},{slot},{arm},{idx},{serial},{heat},{gpu:.6},{cpu:.6},{},{},{},{},{}",d.current_allocated_size(),scene.streaming(),scene.sea_proof as u8,scene.sea_hidden as u8,scene.fx11).unwrap();
+                                     }
+                                 });
+                             }

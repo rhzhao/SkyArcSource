@@ -1,0 +1,42 @@
+--- /Volumes/SkyArcStorage/Diagnostics/Sprint217/jobs/ON8/cand/graphics/src/apple/ui.rs	2026-12-19 14:23:59
++++ /Volumes/SkyArcStorage/Diagnostics/Sprint217/jobs/ON8/cand2/graphics/src/apple/ui.rs	2026-12-19 14:27:59
+@@ -2348,6 +2348,16 @@
+             rows.push(if s.quality == 0 {
+                 Row::Item {
+                     title: "省电模式 · 光追已关闭".into(),
++                    glyph: Glyph::Rays,
++                    value: String::new(),
++                    checked: false,
++                    page: None,
++                    action: None,
++                }
++            } else if s.rt_type_off {
++                // ON8 B1: not clickable, the shared preference stays.
++                Row::Item {
++                    title: "本机型光追不可用".into(),
+                     glyph: Glyph::Rays,
+                     value: String::new(),
+                     checked: false,
+@@ -3275,3 +3285,22 @@
+         enc.write_header().unwrap().write_image_data(&img).unwrap();
+     }
+ }
++
++/// ON8 B1: a type without BLAS gets a locked row; others keep the switch.
++#[cfg(test)]
++#[test]
++fn on8_rt_row_locks_when_the_type_has_no_blas() {
++    let row = |quality, rt, rt_type_off| {
++        let s = Ui { mode: 2, flyout: 4, quality, rt, rt_type_off, ..Ui::default() };
++        let Row::Item { title, value, action, .. } = &pages(&s).2[3] else { panic!() };
++        (title.clone(), value.clone(), *action)
++    };
++    // Negative: Arc49 failed, global RT fine. Nothing to click.
++    for rt in [true, false] {
++        assert_eq!(row(1, rt, true), ("本机型光追不可用".into(), String::new(), None));
++        assert_eq!(row(2, rt, true).2, None);
++    }
++    assert_eq!(row(1, true, false), ("场景光追与反射".into(), "已开启".into(), Some(Action::RT)));
++    assert_eq!(row(1, false, false), ("场景光追与反射".into(), "已关闭".into(), Some(Action::RT)));
++    assert_eq!(row(0, false, true).0, "省电模式 · 光追已关闭");
++}

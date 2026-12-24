@@ -1,0 +1,313 @@
+--- stock/graphics/src/apple/geometry.rs
++++ lab/graphics/src/apple/geometry.rs
+@@ -11,6 +11,7 @@
+     collections::{HashMap, HashSet},
+     ops::Range,
+     sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError, TrySendError},
++    time::{Duration, Instant},
+ };
+ 
+ pub(super) const SLOTS: usize = 168;
+@@ -19,6 +20,113 @@
+ const ATLAS: Option<u8> = Some(127);
+ const LIMIT: u64 = 112 * 1024 * 1024;
+ const STRIDE: u64 = std::mem::size_of::<Vertex>() as u64;
++
++// Materials 211 STREAM probe. Off unless SKYARC_STREAM211 names a CSV path.
++// One row per Stream::advance. It observes and never alters residency.
++// disk_read_bytes is 0 by construction: release streaming expands embedded
++// survey data and opens no file.
++#[derive(Default)]
++struct StreamRow {
++    wait_ns: u64,
++    gen_worker: u64,
++    gen_worker_ns: u64,
++    gen_inline: u64,
++    gen_inline_ns: u64,
++    stale: u64,
++    stale_ns: u64,
++    uploads: u64,
++    upload_ns: u64,
++    upload_resident: u64,
++    upload_charged: u64,
++    upload_skipped: u64,
++    upload_failed: u64,
++    rejected: u64,
++    evicted: u64,
++    evicted_bytes: u64,
++    requested: u64,
++    queue_full: u64,
++}
++struct StreamProbe {
++    out: std::io::BufWriter<std::fs::File>,
++    epoch: Instant,
++    seq: u64,
++    row: StreamRow,
++}
++fn ns(d: Duration) -> u64 {
++    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
++}
++fn us(ns: u64) -> f64 {
++    ns as f64 / 1000.
++}
++impl StreamProbe {
++    const HEAD: &'static str = "seq,t_ms,settle,steps,advance_us,disk_read_bytes,wait_us,\
++gen_worker,gen_worker_us,gen_inline,gen_inline_us,stale,stale_gen_us,uploads,upload_us,\
++upload_resident_bytes,upload_charged_bytes,upload_skipped,upload_failed,rejected,evicted,\
++evicted_bytes,requested,queue_full,jobs_in_flight,active,charged_bytes,limit_bytes,pending,stopped\n";
++    fn open() -> Option<Self> {
++        use std::io::Write;
++        let path = std::env::var_os("SKYARC_STREAM211").filter(|p| !p.is_empty())?;
++        let opened = std::fs::File::create(&path).map(std::io::BufWriter::new);
++        match opened.and_then(|mut out| out.write_all(Self::HEAD.as_bytes()).map(|()| out)) {
++            Ok(out) => Some(Self {
++                out,
++                epoch: Instant::now(),
++                seq: 0,
++                row: StreamRow::default(),
++            }),
++            Err(e) => {
++                eprintln!("SKYARC_STREAM211 {path:?}: {e}");
++                None
++            }
++        }
++    }
++    #[allow(clippy::too_many_arguments)]
++    fn emit(
++        &mut self,
++        settle: bool,
++        steps: u32,
++        began: Instant,
++        jobs: usize,
++        active: usize,
++        bytes: u64,
++        limit: u64,
++        pending: bool,
++        stopped: bool,
++    ) -> std::io::Result<()> {
++        use std::io::Write;
++        let r = std::mem::take(&mut self.row);
++        let t_ms = began.saturating_duration_since(self.epoch).as_secs_f64() * 1000.;
++        writeln!(
++            self.out,
++            "{},{t_ms:.3},{},{steps},{:.1},0,{:.1},{},{:.1},{},{:.1},{},{:.1},{},{:.1},{},{},{},{},{},{},{},{},{},{jobs},{active},{bytes},{limit},{},{}",
++            self.seq,
++            u8::from(settle),
++            us(ns(began.elapsed())),
++            us(r.wait_ns),
++            r.gen_worker,
++            us(r.gen_worker_ns),
++            r.gen_inline,
++            us(r.gen_inline_ns),
++            r.stale,
++            us(r.stale_ns),
++            r.uploads,
++            us(r.upload_ns),
++            r.upload_resident,
++            r.upload_charged,
++            r.upload_skipped,
++            r.upload_failed,
++            r.rejected,
++            r.evicted,
++            r.evicted_bytes,
++            r.requested,
++            r.queue_full,
++            u8::from(pending),
++            u8::from(stopped),
++        )?;
++        self.seq += 1;
++        self.out.flush()
++    }
++}
+ 
+ use crate::world::survey::{FacadeVertex, MirrorFlags, SurveyVertex};
+ pub(super) use crate::world::survey::{FACADE_STRIDE, SURVEY_STRIDE};
+@@ -198,7 +306,7 @@
+     bake: world::lighting::Bake,
+     candidates: Vec<(usize, f32)>,
+     request: SyncSender<usize>,
+-    complete: Receiver<(usize, Mesh)>,
++    complete: Receiver<(usize, Mesh, Duration)>,
+     jobs: HashSet<usize>,
+     stopped: bool,
+     costs: [Option<u64>; TILE_COUNT],
+@@ -206,16 +314,22 @@
+     pub uploaded: (u32, u64),
+     bytes: u64,
+     limit: u64,
++    probe: Option<StreamProbe>,
+ }
+ impl Stream {
+     pub fn new(bake: world::lighting::Bake) -> Self {
++        let probe = StreamProbe::open();
++        let timed = probe.is_some();
+         let (request, rx) = sync_channel(5);
+         let (tx, complete) = sync_channel(2);
+         let worker = std::thread::Builder::new()
+             .name("skyarc-terrain".into())
+             .spawn(move || {
+                 while let Ok(id) = rx.recv() {
+-                    if tx.send((id, world::detailed_map(id, bake, ATLAS))).is_err() {
++                    let t = timed.then(Instant::now);
++                    let m = world::detailed_map(id, bake, ATLAS);
++                    let made = t.map_or(Duration::ZERO, |t| t.elapsed());
++                    if tx.send((id, m, made)).is_err() {
+                         break;
+                     }
+                 }
+@@ -235,6 +349,7 @@
+             uploaded: (0, 0),
+             bytes: 0,
+             limit: LIMIT,
++            probe,
+         }
+     }
+     fn upload(&mut self, d: &DeviceRef, id: usize, m: Mesh) {
+@@ -245,9 +360,25 @@
+             || self.active.len() >= SLOTS
+             || self.bytes + size > self.limit
+         {
++            if let Some(p) = self.probe.as_mut() {
++                p.row.upload_skipped += 1;
++            }
+             return;
+         }
+-        match Geometry::upload(d, m) {
++        let t = self.probe.is_some().then(Instant::now);
++        let uploaded = Geometry::upload(d, m);
++        if let (Some(p), Some(t)) = (self.probe.as_mut(), t) {
++            p.row.upload_ns += ns(t.elapsed());
++            match &uploaded {
++                Ok(g) => {
++                    p.row.uploads += 1;
++                    p.row.upload_charged += size;
++                    p.row.upload_resident += g.v.length() + g.i.length();
++                }
++                Err(_) => p.row.upload_failed += 1,
++            }
++        }
++        match uploaded {
+             Ok(g) => {
+                 self.bytes += size;
+                 self.active.insert(id, g);
+@@ -266,13 +397,34 @@
+     /// `settle` returns only once every tile that fits the budget is resident.
+     pub fn advance(&mut self, d: &DeviceRef, tiles: &[Tile], p: Vec3, v: Vec3, settle: bool) {
+         self.uploaded = (0, 0);
+-        if self.stopped {
++        let began = self.probe.is_some().then(Instant::now);
++        let mut steps = 0_u32;
++        if !self.stopped {
++            self.step(d, tiles, p, v, settle);
++            steps += 1;
++            // Each further pass knows more tile costs, or has a smaller limit.
++            while settle && self.pending() {
++                self.step(d, tiles, p, v, true);
++                steps += 1;
++            }
++        }
++        if let Some(began) = began {
++            self.report(settle, steps, began);
++        }
++    }
++    fn report(&mut self, settle: bool, steps: u32, began: Instant) {
++        let pending = self.pending();
++        let (jobs, active) = (self.jobs.len(), self.active.len());
++        let (bytes, limit, stopped) = (self.bytes, self.limit, self.stopped);
++        let Some(p) = self.probe.as_mut() else {
+             return;
+-        }
+-        self.step(d, tiles, p, v, settle);
+-        // Each further pass knows more tile costs, or has a smaller limit.
+-        while settle && self.pending() {
+-            self.step(d, tiles, p, v, true);
++        };
++        let written = p.emit(
++            settle, steps, began, jobs, active, bytes, limit, pending, stopped,
++        );
++        if let Err(e) = written {
++            eprintln!("SKYARC_STREAM211 write failed, probe off: {e}");
++            self.probe = None;
+         }
+     }
+     fn stop(&mut self) {
+@@ -308,6 +460,10 @@
+         self.active.retain(|id, _| {
+             if !keep[*id] {
+                 self.bytes -= self.costs[*id].unwrap_or(0);
++                if let Some(p) = self.probe.as_mut() {
++                    p.row.evicted += 1;
++                    p.row.evicted_bytes += self.costs[*id].unwrap_or(0);
++                }
+             }
+             keep[*id]
+         });
+@@ -315,21 +471,37 @@
+         // At most two uploads per frame. Settling waits for every queued job.
+         let takes = if settle { self.jobs.len() } else { 2 };
+         for _ in 0..takes {
++            let waited = self.probe.is_some().then(Instant::now);
+             let tile = if settle {
+                 self.complete.recv().map_err(|_| TryRecvError::Disconnected)
+             } else {
+                 self.complete.try_recv()
+             };
+-            let (id, m) = match tile {
++            if let (Some(p), Some(t)) = (self.probe.as_mut(), waited) {
++                p.row.wait_ns += ns(t.elapsed());
++            }
++            let (id, m, made) = match tile {
+                 Ok(tile) => tile,
+                 Err(TryRecvError::Empty) => break,
+                 Err(TryRecvError::Disconnected) => return self.stop(),
+             };
+             self.jobs.remove(&id);
++            if let Some(p) = self.probe.as_mut() {
++                p.row.gen_worker += 1;
++                p.row.gen_worker_ns += ns(made);
++                // Finished after leaving the plan: dropped, never written back.
++                if !keep[id] {
++                    p.row.stale += 1;
++                    p.row.stale_ns += ns(made);
++                }
++            }
+             if keep[id] {
+                 self.upload(d, id, m);
+                 if !self.active.contains_key(&id) {
+                     rejected.insert(id);
++                    if let Some(p) = self.probe.as_mut() {
++                        p.row.rejected += 1;
++                    }
+                 }
+             }
+         }
+@@ -338,11 +510,26 @@
+                 continue;
+             }
+             if settle {
+-                self.upload(d, id, world::detailed_map(id, self.bake, ATLAS));
++                let t = self.probe.is_some().then(Instant::now);
++                let m = world::detailed_map(id, self.bake, ATLAS);
++                if let (Some(p), Some(t)) = (self.probe.as_mut(), t) {
++                    p.row.gen_inline += 1;
++                    p.row.gen_inline_ns += ns(t.elapsed());
++                }
++                self.upload(d, id, m);
+             } else if !self.jobs.contains(&id) {
+                 match self.request.try_send(id) {
+-                    Ok(()) => {}
+-                    Err(TrySendError::Full(_)) => break,
++                    Ok(()) => {
++                        if let Some(p) = self.probe.as_mut() {
++                            p.row.requested += 1;
++                        }
++                    }
++                    Err(TrySendError::Full(_)) => {
++                        if let Some(p) = self.probe.as_mut() {
++                            p.row.queue_full += 1;
++                        }
++                        break;
++                    }
+                     Err(TrySendError::Disconnected(_)) => return self.stop(),
+                 }
+                 self.jobs.insert(id);

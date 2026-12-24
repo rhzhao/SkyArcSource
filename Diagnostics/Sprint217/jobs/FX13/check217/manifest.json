@@ -1,0 +1,21 @@
+{
+  "build": 217,
+  "historical": false,
+  "source": "/Volumes/SkyArcStorage/Diagnostics/Sprint217/phone217",
+  "script_sha256": "128a421ee2c2e1b3c854c5d34c84e9fae7afc2590bfc08b9f57018f41fdfbe92",
+  "modes": {
+    "timing": [],
+    "city": [
+      "city-217-20261219-135125-e1ef94"
+    ],
+    "shock": []
+  },
+  "row_counts": {
+    "runs": 1,
+    "trace": 510,
+    "heat": 2,
+    "metrics": 20,
+    "continuous": 2,
+    "audit": 6
+  }
+}

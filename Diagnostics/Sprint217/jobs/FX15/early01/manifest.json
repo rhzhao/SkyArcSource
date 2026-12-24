@@ -1,0 +1,126 @@
+{
+  "aircraft": "Arc07",
+  "arms": {
+    "AA": [
+      "8f5d43c23fea7ab4a07bd8950d7f2bf2089d9186a606016ea982a692169e6e5c",
+      0
+    ],
+    "BB": [
+      "e4bd4144a9e6eaa157fb1fa76fc6a5fa5331e908572d4246f68710760ff590ba",
+      1
+    ],
+    "M03stable": [
+      "e4bd4144a9e6eaa157fb1fa76fc6a5fa5331e908572d4246f68710760ff590ba",
+      0
+    ],
+    "SEA": [
+      "8f5d43c23fea7ab4a07bd8950d7f2bf2089d9186a606016ea982a692169e6e5c",
+      1
+    ]
+  },
+  "binary": "10d0bdcc262f82c99ae29f86840a1d530f8e56be766ad0ed888a016a685d2fa8",
+  "build": 217,
+  "drift_limit_exclusive_pct": 10.0,
+  "ids": [
+    27,
+    20,
+    21,
+    28,
+    23,
+    24,
+    13,
+    6,
+    7,
+    14,
+    9,
+    10
+  ],
+  "min_processes_per_direction": 2,
+  "min_reps": 3,
+  "output_sha256": {
+    "blocks.csv": "0d02387de7e4fc1274e1b6ca62f3cea8534b4131a1c47d9d004850e8b7cde213",
+    "directions.csv": "9eaa28027dcfecaed1095af038afcba682b488a696d58de864a3d6367d97dc65",
+    "gaps.csv": "6ba1be6a5ce62d66beaa9a0becdc8da5c4a4934ede1115fb6eb9088d0f28fdc1",
+    "processes.csv": "f4cdf26019af256f0d87f4bfa588761c2b88b486cfbbbaa47287a0a005e60b7c",
+    "profile.csv": "bed352c17a49e9a99afb0e223158ce69ec2706b1f35189c69a332ef6aa34409c",
+    "requests.csv": "2406e6b0db9ab958dcd992bff2091660daa421fd55df45f635e094fb7691053c",
+    "runs.csv": "db9f8af5574827f3958801df2c78a922e8d1f9358028618aac168de9f445171a",
+    "scores.csv": "501107bc72d59e6afead09bda871606207eaa8378798f13e6f6ec2099bb74b3f",
+    "summary.md": "e50d5bad5cd1c40a47f66bc03088c2438396a93b259f8efe84280deb56e78302"
+  },
+  "pairs": {
+    "B": [
+      "AA",
+      "BB"
+    ],
+    "M": [
+      "AA",
+      "M03stable"
+    ],
+    "M_on_S": [
+      "SEA",
+      "BB"
+    ],
+    "S": [
+      "AA",
+      "SEA"
+    ],
+    "S_on_M": [
+      "M03stable",
+      "BB"
+    ]
+  },
+  "percentile": "type 7",
+  "pixels": {
+    "1": [
+      1536,
+      1081
+    ],
+    "2": [
+      2853,
+      2007
+    ]
+  },
+  "quality": "unverified",
+  "requests": {
+    "AA": [
+      "AA"
+    ],
+    "B": [
+      "Checked",
+      "BBXvsXAA"
+    ],
+    "BB": [
+      "BBXvsXBB"
+    ],
+    "M": [
+      "M03stable",
+      "M03stableXvsXAA"
+    ],
+    "M_on_S": [
+      "SEAXvsXBB",
+      "BBXvsXSEA"
+    ],
+    "S": [
+      "SEA",
+      "SEAXvsXAA"
+    ],
+    "S_on_M": [
+      "M03stableXvsXBB",
+      "BBXvsXM03stable"
+    ]
+  },
+  "root": "/Volumes/SkyArcStorage/Diagnostics/Sprint217/stock/run",
+  "runner": "stock/replay",
+  "score_sha256": "5d95cbe0c62bfd661bd20ee1c88a743495a14d3e5031fb56164eb37ea3b83445",
+  "table_rows": {
+    "blocks": 456,
+    "directions": 99,
+    "gaps": 572,
+    "processes": 111,
+    "profile": 450,
+    "requests": 96,
+    "runs": 22,
+    "scores": 240
+  }
+}

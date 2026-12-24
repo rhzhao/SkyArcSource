@@ -1,0 +1,66 @@
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -386,6 +386,9 @@
+ }
+ /// Types loaded into this package: Arc07 always, Arc49 with the feature.
+ const FLEET: &[bool] = if cfg!(feature = "arc49") { &[false, true] } else { &[false] };
++/// FleetFix R1. true: the seat uniform (shader gate + BLAS choice) follows the
++/// Session that already picks the raster mesh. false: Build 217 (pose.arc49).
++const FLEET_SINGLE_SOURCE: bool = true;
+ 
+ fn skin(d: &DeviceRef, m: world::Mesh) -> Result<Geometry, String> {
+     // All interpolated material IDs must stay below the daytime
+@@ -946,6 +949,10 @@
+             i8::from(hardware.is_some())
+         };
+         let mut u = frame::make(v.vp, eye, &s, session, t.size, time, quality, v.camera);
++        // FleetFix R1: mesh, shader gate and BLAS from one source (the Session).
++        if FLEET_SINGLE_SOURCE {
++            frame::follow_session(&mut u, s.arc49, arc49);
++        }
+         if self.mist_test == MistTest::Clear {
+             u.aero[0] = 0.;
+             u.pulse = [0.; 4];
+--- a/graphics/src/apple/frame.rs
++++ b/graphics/src/apple/frame.rs
+@@ -209,6 +209,40 @@
+             },
+         ],
+         direction: s.v.normalize_or_zero().extend(0.).to_array(),
++    }
++}
++
++/// FleetFix R1. The raster fleet is chosen from the Session (map/preview:
++/// Arc07). Force the seat uniform, which drives the shader gate and the BLAS
++/// slot, to that type. Unreachable in 217 call paths; logged once if hit.
++pub(super) fn follow_session(u: &mut Uniforms, pose_arc49: bool, session_arc49: bool) {
++    if pose_arc49 == session_arc49 {
++        return;
++    }
++    use std::sync::atomic::{AtomicBool, Ordering};
++    static LOGGED: AtomicBool = AtomicBool::new(false);
++    if !LOGGED.swap(true, Ordering::Relaxed) {
++        eprintln!("SkyArc fleet source mismatch pose={pose_arc49} session={session_arc49}; using session");
++    }
++    let seat = sky_view::seat_for(session_arc49);
++    u.seat[0] = seat.x;
++    u.seat[1] = seat.y;
++    u.seat[2] = seat.z;
++}
++
++#[test]
++fn fleetfix_r1_seat_follows_the_session_type() {
++    for (pose, session) in [(false, false), (true, true), (true, false), (false, true)] {
++        let mut s = Sample::map(Vec3::ZERO, 1.);
++        s.arc49 = pose;
++        let mut u = make(Mat4::IDENTITY, Vec3::ZERO, &s, None, [64, 64], TimeOfDay::Day, 1, 0);
++        // Build 217: the seat follows the pose alone.
++        assert_eq!(u.seat[2] < -5., pose);
++        let cabin = u.seat[3];
++        follow_session(&mut u, pose, session);
++        assert_eq!(u.seat[2] < -5., session);
++        assert_eq!(u.seat[3], cabin);
++        assert_eq!(u.mirror().seat[2], u.seat[2]);
+     }
+ }
+ 

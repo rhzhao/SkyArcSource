@@ -1,0 +1,345 @@
+{
+ "counts": {
+  "hardware": {
+   "tracer.intersect(": [
+    5,
+    5
+   ],
+   "opaque.intersect(": [
+    1,
+    0
+   ],
+   "intersection_query<triangle_data>": [
+    1,
+    1
+   ],
+   "forced_opacity::non_opaque": [
+    1,
+    1
+   ],
+   "commit_triangle_intersection(": [
+    0,
+    0
+   ],
+   "accept_any_intersection(true)": [
+    2,
+    2
+   ],
+   "g.sun.w": [
+    37,
+    37
+   ],
+   "g.climate.x": [
+    40,
+    40
+   ],
+   "g.atmosphere.x": [
+    7,
+    7
+   ],
+   ".sample(": [
+    19,
+    19
+   ],
+   ".read(": [
+    4,
+    4
+   ],
+   "noinline": [
+    1,
+    1
+   ],
+   "primitive_acceleration_structure nativeScene": [
+    33,
+    33
+   ],
+   "primitive_acceleration_structure nativeRelief": [
+    16,
+    16
+   ],
+   "primitive_acceleration_structure nativeVehicle": [
+    17,
+    17
+   ],
+   "reflectedHit(": [
+    2,
+    2
+   ]
+  },
+  "daylight": {
+   "tracer.intersect(": [
+    5,
+    5
+   ],
+   "opaque.intersect(": [
+    1,
+    0
+   ],
+   "intersection_query<triangle_data>": [
+    1,
+    1
+   ],
+   "forced_opacity::non_opaque": [
+    1,
+    1
+   ],
+   "commit_triangle_intersection(": [
+    0,
+    0
+   ],
+   "accept_any_intersection(true)": [
+    2,
+    2
+   ],
+   "g.sun.w": [
+    35,
+    35
+   ],
+   "g.climate.x": [
+    40,
+    40
+   ],
+   "g.atmosphere.x": [
+    7,
+    7
+   ],
+   ".sample(": [
+    19,
+    19
+   ],
+   ".read(": [
+    4,
+    4
+   ],
+   "noinline": [
+    1,
+    1
+   ],
+   "primitive_acceleration_structure nativeScene": [
+    33,
+    33
+   ],
+   "primitive_acceleration_structure nativeRelief": [
+    16,
+    16
+   ],
+   "primitive_acceleration_structure nativeVehicle": [
+    17,
+    17
+   ],
+   "reflectedHit(": [
+    2,
+    2
+   ]
+  },
+  "clear_dusk": {
+   "tracer.intersect(": [
+    5,
+    5
+   ],
+   "opaque.intersect(": [
+    1,
+    0
+   ],
+   "intersection_query<triangle_data>": [
+    1,
+    1
+   ],
+   "forced_opacity::non_opaque": [
+    1,
+    1
+   ],
+   "commit_triangle_intersection(": [
+    0,
+    0
+   ],
+   "accept_any_intersection(true)": [
+    2,
+    2
+   ],
+   "g.sun.w": [
+    0,
+    0
+   ],
+   "g.climate.x": [
+    0,
+    0
+   ],
+   "g.atmosphere.x": [
+    0,
+    0
+   ],
+   ".sample(": [
+    19,
+    19
+   ],
+   ".read(": [
+    4,
+    4
+   ],
+   "noinline": [
+    1,
+    1
+   ],
+   "primitive_acceleration_structure nativeScene": [
+    33,
+    33
+   ],
+   "primitive_acceleration_structure nativeRelief": [
+    16,
+    16
+   ],
+   "primitive_acceleration_structure nativeVehicle": [
+    17,
+    17
+   ],
+   "reflectedHit(": [
+    2,
+    2
+   ]
+  },
+  "nocturnal": {
+   "tracer.intersect(": [
+    5,
+    5
+   ],
+   "opaque.intersect(": [
+    1,
+    0
+   ],
+   "intersection_query<triangle_data>": [
+    1,
+    1
+   ],
+   "forced_opacity::non_opaque": [
+    1,
+    1
+   ],
+   "commit_triangle_intersection(": [
+    0,
+    0
+   ],
+   "accept_any_intersection(true)": [
+    2,
+    2
+   ],
+   "g.sun.w": [
+    36,
+    36
+   ],
+   "g.climate.x": [
+    40,
+    40
+   ],
+   "g.atmosphere.x": [
+    7,
+    7
+   ],
+   ".sample(": [
+    19,
+    19
+   ],
+   ".read(": [
+    4,
+    4
+   ],
+   "noinline": [
+    1,
+    1
+   ],
+   "primitive_acceleration_structure nativeScene": [
+    33,
+    33
+   ],
+   "primitive_acceleration_structure nativeRelief": [
+    16,
+    16
+   ],
+   "primitive_acceleration_structure nativeVehicle": [
+    17,
+    17
+   ],
+   "reflectedHit(": [
+    2,
+    2
+   ]
+  },
+  "night": {
+   "tracer.intersect(": [
+    5,
+    5
+   ],
+   "opaque.intersect(": [
+    1,
+    0
+   ],
+   "intersection_query<triangle_data>": [
+    1,
+    1
+   ],
+   "forced_opacity::non_opaque": [
+    1,
+    1
+   ],
+   "commit_triangle_intersection(": [
+    0,
+    0
+   ],
+   "accept_any_intersection(true)": [
+    2,
+    2
+   ],
+   "g.sun.w": [
+    36,
+    36
+   ],
+   "g.climate.x": [
+    40,
+    40
+   ],
+   "g.atmosphere.x": [
+    7,
+    7
+   ],
+   ".sample(": [
+    19,
+    19
+   ],
+   ".read(": [
+    4,
+    4
+   ],
+   "noinline": [
+    1,
+    1
+   ],
+   "primitive_acceleration_structure nativeScene": [
+    33,
+    33
+   ],
+   "primitive_acceleration_structure nativeRelief": [
+    16,
+    16
+   ],
+   "primitive_acceleration_structure nativeVehicle": [
+    17,
+    17
+   ],
+   "reflectedHit(": [
+    2,
+    2
+   ]
+  }
+ },
+ "model_rays": 200000,
+ "model_diffs": 0,
+ "kinds": {
+  "tie": 74115,
+  "near": 55579,
+  "edge_hi": 20338,
+  "edge_lo": 19767,
+  "miss": 77830
+ },
+ "counterA_low_distance_differs": true,
+ "fails": []
+}

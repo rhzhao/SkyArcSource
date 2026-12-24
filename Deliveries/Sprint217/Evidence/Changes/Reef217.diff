@@ -1,0 +1,14 @@
+--- a/graphics/src/apple/lighting.wgsl
++++ b/graphics/src/apple/lighting.wgsl
+@@ -68,7 +68,10 @@
+ fn reefHit(o:vec3f,r:vec3f,limit:f32)->Bounce{
+  if g.optics.x>.5 {
+     let h=nativeHit(o,r,limit,.035);
+-    if h.y>=0. && material(h.y).w<0.{return Bounce(h.x,material(h.y).xyz,1.);}
++    if h.y>=0. {
++        let tint = material(h.y);
++        if tint.w<0. {return Bounce(h.x,tint.xyz,1.);}
++    }
+  }
+  return Bounce(limit,vec3f(0.),0.);
+ }

@@ -1,0 +1,32 @@
+{
+  "FX02": {
+    "script": "7ebfe7d9574a922f2dd3de9317cbcf84e2441829943b21fd51580490a6be8407",
+    "changes": {
+      "graphics/src/apple/trace.rs": [
+        "b372c98bc9496ddc982bd0de1a653be0d09d507bed3bdfe0374c65157c788960",
+        "7bd3018eb835d04bb0ac7d083cb4a286b97be5330b2f059ed384ebe34d37f1cd"
+      ]
+    }
+  },
+  "FX08": {
+    "script": "474acba9a67292c3c1584e862936fe6f26af1093656367798d8fb3e2accc7972",
+    "changes": {
+      "graphics/src/apple/trace.rs": [
+        "7bd3018eb835d04bb0ac7d083cb4a286b97be5330b2f059ed384ebe34d37f1cd",
+        "a2c4fe4b4faed53b3783ac5ec3a615e26fd9510051d7ab74f81349ca755ce248"
+      ],
+      "graphics/src/apple/inputs.rs": [
+        "7cf6294ac852899f0c9b5c5f114f30a3e7b63be90e8a7ea6848bbeee097a70b6",
+        "4a9feaeef1105f1e611df84ea0f954959d21a2f4f4d9442a8650fcfc8c6e0f3b"
+      ],
+      "graphics/src/apple/scene.rs": [
+        "1141bf99cfb76ee0a78ab98dd9acd8d6ec6745649a39b9cacf75f8e17e131d3b",
+        "56671f1a1cce99588e600c9b98e6586e8b587d03202cd549f4640904074b03b1"
+      ],
+      "bench/render025/replay.rs": [
+        "195820d27c7f34086fd7aeef61342891c92674636f7fe443c5e08860e245073b",
+        "4a68e1dfbdc96d941976734a57b49ec055672a0b33a70510ca2f8fbee289329f"
+      ]
+    }
+  }
+}

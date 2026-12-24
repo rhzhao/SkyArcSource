@@ -1,0 +1,48 @@
+--- a/graphics/shaders/scene.wgsl
++++ b/graphics/shaders/scene.wgsl
+@@ -26,7 +26,7 @@
+ // The core depends on position only, so the 32 m ridge reuses the exact
+ // value already sampled by the near terrain in the LOD blend band.
+ struct Crag{body:vec3f,bands:f32,grain:f32,tail:f32}
+-fn crag_core(p:vec3f)->Crag{
++fn crag_core(p:vec3f,foot:f32)->Crag{
+  let t=vec2f(.77*p.x-.64*p.z,.81*p.y+.17*p.x+.072*p.z);
+  let warp=noise(p.xz*.011+vec2f(p.y*.004))-.5;
+  let q=t+vec2f(warp*14.,5.*warp);
+@@ -35,10 +35,16 @@
+  let gully=abs(joint-.44);
+  let fold=abs(noise(vec2f(q.x*.021+joint*.58,q.y*.087+warp))-.49);
+  let scree=noise3(p*.098+vec3f(warp));
+- let grain=noise3(p*vec3f(.67,.88,.59));
+  let cut=smoothstep(.014,.108,gully);
+  let stone=.72+.34*cut+.63*(scree-.5)+.5*(fold-.21);
+- let bands=noise(vec2f(.096*q.x,.37*q.y+1.18*scree));
++ // S05: fine layer gated by the exact crag_finish weight; .5 is a neutral
++ // centre, so the skipped term is exactly zero (explicit LOD 0, no derivative).
++ var grain=.5;
++ var bands=.5;
++ if 1.-smoothstep(.7,6.,foot)!=0. {
++  grain=noise3(p*vec3f(.67,.88,.59));
++  bands=noise(vec2f(.096*q.x,.37*q.y+1.18*scree));
++ }
+  // A long, tilted gneiss bed cut by two sets of steep joints.
+  let bedrock=p.y+.26*p.x-.11*p.z+75.*noise3(p*.0037)+13.*fault;
+  let layers=noise(vec2f(.049*bedrock,.007*q.x+fault*.25));
+@@ -108,7 +114,7 @@
+  var ridge=grass*trees;
+  if rock!=0. {
+     var core=k.crag;
+-    if !k.crag_ok {core=crag_core(p);}
++    if !k.crag_ok {core=crag_core(p,scale);}
+     ridge=mix(grass*trees,crag_finish(core,scale)*(.65+.48*v+.31*c),rock);
+  }
+  var stone=ridge;
+@@ -804,7 +810,7 @@
+    // Bedding planes and fractures only where the outcrop shows.
+    let ledge=.84*rock*(1.-smoothstep(890.,1270.,p.y-400.*rock+(v-.5)*262.));
+    if ledge!=0. {
+-      share.crag=crag_core(p);share.crag_ok=true;
++      share.crag=crag_core(p,footprint);share.crag_ok=smoothstep(.7,6.,footprint)!=1.;
+       let outcrop=crag_finish(share.crag,footprint)*(.61+.57*gulley+.35*v);
+       c=mix(c,outcrop,ledge);
+    }

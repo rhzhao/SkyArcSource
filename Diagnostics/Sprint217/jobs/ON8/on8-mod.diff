@@ -1,0 +1,125 @@
+--- /Volumes/SkyArcStorage/Diagnostics/Sprint217/jobs/ON8/cand/graphics/src/apple/mod.rs	2026-12-19 14:23:59
++++ /Volumes/SkyArcStorage/Diagnostics/Sprint217/jobs/ON8/cand2/graphics/src/apple/mod.rs	2026-12-19 14:27:59
+@@ -160,6 +160,9 @@
+     period: u8,
+     quality: u8,
+     rt: bool,
++    /// ON8 B1: global RT works but the selected type has no BLAS; the menu
++    /// row is locked and the shared preference is left alone.
++    rt_type_off: bool,
+     fps: u32,
+ 
+     /// Ground speed (m/s), Mach, vertical speed and height above land or water.
+@@ -363,6 +366,15 @@
+             self.release_controls();
+         }
+     }
++    /// ON8 B1: live check for the flying Session (map/home have none).
++    fn rt_type_off(&self) -> bool {
++        self.session.as_ref().is_some_and(|s| {
++            rt_type_blocked(
++                self.gpu.supports_rt(),
++                self.gpu.supports_rt_for(s.is_quad(), s.is_arc49()),
++            )
++        })
++    }
+     fn message(&mut self, s: String) {
+         self.ui.message = s;
+         self.toast = Some(Instant::now());
+@@ -503,9 +515,12 @@
+                 }
+             }
+             RT => {
+-                self.rt = !self.rt;
+-                if self.rt && !self.gpu.supports_rt() {
+-                    self.message("此环境暂不可用硬件光追".into())
++                // ON8 B1: menu row and KeyR both land here.
++                let blocked = self.rt_type_off();
++                let (rt, note) = rt_toggle(self.rt, blocked, self.gpu.supports_rt());
++                self.rt = rt;
++                if let Some(note) = note {
++                    self.message(note.into())
+                 }
+             }
+             Pause => {
+@@ -1091,6 +1106,7 @@
+                     Vec3::Y,
+                 );
+         }
++        let mut type_off = false;
+         if let Some(s) = &mut self.session {
+             if fly {
+                 // Keyboard flying takes over a replay like the touch controls.
+@@ -1134,6 +1150,15 @@
+             v.camera = view;
+             // FleetFix R2: RT only with this type's own BLAS (HUD and frame agree).
+             v.rays &= self.gpu.supports_rt_for(s.is_quad(), s.is_arc49());
++            // ON8 B1: log the refusal where the request is still live.
++            type_off = rt_type_blocked(
++                self.gpu.supports_rt(),
++                self.gpu.supports_rt_for(s.is_quad(), s.is_arc49()),
++            );
++            if type_off && !self.ui.rt_type_off {
++                let name = if s.is_quad() { "Quad" } else if s.is_arc49() { "Arc49" } else { "Arc07" };
++                eprintln!("SkyArc A1 RT OFF while {name} selected • no BLAS for this type; preference kept");
++            }
+             self.ui.flight_values(s.cur());
+             self.ui.weather = s.weather;
+             self.ui.range = s.visibility;
+@@ -1157,6 +1182,11 @@
+         }
+         if self.ui.rt != v.rays {
+             self.ui.rt = v.rays;
++            self.dirty = true
++        }
++        // ON8 B1: repaint the menu on demand when the type lock changes.
++        if self.ui.rt_type_off != type_off {
++            self.ui.rt_type_off = type_off;
+             self.dirty = true
+         }
+         if self.dirty || !fly {
+@@ -1470,4 +1500,44 @@
+         return true;
+     }
+     cfg!(target_os = "ios")
++}
++
++/// ON8 B1. true: an airframe without its own BLAS locks the RT switch and
++/// keeps the shared preference. false: FleetFix behaviour (click flips it).
++const RT_LOCK_PER_TYPE: bool = true;
++const RT_TYPE_OFF: &str = "本机型光追不可用，已保留光追偏好";
++const RT_ENV_OFF: &str = "此环境暂不可用硬件光追";
++
++/// Global RT available, but this Session's type has no BLAS.
++fn rt_type_blocked(global: bool, for_type: bool) -> bool {
++    RT_LOCK_PER_TYPE && global && !for_type
+ }
++
++/// New preference and optional toast for one RT action (menu or KeyR).
++fn rt_toggle(pref: bool, blocked: bool, global: bool) -> (bool, Option<&'static str>) {
++    if blocked {
++        return (pref, Some(RT_TYPE_OFF));
++    }
++    let next = !pref;
++    (next, (next && !global).then_some(RT_ENV_OFF))
++}
++
++#[test]
++fn on8_rt_toggle_keeps_preference_for_a_type_without_blas() {
++    // Negative: only Arc49 lacks a BLAS. Neither preference may flip.
++    let blocked = rt_type_blocked(true, false);
++    assert!(blocked);
++    for pref in [true, false] {
++        assert_eq!(rt_toggle(pref, blocked, true), (pref, Some(RT_TYPE_OFF)));
++        // Repeated KeyR presses stay put too.
++        let (once, _) = rt_toggle(pref, blocked, true);
++        assert_eq!(rt_toggle(once, blocked, true).0, pref);
++    }
++    // Arc07/Quad with BLAS, and the global-off 217 path, keep the manual switch.
++    assert!(!rt_type_blocked(true, true));
++    assert!(!rt_type_blocked(false, false));
++    assert_eq!(rt_toggle(true, false, true), (false, None));
++    assert_eq!(rt_toggle(false, false, true), (true, None));
++    assert_eq!(rt_toggle(true, false, false), (false, None));
++    assert_eq!(rt_toggle(false, false, false), (true, Some(RT_ENV_OFF)));
++}

@@ -1,0 +1,135 @@
+diff -u orig/graphics/shaders/common.wgsl tree/graphics/shaders/common.wgsl
+--- orig/graphics/shaders/common.wgsl	2026-12-19 12:55:16
++++ tree/graphics/shaders/common.wgsl	2026-12-19 12:55:50
+@@ -265,7 +265,10 @@
+  let scatter=(1.-exp(-.017*(leave-enter)*delta))*(.26+.74*plume);
+  return mix(c,vec3f(.52,.64,.7)*(.49+.51*g.sun.w),scatter);
+ }
+-fn fog(c:vec3f,p:vec3f)->vec3f{
++// S11 fog_share: colour-independent fog terms, reused only for the same point.
++struct FogShare{ray:vec3f,d:f32,rd:vec3f,transmittance:f32,hue:vec3f,mist:f32,eye:vec3f,clouds:f32,bank:vec4f}
++fn fog(c:vec3f,p:vec3f)->vec3f{return fog_apply(c,fog_share(p));}
++fn fog_share(p:vec3f)->FogShare{
+  let ray=p-g.eye.xyz;
+  let d=max(.01,length(ray));
+  let rd=ray/d;
+@@ -295,14 +298,43 @@
+  let attenuation=max(d*(clear+path*extinction)*reach,3.912*ratio);
+  let hue=marine_scatter(rd);
+  let transmittance=exp(-attenuation)*(1.-smoothstep(.96,1.32,ratio));
+- if transmittance<.002{return twilight_veil(hue,ray,d);}
++ if transmittance<.002{return FogShare(ray,d,rd,transmittance,hue,0.,vec3f(0.),0.,vec4f(0.,0.,0.,1.));}
+  let eye=g.origin.xyz+g.eye.xyz;
+- var shaded=c;
++ var mist=0.;
+  if eye.x>3800. && eye.x<10300. && eye.z< -2700. && eye.z> -8500. {
+-   shaded=plunge_mist(c,eye,rd,d);
++   mist=1.;
+  }
+- return twilight_veil(aerial_clouds(mix(hue,shaded,transmittance),p,ray),ray,d);
++ // Former aerial cloud helper, moved verbatim; only fog() used it.
++ var clouds=0.;
++ var fogbank=vec4f(0.,0.,0.,1.);
++ let y=g.origin.y+p.y;
++ if !(g.origin.w>.5 || max(eye.y,y)<LOW || min(eye.y,y)>HIGH){
++   let crd=normalize(ray);
++   let span=interval(eye.y,crd.y,35600.);
++   let limit=length(ray);
++   if !(limit<=span.x){
++     clouds=1.;
++     if limit<span.y{
++       // Stop at solid surfaces, including mountain peaks embedded in a cloud.
++       fogbank=volume(eye,crd,vec2f(span.x,limit),.5,12);
++     }else{
++       let clip=g.vp*vec4f(p,1.);
++       fogbank=sky_lookup(clip.xy/clip.w*vec2f(.5,-.5)+.5);
++     }
++   }
++ }
++ return FogShare(ray,d,rd,transmittance,hue,mist,eye,clouds,fogbank);
+ }
++fn fog_apply(c:vec3f,f:FogShare)->vec3f{
++ if f.transmittance<.002{return twilight_veil(f.hue,f.ray,f.d);}
++ var shaded=c;
++ if f.mist>.5 {
++   shaded=plunge_mist(c,f.eye,f.rd,f.d);
++ }
++ var aerial=mix(f.hue,shaded,f.transmittance);
++ if f.clouds>.5 {aerial=aerial*f.bank.a+f.bank.rgb;}
++ return twilight_veil(aerial,f.ray,f.d);
++}
+ struct Quad { @builtin(position) clip:vec4f,@location(0) uv:vec2f }
+ @vertex fn sky_vs(@builtin(vertex_index) i:u32)->Quad{
+  let xy=vec2f(f32((i<<1u)&2u),f32(i&2u))*2.-1.;
+@@ -447,24 +479,6 @@
+ fn sky_lookup(uv:vec2f)->vec4f{
+  let pad=.51/vec2f(textureDimensions(sky_volume));
+  return textureSampleLevel(sky_volume,repeat_samp,clamp(uv,pad,1.-pad),0.);
+-}
+-fn aerial_clouds(c:vec3f,p:vec3f,ray:vec3f)->vec3f{
+- let eye=g.origin.xyz+g.eye.xyz;
+- let y=g.origin.y+p.y;
+- if g.origin.w>.5 || max(eye.y,y)<LOW || min(eye.y,y)>HIGH{return c;}
+- let rd=normalize(ray);
+- let span=interval(eye.y,rd.y,35600.);
+- let limit=length(ray);
+- if limit<=span.x{return c;}
+- var fogbank=vec4f(0.,0.,0.,1.);
+- if limit<span.y{
+-   // Stop at solid surfaces, including mountain peaks embedded in a cloud.
+-   fogbank=volume(eye,rd,vec2f(span.x,limit),.5,12);
+- }else{
+-   let clip=g.vp*vec4f(p,1.);
+-   fogbank=sky_lookup(clip.xy/clip.w*vec2f(.5,-.5)+.5);
+- }
+- return c*fogbank.a+fogbank.rgb;
+ }
+ @fragment fn sky_fs(in:Quad)->@location(0) vec4f{
+  let rd=ray_direction(in.uv);let p=g.eye.xyz+g.origin.xyz;
+diff -u orig/graphics/shaders/scene.wgsl tree/graphics/shaders/scene.wgsl
+--- orig/graphics/shaders/scene.wgsl	2026-12-19 12:55:16
++++ tree/graphics/shaders/scene.wgsl	2026-12-19 12:55:50
+@@ -190,6 +190,10 @@
+     if airport || all(abs(p.xz-vec2f(2496.,-3072.))<vec2f(2048.,2560.)) {return tonemap(fog(night_scene(s,p,n,footprint),s.p));}
+     return tonemap(fog(night_rock(p,n,normalize(g.eye.xyz-s.p)),s.p));
+  }
++ return tonemap(fog(terra_lit(s,k,footprint,n,p,q,airport),s.p));
++}
++// S11 fog_share: day path of terra_hills, moved verbatim.
++fn terra_lit(s:Surface,k:TerraShare,footprint:f32,n:vec3f,p:vec3f,q:vec2f,airport:bool)->vec3f{
+  var rock=city_floor(terra_ridge(p,n,k).rgb,p,footprint);
+  if airport {rock=runway(rock,q,.5,length(s.p-g.eye.xyz),footprint);}
+  // No direct sun (twilight): no direct term, no cloud shadow projected
+@@ -203,8 +207,15 @@
+  }
+  let dusk=twilight();
+  let lit=rock*(1.-s.paint.w*.2)*(sunColor()*(direct*(1.19+.64*dusk)*cloud)+late_fill()*vec3f(.184,.225,.266)*(.67+.33*n.y)*(1.-dusk*select(.51-.31*direct,.24,nosun)));
+- return tonemap(fog(lit,s.p));
++ return lit;
+ }
++// Day-only far ridge of the near/far blend, fogged with the caller's share.
++fn terra_far(s:Surface,footprint:f32,share:FogShare)->vec4f{
++ let n=normalize(s.n);let p=s.local;
++ let q=p.xz-g.pavement[0].xy;
++ let airport=abs(q.x+150.)<710. && abs(q.y)<2210. && p.y>20.;
++ return tonemap(fog_apply(terra_lit(s,terra_none(),footprint,n,p,q,airport),share));
++}
+ fn hills(s:Surface)->vec4f{return terra_hills(s,terra_none(),max(.01,length(fwidth(s.local))));}
+ @fragment fn ridge_fs(s:Surface)->@location(0) vec4f{return hills(s);}
+ @fragment fn mirror_ridge_fs(s:Surface)->@location(0) vec4f{if s.local.y<0.{discard;}return hills(s);}
+@@ -895,10 +906,13 @@
+    // The ridge has zero weight up to 3290 m; beyond, it reuses the
+    // position-only crag core and snow terms sampled above.
+    if dist>2170.&&!airport{
+-     let near=tonemap(fog(land_radiance(c,p,n,dist,light*vis,s.part,s.paint.rgb),s.p));
++     // S11 fog_share: both fog evaluations are at s.p in this fragment (day only).
++     let nearLit=land_radiance(c,p,n,dist,light*vis,s.part,s.paint.rgb);
++     let share=fog_share(s.p);
++     let near=tonemap(fog_apply(nearLit,share));
+      let far=smoothstep(3290.,5180.,dist);
+      if far==0. {return near;}
+-     return mix(near,terra_hills(s,terra_none(),footprint),far);
++     return mix(near,terra_far(s,footprint,share),far);
+    }
+ 
+  }else if s.part>=90.{

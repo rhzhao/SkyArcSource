@@ -1,0 +1,186 @@
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -166,6 +166,8 @@
+     // SEA: proof switch (opt-in, static benchmark only) and last decision.
+     pub(super) sea_proof: bool,
+     pub(super) sea_hidden: bool,
++    #[cfg(test)] pub(super) relief217: bool,
++    #[cfg(test)] pub(super) relief217_counts: [u32; 2],
+     pub(super) test_clear_mirror: bool,
+     pub(super) nora_dark: bool,
+     pub(super) nora_planar: bool,
+@@ -515,6 +517,29 @@
+             b.add(&terrain, true);
+             b.sun_bounds(&mut blocks);
+         }
++        // RELIEF217, private diagnostic. Only the static terrain tile buffer
++        // has this certificate. Its ridge vertex program preserves positions.
++        #[cfg(test)]
++        if ["M217_RELIEF", "M217_RELIEF_NORA"].iter().any(|&k|
++            std::env::var(k).is_ok_and(|s| s.contains('1'))) {
++            let start217 = Instant::now();
++            let valid217 = heights.iter().all(|h| h.is_finite())
++                && !terrain.tiles.is_empty()
++                && terrain.tiles.iter().all(|tile| {
++                    let radius = tile.radius - 1.;
++                    tile.center.is_finite() && radius.is_finite() && radius < 10000.
++                        && radius > 0. && !tile.far.is_empty() && tile.far.len() % 3 == 0
++                        && terrain.indices.get(tile.far.start as usize..tile.far.end as usize)
++                           .is_some_and(|ix| ix.iter().all(|&i|
++                               terrain.vertices.get(i as usize).is_some_and(|v| {
++                                   let p = Vec3::from(v.p);
++                                   p.is_finite() && p.distance_squared(tile.center) < radius * radius
++                               })))
++                });
++            eprintln!("RELIEF217 enclosed={} tiles={} validation={:?}",
++                      valid217, terrain.tiles.len(), start217.elapsed());
++            if !valid217 { return Err("RELIEF217 invalid terrain bounds, reject run".into()); }
++        }
+         let land = Geometry::upload(d, terrain)?;
+         let outfit = world::outfit();
+         let airframe = world::aircraft_proxy(&outfit);
+@@ -658,6 +683,8 @@
+             full_mirror: false,
+             sea_proof: std::env::var_os("SKYARC_SEA_PROOF").is_some_and(|v| v == "1"),
+             sea_hidden: false,
++            #[cfg(test)] relief217: false,
++            #[cfg(test)] relief217_counts: [0; 2],
+             test_clear_mirror: false, nora_dark: false, nora_planar: false,
+             relief: sea_proof::Relief::new(heights),
+             cover: super::mirror_crop::Cover::new(heights),
+@@ -1098,6 +1125,8 @@
+             world::water::visible(&self.water, Vec3::new(eye.x, -s.p.y, eye.z), &clip, cutoff)
+                 .peekable();
+         // SEA: skip only when no sea fragment can survive the depth test.
++        #[cfg(test)]
++        { self.relief217_counts = [0; 2]; }
+         self.sea_hidden = self.sea_proof
+             && !self.full_mirror
+             && !map && !v.map && !v.preview && !quad && !cabin && v.camera == 0
+@@ -1121,8 +1150,10 @@
+             );
+             self.bind(e, &rev, t);
+             e.set_depth_stencil_state(&self.opaque);
++            #[cfg(test)]
++            let mut relief217_cull = None;
+             if !self.full_mirror && !map && absolute.y >= 64. {
+-                self.cover.mask(
++                let _rows217 = self.cover.mask(
+                     v.vp,
+                     eye,
+                     absolute,
+@@ -1132,6 +1163,14 @@
+                     cutoff,
+                     &mut self.rects,
+                 );
++                // Same rows, same frame, same reverse-Z rectangles. Do not
++                // reproject the visible main-camera footprint as a source.
++                #[cfg(test)]
++                if self.relief217 && self.sea_proof && hardware.is_some()
++                    && !v.map && !v.preview && !quad && !cabin && v.camera == 0
++                    && v.quality == 2 && t.size == [2853,2007] && !self.rects.is_empty() {
++                    relief217_cull = _rows217.project(Mat4::from_cols_array(&rev.vp), s.p);
++                }
+                 for group in self.rects.chunks(200) {
+                     e.set_render_pipeline_state(&pipes.covered);
+                     let bytes = bytemuck::cast_slice::<_, u8>(group);
+@@ -1163,6 +1202,8 @@
+                 );
+             }
+ 
++            #[cfg(test)]
++            let mut relief217_counts = [0u32; 2];
+             for (tiles, flags) in [
+                 (&self.land.scenery, &self.land.above_water.scenery),
+                 (&self.land.tiles, &self.land.above_water.tiles),
+@@ -1174,9 +1215,21 @@
+                     flags,
+                     &pipes.ridge,
+                     &pipes.mirror_ridge,
+-                    |t| visible(&sides, t),
++                    |t| {
++                        if !visible(&sides, t) { return false; }
++                        #[cfg(test)]
++                        if std::ptr::eq(tiles, &self.land.tiles)
++                            && relief217_cull.as_ref().is_some_and(|mask| mask.occludes(t)) {
++                            relief217_counts[0] += 1;
++                            relief217_counts[1] += (t.far.len() / 3) as u32;
++                            return false;
++                        }
++                        true
++                    },
+                 );
+             }
++            #[cfg(test)]
++            { self.relief217_counts = relief217_counts; }
+             e.set_depth_stencil_state(&self.alpha);
+             triangle(e, &pipes.sky, 3);
+             e.end_encoding();
+--- a/bench/render025/replay.rs
++++ b/bench/render025/replay.rs
+@@ -68,12 +68,16 @@
+     if let Some(arm)=&continuous {assert!(native && trace && matches!(arm.as_str(),"A"|"B"));}
+     let landing=mode=="landing";
+     let switches=env::var("M211_SEA").unwrap_or_else(|_|"00".into()); assert!(matches!(switches.as_str(),"00"|"01"|"10"|"11")); // SEA211
++    let arms217=env::var("M217_RELIEF").unwrap_or_else(|_| "00".into());
++    assert!(arms217.len()==2 && arms217.bytes().all(|c| matches!(c,b'0'|b'1'|b'F')));
++    assert!(arms217=="00" || (native && switches=="11"));
++    eprintln!("M217_RELIEF={arms217}");
+     let stages_run=mode=="stages";
+     assert!(timed || trace || landing || stages_run || matches!(mode.as_str(),"photo"|"motion"|"weather"));
+     let photos=!(timed||trace||stages_run);
+     let mut raw=fs::File::create(dst.join("raw.csv")).unwrap();
+     let mut delta=fs::File::create(dst.join("diff.csv")).unwrap();
+-    writeln!(raw,"id,ms,weather,vis,lib,quality,rep,slot,arm,frame,serial,heat,gpu_ms,encode_ms,allocated,pending,sea,skip").unwrap();
++    writeln!(raw,"id,ms,weather,vis,lib,quality,rep,slot,arm,frame,serial,heat,gpu_ms,encode_ms,allocated,pending,sea,skip,full217,relief217,culled217,tri217").unwrap();
+     writeln!(delta,"id,ms,weather,vis,lib,quality,pair,n,gt8,gt32,peak,x,y,alpha").unwrap();
+     let started=Instant::now();
+     objc::rc::autoreleasepool(||{
+@@ -159,6 +163,9 @@
+                             // Equal cache history at each timed slot. Photo pairs A/B start
+                             // fresh, B2 reuses B1, A2 forces a full shadow recomputation.
+                             if !trace && !(photos && slot==2) {scene.invalidate_shadows();}
++                            let mode217=arms217.as_bytes()[usize::from(arm=='B')];
++                            scene.relief217=mode217==b'1';
++                            scene.full_mirror=mode217==b'F';
+                             let sea=switches.as_bytes()[usize::from(arm=='B')]==b'1';
+                             scene.sea_proof=sea;scene.test_clear_mirror=photos; // SEA211
+                             let warm=if photos||trace {0} else {3};
+@@ -186,7 +193,7 @@
+                                         let heat:isize=msg_send![info,thermalState];
+                                         let gpu=(hi-lo)*1e3;
+                                         assert!(gpu>0.);
+-                                        writeln!(raw,"{id:02},{ms},{weather},{vis},{lib},{quality},{rep},{slot},{arm},{idx},{serial},{heat},{gpu:.6},{cpu:.6},{},{},{},{}",d.current_allocated_size(),scene.streaming(),scene.sea_proof as u8,scene.sea_hidden as u8).unwrap();
++                                        writeln!(raw,"{id:02},{ms},{weather},{vis},{lib},{quality},{rep},{slot},{arm},{idx},{serial},{heat},{gpu:.6},{cpu:.6},{},{},{},{},{},{},{},{}",d.current_allocated_size(),scene.streaming(),scene.sea_proof as u8,scene.sea_hidden as u8,scene.full_mirror as u8,scene.relief217 as u8,scene.relief217_counts[0],scene.relief217_counts[1]).unwrap();
+                                     }
+                                 });
+                             }
+--- a/bench/render025/nora.rs
++++ b/bench/render025/nora.rs
+@@ -29,10 +29,16 @@
+         scene.sea_proof=env::var("NORA_SEA").unwrap()=="1";
+         scene.test_clear_mirror=photos;
+         scene.nora_dark=mark=="dark";
++        let arm217=env::var("M217_RELIEF_NORA").unwrap_or_else(|_| "0".into());
++        assert!(matches!(arm217.as_str(), "0"|"1"|"F"));
++        assert!(arm217=="0" || (quality==2 && scene.sea_proof && !scene.nora_dark));
++        scene.relief217=arm217=="1";
++        scene.full_mirror=arm217=="F";
++        eprintln!("M217_RELIEF_NORA={arm217}");
+         if stage {stages::begin(&d,&dst).unwrap();}
+         let mut flight=Session::new(10,true);
+         let mut rows=std::io::BufWriter::new(fs::File::create(dst.join("raw.csv")).unwrap());
+-        writeln!(rows,"serial,id,frame,t,x,y,z,cx,cy,cz,speed,agl,bank,throttle,gear,lib,quality,period,heat,gpu_ms,encode_ms,allocated,pending,proof,skip,planar").unwrap();
++        writeln!(rows,"serial,id,frame,t,x,y,z,cx,cy,cz,speed,agl,bank,throttle,gear,lib,quality,period,heat,gpu_ms,encode_ms,allocated,pending,proof,skip,planar,full217,relief217,culled217,tri217").unwrap();
+         eprintln!("Nora217 {} {lib} {w}x{h} ready={:?}",d.name(),init.elapsed());
+         let mut images=Vec::new();
+         for frame in -(nora::LEAD*30.) as i32..(nora::DURATION*30.) as i32{
+@@ -68,7 +74,7 @@
+                     let info:*mut objc::runtime::Object=msg_send![objc::class!(NSProcessInfo),processInfo];
+                     let heat:isize=msg_send![info,thermalState];
+                     assert!(hi>lo);
+-                    writeln!(rows,"{serial},{id:02},{frame},{local},{x},{y},{z},{cx},{cy},{cz},{},{},{},{},{},{lib},{quality},{period},{heat},{:.6},{cpu:.6},{},{},{},{},{}",pose.v.length(),pose.agl(),pose.bank,flight.cur().extra[0],v.pose.act[3],(hi-lo)*1e3,d.current_allocated_size(),scene.streaming() as u8,scene.sea_proof as u8,scene.sea_hidden as u8,scene.nora_planar as u8).unwrap();
++                    writeln!(rows,"{serial},{id:02},{frame},{local},{x},{y},{z},{cx},{cy},{cz},{},{},{},{},{},{lib},{quality},{period},{heat},{:.6},{cpu:.6},{},{},{},{},{},{},{},{},{}",pose.v.length(),pose.agl(),pose.bank,flight.cur().extra[0],v.pose.act[3],(hi-lo)*1e3,d.current_allocated_size(),scene.streaming() as u8,scene.sea_proof as u8,scene.sea_hidden as u8,scene.nora_planar as u8,scene.full_mirror as u8,scene.relief217 as u8,scene.relief217_counts[0],scene.relief217_counts[1]).unwrap();
+                 }
+             });
+         }

@@ -1,0 +1,80 @@
+--- a/graphics/shaders/city_rays.wgsl
++++ b/graphics/shaders/city_rays.wgsl
+@@ -46,18 +46,22 @@
+  for(var j=0u;j<u32(h.y);j++){
+    let index=u32(h.x)+3u*j;
+    let b=blocks[index];
+-   if blocks[index+2u].w<0. {continue;}
+    let halfSize=blocks[index+1u];
++   let above=p.y-b.y-halfSize.y;
++   let below=b.y-halfSize.y-p.y;
++   // S04: weight is exactly 0 here, the box leaves all three outputs unchanged.
++   if above>=1.2 || below>=4. {continue;}
+    let u=vec2f(b.w,halfSize.w);
+    let q=p.xz-b.xz;
+    let along=vec2f(dot(q,u),dot(q,vec2f(-u.y,u.x)));
+    let gap=max(abs(along)-halfSize.xz,vec2f(0.));
+-   let above=p.y-b.y-halfSize.y;
+-   let below=b.y-halfSize.y-p.y;
+-   let weight=(1.-smoothstep(.0,1.2,above))*(1.-smoothstep(1.,4.,below));
+    // Soft rectangular lot boundaries share the exact house orientation.
+    // Only ground pixels use the paving and planted-bed masks.
+    let edge=max(gap.x,gap.y);
++   // S04: apron+.31<4.95, width<3.44, reach<=4.99<=length(gap): exact identity.
++   if edge>=5. {continue;}
++   if blocks[index+2u].w<0. {continue;}
++   let weight=(1.-smoothstep(.0,1.2,above))*(1.-smoothstep(1.,4.,below));
+    let key=fract(dot(b.xz,vec2f(.1721,.2941)));
+    let apron=select(1.22+key*.94,3.85+key*.78,halfSize.y>6. || min(halfSize.x,halfSize.z)>10.);
+    let path=(1.-smoothstep(apron-.25,apron+.31,edge))*weight;
+--- a/graphics/shaders/district.wgsl
++++ b/graphics/shaders/district.wgsl
+@@ -89,10 +89,14 @@
+     let bike=1.-smoothstep(1.35,1.6,half_road-lateral);
+     color=mix(color,select(vec3f(.327,.096,.069),vec3f(.085,.239,.174),quay),.66*bike);
+  }
+- let repair=1.-smoothstep(.91,1.01,abs(fract(st.x*.028+.009*grain)-.5)*2.);
++ // S04: near==0 (fp>=1.8) gives these layers exactly zero weight.
++ var repair=0.;var tar=.5;var resurfaced=.5;
++ if near>0. {
++   repair=1.-smoothstep(.91,1.01,abs(fract(st.x*.028+.009*grain)-.5)*2.);
++   tar=noise(st*vec2f(.041,.76)+.26*asphalt_patch);
++   resurfaced=noise(floor(st*vec2f(.054,.34))+.047);
++ }
+  color*=1.-.115*near*repair*step(.69,asphalt_patch);
+- let tar=noise(st*vec2f(.041,.76)+.26*asphalt_patch);
+- let resurfaced=noise(floor(st*vec2f(.054,.34))+.047);
+  color*=slope*(.73+.31*asphalt_patch+.18*grain-.18*worn
+               +near*(.16*(tar-.5)+.19*(resurfaced-.5)));
+  color*=.83+.17*smoothstep(.0,1.35,half_road-lateral);
+--- a/graphics/shaders/scene.wgsl
++++ b/graphics/shaders/scene.wgsl
+@@ -387,7 +387,9 @@
+  let aggregate=.926+.085*wear+.036*noise(q*.177);
+  var asphalt=vec3f(.154,.16,.166)*aggregate*(1.-gap*.317*near);
+  asphalt*=.76+.29*grit+.19*grain;
+- let crack=noise(vec2f(q.x*.54+noise(q*.455),q.y*.014));
++ // S04: near==0 (fp>=1.35) gives crack, rubber, line and strip zero weight.
++ var crack=0.;
++ if near>0. {crack=noise(vec2f(q.x*.54+noise(q*.455),q.y*.014));}
+  asphalt*=1.-.17*near*smoothstep(.696,.82,crack);
+  var color=c;
+  if p.x<field.z&&p.y<field.w {
+@@ -398,10 +400,13 @@
+    let mark=p.y>1230.&&p.y<1283.&&abs(p.x-18.)<4.;
+    let shortmark=abs(p.x-22.)<4.&&abs(p.y-1410.)<9.;
+    let wheels=exp(-.17*sq(p.x-3.7))*(1.-smoothstep(0.,600.,abs(p.y-970.)));
+-   let track=abs(p.x-3.61+noise(q*.02)*.59);
+-   let rubber=1.-smoothstep(.18,.5+aa,track);
+-   let line=1.-smoothstep(.018,.034+aa,abs(track-.43));
+-   let strip=noise(vec2f(p.x*14.,q.y*.15));
++   var rubber=0.;var line=0.;var strip=0.;
++   if near>0. {
++     let track=abs(p.x-3.61+noise(q*.02)*.59);
++     rubber=1.-smoothstep(.18,.5+aa,track);
++     line=1.-smoothstep(.018,.034+aa,abs(track-.43));
++     strip=noise(vec2f(p.x*14.,q.y*.15));
++   }
+    color*=1.-.3*wheels-(.095+.22*wheels)*(rubber+.74*line)*(.42+strip)*near;
+    let centerlight=length(vec2f(p.x-.98,abs(fract(q.y/15.)-.5)*15.));
+    color=mix(color,vec3f(.88,.805,.533),near*(1.-smoothstep(.062,.13+aa,centerlight)));

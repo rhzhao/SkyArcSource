@@ -1,0 +1,70 @@
+--- a/graphics/shaders/district.wgsl
++++ b/graphics/shaders/district.wgsl
+@@ -331,15 +331,20 @@
+     let wear=noise(wood*vec2f(.94,.27))-.5;
+     return colour*(1.+.094*wear+fade*(.15*board-.36*gap+.124*bevel+.13*fibre));
+  }
+- if k==45. {
+-    let lateral=select(horizontal,select(p.x,p.z,abs(n.x)>.001),abs(n.y)>.999);
+-    let rib=abs(fract(lateral/.515)-.5);
+-    let fold=(1.-smoothstep(.01,.054,rib));
+-    let gleam=1.-smoothstep(.01,.044,abs(rib-.057));
++ if k==45. {/*S03:patina45*/
+     let wash=noise(p.xz*.13);
+     let age=noise(vec2f(floor(p.y*.27),.32));
+     let patina=mix(colour,vec3f(.135,.147,.143),.24+.38*age);
+-    return patina*(.79+.21*wash+.14*noise(p.xz*.4)+(.28*gleam-.52*fold)*(1.-smoothstep(.04,.275,fp)));
++    let crease=1.-smoothstep(.04,.275,fp);
++    var relief=0.;
++    if crease!=0. {
++       let lateral=select(horizontal,select(p.x,p.z,abs(n.x)>.001),abs(n.y)>.999);
++       let rib=abs(fract(lateral/.515)-.5);
++       let fold=(1.-smoothstep(.01,.054,rib));
++       let gleam=1.-smoothstep(.01,.044,abs(rib-.057));
++       relief=(.28*gleam-.52*fold)*crease;
++    }
++    return patina*(.79+.21*wash+.14*noise(p.xz*.4)+relief);
+  }
+  if k==42.{
+     let fins=cos(q.y*29.4)*(1.-smoothstep(.04,.21,fp));
+@@ -399,11 +404,14 @@
+ fn kovik_surface(k:f32,albedo:vec3f,p:vec3f,n:vec3f,d:f32,fp:f32,sun:f32)->vec3f {
+  let tangent=normalize(vec2f(n.z,-n.x)+vec2f(.00001));
+  let u=dot(p.xz,tangent);
+- if k==60. {
+-    let rib=abs(fract(u*2.9)-.5);
+-    let seam=abs(fract(p.y*4.6)-.5);
++ if k==60. {/*S03:tile60*/
+     let detail=1.-smoothstep(.07,.38,fp);
+-    let tile=mix(1.,.88+.23*noise(floor(vec2f(u*2.9,p.y*4.6)))-.16*(1.-smoothstep(.02,.13,seam))+.10*smoothstep(.3,.5,rib),detail);
++    var tile=1.;
++    if detail!=0. {
++       let rib=abs(fract(u*2.9)-.5);
++       let seam=abs(fract(p.y*4.6)-.5);
++       tile=mix(1.,.88+.23*noise(floor(vec2f(u*2.9,p.y*4.6)))-.16*(1.-smoothstep(.02,.13,seam))+.10*smoothstep(.3,.5,rib),detail);
++    }
+     return land_radiance(albedo*tile,p,n,d,sun,3.5,albedo);
+  }
+  if k==59. {
+--- a/graphics/shaders/scene.wgsl
++++ b/graphics/shaders/scene.wgsl
+@@ -980,13 +980,13 @@
+     // Facade metals and shadow-box liners have no masonry joints.
+     if s.paint.w==33. || s.paint.w==34. || s.paint.w==35. {
+        let metal=s.paint.w==33.;
+-       let view=normalize(s.p-g.eye.xyz);
+-       let ray=reflect(view,n);
+-       let facing=sat(abs(dot(view,n)));
+-       let glint=pow(sat(dot(ray,g.sun.xyz)),68.)*sat(dot(n,g.sun.xyz));
+-       let rim=.046+.34*pow(1.-facing,4.);
+        var finish=land_radiance(c,p,n,dist,light*vis,s.part,c);
+-       if metal {
++       if metal {/*S03:metal*/
++          let view=normalize(s.p-g.eye.xyz);
++          let ray=reflect(view,n);
++          let facing=sat(abs(dot(view,n)));
++          let glint=pow(sat(dot(ray,g.sun.xyz)),68.)*sat(dot(n,g.sun.xyz));
++          let rim=.046+.34*pow(1.-facing,4.);
+           finish+=mix(vec3f(.076,.066,.054),vec3f(.38,.46,.52),sat(ray.y+.28))*rim*g.sun.w;
+           finish+=sunColor()*glint*light*vis*.44;
+        }else if s.paint.w==35. {

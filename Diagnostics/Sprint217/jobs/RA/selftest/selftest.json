@@ -1,0 +1,62 @@
+{
+ "libs": {
+  "hardware": {
+   "deterministic": true,
+   "duplicate": "rejected: RA 辅助函数已存在，拒绝重复注入",
+   "outside_unchanged": true,
+   "head_verbatim": true,
+   "helper_chars": 4156,
+   "base_sha256": "909b0d731ccdcc2eb97f24c457deef017dc63df2db8660d8afba75bb1ca1361a",
+   "out_sha256": "084bf4c554861bc0d50e0e2bde6412bc9045bd207450f5b352c4425b151e4da5",
+   "lines_delta": 40
+  },
+  "daylight": {
+   "deterministic": true,
+   "duplicate": "rejected: RA 辅助函数已存在，拒绝重复注入",
+   "outside_unchanged": true,
+   "head_verbatim": true,
+   "helper_chars": 4156,
+   "base_sha256": "e312480f2438e47838093572b08475987f0b3e21530d366dbc619f364737894a",
+   "out_sha256": "a79f8223e8bf2f794094a9e78ca0d68c70921e61d0281c643cd78cac37b5f32b",
+   "lines_delta": 40
+  },
+  "clear_dusk": {
+   "deterministic": true,
+   "duplicate": "rejected: RA 辅助函数已存在，拒绝重复注入",
+   "outside_unchanged": true,
+   "head_verbatim": true,
+   "helper_chars": 4156,
+   "base_sha256": "6dcaa77721ff839609842e60b3ad0039d881b34b07dd3eb41ec740c8c50d4c34",
+   "out_sha256": "589610ce39bbcbc686576a93a7ccc59577403f57a9687998bf28ada07f326fb0",
+   "lines_delta": 40
+  },
+  "nocturnal": {
+   "deterministic": true,
+   "duplicate": "rejected: RA 辅助函数已存在，拒绝重复注入",
+   "outside_unchanged": true,
+   "head_verbatim": true,
+   "helper_chars": 4156,
+   "base_sha256": "01fbe86d9bfd5b4b7a94444bb51f62463270cc5dcce93a6c62286518aaa74931",
+   "out_sha256": "08cb2e873707c380cf68c3c28727ccb21db627e080fecdfbbab8071c5b2f9d58",
+   "lines_delta": 40
+  },
+  "night": {
+   "deterministic": true,
+   "duplicate": "rejected: RA 辅助函数已存在，拒绝重复注入",
+   "outside_unchanged": true,
+   "head_verbatim": true,
+   "helper_chars": 4156,
+   "base_sha256": "f537edea2d1c3a2d2b9d2cb1a18ffdd06d520094f8b82ec4af7e7431fd0a647a",
+   "out_sha256": "0b05d2e5e636361f33e4076ba51b23067ffe80370ad8ff62b6d8635250bf3c88",
+   "lines_delta": 40
+  }
+ },
+ "gen_macos_eq_ios": true,
+ "numeric_fp32_emulation": {
+  "cases": 20000,
+  "differing": 7251,
+  "nonfinite": 0,
+  "max_abs": 5.2869319915771484e-05,
+  "max_rel": 5.92599600158953e-05
+ }
+}

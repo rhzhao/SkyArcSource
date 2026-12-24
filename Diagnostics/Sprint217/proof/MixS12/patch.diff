@@ -1,0 +1,17 @@
+--- a/graphics/shaders/common.wgsl
++++ b/graphics/shaders/common.wgsl
+@@ -328,7 +328,13 @@
+  if afterglow() && g.climate.x==0. {return 0.;}
+  let q=wind_coord(pos);
+  let h=(pos.y-LOW)/(HIGH-LOW);
+- let bulk=mass(q)-select(.576,.536,at_night())-.285*sq((pos.y-2660.)/958.)+.052*g.climate.x;
++ // S12 empty_sample_cull
++ let floorBias=select(.576,.536,at_night());
++ let profile=.285*sq((pos.y-2660.)/958.);
++ let wetBias=.052*g.climate.x;
++ let o12=.59*noise3(q)+.26*noise3(q*2.16);
++ if (o12+.125)-floorBias-profile+wetBias< -.1745{return 0.;}
++ let bulk=(o12+.125*noise3(q*4.48))-floorBias-profile+wetBias;
+  // Conservative bound for the three erosion terms and the curl of
+  // the crown. Keep it in sync with the .021 perturbation below.
+  if bulk< -.174{return 0.;}

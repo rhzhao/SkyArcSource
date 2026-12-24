@@ -1,0 +1,18 @@
+--- a/graphics/shaders/scene.wgsl
++++ b/graphics/shaders/scene.wgsl
+@@ -1225,10 +1225,14 @@
+  var blocked=0.;
+  if g.atmosphere.w>0. {
+  let mirror=textureSampleLevel(reflected,repeat_samp,lookup,0.);
++ // S07 blur_zero_glint
++ var mixed=mirror;
++ if glint!=0. {
+  let smudge=vec2f(.0005,.0018+.0017*broad);
+  let blur=.5*(textureSampleLevel(reflected,repeat_samp,lookup+smudge,0.)+
+       textureSampleLevel(reflected,repeat_samp,lookup-smudge,0.));
+- let mixed=mix(mirror,blur,.61*glint);
++ mixed=mix(mirror,blur,.61*glint);
++ }
+  reflection=mixed.rgb;
+  blocked=g.atmosphere.w*sat(mixed.a);
+  }

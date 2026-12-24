@@ -1,0 +1,19 @@
+--- a/graphics/shaders/scene.wgsl
++++ b/graphics/shaders/scene.wgsl
+@@ -685,9 +685,13 @@
+     let next=current*(fract(phase+.5)-.5)*4.16667;
+     let weight=abs(phase*2.-1.);
+     let stream=mix(noise((p.xz-advect)*.115),noise((p.xz-next)*.115),weight);
+-    let micro=gradient((p.xz+vec2f(-.31,.24)*g.eye.w)/298.)*.14+
+-              gradient((rotate(p.xz,1.6)+vec2f(.27,-.11)*g.eye.w)/95.)*.052;
+-    let ripples=(micro*mix(.44,1.,flow)+current*(stream-.5)*.055)*(1.-smoothstep(95.,675.,dist));
++    // S08 micro_far: 1.-smoothstep(95.,675.,dist) is exactly 0 for dist>=675; NaN keeps full path.
++    var ripples=vec2f(0.);
++    if !(dist>=675.) {
++       let micro=gradient((p.xz+vec2f(-.31,.24)*g.eye.w)/298.)*.14+
++                 gradient((rotate(p.xz,1.6)+vec2f(.27,-.11)*g.eye.w)/95.)*.052;
++       ripples=(micro*mix(.44,1.,flow)+current*(stream-.5)*.055)*(1.-smoothstep(95.,675.,dist));
++    }
+     let wind=select(1.,mix(1.62,1.,flow),period_has(PERIOD_STRONG_WAVES));
+     let jitter=select(1.,(.52+.64*stream)*(1.-.80*smoothstep(300.,1800.,dist)),period_has(PERIOD_STRONG_WAVES));
+     let slopes=vec3f(-a.y,0.,-a.z)*mix(.42,.85,flow)*jitter+vec3f(ripples.x,0.,ripples.y);

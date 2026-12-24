@@ -1,0 +1,67 @@
+--- /Volumes/SkyArcStorage/Diagnostics/Sprint217/jobs/ON8/cand/graphics/src/apple/scene.rs	2026-12-19 14:23:59
++++ /Volumes/SkyArcStorage/Diagnostics/Sprint217/jobs/ON8/cand2/graphics/src/apple/scene.rs	2026-12-19 14:27:59
+@@ -403,6 +403,17 @@
+ /// Session that already picks the raster mesh. false: Build 217 (pose.arc49).
+ const FLEET_SINGLE_SOURCE: bool = true;
+ 
++/// ON8 B2. true: district shadow casters are chosen by the light-box side
++/// planes only, which the (focus cell, time) cache key fully determines.
++/// false: FleetFix/217 (also cut by camera distance and visibility, which
++/// the key does not hold, so a cache hit could reuse a short caster set).
++const DISTRICT_LIGHT_ONLY: bool = true;
++
++/// Tile (camera-relative centre `c`) overlaps the district light box.
++fn district_caster(sides: &[Vec4; 4], c: Vec3, radius: f32) -> bool {
++    sides.iter().all(|side| side.dot(c.extend(1.)) >= -radius)
++}
++
+ fn skin(d: &DeviceRef, m: world::Mesh) -> Result<Geometry, String> {
+     // All interpolated material IDs must stay below the daytime
+     // navigation-light cutout. The cockpit uses air_fs separately.
+@@ -1085,7 +1096,12 @@
+                     &pipes.district
+                 });
+                 subset(m, e, &m.scenery, |t| {
+-                    m.casters.contains(&t.far.start) && visible(&sides, t)
++                    m.casters.contains(&t.far.start)
++                        && if DISTRICT_LIGHT_ONLY {
++                            district_caster(&sides, t.center - s.p, t.radius)
++                        } else {
++                            visible(&sides, t)
++                        }
+                 });
+             }
+             e.end_encoding();
+@@ -1454,3 +1470,32 @@
+         last = current;
+     }
+ }
++
++/// ON8 B2 negative case (AN7, atlas150/01.z harbour group (0,1,-8)): Day,
++/// visibility 3.5 km, same 192 m cell [4,-17], camera at 5600 m then 250 m.
++#[test]
++fn on8_district_casters_do_not_depend_on_the_camera() {
++    let centre = Vec3::new(770.863, 34., -3316.382);
++    let radius = 343.952;
++    let cutoff = 3500. * 1.35;
++    let mut picks = Vec::new();
++    for h in [5600., 250.] {
++        let p = Vec3::new(768., h, -3264.);
++        let s = crate::session::Sample::map(p, 0.);
++        let u = frame::make(Mat4::IDENTITY, Vec3::ZERO, &s, None, [64, 64], TimeOfDay::Day, 1, 0);
++        let sides = planes(Mat4::from_cols_array(&u.district));
++        let c = centre - p;
++        // FleetFix/217 rule: light box AND camera range.
++        let old = c.length_squared() <= (cutoff + radius).powi(2) && district_caster(&sides, c, radius);
++        picks.push((([(p.x / 192.).round(), (p.z / 192.).round()]), old, district_caster(&sides, c, radius)));
++    }
++    // Same key, the old rule flips (stale cache hit), the new one does not.
++    assert_eq!(picks[0].0, picks[1].0);
++    assert_eq!((picks[0].1, picks[1].1), (false, true));
++    assert_eq!((picks[0].2, picks[1].2), (true, true));
++    // A tile outside the 4096 m light box is still dropped.
++    let s = crate::session::Sample::map(Vec3::new(768., 250., -3264.), 0.);
++    let u = frame::make(Mat4::IDENTITY, Vec3::ZERO, &s, None, [64, 64], TimeOfDay::Day, 1, 0);
++    let sides = planes(Mat4::from_cols_array(&u.district));
++    assert!(!district_caster(&sides, Vec3::new(9000., 0., 0.), radius));
++}

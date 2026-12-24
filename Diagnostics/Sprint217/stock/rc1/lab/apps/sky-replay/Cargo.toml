@@ -1,0 +1,9 @@
+[package]
+name = "sky-replay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sky-sim = { path = "../../crates/sky-sim" }

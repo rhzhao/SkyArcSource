@@ -1,0 +1,45 @@
+PASS M03stable/hardware.metal 与 SHA256SUMS 一致
+PASS M03stable/daylight.metal 与 SHA256SUMS 一致
+PASS M03stable/clear_dusk.metal 与 SHA256SUMS 一致
+PASS M03stable/nocturnal.metal 与 SHA256SUMS 一致
+PASS M03stable/night.metal 与 SHA256SUMS 一致
+PASS M03stable/apple.metal 与 SHA256SUMS 一致
+INFO hardware: tracer.intersect( 5 处，clear 读取 g.sun.w=37 g.climate.x=40 g.atmosphere.x=7
+INFO daylight: tracer.intersect( 5 处，clear 读取 g.sun.w=35 g.climate.x=40 g.atmosphere.x=7
+INFO clear_dusk: tracer.intersect( 5 处，clear 读取 g.sun.w=0 g.climate.x=0 g.atmosphere.x=0
+INFO nocturnal: tracer.intersect( 5 处，clear 读取 g.sun.w=36 g.climate.x=40 g.atmosphere.x=7
+INFO night: tracer.intersect( 5 处，clear 读取 g.sun.w=36 g.climate.x=40 g.atmosphere.x=7
+INFO GLASS (facade_glass) 窗口函数 ['facade_glass']，109 行，sha256[:16] {'hardware': '2e8e26fcd953cedf', 'daylight': '2e8e26fcd953cedf', 'clear_dusk': '99c5ab1ddcaee5bf', 'nocturnal': '2e8e26fcd953cedf', 'night': '2e8e26fcd953cedf', 'apple': 'cec7b373ba79a81c'}
+WARN GLASS: 五库窗口不同（时段专用化落在窗口内，候选须对五库分别成立）
+INFO GLASS: Globals 读取 {'g.origin': 1, 'g.eye': 1, 'g.sun': 3, 'g.optics.x': 4, 'g.sun.w': 3, 'g.climate.x': 1, 'g.origin.w': 1}；{'纹理访问': 0, '求交': 3, '导数': 0, 'discard': 0}
+WARN GLASS: 窗口含非纯算术项，只能提取其中的纯算术段，上列计数须原样保留
+INFO SKYGLASS (window_sky..facade_glass) 窗口函数 ['window_sky', 'water_light', 'facade_glass']，133 行，sha256[:16] {'hardware': 'ec6eedc0d3d1a269', 'daylight': 'ec6eedc0d3d1a269', 'clear_dusk': '48f6c34fdb59f028', 'nocturnal': 'ec6eedc0d3d1a269', 'night': 'ec6eedc0d3d1a269', 'apple': '2ae18ebabc41f3d3'}
+WARN SKYGLASS: 五库窗口不同（时段专用化落在窗口内，候选须对五库分别成立）
+INFO SKYGLASS: Globals 读取 {'g.sun': 4, 'g.origin': 1, 'g.eye': 1, 'g.optics.x': 4, 'g.sun.w': 3, 'g.climate.x': 1, 'g.origin.w': 1}；{'纹理访问': 0, '求交': 3, '导数': 0, 'discard': 0}
+WARN SKYGLASS: 窗口含非纯算术项，只能提取其中的纯算术段，上列计数须原样保留
+INFO PANE (kovik_pane..kovik_rooms) 窗口函数 ['kovik_pane', 'kovik_rooms']，54 行，sha256[:16] {'hardware': 'e330c26f224be7c8', 'daylight': 'e330c26f224be7c8', 'clear_dusk': 'e330c26f224be7c8', 'nocturnal': 'e330c26f224be7c8', 'night': 'e330c26f224be7c8', 'apple': 'd3e1ab93f16ea533'}
+PASS PANE: 五库窗口逐字相同
+INFO PANE: Globals 读取 无；{'纹理访问': 0, '求交': 0, '导数': 0, 'discard': 0}
+PASS PANE: 窗口为纯算术（无 Globals、采样、求交、导数）
+INFO KOVIK (kovik_pane..kovik_surface) 窗口函数 ['kovik_pane', 'kovik_rooms', 'kovik_surface']，127 行，sha256[:16] {'hardware': '7b778f92e6f86abb', 'daylight': '7b778f92e6f86abb', 'clear_dusk': '7b778f92e6f86abb', 'nocturnal': '7b778f92e6f86abb', 'night': '7b778f92e6f86abb', 'apple': 'a1a0286382c35705'}
+PASS KOVIK: 五库窗口逐字相同
+INFO KOVIK: Globals 读取 {'g.sun': 1}；{'纹理访问': 0, '求交': 3, '导数': 0, 'discard': 0}
+WARN KOVIK: 窗口含非纯算术项，只能提取其中的纯算术段，上列计数须原样保留
+INFO WAVE (packet..swell) 窗口函数 ['packet', 'swell']，28 行，sha256[:16] {'hardware': '9c156f1f650c6bf4', 'daylight': '9c156f1f650c6bf4', 'clear_dusk': '9c156f1f650c6bf4', 'nocturnal': '9c156f1f650c6bf4', 'night': '9c156f1f650c6bf4', 'apple': '0f1dfc8da370c845'}
+PASS WAVE: 五库窗口逐字相同
+INFO WAVE: Globals 读取 无；{'纹理访问': 0, '求交': 0, '导数': 0, 'discard': 0}
+PASS WAVE: 窗口为纯算术（无 Globals、采样、求交、导数）
+INFO SURF (surface_swell) 窗口函数 ['surface_swell']，9 行，sha256[:16] {'hardware': '2f8da3d741ba61e3', 'daylight': '2f8da3d741ba61e3', 'clear_dusk': '2f8da3d741ba61e3', 'nocturnal': '2f8da3d741ba61e3', 'night': '2f8da3d741ba61e3', 'apple': '2f8da3d741ba61e3'}
+PASS SURF: 五库窗口逐字相同
+INFO SURF: Globals 读取 {'g.eye.w': 1}；{'纹理访问': 0, '求交': 0, '导数': 0, 'discard': 0}
+WARN SURF: 窗口含非纯算术项，只能提取其中的纯算术段，上列计数须原样保留
+INFO OCEAN (swell_fade..ocean) 窗口函数 ['swell_fade', 'swell_depth', 'ocean']，26 行，sha256[:16] {'hardware': 'ab2e16a510d1c8b7', 'daylight': 'ab2e16a510d1c8b7', 'clear_dusk': 'ab2e16a510d1c8b7', 'nocturnal': 'ab2e16a510d1c8b7', 'night': 'ab2e16a510d1c8b7', 'apple': 'ab2e16a510d1c8b7'}
+PASS OCEAN: 五库窗口逐字相同
+INFO OCEAN: Globals 读取 无；{'纹理访问': 0, '求交': 0, '导数': 0, 'discard': 0}
+PASS OCEAN: 窗口为纯算术（无 Globals、采样、求交、导数）
+INFO WATER (water_radiance) 窗口函数 ['water_radiance']，26 行，sha256[:16] {'hardware': '720c20fddbe57ff5', 'daylight': '720c20fddbe57ff5', 'clear_dusk': '720c20fddbe57ff5', 'nocturnal': '720c20fddbe57ff5', 'night': '720c20fddbe57ff5', 'apple': 'b72d8532996c2a04'}
+PASS WATER: 五库窗口逐字相同
+INFO WATER: Globals 读取 {'g.optics.x': 1, 'g.origin.w': 1}；{'纹理访问': 0, '求交': 3, '导数': 0, 'discard': 0}
+WARN WATER: 窗口含非纯算术项，只能提取其中的纯算术段，上列计数须原样保留
+
+OK
