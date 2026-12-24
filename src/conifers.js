@@ -1,108 +1,170 @@
 import * as T from 'three'
+import {waterLevel} from './ground.js'
+import {forestAtlas} from './forestAtlas.js'
+import {crown} from './forestModels.js'
+import {forestMaterials} from './forestShaders.js'
 
-// Four silhouettes are drawn only once. Each bough carries progressively
-// smaller sprays. The grey channels store lightness, wood and needle tips.
-function atlas(rng){
-  const canvas=document.createElement('canvas')
-  canvas.width=1024;canvas.height=512
-  const c=canvas.getContext('2d')
-  function stroke(x,y,u,v,w,g,wood=0){
-    c.strokeStyle='rgb('+g+','+wood+','+Math.round(g*.86)+')'
-    c.lineWidth=w;c.beginPath();c.moveTo(x,y);c.lineTo(u,v);c.stroke()
+const pitch=1200,reach=375
+function silhouettes(){
+  // An upright silhouette facing the viewer, plus a crown visible from above.
+  const g=new T.BufferGeometry(),p=[],s=[],n=[]
+  for(let k=0;k<2;k++)for(const [x,y] of [[-1,0],[1,0],[1,1],[-1,1]]){
+    p.push(x,k?.55:y,k?y*2-1:0)
+    n.push(0,1,0);s.push(x*.5+.5,y,k,1)
   }
-  function spray(x,y,dx,dy,width,l,order){
-    const u=x+dx,v=y+dy
-    stroke(x,y,u,v,width,l)
-    if(!order)return
-    const n=order===2?12:5
-    for(let i=0;i<n;i++){
-      const t=(i+rng())/n,a=(1-.75*t)*(.24+.33*rng())
-      const ax=(.42+.61*rng())*dx*a,ay=(i%2?-1:1)*Math.abs(dx)*a*.79+dy*.15
-      spray(x+dx*t,y+dy*t,ax,ay,width*.58,Math.min(255,Math.round(l*(.87+.5*rng()))),order-1)
-    }
-  }
-  for(let j=0;j<4;j++){
-    const x=128+256*j
-    stroke(x,490,x,34,6,91,255)
-    for(let i=0;i<126;i++){
-      const t=1-i/130,y=12+t*(360+17*j)
-      const angle=i*2.397+.16*rng()
-      const r=(.26+.74*rng())*(j===1?72:95)*Math.pow(t,.62+j*.14)+3
-      spray(x,y,Math.cos(angle)*r,r*(.08+.26*rng())-6,5.1,Math.round(65+65*rng()+42*(1-t)),2)
-    }
-    stroke(x,50,x,8,3,196)
-  }
-  const t=new T.CanvasTexture(canvas)
-  t.anisotropy=2
-  return t
+  g.setAttribute('position',new T.Float32BufferAttribute(p,3))
+  g.setAttribute('normal',new T.Float32BufferAttribute(n,3))
+  g.setAttribute('surface',new T.Float32BufferAttribute(s,4))
+  g.setIndex([0,1,2,0,2,3,4,5,6,4,6,7])
+  return g
 }
-export function conifers(light,rng){
-  // Two interlocking crowns plus one terrain-aligned patch of contact shade.
-  const g=new T.BufferGeometry()
-  const points=[],uv=[],idx=[]
-  for(let i=0;i<3;i++){
-    const n=i*4
-    for(const [x,y] of [[-1,0],[1,0],[1,1],[-1,1]]){
-      if(i===2)points.push(x*.31,-1,(y-.5)*.62)
-      else points.push(i?0:x*.273,y,i?x*.273:0)
-      uv.push(x*.5+.5,y)
+function batch(scene,shape,material,data,bounds){
+  const g=new T.InstancedBufferGeometry()
+  g.index=shape.index;g.attributes={...shape.attributes}
+  g.setAttribute('tree',new T.InterleavedBufferAttribute(data,4,0))
+  g.setAttribute('traits',new T.InterleavedBufferAttribute(data,4,4))
+  g.instanceCount=0;g.boundingSphere=bounds
+  const mesh=new T.Mesh(g,material)
+  mesh.visible=false;mesh.matrixAutoUpdate=false
+  scene.add(mesh)
+  return mesh
+}
+function reserved(x,z){
+  return x>790&&x<1540&&z>4180&&z<8200||
+    ((x-2530)/1600)**2+((z+3000)/2420)**2<.81**2||
+    (x+7430)**2+(z-4070)**2<185**2
+}
+export function plant(ground,random,urban){
+  const tiles=new Map(),r=random(38271),park=random(57209)
+  function place(x,y,z,h,k,tint,width,urbanTree=false){
+    const rotation=urbanTree?-.01-6.27*park():.01+6.27*r()
+    // The fishing village has hand-placed trees along its lanes. Leave its
+    // footprint clear without changing any of the surrounding grove seeds.
+    if(!urbanTree&&x>=-1730&&x<=-1030&&z>=3560&&z<=3970)return
+    const i=Math.floor(x/pitch),j=Math.floor(z/pitch),id=100*i+j
+    let tile=tiles.get(id)
+    if(!tile){
+      tile={i,j,lo:Infinity,hi:-Infinity,list:[],count:[0,0,0,0]}
+      tiles.set(id,tile)
     }
-    idx.push(n,n+1,n+2,n,n+2,n+3)
+    tile.lo=Math.min(tile.lo,y);tile.hi=Math.max(tile.hi,y+h)
+    tile.list.push(x,y,z,h,k,width,tint,rotation)
+    tile.count[k]++
   }
-  g.setAttribute('position',new T.Float32BufferAttribute(points,3))
-  g.setAttribute('uv',new T.Float32BufferAttribute(uv,2))
-  g.setIndex(idx)
-  const mat=light.material(`
-    attribute vec4 tree;
-    uniform sampler2D uTerrain;
-    uniform float uTime;
-    uniform vec3 uSun;
-    varying vec3 vP;
-    varying vec2 vUV;
-    varying vec4 vTint;
-    void main(){
-      float h=tree.w,seed=fract(h*13.127);
-      float angle=h*2.1;
-      mat2 rotate=mat2(cos(angle),sin(angle),-sin(angle),cos(angle));
-      vec3 p=tree.xyz;
-      float t=position.y;
-      vec2 xz=rotate*position.xz;
-      vP=p;vP.xz+=xz*h;
-      if(t<0.){
-        vP.xz-=uSun.xz*h*.15;
-        if(distance(cameraPosition,p)<1200.){
-          float alt=dot(textureLod(uTerrain,(vP.xz/32.+512.5)/1025.,0.).rg,vec2(4080.,15.9375))-256.;
-          vP.y=alt+.43;
-        }else vP=p;
-      }else{
-        vP.y+=h*(t*1.11-.115);
-        vP.x+=t*t*sin(p.z*.062+uTime*1.6)*.23;
+  for(let j=0;j<urban.length;j+=4){
+    const [x,y,z,h]=urban.slice(j,j+4)
+    const street=Math.abs((x-1450)/144-Math.round((x-1450)/144))*144>56||
+      Math.abs((z+4640)/140-Math.round((z+4640)/140))*140>56
+    const k=street?(Math.sin(x*.035)>.12?3:2):park()<.16?1:park()<.57?2:3
+    place(x,y,z,h,k,.13+.81*park(),(street?.78:.9)+park()*.24,true)
+  }
+  for(let i=-9;i<10;i++)for(let j=-10;j<9;j++){
+    const east=i>=2&&i<5&&j>=0&&j<5
+    const lake=(i>=-9&&i<=-4&&j>=1&&j<=5)||(i>=5&&i<=9&&j>=-9&&j<=-5)
+    if(Math.abs(i+.5)>5.5&&!lake)continue
+    const groups=east?131:lake?101:66
+    for(let a=0;a<groups;a++){
+      const u=(i+r())*pitch,v=(j+r())*pitch
+      const dominant=r(),tint=r(),scale=.73+.36*r(),spread=64+119*r()
+      const n=26+Math.floor(57*r())
+      for(let b=0;b<n;b++){
+        const x=u+(r()+r()-1)*spread,z=v+(r()+r()-1)*spread
+        if(reserved(x,z))continue
+        const y=ground(x,z),level=waterLevel(x,z),cold=level>1000
+        if(y<(level?level+2:9)||y>(cold?1340:level?898:784)+r()*(cold?58:137))continue
+        const dx=ground(x+5,z)-ground(x-5,z),dz=ground(x,z+5)-ground(x,z-5)
+        if(dx*dx+dz*dz>58)continue
+        const moisture=Math.min(1,Math.max(0,(y-level)/585))
+        const choice=r()<.78?dominant:r()
+        const fir=cold?.88:.24+.43*moisture
+        const k=choice<fir?0:choice<(cold?1:.52+.4*moisture)?1:choice<.82?2:3
+        const height=(12+r()*16)*scale*(cold?.62:1)*(k===0?1.1:k===2?.86:.98)
+        const hue=Math.min(1,Math.max(0,.64*tint+.43*r()-.035))
+        place(x,y,z,height,k,hue,.81+.4*r())
+        if(!cold&&b%7===0){
+          const sx=x+5+r()*4,sz=z-6+r()*12,sy=ground(sx,sz)
+          if(!reserved(sx,sz)&&sy>waterLevel(sx,sz)+2&&Math.abs(sy-y)<3)
+            place(sx,sy,sz,2.1+3.1*r(),2,.15+.37*r(),1.6+.62*r())
+        }
       }
-      vUV=uv;
-      float direct=.42+.42*dot(normalize(vec3(xz.x,.19,xz.y)),uSun);
-      vTint=vec4(seed,fract(h*.38),direct,t);
-      gl_Position=projectionMatrix*viewMatrix*vec4(vP,1.);
-    }`,`
-    uniform sampler2D uFir;
-    varying vec3 vP;
-    varying vec2 vUV;
-    varying vec4 vTint;
-    void main(){
-      if(vTint.w<0.){
-        float a=1.-smoothstep(.04,.49,length(vUV-.5));
-        if(a<.33)discard;
-        gl_FragColor=vec4(.031,.066,.04,.55*a);
-        return;
+    }
+  }
+  // The lodge gardens use the same living crowns as the mountain forest.
+  // Reserve the footpath, the two guest cottages, and the bell tower.
+  const island=random(3517)
+  for(let i=0;i<160;i++){
+    const a=island()*Math.PI*2,r=.32+.65*island()
+    const dx=r*171*Math.cos(a),dz=r*135*Math.sin(a)
+    const u=-7430+dx,v=4070+dz,y=ground(u,v)
+    if(y<741||Math.abs(dx)<12||Math.abs(dx)<46&&Math.abs(dz)<38||
+      Math.abs(Math.abs(dx)-71)<14&&Math.abs(dz-43)<14)continue
+    const kind=island()<.67?0:island()<.6?3:2
+    place(u,y,v,8+island()*16,kind,.13+island()*.8,.82+island()*.31)
+  }
+  return [...tiles.values()]
+}
+
+export class Forest{
+  tiles=[];pools=[];focus=new T.Vector4()
+  constructor(scene,light,ground,random,urban=[]){
+    const r=random(961)
+    const mats=forestMaterials(light,forestAtlas(random(113)),this.focus)
+    const shape=silhouettes(),patch=new T.PlaneGeometry(2,2,3,3)
+    const tiles=plant(ground,random,urban)
+    for(const {i,j,lo,hi,list} of tiles){
+      // Thin the far edge uniformly across each grove.
+      for(let a=list.length-8;a>0;a-=8){
+        const b=8*Math.floor(r()*(1+a/8))
+        for(let k=0;k<8;k++){
+          const t=list[a+k];list[a+k]=list[b+k];list[b+k]=t
+        }
       }
-      vec4 needle=texture2D(uFir,vec2((floor(vTint.x*4.)+vUV.x)*.25,vUV.y));
-      if(needle.a<.22)discard;
-      vec3 tint=mix(vec3(.057,.152,.128),vec3(.198,.299,.124),vTint.y);
-      vec3 col=mix(tint*(.41+1.10*needle.r),vec3(.167,.11,.078),needle.g);
-      col*=.57+vUV.y*.66;
-      col*=.69+(.27+.49*vTint.z)*uWarm;
-      col+=.079*pow5(vUV.y)*uRadiance;
-      col*=1.-.34*shade(vP);
-      gl_FragColor=vec4(air(col,vP),smoothstep(.20,.7,needle.a));
-    }`,{uFir:{value:atlas(rng)}},{alphaToCoverage:true})
-  return {pine:g,treeMat:mat}
+      const data=new T.InstancedInterleavedBuffer(new Float32Array(list),8)
+      const center=new T.Vector3((i+.5)*pitch,(lo+hi)/2,(j+.5)*pitch)
+      const bounds=new T.Sphere(center,Math.hypot(pitch*.708,(hi-lo)/2)+24)
+      this.tiles.push({bounds,data,mesh:batch(scene,shape,mats.far,data,bounds)})
+    }
+    // Even the tallest tree switches to 3D inside half a tile. Four tiles
+    // bound the total population of each species in both moving buffers.
+    for(let k=0;k<4;k++){
+      const capacity=tiles.map(t=>t.count[k]).sort((a,b)=>b-a).slice(0,4).reduce((a,b)=>a+b,0)
+      for(const fine of [false,true]){
+        const data=new T.InstancedInterleavedBuffer(new Float32Array(capacity*8),8)
+        data.setUsage(T.DynamicDrawUsage)
+        const bounds=new T.Sphere()
+        const mesh=batch(scene,crown(k,fine,random),mats.near,data,bounds)
+        const shadow=batch(scene,patch,mats.shadow,data,bounds)
+        this.pools.push({mesh,shadow,bounds,data,fine,n:0})
+      }
+    }
+  }
+  update(eye,low){
+    const focus=this.focus,limit=low?213:reach,far=low?3400:5600
+    if(focus.w===limit&&(focus.x-eye.x)**2+(focus.y-eye.y)**2+(focus.z-eye.z)**2<14**2)return
+    focus.set(eye.x,eye.y,eye.z,limit)
+    for(const pool of this.pools)pool.n=0
+    for(const {bounds,data,mesh} of this.tiles){
+      const d=bounds.center.distanceTo(eye)
+      mesh.visible=d<far
+      if(!mesh.visible)continue
+      mesh.geometry.instanceCount=Math.ceil(data.count*Math.min(1,(far-d)/1650))
+      if(d>bounds.radius+limit*1.25)continue
+      const a=data.array
+      for(let i=0;i<a.length;i+=8){
+        const dist2=(a[i]-eye.x)**2+(a[i+1]-eye.y)**2+(a[i+2]-eye.z)**2
+        const radius=limit*(.63+.017*a[i+3])
+        if(dist2>=radius*radius)continue
+        const pool=this.pools[2*a[i+4]+(dist2<radius*radius*.17?1:0)]
+        const offset=pool.n++*8
+        for(let j=0;j<8;j++)pool.data.array[offset+j]=a[i+j]
+      }
+    }
+    for(const {mesh,shadow,bounds,data,fine,n} of this.pools){
+      mesh.visible=shadow.visible=n>0
+      if(!n)continue
+      bounds.center.copy(eye);bounds.radius=limit*(fine?.53:1.25)+40
+      mesh.geometry.instanceCount=shadow.geometry.instanceCount=n
+      data.clearUpdateRanges();data.addUpdateRange(0,n*8);data.needsUpdate=true
+    }
+  }
 }

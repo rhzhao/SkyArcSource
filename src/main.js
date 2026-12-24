@@ -1,3 +1,5 @@
+import {Optics} from './optics.js'
+import {lookouts,compose} from './lookouts.js'
 import {Chase} from './chase.js'
 import {Atmospherics} from './vapour.js'
 import {Controls,connectTouch,preferences} from './controls.js'
@@ -20,7 +22,9 @@ const shadow=new AircraftShadow(plane,light)
 const airFX=new Atmospherics(scene,light,plane.root),chase=new Chase()
 let orbitStart=0
 const scenery=new Scenery(scene,light),audio=new EngineSound()
-const cityShadow=new CityShadow(scenery,light)
+const cityShadow=new CityShadow(scenery,light),optics=new Optics(light)
+const observer={p:camera.position,route:-1,ended:'观景'}
+let sight=-1,origin=0,oldSky=0
 const orbit={angle:0,elevation:0,distance:1}
 const prefs=preferences(),controls=new Controls(prefs),keys=controls.keys,mouse=new Map()
 connectTouch(controls,f)
@@ -77,7 +81,28 @@ function clearInput(){
 function resetView(){
   orbit.angle=orbit.elevation=0;orbit.distance=1
 }
+function markSight(active){
+  el('sights').setAttribute('aria-pressed',String(active))
+  el('sights').lastElementChild.textContent=active?'返回选景':'地景巡览'
+  text('total',' / '+(active?lookouts:routes).length)
+}
+function lookout(i){
+  sight=(i+lookouts.length)%lookouts.length
+  const spot=lookouts[sight]
+  resetView();markSight(true);changeSky(spot.light)
+  text('mode','地景巡览');text('num',String(sight+1).padStart(2,'0'))
+  text('title',spot.name);text('elevation',spot.eye[1].toLocaleString('en-US')+' m')
+}
+function choose(delta){
+  if(sight>=0)lookout(sight+delta)
+  else select(route+delta)
+}
+function toggleSights(){
+  if(sight>=0){select(origin);changeSky(oldSky)}
+  else{origin=route;oldSky=light.index;lookout(0)}
+}
 function select(i){
+  sight=-1;markSight(false)
   route=(i+routes.length)%routes.length
   f.reset(route)
   const r=routes[route]
@@ -102,6 +127,7 @@ function resetAircraft(){
   orbitStart=-f.heading
 }
 function state(hangar){
+  if(sight>=0)select(lookouts[sight].route)
   intro=!hangar&&menu&&!matchMedia('(prefers-reduced-motion: reduce)').matches?1:0
   previewAngle=routes[route].angle+orbit.angle;previewEl=orbit.elevation
   menu=hangar;cam=0
@@ -119,8 +145,10 @@ function state(hangar){
     else if(route===5)toast('保持油门 · 观察马赫数与翼身凝结云')
     else if(route===6)toast('向前穿云 · 环绕视角可观察尾涡')
     else if(route===8)toast('沿海湾低飞 · 拖动画面观察水面')
+    else if(route===9)toast('翡翠湖 · 环绕视角可俯瞰木屋与岛屿')
+    else if(route===10)toast('冰川蓝湖 · 穿越雪山峡谷')
     else if(route===7)toast(touchUI()?'轻拉摇杆 · 接地后收油并刹车':'轻拉抬头 · 接地后收油并按空格刹车')
-    else toast(touchUI()?stickHint():isAgy()?'W / S 俯仰 · A / D 滚转 · Shift / Ctrl 调油门':'方向键操控 · W / S 调油门 · C 切换视角')
+    else toast(touchUI()?stickHint():isAgy()?'W / S 俯仰 · A / D 滚转 · Q / E 偏航':'方向键操控 · W / S 调油门 · C 切换视角')
   }else el('toast').classList.remove('show')
 }
 function toggleCam(){
@@ -138,11 +166,7 @@ function setGear(mode){
 }
 function toggleGear(){setGear(f.gearCmd?'up':'down')}
 function toggleAssist(){
-  f.acro=false;f.sas=!f.sas;toast(f.sas?'agy 增稳已开启':'agy 手动操纵')
-}
-function toggleAcro(){
-  f.acro=!f.acro
-  toast(f.acro?(f.agl<=8?'离地 8 米后启用三轴特技':'三轴特技 · 允许连续 360° 旋转'):'已恢复 agy 飞行物理')
+  f.sas=!f.sas;toast(f.sas?'agy 增稳已开启':'agy 手动操纵')
 }
 function toggleVectors(){plane.vectors.visible=!plane.vectors.visible;toast(plane.vectors.visible?'显示气动力方向':'隐藏气动力方向')}
 function padAction(button){
@@ -155,6 +179,9 @@ function openDialog(type){
   if(!dialog)lastFocus=document.activeElement
   dialog=type
   clearInput()
+  // Freeze the display at the same step as the simulation, even if the
+  // last throttled HUD refresh fell just before a whole-second tick.
+  if(!menu)updateHud()
   el('scrim').hidden=false
   el('close').hidden=type==='finish'
   el('toast').classList.remove('show')
@@ -177,8 +204,8 @@ function openDialog(type){
       (isAgy()?row('低头 / 抬头','W ↑','S ↓')+row('左倾 / 右倾','A ←','D →')+row('增加 / 减少油门','Shift 或 =','Ctrl 或 −')+
       row('减速板 / 轮刹','X','B 或空格')+row('起落架 / 增稳 / 力向量','G','F','V')+row('视角 / 地图 / 暂停','C','Tab','Esc')+row('跑道 / 巡航 / 低空','1','2','3'):
       row('俯仰 / 滚转','↑ ↓','← →')+row('增加 / 减少油门','W','S')+row('满推 / 怠速 / 制动','=','−','B')+row('收轮 / 放轮 / 自动','U','J','A')+row('视角 / 地图 / 暂停','C','G','Esc'))+
-      row('左舵 / 右舵','Q','E')+row('三轴特技 / 恢复常规','Z')+row('破音 / 穿云 / 进近 / 掠海','6','7','8','9')+
-      '<p>常规模式保留 agy 的气动阻尼。飞行中按 Z 或在暂停菜单开启三轴特技，可持续俯仰、滚转和偏航。环绕视角可从侧面看完整翻转。</p>'+btn('ok','知道了',true)
+      row('翡翠群岛 / 冰川蓝湖','0','L')+row('选景页地景巡览','P')+row('左舵 / 右舵','Q','E')+row('破音 / 穿云 / 进近 / 掠海','6','7','8','9')+
+      '<p>默认支持三轴连续 360°。轻推微调，深拉或深推可加快俯仰。持续满舵可转满一圈。可在高空用环绕视角观察，注意预留高度。</p>'+btn('ok','知道了',true)
     el('ok').onclick=close
   }else if(type==='settings'){
     text('dTitle','飞行设置')
@@ -186,7 +213,7 @@ function openDialog(type){
     const tabs=['画面','操纵','触屏摇杆']
     const pages=[
       ()=>options('时段','light',skies.map(s=>s.name),light.index)+options('云量','weather',cloudOptions,weather)+
-        pick('渲染质量','quality',['自动','流畅','精细'])+pick('局部光追反射','trace',['自动','关闭','开启'])+'<p>在水面和舱盖追踪地形反射。自动模式会根据设备和帧耗时调节反射、分辨率和远景。</p>',
+        pick('渲染质量','quality',['自动','流畅','极致'])+pick('局部光追反射','trace',['自动','关闭','开启'])+'<p>极致画质开启近景遮蔽、阳光散射和高精度反射。自动模式会根据设备和帧耗时调节反射、分辨率和远景。</p>',
       ()=>pick('操纵预设','profile',['agy · RaptorAero','SkyArc 经典'])+
         (isAgy()?row('低头 / 抬头','W','S')+row('左倾 / 右倾','A','D')+row('加油 / 减油','Shift','Ctrl')+row('起落架 / 增稳','G','F')+row('减速板 / 轮刹','X','空格')+row('视角 / 地图','C','Tab'):
         row('俯仰 / 滚转','↑ ↓','← →')+row('加油 / 减油','W','S')+row('视角 / 地图','C','G'))+
@@ -233,12 +260,11 @@ function openDialog(type){
       }catch{}
     }
     dialogContent.innerHTML='<p>'+routes[route].name+'　·　'+(route===3?f.gate+' / 8 环　·　'+f.time.toFixed(2)+' 秒'+score:clock(f.time)+score)+'</p>'+
-       (finished?'':btn('resume','继续飞行',true)+btn('options','画面与操纵设置')+btn('acro',f.acro?'恢复 agy 飞行物理':'开启三轴特技 · 360°')+btn('assist',f.sas?'关闭增稳':'开启增稳'))+btn('retry','重新开始',finished)+btn('pick','返回选景')
+       (finished?'':btn('resume','继续飞行',true)+btn('options','画面与操纵设置')+btn('assist',f.sas?'关闭增稳':'开启增稳'))+btn('retry','重新开始',finished)+btn('pick','返回选景')
     if(!finished){
       el('resume').onclick=close
       el('options').onclick=()=>openDialog('settings')
       el('assist').onclick=()=>{close();toggleAssist()}
-      el('acro').onclick=()=>{close();toggleAcro()}
     }
     el('retry').onclick=()=>state(false);el('pick').onclick=()=>state(true)
   }
@@ -250,7 +276,7 @@ function full(){
 }
 document.onfullscreenchange=()=>icon(el('full'),document.fullscreenElement?'collapse':'expand',document.fullscreenElement?'退出全屏':'全屏')
 el('full').hidden=!document.fullscreenEnabled
-el('prev').onclick=()=>select(route-1);el('next').onclick=()=>select(route+1)
+el('prev').onclick=()=>choose(-1);el('next').onclick=()=>choose(1);el('sights').onclick=toggleSights
 el('sound').onclick=()=>{try{audio.toggle()}catch{toast('当前设备无法开启音频')}}
 el('map').onclick=()=>openDialog('map');el('cam').onclick=toggleCam;el('pause').onclick=()=>openDialog('pause')
 el('sun').onclick=()=>changeSky((light.index+1)%3);el('sky').onclick=()=>changeSky(light.index,(weather+1)%3)
@@ -282,6 +308,7 @@ window.addEventListener('keydown',e=>{
   if(k.startsWith('Arrow')||k==='Space'||!menu&&isAgy()&&k==='Tab')e.preventDefault()
   if(e.repeat)return
   keys.add(k)
+  if(k==='Digit0'||k==='KeyL'){select(k==='Digit0'?9:10);state(false);return}
   if(['Digit6','Digit7','Digit8','Digit9'].includes(k)){select(Number(k.at(-1))-1);state(false);return}
   if(k==='KeyH')openDialog('help')
   if(k==='KeyM')el('sound').click()
@@ -289,11 +316,11 @@ window.addEventListener('keydown',e=>{
   if(k==='KeyT')el('sun').click()
   if(k==='KeyY')el('sky').click()
   if(menu){
-    if(k==='ArrowLeft'||k==='ArrowRight')select(route+(k==='ArrowLeft'?-1:1))
+    if(k==='ArrowLeft'||k==='ArrowRight')choose(k==='ArrowLeft'?-1:1)
+    if(k==='KeyP'||k==='Escape'&&sight>=0)toggleSights()
     if(k==='Space'||k==='Enter'&&document.activeElement===document.body)state(false)
   }else{
     if(k==='Escape'||(!isAgy()&&k==='Space')||k==='KeyP')openDialog('pause')
-    if(k==='KeyZ')toggleAcro()
     if(k==='KeyC')toggleCam()
     if(k==='KeyU')setGear('up')
     if(k==='KeyJ')setGear('down')
@@ -381,20 +408,22 @@ function updateHud(){
   text('mach','M '+f.mach.toFixed(2))
   text('gforce',f.load.toFixed(1)+' G')
   text('flowState',airFX.label)
-  const arc=f.axisName&&f.time-f.axisTime<1.5?' · '+f.axisName+' '+Math.round(Math.abs(f.axisArc))+'°':''
-  const mode=f.acro?(f.activeAcro?'三轴特技'+arc:'特技待命'):!f.sas?'手动':''
+  const arc=Math.floor(Math.abs(f.axisArc))
+  const showArc=!f.ground&&arc>=15&&f.time-f.axisTime<1.25
+  const mode=showArc?f.axisName+' '+arc+'°':''
   const braking=f.airbrake&&!f.ground?'减速板':f.wheelBrake&&f.ground?'轮刹':''
-  text('flightMode',[mode,braking].filter(Boolean).join(' · '))
+  text('flightMode',[f.sas?'':'手动',mode,braking].filter(Boolean).join(' · '))
   text('alerts',Math.max(Math.abs(f.p.x),Math.abs(f.p.z))>13400?'接近航区边界，请转向':f.ground?(f.touchdown?'已接地 · 收油刹车':f.speed>78?'轻拉抬头':'跑道滑行'):f.agl<61&&f.v.y<0?'注意离地高度':f.speed<63?'速度过低':'')
 }
 function follow(delta){
   const ar=camera.aspect,portrait=ar<.9
   const zooming=menu?Math.min(ar/1.6,1.14):Math.min(ar/1.15,1)
-  const t=f.ground?.197:.109
+  const t=f.ground?.197:route>=9?.236:.109
   if(!drag&&cam===0&&!menu){
     orbit.angle*=Math.exp(-delta*3);orbit.elevation*=Math.exp(-delta*3)
   }
-  if(menu){
+  if(sight>=0)compose(camera,orbit,floor,lookouts[sight])
+  else if(menu){
     const theta=routes[route].angle+orbit.angle-f.heading+Math.sin(skyTime*.128)*.037
     const elv=t+orbit.elevation+.008*Math.cos(skyTime*.173)
     camera.fov=43
@@ -412,7 +441,7 @@ function follow(delta){
     camera.fov=cam===2?45:57-14*ease
     const theta=orbit.angle+(cam===2?orbitStart+.93:0)+previewAngle*ease
     const elv=clamp((cam===2?.215:.269)+orbit.elevation+ease*(t+previewEl-.269),-.85,1.43)
-    const d=((cam===2?(f.acro?30:24):38)*orbit.distance/Math.max(zooming,.482))*(1-ease)+ease*23.6/(portrait?Math.min(ar*.86,.73):Math.min(ar/1.6,1.14))
+    const d=((cam===2?24+6*Math.sin(f.pitch)**2:38)*orbit.distance/Math.max(zooming,.482))*(1-ease)+ease*23.6/(portrait?Math.min(ar*.86,.73):Math.min(ar/1.6,1.14))
     vec.set(Math.sin(theta)*Math.cos(elv),Math.sin(elv),Math.cos(theta)*Math.cos(elv))
     camera.up.set(0,1,0)
     if(cam===0){
@@ -452,10 +481,13 @@ function render(now){
       carry=f.frame(controls,cam===2?orbit:null,delta,carry)
     }
   }
-  plane.root.visible=menu||cam!==1;plane.pose(f,menu||intro>0,menu?1:intro*intro*(3-2*intro))
+  plane.root.visible=sight<0&&(menu||cam!==1);plane.pose(f,menu||intro>0,menu?1:intro*intro*(3-2*intro))
   follow(dialog?0:delta)
-  light.u.uPlane.value.copy(f.p);light.u.uTime.value=skyTime
-  world.update(camera.position,f.p);scenery.update(f,world.low)
+  if(sight>=0)light.u.uPlane.value.set(0,-500,0)
+  else light.u.uPlane.value.copy(f.p)
+  light.u.uTime.value=skyTime
+  const subject=sight>=0?observer:f
+  world.update(camera.position,subject.p);scenery.update(subject,world.low)
   airFX.update(f,dialog?0:delta,world.low,world.cloudContact,weather,!menu&&intro<.18,cam===1)
   if(!menu){
     if(now-uiTime>45){updateHud();uiTime=now}
@@ -466,9 +498,10 @@ function render(now){
     objective()
     if(f.ended&&!dialog)openDialog('finish')
   }
-  if(scenery.city.visible)cityShadow.update(renderer,scene)
+  cityShadow.update(renderer,scene)
   shadow.update(renderer,scene,plane.root.visible&&!world.low)
-  renderer.render(scene,camera)
+  world.reflect(renderer,scene,camera)
+  optics.draw(renderer,scene,camera,world.low)
   airFX.refract(renderer,camera)
   if(!menu&&cam===1)cockpit.paint(renderer,f,camera.aspect,light,touchUI())
   if(audio.ctx)audio.sync(f,!menu&&!dialog)

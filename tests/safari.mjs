@@ -38,17 +38,45 @@ const script=`<script>
  }
  await trace(6,'凝结云','transonic')
  await trace(7,'穿云','cloud')
+ const key=(code,type='keydown')=>window.dispatchEvent(new KeyboardEvent(type,{code}))
+ for(const [button,axis,label] of [['KeyE','偏航','yaw'],['KeyS','俯仰','pitch']]){
+   key('Digit2');key('Digit2','keyup')
+   key(button)
+   const until=Date.now()+40000
+   while(Date.now()<until){
+     const info=el('flightMode').textContent
+     if(info.includes(axis)&&parseInt(info.split(' ')[1],10)>=360)break
+     await wait(65)
+   }
+   const angle=el('flightMode').textContent
+   key(button,'keyup')
+   await fetch('/'+label+'?d='+encodeURIComponent([el('place').textContent,angle,el('scene').getContext('webgl2').getError()].join(' / ')))
+ }
+ key('Digit3');key('Digit3','keyup')
+ await wait(3500)
+ await fetch('/ground?d='+encodeURIComponent([el('place').textContent,el('agl').textContent,el('scene').getContext('webgl2').getError()].join(' / ')))
+ for(const [code,label] of [['Digit0','emerald'],['KeyL','glacier']]){
+   key(code);key(code,'keyup')
+   const until=Date.now()+24000
+   while(el('timer').textContent==='00:00'&&Date.now()<until)await wait(120)
+   await wait(1850)
+   await fetch('/'+label+'?d='+encodeURIComponent([el('place').textContent,el('agl').textContent,document.body.dataset.trace,el('scene').getContext('webgl2').getError()].join(' / ')))
+ }
 })()
 </script>`
 const page=readFileSync('dist/index.html','utf8').replace('</body>',()=>script+'</body>')
-const timeout=setTimeout(()=>{console.log('Timed out');process.exit(1)},100000)
-const names={flight:'13-safari-flight',instruments:'14-safari-cockpit',transonic:'35-safari-transonic',cloud:'36-safari-cloud'}
-const expected={flight:/flight.*已放下/,instruments:/cockpit.* \/ 0 \/ [01]/,transonic:/凝结云.* \/ 0$/,cloud:/穿云.* \/ 0$/}
+const timeout=setTimeout(()=>{console.log('Timed out');process.exit(1)},195000)
+const names={flight:'13-safari-flight',instruments:'14-safari-cockpit',transonic:'35-safari-transonic',cloud:'36-safari-cloud',yaw:'42-safari-yaw',pitch:'49-safari-pitch',ground:'50-safari-ground',emerald:'73-safari-emerald',glacier:'74-safari-glacier'}
+const expected={flight:/flight.*已放下/,instruments:/cockpit.* \/ 0 \/ [01]/,transonic:/凝结云.* \/ 0$/,cloud:/穿云.* \/ 0$/,yaw:/偏航 (?:3[6-9][0-9]|[4-9][0-9][0-9])° \/ 0$/}
+expected.pitch=new RegExp(expected.yaw.source.replace('偏航','俯仰'))
+expected.ground=/云杉溪谷 \/ [0-9]+ \/ 0$/
+expected.emerald=/翡翠群岛 \/ [0-9]+ \/ 1 \/ 0$/
+expected.glacier=/冰川蓝湖 \/ [0-9]+ \/ 1 \/ 0$/
 const server=createServer((req,res)=>{
  if(req.url==='/'){res.writeHead(200,{'content-type':'text/html;charset=utf-8'});res.end(page);return}
  const key=req.url.split('?')[0].slice(1)
  if(Object.hasOwn(names,key)){
-   const final=key==='cloud'
+   const final=key==='glacier'
    const file=resolve('.build/qa/'+names[key]+'.png')
    if(!expected[key].test(decodeURIComponent(req.url)))process.exitCode=1
    console.log(decodeURIComponent(req.url))

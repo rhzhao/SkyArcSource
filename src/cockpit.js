@@ -1,7 +1,9 @@
 import * as T from 'three'
 import {RoundedBoxGeometry} from 'three/addons/geometries/RoundedBoxGeometry.js'
 import {compassMap} from './map.js'
-import {gates} from './physics.js'
+import {trim} from './cabinTrim.js'
+import {refresh} from './cabinDisplays.js'
+import {finishes,surface,standby,optics,placard} from './cabin.js'
 
 function display(w,h){
   const c=document.createElement('canvas')
@@ -11,65 +13,41 @@ function display(w,h){
   t.minFilter=T.LinearFilter;t.generateMipmaps=false
   return {c:c.getContext('2d'),texture:t}
 }
-function words(c,x,y,value,size=24,tint='#e6fbff'){
-  c.fillStyle=tint;c.font='600 '+size+'px Menlo,monospace';c.textAlign='center';c.fillText(value,x,y)
-}
-function line(c,x,y,a,b,col='#d7fffe',width=2){
-  c.strokeStyle=col;c.lineWidth=width;c.beginPath();c.moveTo(x,y);c.lineTo(a,b);c.stroke()
-}
 // Bake the many switches and fasteners once, preserving per-vertex material
 // colours. Draw only one static mesh per moving console section.
 function batch(group,mats,material){
-  const pos=[],nor=[],col=[],uv=[],ix=[]
+  const parts=group.children.filter(p=>mats.includes(p.material))
+  let count=0,elements=0
+  for(const {geometry:g} of parts){
+    count+=g.attributes.position.count
+    elements+=g.index?.count??g.attributes.position.count
+  }
+  const pos=new Float32Array(count*3),nor=new Float32Array(count*3)
+  const col=new Float32Array(count*4),uv=new Float32Array(count*2)
+  const ix=count<65535?new Uint16Array(elements):new Uint32Array(elements)
   const n=new T.Matrix3(),v=new T.Vector3()
-  for(const part of [...group.children]){
-    if(!mats.includes(part.material))continue
+  let base=0,k=0
+  for(const part of parts){
     part.updateMatrix()
     n.getNormalMatrix(part.matrix)
     const geom=part.geometry,attr=geom.attributes
-    const base=pos.length/3
-    const {r,g,b}=part.material.color
     for(let i=0;i<attr.position.count;i++){
+      const id=base+i
       v.fromBufferAttribute(attr.position,i).applyMatrix4(part.matrix)
-      pos.push(v.x,v.y,v.z)
-      uv.push((v.x+.27*v.z)*4.5,(v.y+.429*v.z)*4.5)
-      v.fromBufferAttribute(attr.normal,i).applyNormalMatrix(n)
-      nor.push(v.x,v.y,v.z);col.push(r,g,b)
+      v.toArray(pos,id*3)
+      uv[id*2]=(v.x+.27*v.z)*4.5;uv[id*2+1]=(v.y+.429*v.z)*4.5
+      v.fromBufferAttribute(attr.normal,i).applyNormalMatrix(n).toArray(nor,id*3)
+      part.material.color.toArray(col,id*4);col[id*4+3]=part.material.finish
     }
-    if(geom.index)for(const id of geom.index.array)ix.push(id+base)
-    else for(let i=0;i<attr.position.count;i++)ix.push(base+i)
+    if(geom.index)for(const id of geom.index.array)ix[k++]=id+base
+    else for(let i=0;i<attr.position.count;i++)ix[k++]=base+i
+    base+=attr.position.count
     group.remove(part)
     geom.dispose()
   }
   const geom=new T.BufferGeometry()
-  for(const [key,array,num] of [['position',pos,3],['normal',nor,3],['color',col,3],['uv',uv,2]])geom.setAttribute(key,new T.Float32BufferAttribute(array,num))
-  geom.setIndex(ix);group.add(new T.Mesh(geom,material))
-}
-function satin(){
-  const surface=display(128,128),g=surface.c
-  g.fillStyle='#f3f4f7';g.fillRect(0,0,128,128)
-  for(let i=0;i<128;i+=2)for(let j=0;j<128;j+=2){
-    g.fillStyle=((i+j)%6===0)?'#d5d9df':'#feffff';g.fillRect(i,j,1,2)
-  }
-  const t=surface.texture
-  t.wrapS=t.wrapT=T.RepeatWrapping
-  t.generateMipmaps=true;t.minFilter=T.LinearMipmapLinearFilter
-  return new T.MeshStandardMaterial({map:t,vertexColors:true,roughness:.51,metalness:.26})
-}
-function dial(c,x,y,r,ratio,label){
-  c.save();c.translate(x,y)
-  for(let i=0;i<=30;i++){
-    const a=Math.PI*(.76+i/30*1.48),dx=Math.cos(a),dy=Math.sin(a)
-    const k=i%5?6:14
-    line(c,dx*(r+6),dy*(r+6),dx*(r+k+6),dy*(r+k+6),i>25?'#ffb746':'#96bbc3',i%5?1.4:3)
-  }
-  for(const [q,color] of [[1,'#294a56'],[ratio,'#59eacd']]){
-    c.strokeStyle=color;c.lineWidth=10;c.beginPath();c.arc(0,0,r,Math.PI*.76,Math.PI*(.76+1.48*q));c.stroke()
-  }
-  const a=Math.PI*(.76+1.48*ratio)
-  line(c,Math.cos(a)*(r-20),Math.sin(a)*(r-20),Math.cos(a)*(r+7),Math.sin(a)*(r+7),'#fff9c2',4)
-  words(c,0,13,Math.round(ratio*100)+'%',35)
-  words(c,0,r-1,label,17,'#99b7c4');c.restore()
+  for(const [key,array,num] of [['position',pos,3],['normal',nor,3],['finish',col,4],['uv',uv,2]])geom.setAttribute(key,new T.BufferAttribute(array,num))
+  geom.setIndex(new T.BufferAttribute(ix,1));group.add(new T.Mesh(geom,material))
 }
 // This overlay uses its own near and far planes, keeping depth precision for small parts.
 export class Cockpit{
@@ -79,92 +57,150 @@ export class Cockpit{
   constructor(){
     const s=this.scene, dash=this.dash=new T.Group()
     s.add(dash)
-    s.add(new T.HemisphereLight(0xe3eeff,0x7a838c,1.83))
-    const sun=this.sun=new T.DirectionalLight(0xffe4c8,2.16);sun.position.set(-.7,1.6,.55);s.add(sun)
-    const mats=[0x152131,0x2b3948,0x536376,0x080e15,0xffb443,0xa9b8c6].map(color=>new T.MeshStandardMaterial({color,metalness:.24,roughness:.59}))
+    const sun=this.sun={position:new T.Vector3(),color:new T.Color()}
+    const mats=finishes
     const boxGeometry=new T.BoxGeometry()
-    const thread=new T.CylinderGeometry(.006,.007,.006,10)
+    const caps=new Map()
+    function disc(x,y,z,r,d,i,n=20){
+      if(!caps.has(n))caps.set(n,new T.CylinderGeometry(1,1,1,n))
+      const m=new T.Mesh(caps.get(n),mats[i])
+      m.scale.set(r,d,r);m.rotation.x=Math.PI/2;m.position.set(x,y,z);dash.add(m)
+      return m
+    }
+    const fasteners=[]
     function screw(x,y,z,parent=dash){
-      const head=new T.Mesh(thread,mats[5])
-      head.position.set(x,y,z);head.rotation.x=Math.PI/2;parent.add(head)
-      const slot=box(x,y,z+.003,.009,.0019,.001,3)
-      slot.rotation.z=Math.sin(x*100+y*7);parent.add(slot)
+      fasteners.push([x,y,z,parent])
+      parent.add(disc(x,y,z-.001,.008,.003,3,12))
+      parent.add(disc(x,y,z+.001,.0058,.003,2,10))
+      parent.add(disc(x,y,z+.0028,.0026,.001,3,6))
+    }
+    function knob(x,y,z,r,angle){
+      disc(x,y,z,r*1.23,.008,3,32)
+      disc(x,y,z+.005,r*1.11,.006,7,32)
+      disc(x,y,z+.015,r,.021,6,32)
+      for(let i=0;i<24;i++){
+        const a=i*Math.PI/12
+        box(x+Math.sin(a)*r,y+Math.cos(a)*r,z+.017,.0029,.0028,.018,1).rotation.z=-a
+      }
+      disc(x,y,z+.026,r*.91,.004,2,32)
+      disc(x,y,z+.029,r*.81,.004,0,32)
+      box(x+Math.sin(angle)*r*.54,y+Math.cos(angle)*r*.54,z+.032,.004,r*.72,.002,10).rotation.z=-angle
     }
     function box(x,y,z,w,h,d,i=0,r=0){
-      const mesh=new T.Mesh(r?new RoundedBoxGeometry(w,h,d,2,r):boxGeometry,mats[i])
+      const mesh=new T.Mesh(r?new RoundedBoxGeometry(w,h,d,r>.012?3:r>.002?2:1,r):boxGeometry,mats[i])
       if(!r)mesh.scale.set(w,h,d)
       mesh.position.set(x,y,z);dash.add(mesh);return mesh
     }
     for(const side of [-1,1]){
       const path=new T.CatmullRomCurve3([new T.Vector3(side*.85,-.42,-.84),new T.Vector3(side*.982,.052,-1.02),new T.Vector3(side*.885,.442,-1.03),new T.Vector3(side*.57,.699,-1.05),new T.Vector3(0,.80,-1.1)])
       for(const [r,j,dy] of [[.042,0,0],[.010,2,-.036],[.006,5,.041]]){
-        const rim=new T.Mesh(new T.TubeGeometry(path,40,r,8,false),mats[j]);rim.position.y=dy;s.add(rim)
+        const rim=new T.Mesh(new T.TubeGeometry(path,80,r,r>.02?24:12,false),mats[j]);rim.position.y=dy;s.add(rim)
       }
       for(let j=0;j<12;j++){
         const p=path.getPointAt(.105+.058*j)
+        const t=path.getTangentAt(.105+.058*j)
         screw(p.x,p.y,p.z+.041,s)
-      }
-      for(const [r,j,dx] of [[.006,2,.052],[.004,5,.061],[.009,1,-.039]]){
-        const trim=new T.Mesh(new T.TubeGeometry(path,48,r,8,false),mats[j])
-        trim.position.set(side*dx,0,.022);s.add(trim)
-      }
-      box(.935*side,-.386,-1.035,.48,.22,.24,0,.033).rotation.z=side*.31
-      box(.91*side,-.297,-1.032,.5,.019,.23,2,.006).rotation.z=side*.31
-      box(.514*side,-.36,-1.18,.51,.22,.24,1,.034).rotation.z=side*.12
-      // Vent bank, knurled adjustment wheels and guarded toggle switches.
-      box(.561*side,-.192,-1.026,.289,.068,.085,3,.012).rotation.z=side*.1
-      for(let j=0;j<16;j++){
-        box(side*(.442+j*.016),-.203+j*.0016,-.981,.008,.045,.008,2).rotation.z=-.24*side
-      }
-      box(.786*side,-.251,-.989,.176,.042,.109,1,.009).rotation.z=side*.25
-      for(let j=0;j<5;j++){
-        const x=side*(.713+j*.035),y=-.246+j*.008
-        box(x,y,-.941,.029,.017,.037,3,.003)
-        box(x,y+.022,-.946,.008,.038,.009,5).rotation.x=j%2?.32:-.22
-        box(x,y+.041,-.946,.018,.013,.022,j===1?4:2,.004)
-      }
-      for(let j=0;j<2;j++){
-        const x=.277+j*.043
-        const rim=new T.Mesh(new T.CylinderGeometry(.02,.021,.022,20),mats[3])
-        rim.rotation.x=1.571;rim.position.set(x*side,-.202,-.929);dash.add(rim)
-        for(let k=0;k<10;k++){
-          const a=k*.628
-          box((x+Math.cos(a)*.018)*side,-.202+.018*Math.sin(a),-.915,.004,.004,.018,k===3?4:2)
+        if(j%4===1){
+          const strap=box(p.x,p.y,p.z+.024,.077,.033,.032,1,.006)
+          strap.rotation.z=-Math.atan2(t.x,t.y);s.add(strap)
+        }
+        // Twin inlaid bands on the bow, tangent to the curved rail.
+        for(const h of [-1,1]){
+          const strip=box(p.x+h*.024*t.y,p.y-h*.024*t.x,p.z+.034,.003,.074,.003,2)
+          strip.rotation.z=-Math.atan2(t.x,t.y);s.add(strip)
         }
       }
+      for(const [r,j,dx] of [[.006,2,.052],[.004,5,.061],[.009,1,-.039]]){
+        const trim=new T.Mesh(new T.TubeGeometry(path,72,r,12,false),mats[j])
+        trim.position.set(side*dx,0,.022);s.add(trim)
+      }
+      box(.935*side,-.386,-1.19,.48,.22,.24,0,.033).rotation.z=side*.31
+      box(.91*side,-.297,-1.185,.5,.019,.23,2,.006).rotation.z=side*.31
+      box(.535*side,-.304,-1.133,.54,.224,.232,0,.034).rotation.z=side*.078
+      // Recessed slatted outlets, rolled lip and sliding thumb tab.
+      const wing=(x,y,z,w,h,d,m,r)=>{
+        const piece=box(x*side,y+(x-.55)*.092,z,w,h,d,m,r)
+        piece.rotation.z=side*.092;return piece
+      }
+      wing(.529,-.193,-1.064,.331,.088,.15,6,.015)
+      wing(.529,-.191,-.991,.317,.067,.022,1,.008)
+      wing(.529,-.191,-.979,.291,.049,.009,3,.004)
+      for(let j=0;j<20;j++){
+        const x=.396+j*.014
+        const vane=wing(x,-.191,-.973,.0045,.041,.013,1)
+        vane.rotation.y=side*.48
+      }
+      wing(.529,-.192,-.965,.29,.004,.004,2)
+      wing(.568,-.192,-.959,.057,.017,.012,6,.004)
+      wing(.568,-.192,-.952,.041,.003,.002,7)
+      // Each toggle seats in its own collar. The end guards stand proud.
+      box(.799*side,-.196,-1.018,.225,.071,.107,1,.011).rotation.z=side*.24
+      for(let j=0;j<5;j++){
+        const x=side*(.722+j*.038),y=-.21+j*.009
+        box(x,y,-.956,.032,.031,.024,3,.003)
+        disc(x,y,-.942,.012,.008,2,12)
+        disc(x,y,-.935,.008,.01,6,12)
+        const sign=j===1||j===4?-1:1
+        box(x,y+.007*sign,-.923,.008,.009,.027,5).rotation.x=-sign*.55
+        box(x,y+.014*sign,-.911,.015,.013,.014,j===1?4:8,.003)
+        box(x,y-.018,-.942,.012,.003,.003,j===1?10:9)
+      }
+      for(let j of [-1,1])box(side*(.797+j*.102),-.193+j*.024,-.942,.008,.065,.058,2,.003)
+      for(let j=0;j<2;j++)knob((.283+j*.05)*side,-.198,-.971,.018,side*(.5-j*1.2))
     }
     box(0,-.54,-1.30,2.8,.562,.36,3,.075)
     box(0,-.343,-1.18,1.54,.09,.26,0,.042)
     box(0,-.213,-1.12,.715,.113,.21,1,.034)
     box(0,-.157,-1.034,.77,.049,.292,0,.024)
-    box(0,-.204,-.918,.31,.026,.022,3,.006)
+    box(0,-.197,-.965,.54,.059,.133,0,.009)
+    box(0,-.196,-.898,.337,.032,.01,3,.004)
+    box(0,-.151,-.888,.70,.004,.004,1)
+    box(0,-.164,-.888,.70,.002,.003,3)
+    box(0,-.173,-.89,.687,.002,.002,7)
     // Stitched glare shield, soft indicators and the angled glass combiner.
-    for(let i=-31;i<=31;i++)box(.011*i,-.169,-.887,.007,.0014,.003,2)
+    for(let i=-31;i<=31;i++)box(.011*i,-.169,-.887,.007,.0015,.003,7).rotation.z=.12
     for(let side of [-1,1]){
       box(side*.239,-.145,-1.056,.036,.041,.157,2,.009)
       box(side*.241,-.117,-1.053,.022,.068,.092,3,.004).rotation.x=.22
       box(side*.241,-.117,-1.005,.009,.022,.012,5)
+      box(side*.241,-.128,-1.007,.028,.034,.015,1,.005)
+      screw(side*.241,-.126,-.998)
       screw(side*.355,-.167,-.89)
-      screw(side*.191,-.2,-.921)
+      screw(side*.186,-.195,-.898)
+      for(let j=0;j<4;j++){
+        const x=side*(.211+.012*j)
+        box(x,-.196,-.897,.008,.017,.003,3)
+        box(x,-.196,-.895,.004,.012,.002,j<3?9:1)
+      }
     }
     const annunciator=display(768,64)
     this.flags=annunciator
     const status=new T.Mesh(new T.PlaneGeometry(.296,.023),new T.MeshBasicMaterial({map:annunciator.texture}))
-    status.position.set(0,-.204,-.902);dash.add(status)
+    status.position.set(0,-.196,-.892);dash.add(status)
     for(let k=-1;k<2;k++){
       const x=k*.45, y=k===0?-.363:-.377,z=-1.033
+      box(x,y,z-.02,.447,.321,.101,3,.018)
       box(x,y,z,.436,.31,.093,1,.017)
+      box(x,y,z+.023,.401,.281,.054,0,.009)
       box(x,y,z+.038,.391,.273,.033,3,.014)
       for(let j=0;j<6;j++){
-        for(let d of [-1,1])box(x+d*.202,y+.107-j*.042,z+.049,.019,.019,.018,j===1&&d===1?4:2)
-        box(x+(j-2.5)*.047,y+.143,z+.047,.032,.013,.009,2)
+        for(let d of [-1,1]){
+          const px=x+d*.202,py=y+.107-j*.042
+          box(px,py,z+.048,.024,.028,.008,3)
+          box(px,py,z+.053,.018,.021,.011,j===1&&d===1?4:1,.003)
+          box(px,py+.008,z+.059,.014,.0015,.001,2)
+        }
+        box(x+(j-2.5)*.047,y+.144,z+.047,.036,.015,.009,3)
+        box(x+(j-2.5)*.047,y+.144,z+.05,.03,.012,.005,1)
+        box(x+(j-2.5)*.057,y-.144,z+.048,.047,.015,.008,3,.002)
+        box(x+(j-2.5)*.057,y-.144,z+.053,.022,.002,.002,j===1?9:2)
       }
       for(const sign of [-1,1]){
         for(const side of [-1,1])screw(x+side*.202,y+sign*.14,z+.048)
         box(x+sign*.186,y,z+.056,.003,.259,.003,2)
         box(x,y+sign*.129,z+.056,.369,.003,.003,2)
         for(let j=0;j<6;j++){
-          box(x+sign*.202,y+.107-j*.042,z+.059,.012,.002,.003,5)
+          box(x+sign*.202,y+.107-j*.042,z+.059,.01,.002,.003,j===1&&sign===1?3:8)
           if(sign===1)box(x+(j-2.5)*.047,y+.143,z+.053,.015,.002,.003,5)
         }
       }
@@ -172,22 +208,26 @@ export class Cockpit{
       const m=new T.Mesh(new T.PlaneGeometry(.365,.251),new T.MeshBasicMaterial({map:sc.texture}))
       m.position.set(x,y,z+.056);dash.add(m);this.displays.push(sc)
     }
-    const cap=new T.CylinderGeometry(.024,.027,.042,20)
-    const rim=new T.CylinderGeometry(.032,.032,.026,20)
-    for(let side of [-1,1]){
-      for(let j=0;j<3;j++){
-        const x=side*(.748+j*.073)
-        for(const [g,i,z] of [[rim,2,-1.04],[cap,0,-1.014]]){
-          const part=new T.Mesh(g,mats[i])
-          part.rotation.x=Math.PI/2
-          part.position.set(x,-.362,z);dash.add(part)
+    placard(dash,box,screw)
+    this.standby=[]
+    for(const side of [-1,1]){
+      this.standby.push(standby(dash,side,box,disc,screw))
+      box(.961*side,-.359,-1.043,.114,.236,.075,0,.017)
+      for(let j=0;j<2;j++){
+        const y=-.306-.108*j
+        knob(.962*side,y,-1.006,.03,side*(1-j*1.9))
+        for(let k=-6;k<=6;k++){
+          const a=.382*k
+          box(.962*side+.047*Math.sin(a),y+.047*Math.cos(a),-1.003,.0025,k%3?.004:.008,.003,k===6?4:5).rotation.z=-a
         }
-        box(x,-.352,-.991,.004,.014,.004,5)
       }
-      for(let j=0;j<5;j++){
-        const x=side*(.693+j*.046)
-        box(x,-.453,-1.018,.033,.042,.045,1,.004)
-        box(x,-.443,-.992,.018,.007,.006,j===2?4:2)
+      box(.845*side,-.518,-1.042,.331,.086,.083,1,.012)
+      for(let j=0;j<6;j++){
+        const x=side*(.72+j*.05)
+        box(x,-.52,-.993,.041,.061,.026,3,.003)
+        box(x,-.518,-.98,.032,.05,.018,0,.003).rotation.x=j%3?.19:-.19
+        box(x,-.501,-.966,.017,.005,.004,j===2?10:9)
+        for(let h=0;h<3;h++)box(x,-.528-h*.004,-.967,.021,.001,.004,2)
       }
     }
     // Extended centre console below the screens on narrow displays.
@@ -211,7 +251,19 @@ export class Cockpit{
         panel(side*.377,-.626-j*.071,-.973,.071,.043,.026,1)
       }
     }
-    const finish=satin()
+    for(const side of [-1,1]){
+      // Padded side bolsters with welt cord, finger recesses and lever detents.
+      panel(.579*side,-.911,-.965,.156,.694,.224,6,.061)
+      panel(.536*side,-.902,-.854,.015,.602,.013,1,.006)
+      panel(.26*side,-.839,-.955,.125,.376,.063,3,.023)
+      for(let j=0;j<21;j++){
+        panel(.535*side,-.615-.028*j,-.846,.003,.016,.002,7,0)
+        panel(.215*side,-.658-.016*j,-.918,j%5?.011:.02,.002,.004,j%5?2:7,0)
+      }
+      for(let j=0;j<4;j++)screw(.462*side,-.626-j*.071,-.978,lower)
+    }
+    const finish=surface(sun)
+    for(const {needle} of this.standby)batch(needle,mats,finish)
     for(const group of [s,dash,lower])batch(group,mats,finish)
     // The lower console enters the field of view in portrait and wide touch
     // layouts. The real 3D levers use the same input state as the flight model.
@@ -232,6 +284,7 @@ export class Cockpit{
       item(lever,s*.035,.194,.057,.058,.012,.005,4,.002)
     }
     batch(handle,mats,finish);batch(lever,mats,finish)
+    this.trim=trim(this,finish,fasteners)
     this.map=compassMap()
     const hud=this.hud=display(720,420)
     const glass=new T.Mesh(new T.PlaneGeometry(.81,.471),new T.MeshBasicMaterial({transparent:true,map:hud.texture,depthWrite:false}))
@@ -240,9 +293,11 @@ export class Cockpit{
     profile.moveTo(-.273,-.165);profile.lineTo(-.301,.116)
     profile.lineTo(-.25,.17);profile.lineTo(.25,.17)
     profile.lineTo(.301,.116);profile.lineTo(.273,-.165);profile.closePath()
-    const pane=new T.Mesh(new T.ShapeGeometry(profile),new T.MeshBasicMaterial({color:0x58fada,opacity:.052,transparent:true,depthWrite:false}))
+    const laminate=new T.ExtrudeGeometry(profile,{depth:.0038,bevelSize:.002,bevelThickness:.0018,bevelSegments:2})
+    const pane=new T.Mesh(laminate,optics(sun))
     pane.position.set(0,.022,-1.079);pane.rotation.x=-.17
-    const edge=new T.LineSegments(new T.EdgesGeometry(pane.geometry),new T.LineBasicMaterial({color:0xc5f6e9,transparent:true,opacity:.43}))
+    const edge=new T.LineSegments(new T.EdgesGeometry(new T.ShapeGeometry(profile)),new T.LineBasicMaterial({color:0xc5f6e9,transparent:true,opacity:.43}))
+    pane.renderOrder=2;edge.renderOrder=3;glass.renderOrder=4
     pane.add(edge);s.add(pane)
     this.pane=pane
   }
@@ -250,91 +305,19 @@ export class Cockpit{
     const sun=this.sun
     sun.position.copy(light.u.uSun.value).applyQuaternion(f.inverse)
     sun.color.setRGB(light.u.uWarm.value.x,light.u.uWarm.value.y,light.u.uWarm.value.z)
-    sun.intensity=1.39+.97*Math.max(.15,sun.position.y)
-    this.pane.material.opacity=.038+.07*Math.max(0,-sun.position.z)**10
-    if(Math.abs(f.time-this.last)>.049){
-      this.last=f.time
-      const a=this.displays[0].c,c=this.displays[1].c,e=this.displays[2].c
-      const flags=this.flags.c
-      flags.fillStyle='#06121a';flags.fillRect(0,0,768,64)
-      for(const [i,txt] of [f.activeAcro?'ACRO':f.sas?'STAB':'MAN',f.gearCmd?'DOWN':'UP',f.airbrake?'BRK':'NAV',Math.round(f.throttle*100)+'%'].entries()){
-        flags.fillStyle='#1b2a38';flags.fillRect(192*i+2,4,188,56)
-        words(flags,96+192*i,47,txt,43,(i===1&&f.gearCmd)||(i===2&&f.airbrake)?'#ffc048':'#88f7db')
-      }
-      this.flags.texture.needsUpdate=true
-      a.fillStyle='#102837';a.fillRect(0,0,512,352)
-      a.drawImage(this.map,256+f.p.x/64-140,256+f.p.z/64-96,280,192,0,0,512,352)
-      if(f.route===3)for(const [x,,z] of gates)words(a,256+(x-f.p.x)/35,176+(z-f.p.z)/35,'○',25,'#ffbf39')
-      a.save();a.translate(256,176);a.rotate(f.heading)
-      words(a,0,13,'▲',41,'#ffd464');a.restore()
-      a.save();a.translate(256,176)
-      a.strokeStyle='#b3e8edc4';a.lineWidth=1.6
-      for(let r of [76,150]){
-        a.setLineDash([6,6]);a.beginPath();a.arc(0,0,r,0,Math.PI*2);a.stroke()
-      }
-      a.setLineDash([])
-      for(let j=0;j<36;j++){
-        const u=j*Math.PI/18
-        line(a,150*Math.cos(u),150*Math.sin(u),160*Math.cos(u),160*Math.sin(u),'#f1fcff',2)
-      }
-      a.rotate(f.heading);line(a,0,-20,0,-146,'#ffdc8a',3);a.restore()
-      a.fillStyle='#091720e6';a.fillRect(0,0,512,38);a.fillRect(0,318,512,34)
-      words(a,64,26,'MAP   N↑',21);words(a,454,26,'5 KM',20,'#79f1d7')
-      words(a,254,342,'E '+(f.p.x/1000).toFixed(2)+'     N '+(-f.p.z/1000).toFixed(2),21,'#a4e3e9')
-      c.save();c.translate(256,176);c.rotate(-f.bank);c.translate(0,f.pitch*510)
-      const sky=c.createLinearGradient(0,-200,0,0);sky.addColorStop(0,'#164579');sky.addColorStop(1,'#538ec2');c.fillStyle=sky;c.fillRect(-800,-1000,1600,1000)
-      c.fillStyle='#715544';c.fillRect(-800,0,1600,1000)
-      for(let i=-12;i<=12;i++){
-        const y=i*47
-        line(c,i?-46:-440,y,i?46:440,y)
-        if(i)words(c,69,y+6,-i*5,16)
-        line(c,-19,y+23.5,19,y+23.5)
-      }
-      c.restore()
-      const vel=Math.round(f.speed*3.6),alt=Math.round(f.p.y)
-      for(let side of [-1,1]){
-        const x=256+side*196,n=side>0?alt:vel,d=side>0?50:10
-        c.fillStyle='#0a2231b8';c.fillRect(x-44,18,88,313)
-        for(let i=-3;i<=3;i++){
-          let y=174+i*50+(n%d)*50/d
-          if(y<18||y>337)continue
-          line(c,x-side*45,y,x-side*34,y,'#b2f1ff',2)
-          words(c,x+side*5,y+6,Math.floor(n/d)*d-i*d,18)
-        }
-      }
-      c.fillStyle='#091720dc';c.fillRect(174,0,164,53)
-      for(let x of [60,450]){c.fillStyle='#06111e';c.fillRect(x-57,139,114,66)}
-      words(c,62,185,Math.round(f.speed*3.6),34);words(c,448,185,Math.round(f.p.y),34)
-      words(c,256,48,Math.round((f.heading*180/Math.PI+360)%360)+'°',31)
-      for(const d of [-1,1])line(c,256+d*20,177,256+d*84,177,'#ffbc31',7)
-      e.fillStyle='#081723';e.fillRect(0,0,512,352)
-      e.fillStyle='#122c3c';e.fillRect(0,0,512,43);e.fillRect(0,295,512,57)
-      words(e,106,30,'ENG  1 + 2',21);words(e,416,30,f.activeAcro?'ACRO':f.sas?'STAB':'MANUAL',21,'#79f1d7')
-      for(let i of [0,1])dial(e,133+246*i,160,74,f.power,'PWR '+(i+1))
-      line(e,256,57,256,278,'#294654',2)
-      words(e,130,272,'THR '+Math.round(f.throttle*100)+'%',22,'#97dade')
-      words(e,381,272,'M '+f.mach.toFixed(2),22,'#97dade')
-      words(e,135,333,'GEAR '+(f.gear<.04?'UP':f.gear>.96?'DOWN':' ...'),23,'#ffd277')
-      words(e,385,333,'VS '+Math.round(f.v.y)+' M/S',21)
-      const h=this.hud.c,col='#a1ffeb'
-      h.clearRect(0,0,720,420);h.shadowColor='#002d24';h.shadowBlur=3
-      h.save();h.translate(360,254);h.rotate(-f.bank);h.translate(0,f.pitch*975)
-      for(let i=-10;i<=10;i++){
-        let y=i*85,l=i===0?230:95
-        if(Math.abs(y+f.pitch*975)>157)continue
-        for(const side of [-1,1])line(h,side*33,y,side*l,y,col,2.2)
-        if(i!==0)words(h,122,y+6,-5*i,17,col)
-      }
-      h.restore();h.beginPath();h.arc(360,254,12,0,Math.PI*2);h.strokeStyle=col;h.stroke()
-      line(h,325,254,348,254,col,2.5);line(h,372,254,395,254,col,2.5)
-      for(const m of [...this.displays,this.hud])m.texture.needsUpdate=true
-    }
+    this.standby[0].point(f.load)
+    this.standby[1].point(f.v.y)
     const portrait=aspect<.87
+    if(Math.abs(f.time-this.last)>.049||this.portrait!==portrait){
+      this.last=f.time;this.portrait=portrait
+      refresh(this,f,portrait)
+    }
     const landscapeTouch=touch&&aspect>=1.45
     const scale=portrait?Math.min(.397,aspect*.787):landscapeTouch?.776:1
     // Recess the dashboard on touch layouts so that controls do not cover the displays.
     this.dash.position.z=this.lower.position.z=1-1/scale
     this.lower.visible=scale<1
+    for(const layer of this.trim)layer.visible=!light.u.uLow?.value
     this.handle.rotation.set(f.stickPitch*.26,0,-f.stickRoll*.26)
     this.lever.rotation.x=.45-.93*f.throttle
     this.camera.fov=portrait?62:64

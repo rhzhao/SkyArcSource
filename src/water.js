@@ -1,5 +1,5 @@
 // Ocean shading is evaluated in world metres. Reuse the terrain, weather,
-// noise and optional height-field reflection pass without allocating a target.
+// noise and height-field reflection. Low flybys also use the planar mirror.
 export const ocean=`
 varying vec3 vP;
 
@@ -65,6 +65,7 @@ void main(){
     vec3 traced=bounce(p+vec3(0.,2.,0.),ray,reflection);
     reflection=mix(reflection,traced,traceWeight);
   }
+  reflection=reflectScene(p,slope,reflection);
   reflection=mix(reflection,horizon(ray)*.81,grazing*(.39+.52*sat(footprint*.046)));
   vec3 col=mix(water,reflection,.107+.73*fresnel+.069*(1.-sand));
   // A broader, lower sun lobe represents unresolved waves in distant water.

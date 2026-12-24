@@ -1,3 +1,7 @@
+import {Mirror,mirrorShader} from './mirror.js'
+import {rockVertex,rock,Alpine} from './alpine.js'
+import {cloudVertex,cloudFrag,extraClouds} from './skyclouds.js'
+import {Lakes} from './lakes.js'
 import {ocean} from './water.js'
 import * as T from 'three'
 import data from '../assets/terrain.bin'
@@ -9,84 +13,6 @@ export const {ground,node,floor}=groundSource(data)
 export function random(seed){
   return ()=>{seed^=seed<<13;seed^=seed>>>17;seed^=seed<<5;return (seed>>>0)/4294967296}
 }
-const rockVertex=`
-varying vec3 vP,vN;
-uniform sampler2D uTerrain;
-void main(){
-  vP=(modelMatrix*vec4(position,1.)).xyz;
-  vec4 raw=textureLod(uTerrain,(vP.xz/32.+512.5)/1025.,0.);
-  vP.y+=dot(raw.rg,vec2(4080.,15.9375))-256.;
-  vec2 oct=raw.ba*2.-1.;
-  vN=normalize(vec3(oct.x,max(.001,1.-abs(oct.x)-abs(oct.y)),oct.y));gl_Position=projectionMatrix*viewMatrix*vec4(vP,1.);
-}
-`
-const rock=`
-varying vec3 vP,vN;
-void main(){
-  if(vP.y<-.6) discard;
-  vec3 p=vP,N=normalize(vN);
-  float dist=distance(cameraPosition,p);
-  vec2 uv=p.xz+vec2(.43,.83)*p.y;
-  vec4 a=texture2D(uNoise,uv*.00073);
-  vec4 b=texture2D(uNoise,uv*.0038);
-  vec4 c=texture2D(uNoise,uv*.018);
-  vec4 grain=texture2D(uNoise,uv*.064);
-  float n=a.r*.5+b.r*.27+c.g*.23;
-  float m=a.g*.42+b.g*.31+c.r*.27;
-  // Triplanar mapping avoids texture stretching on steep cliff faces.
-  vec3 weights=pow(abs(N),vec3(4.));weights/=dot(weights,vec3(1.));
-  vec2 faceUV=vec2(p.x-p.z*.69,p.y+p.z*.28);
-  vec2 scale=vec2(.0043,.0021);
-  vec4 face=weights.x*texture2D(uNoise,p.zy*scale)+weights.y*b+weights.z*texture2D(uNoise,p.xy*scale);
-  vec2 bedding=vec2(p.x+p.z*.49,p.y+.29*p.x-.183*p.z);
-  vec4 strata=texture2D(uNoise,bedding*vec2(.0016,.012)+.042*(face.rg-.5));
-  float cracks=smoothstep(.54,.89,face.g*.64+strata.g*.36);
-  float cavity=1.-smoothstep(.16,.47,face.r+.19*(b.g-.5));
-  float jagged=(face.g-.5)*.54+(face.b-.5)*.32;
-  float relief=jagged*.57+(.5-n)*1.14+(.5-b.a)*.12+(.5-c.b)*.14;
-  float slope=clamp(N.y+relief,.01,1.);
-  vec3 fine=vec3(face.g-strata.r,strata.g-face.r,face.r-c.r);
-  vec3 hn=normalize(N+vec3(a.r-b.g,b.r-.48,c.g-b.r)*.27+fine*mix(.57,.23,N.y));
-  float sun=max(.0,dot(hn,uSun));
-  float s=shade(p);
-  float cold=smoothstep(.82,1.,uWarm.b);
-  float alpine=smoothstep(550.,1180.,p.y+n*280.);
-  float snow=smoothstep(1110.,1245.,p.y+(slope-.72)*1130.+(m-.5)*810.+jagged*489.+(c.r-.5)*210.);
-  snow*=smoothstep(.16,.65,slope+.22*(face.r-.5)-cracks*.29);
-  vec3 stone=mix(vec3(.185,.176,.159),vec3(.56,.527,.459),smoothstep(.20,.86,m));
-  stone+=vec3(.8,.87,1.)*(n-.49)*.29;
-  stone+=.185*jagged+.078*(a.a-.5)+.099*(b.b-.5)+.072*(grain.r-.5);
-  vec3 green=mix(vec3(.072,.158,.14),vec3(.4,.435,.235),smoothstep(.29,.76,n+a.b*.18-.065));
-  green+=.067*(grain.g-.5)+.085*(c.a-.5)+.036*(grain.a-.5);
-  green=mix(green,vec3(.47,.42,.303),alpine*.66);
-  float meadow=smoothstep(.39,.82,slope+m*.08-.045)*(1.-alpine);
-  vec3 base=mix(stone,green,meadow);
-  vec3 scarp=texture2D(uNoise,faceUV*vec2(.0013,.003)+n*.021).rgb;
-  base*=1.+(.24*scarp.g+.174*face.g-.201)*(1.-meadow);
-  base*=.93+.15*grain.b;
-  base*=1.+(1.-meadow)*(.39*(strata.r-.5)-.39*cracks-.28*cavity);
-  float stand=smoothstep(.24,.73,a.b*.35+b.r*.65)*smoothstep(24.,100.,p.y)*(1.-smoothstep(595.,876.,p.y))*meadow;
-  base=mix(base,vec3(.066,.148,.116)+.13*(c.g-.43),stand*.83);
-  base=mix(base,vec3(.69,.63,.49),1.-smoothstep(2.,14.,p.y+n*5.));
-  float ice=smoothstep(.12,.92,n);
-  base=mix(base,vec3(.91,.95,1.)*(.885+.112*ice+.087*(strata.g-.5)-.073*cavity),snow);
-  vec3 amb=mix(vec3(.37,.50,.648),vec3(.572,.686,.803),slope);
-  amb*=.71+.30*uWarm.b;
-  float unlit=mix(.8,1.,smoothstep(-.4,.77,dot(hn,uSun)));
-  vec3 diffuse=amb*unlit+sun*uWarm*vec3(1.02,.96,.859)*(1.-s*(1.-.6*cold));
-  vec3 col=base*diffuse;
-  if(dist<4200.){
-    vec2 detailUV=vec2(p.x+.41*p.z,p.y+.59*p.z)*vec2(.038,.083);
-    vec4 detail=texture2D(uNoise,detailUV+.139*face.rg);
-    float gravel=.41*(detail.r-.52)+.33*(detail.g-.45)+.096*(grain.a-.5);
-    float boundary=smoothstep(.57,.79,detail.g+.24*strata.b-.064);
-    col*=1.+(gravel-.27*boundary)*(.95-.62*snow)*(1.-smoothstep(1750.,4200.,dist));
-  }
-  col*=1.-planeShadow(p)-cityShade(p)*.42;
-  col*=1.-.14*smoothstep(.54,.79,noise(p.xz*.000115+uTime*.00049))*uClouds;
-  gl_FragColor=vec4(air(col,p),1.);
-}
-`
 const skyFrag=`
 varying vec3 vP;
 void main(){
@@ -96,49 +22,12 @@ void main(){
   vec2 wisp=cloudUV*vec2(.023,.041)+vec2(uTime*.00049,.7);
   float n=noise(wisp+noise(wisp*.37)*.192)*.74+noise(wisp*3.)*.26;
   float high=smoothstep(.44,.74,n)*smoothstep(.04,.26,dir.y)*uClouds;
-  col=mix(col,vec3(.99,.93,.887),high*.47);
+  vec2 filament=mat2(.83,.56,-.56,.83)*cloudUV*vec2(.017,.106);
+  float fibre=noise(filament+vec2(uTime*.00039,.12*n));
+  fibre=.66*fibre+.34*noise(filament*2.71+.1*fibre);
+  high+=smoothstep(.42,.78,fibre)*smoothstep(.10,.41,dir.y)*.52*uClouds;
+  col=mix(col,mix(vec3(.89,.625,.546),vec3(.997,.984,.967),uWarm.g*uWarm.g),high*.46);
   gl_FragColor=vec4(col,1.);
-}
-`
-const cloudVertex=`
-varying vec2 vUv;
-varying vec3 vP;
-attribute vec4 cloud;
-attribute vec2 size;
-void main(){
-  vec3 w=cloud.xyz;
-  vec3 look=normalize(cameraPosition-w);
-  vec3 right=normalize(cross(vec3(0,1,0),look));
-  vec3 up=cross(look,right);
-  vP=w+right*position.x*size.x+up*position.y*size.y;
-  vUv=vec2(uv.x,uv.y*.5+cloud.w*.5);
-  gl_Position=projectionMatrix*viewMatrix*vec4(vP,1.);
-}
-`
-const cloudFrag=`
-uniform sampler2D uVapour;
-varying vec2 vUv;
-varying vec3 vP;
-void main(){
-  vec2 duv=vUv*vec2(1.,2.);
-  vec3 churn=texture2D(uNoise,duv*.97+uTime*.00055).rgb;
-  vec2 lookup=vUv+(churn.rg-.5)*vec2(.021,.014);
-  lookup.y=clamp(lookup.y,floor(vUv.y*2.)*.5+.003,floor(vUv.y*2.)*.5+.497);
-  vec2 d=texture2D(uVapour,lookup).rg;
-  d.r+=(churn.r-.46)*.29+(churn.b-.5)*.055;
-  d.g=smoothstep(.01,1.,d.g+(churn.g-.53)*.21)*.97;
-  if(d.g<.012)discard;
-  vec3 look=normalize(vP-cameraPosition);
-  float back=max(0.,dot(look,uSun));
-  float len=length(vP-cameraPosition);
-  float sun=pow5(back);
-  vec3 bottom=mix(vec3(.41,.504,.631),vec3(.67,.701,.766),uWarm.z);
-  vec3 top=mix(vec3(1.075,1.055,1.02),vec3(1.22,.938,.748),uStrength*.68);
-  vec3 col=mix(bottom,top,smoothstep(.05,.94,d.r));
-  col+=uRadiance*sun*(.097+pow(1.-d.g,.5)*.59);
-  col=mix(col,horizon(look),smoothstep(3000.,27000.,len)*.69);
-  float alpha=(1.-uMist)*d.g*smoothstep(8300.,11200.,distance(cameraPosition,vP))*mix(.66,1.,smoothstep(900.,2380.,vP.y))*smoothstep(80.,740.,len)*(1.-smoothstep(16000.,23700.,len));
-  gl_FragColor=vec4(col,alpha*uClouds);
 }
 `
 const indexPool=new Map()
@@ -194,6 +83,9 @@ export class World{
   constructor(scene,light){
     this.light=light
     light.u.uTerrain.value=packedGround()
+    this.alpine=new Alpine(scene,light,ground,random)
+    this.mirror=new Mirror(light)
+    this.lakes=new Lakes(scene,light,ground,random,this.mirror.uniforms)
     const terrain=light.material(rockVertex,rock)
     this.grid=patchGrid()
     for(let z=0;z<1024;z+=64)for(let x=0;x<1024;x+=64){
@@ -206,7 +98,7 @@ export class World{
       p.updateMatrix();p.matrixAutoUpdate=false
       this.patches.push(p);scene.add(p)
     }
-    const sea=new T.Mesh(new T.PlaneGeometry(60000,60000).rotateX(-Math.PI/2),light.material(pass,ocean))
+    const sea=this.sea=new T.Mesh(new T.PlaneGeometry(60000,60000).rotateX(-Math.PI/2),light.material(pass,mirrorShader+ocean,this.mirror.uniforms))
     sea.renderOrder=2;scene.add(sea)
     const sky=this.sky=new T.Mesh(new T.SphereGeometry(34000,40,28),light.material(pass,skyFrag,{}, {depthWrite:false,side:T.BackSide}))
     sky.renderOrder=3;scene.add(sky)
@@ -225,6 +117,7 @@ export class World{
     this.corridor={x:-500,y:2190,z:-5890,n:1,w:1690,h:515}
     this.cloudData.push(this.corridor)
     this.cloudData.push({x:-2020,y:1170,z:740,n:1,w:3320,h:438},{x:-4250,y:1480,z:-3900,n:0,w:3990,h:715},{x:-1660,y:450,z:-3530,n:0,w:2150,h:279})
+    extraClouds(this.cloudData,rand)
     const n=g.instanceCount=this.cloudData.length
     this.volume=new CloudVolume(scene,light,n)
     g.setAttribute('cloud',new T.InstancedBufferAttribute(new Float32Array(n*4),4))
@@ -232,12 +125,17 @@ export class World{
     this.clouds=new T.Mesh(g,light.material('uniform float uTime;'+cloudVertex,cloudFrag,{uVapour:{value:tex(vapour,512,T.RGFormat)}},{transparent:true,depthWrite:false,side:T.FrontSide}))
     this.clouds.frustumCulled=false;this.clouds.renderOrder=4;scene.add(this.clouds)
   }
+  reflect(renderer,scene,camera){
+    this.mirror.draw(renderer,scene,camera,this.sea,this.lakes,this.low)
+  }
   update(eye,aircraft){
     this.sky.position.copy(eye)
+    this.alpine.update(eye,this.low)
+    this.lakes.update(eye,this.low)
     for(const p of this.patches){
       const d=Math.hypot(p.position.x-eye.x,p.position.z-eye.z)
       p.visible=d<17400
-      if(p.visible)p.geometry=this.grid[d<3200?0:d<(this.low?4600:7200)?1:d<11200?2:3]
+      if(p.visible)p.geometry=this.grid[d<(this.low?3200:5900)?0:d<(this.low?4600:9400)?1:d<13400?2:3]
     }
     const a=this.clouds.geometry.attributes
     const on=this.clouds.visible=this.light.u.uClouds.value>.01

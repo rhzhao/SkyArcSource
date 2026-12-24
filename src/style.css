@@ -163,7 +163,7 @@ body.cockpit .tape{top:36%}
 body:not(.virtual) #touchPower,body:not(.virtual) #stick{display:none}
 body:not(.virtual) #power{display:block;max-width:18vw}
 #instruments{z-index:1}
-#flightMode{position:absolute;top:27%;left:50%;transform:translateX(-50%);font-size:13px;color:#fff1c1;letter-spacing:.06em;white-space:nowrap;font-variant-numeric:tabular-nums;background:#0d1b2aa6;border:1px solid #ffffff30;border-radius:7px;padding:4px 10px}
+#flightMode{position:absolute;top:12%;left:50%;transform:translateX(-50%);font-size:13px;color:#fff1c1;letter-spacing:.06em;white-space:nowrap;font-variant-numeric:tabular-nums;background:#0d1b2aa6;border:1px solid #ffffff30;border-radius:7px;padding:4px 10px}
 #flightMode:empty{display:none}
 .virtual{--bottom:max(31px,env(safe-area-inset-bottom));--pad:clamp(92px,26vh,136px);--lever:clamp(100px,28vh,155px);--hand-edge:max(32px,env(safe-area-inset-right));--power-edge:max(34px,env(safe-area-inset-left))}
 .virtual #touchArea{display:block;position:absolute;right:0;bottom:var(--bottom);width:calc(var(--hand-edge) + var(--pad));height:var(--pad);touch-action:none;pointer-events:auto}
@@ -252,4 +252,11 @@ body:not(.virtual) #power{display:block;max-width:18vw}
  .virtual #pedals,.virtual.cockpit #pedals{bottom:max(66px,calc(env(safe-area-inset-bottom) + 52px));width:36vw}
 }
 
-@media(max-height:600px) and (orientation:landscape){#flightMode{top:34%;font-size:11px}}
+@media(max-height:600px) and (orientation:landscape){#flightMode{top:15%;font-size:11px}}
+
+#sights{display:flex;align-items:center;gap:7px;letter-spacing:.07em;line-height:1;font-size:13px;padding:7px 12px;border:1px solid #ffffff68;border-radius:8px;color:#fff;background:#0b192b78;backdrop-filter:blur(11px);-webkit-backdrop-filter:blur(11px)}
+#sights svg{width:16px;height:16px}
+#sights[aria-pressed=true]{color:#ffd38c;border-color:#ffb437c4;background:#33200688}
+#sights:hover{background:#172739c9}
+@media(max-width:560px){.overline{gap:10px}.overline em{width:19px}#sights{font-size:12px;padding:7px 9px;gap:5px}#sights svg{width:14px;height:14px}}
+@media(max-width:360px){.overline{gap:8px}#sights{letter-spacing:0}.overline em{display:none}}

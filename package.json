@@ -1,7 +1,7 @@
 {
   "name": "skyarc-web",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
   "scripts": {
     "build": "node tools/build.mjs",
@@ -12,7 +12,13 @@
     "parity": "node tests/parity.mjs",
     "qa:flight": "node tests/manoeuvres.mjs",
     "qa:render": "node tests/render.mjs",
-    "qa:effects": "node tests/effects.mjs"
+    "calibration": "node tests/calibration.mjs",
+    "qa:compare": "node tools/compare.mjs && node tests/compare.mjs",
+    "qa:ground": "node tests/postcards.mjs",
+    "qa:effects": "node tests/effects.mjs",
+    "qa:tour": "node tests/circuit.mjs",
+    "qa:gallery": "node tests/gallery.mjs",
+    "detail": "node tests/detail.mjs && node tests/models.mjs"
   },
   "dependencies": {
     "three": "0.180.0"

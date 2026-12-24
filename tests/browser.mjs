@@ -42,6 +42,7 @@ try{
  assert.equal(await page.getAttribute('body','data-trace'),'1')
  await page.click('[data-setting=trace][data-value="0"]')
  await page.click('[data-setting=quality][data-value="0"]')
+ await page.click('[data-setting=quality][data-value="2"]')
  await page.click('#ok')
  await page.click('#sky');await page.click('#sky');await page.click('#sky')
  await page.click('#help');await page.click('#ok')
@@ -145,7 +146,7 @@ try{
  const phone=await browser.newPage({isMobile:true,hasTouch:true,viewport:{width:844,height:390},deviceScaleFactor:1.5})
  await ready(phone)
  await shot(phone,'07-mobile')
- assert.equal(await phone.getAttribute('body','data-trace'),'0')
+ assert.equal(await phone.getAttribute('body','data-trace'),'1')
  await phone.tap('#play')
  await phone.waitForTimeout(1950)
  const p=await phone.locator('#touchPower').boundingBox()
@@ -198,9 +199,8 @@ try{
  await phone.waitForSelector('#stick.held')
  await client.send('Input.dispatchTouchEvent',{type:'touchCancel',touchPoints:[]})
  await phone.waitForFunction(()=>!document.querySelector('#stick.held'))
- // Switch via the pause menu, then hold a real pointer until a full yaw turn.
+ // Start from the default flight and use the pedal, with no mode toggle.
  await phone.tap('#pause');await phone.tap('#pick');await phone.tap('#play')
- await phone.tap('#pause');await phone.tap('#acro')
  const rudder=await phone.locator('#yawRight').boundingBox()
  const pedal={x:rudder.x+rudder.width/2,y:rudder.y+rudder.height/2,id:7}
  await client.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[pedal]})
@@ -209,8 +209,27 @@ try{
  await shot(phone,'34-touch-yaw')
  await client.send('Input.dispatchTouchEvent',{type:'touchCancel',touchPoints:[]})
  await phone.waitForFunction(()=>!document.querySelector('#yawRight.held'))
- await phone.tap('#pause');await phone.tap('#acro')
- await phone.waitForFunction(()=>!document.getElementById('flightMode').textContent.includes('特技'))
+ assert.match(await phone.innerText('#flightMode'),/偏航/)
+ await phone.tap('#pause')
+ assert.equal(await phone.locator('#acro').count(),0)
+ await phone.tap('#retry')
+ // Fixed stick has already been moved to the left and inverted above.
+ for(const [idx,axis] of ['俯仰','滚转'].entries()){
+   if(idx){await phone.tap('#pause');await phone.tap('#retry')}
+   const b=await phone.locator('#stick').boundingBox()
+   const point={id:11+idx,x:b.x+b.width*.5,y:b.y+b.height*.5}
+   await client.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]})
+   if(idx===0)point.y-=.42*b.height
+   else point.x+=.42*b.width
+   await client.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[point]})
+   await phone.waitForFunction(axis=>{
+     const text=document.getElementById('flightMode').textContent
+     return text.includes(axis)&&parseInt(text.split(' ')[1],10)>=360
+   },axis,{timeout:22000})
+   await shot(phone,idx?'41-touch-roll':'40-touch-pitch')
+   await client.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]})
+   await phone.waitForFunction(()=>!document.querySelector('#stick.held'))
+ }
  await phone.reload()
  await phone.waitForSelector('body[data-ready="1"]',{state:'attached'})
  assert.ok(await phone.isVisible('body.lefty.virtual:not(.floating)'))

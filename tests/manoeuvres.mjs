@@ -57,17 +57,27 @@ try{
  await capture('25-pull',()=>{start(2);run(1);down('KeyS');run(1.2);up('KeyS')})
  await capture('26-cloud',()=>{start(7);zoom(542);run(7)})
  await capture('27-water',()=>{start(9);run(3.25)})
- await capture('28-loop',()=>{start(2);tap('KeyZ');down('KeyS');run(1.46);up('KeyS')})
- await capture('29-roll',()=>{start(2);tap('KeyZ');down('KeyD');run(1.04);up('KeyD')})
- await capture('30-yaw',()=>{start(2);tap('KeyZ');down('KeyE');run(1.59);up('KeyE')})
+ await capture('28-loop',()=>{start(2);down('KeyS');run(2.65);up('KeyS')})
+ await capture('29-roll',()=>{start(2);down('KeyD');run(1.04);up('KeyD')})
+ await capture('30-yaw',()=>{start(2);down('KeyE');run(2.55);up('KeyE')})
  await capture('31-approach',()=>{start(8,false);run(2.45)})
  await capture('32-rollout',()=>{run(.5);down('KeyS');run(.1);up('KeyS');run(1.8);down('ControlLeft');down('Space');run(2.1);up('ControlLeft');up('Space')})
  await capture('33-takeoff',()=>{start(1);down('ShiftLeft');run(9.0);up('ShiftLeft');down('KeyS');run(.52);up('KeyS');run(1.5)})
+ await capture('37-default-pitch',()=>{start(2);down('KeyS');run(6.4);up('KeyS')})
+ await capture('38-default-roll',()=>{start(2);down('KeyD');run(2.2);up('KeyD')})
+ await capture('39-default-yaw',()=>{start(2);down('KeyE');run(7.7);up('KeyE')})
+ for(const [i,name] of ['俯仰','滚转','偏航'].entries()){
+   const label=report[11+i].flightMode
+   assert.ok(label.startsWith(name)&&parseInt(label.split(' ')[1],10)>=360,label)
+ }
  assert.equal(report[0].flowState,'凝结云')
  assert.equal(report[1].flowState,'超音速')
  assert.equal(report[2].flowState,'翼面凝结')
  assert.equal(report[3].flowState,'穿云')
- for(const r of report.slice(5,8))assert.match(r.flightMode,/三轴特技/)
+ for(const [i,name] of ['俯仰','滚转','偏航'].entries()){
+   const r=report[5+i]
+   assert.ok(r.flightMode.startsWith(name)&&parseInt(r.flightMode.split(' ')[1],10)>90,r.flightMode)
+ }
  assert.match(report[9].alerts,/已接地/)
  assert.ok(Number(report[10].agl)>5)
  assert.deepEqual(errors,[])

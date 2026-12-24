@@ -10,57 +10,94 @@ import {groundSource} from '../src/ground.js'
 import {Scene,MeshBasicMaterial,Quaternion,Vector3} from 'three'
 const {floor}=groundSource(readFileSync(new URL('../assets/terrain.bin',import.meta.url)))
 const pairs=[['KeyW','俯仰',-1],['KeyS','俯仰',1],['KeyA','滚转',-1],['KeyD','滚转',1],['KeyQ','偏航',-1],['KeyE','偏航',1]]
-for(const [key,name,sign] of pairs)test('720° uninterrupted body rotation and chase continuity, '+key,()=>{
- const f=new Flight(floor,5),ctrl=new Controls(defaults),chase=new Chase()
- const last=new Quaternion(),current=new Quaternion(),eye=new Quaternion(),axis=new Vector3()
- chase.reset(f.q)
- f.acro=true;ctrl.keys.add(key)
- let arc=0,carry=0,crossings=0
- for(let i=0;i<720&&!f.ended&&crossings<2;i++){
-   last.copy(f.q);eye.copy(chase.q)
-   carry=f.frame(ctrl,null,1/60,carry)
-   chase.follow(f.q,1/60)
-   assert.ok(eye.angleTo(chase.q)<.065,'no reversal near vertical or inverted flight')
-   assert.ok(Math.abs(f.q.length()-1)<1e-7)
-   current.copy(last).invert().multiply(f.q)
-   axis.set(current.x,current.y,current.z)
-   const direction=name==='俯仰'?axis.x:name==='偏航'?-axis.y:-axis.z
-   assert.ok(direction*sign>0)
-   arc+=2*Math.atan2(axis.length(),current.w)
-   if(arc>=2*Math.PI*(crossings+1)){
-     crossings++
-     assert.ok(f.q.angleTo(new Quaternion())<.055)
-     assert.equal(f.axisName,name)
-     assert.ok(Math.abs(f.axisArc-arc*sign*180/Math.PI)<.001)
+for(const [key,name,sign] of pairs)test('Default continuous 720° body rotation, controller and chase continuity, '+key,()=>{
+ for(const rate of [30,60,120]){
+   const f=new Flight(floor),ctrl=new Controls({...defaults}),chase=new Chase()
+   const last=new Quaternion(),delta=new Quaternion(),eye=new Quaternion(),v=new Vector3()
+   chase.reset(f.q);ctrl.keys.add(key)
+   let arc=0,carry=0,crossings=0,previous=0
+   for(let i=0;i<rate*24&&!f.ended&&crossings<2;i++){
+     last.copy(f.q);eye.copy(chase.q)
+     carry=f.frame(ctrl,null,1/rate,carry)
+     chase.follow(f.q,1/rate)
+     assert.ok(eye.angleTo(chase.q)*rate<4.2,'no reversal through vertical or inverted')
+     assert.ok(Math.abs(f.q.length()-1)<1e-7)
+     delta.copy(last).invert().multiply(f.q)
+     v.set(delta.x,delta.y,delta.z)
+     const direction=name==='俯仰'?v.x:name==='偏航'?-v.y:-v.z
+     // Project the actual per-frame quaternion log onto the commanded axis.
+     // Pure roll retains agy gravity drift, so summing all angular motion
+     // would overcount and comparing just the compass would miss the roll.
+     if(v.length()>1e-10)arc+=sign*direction*2*Math.atan2(v.length(),delta.w)/v.length()
+     assert.ok(arc>=previous-.001,'no reverse jumps');previous=arc
+     if(arc>=2*Math.PI*(crossings+1)){
+       crossings++
+       assert.ok(f.q.angleTo(new Quaternion())<.16,'recovers initial attitude within roll drift and one rendered frame')
+       assert.equal(f.axisName,name)
+       assert.ok(Math.abs(f.axisArc-arc*sign*180/Math.PI)<.25,'HUD tracks measured rotation')
+     }
    }
- }
- assert.equal(f.ended,'');assert.equal(crossings,2)
- ctrl.clear();f.acro=false;f.frame(ctrl,null,1/60,carry)
- assert.equal(f.activeAcro,false);assert.equal(f.axisName,'')
-})
-test('Normal game model can complete a full loop and continuous rolls with no special assist',()=>{
- for(const [key,index,sign] of [['pitch','x',1],['roll','z',-1]]){
-   const f=new Flight(floor)
-   let sum=0
-   for(let i=0;i<2400&&sum<Math.PI*2&&!f.ended;i++){
-     f.step({[key]:1});sum+=sign*f.w[index]*dt
-   }
-   assert.ok(sum>=Math.PI*2&&Math.abs(f.q.w)>.998)
-   assert.equal(f.activeAcro,false)
+   assert.equal(f.ended,'');assert.equal(crossings,2)
+   assert.ok(f.sas)
+   ctrl.clear()
+   for(let i=0;i<rate*1.5;i++)carry=f.frame(ctrl,null,1/rate,carry)
+   assert.ok(f.turn.length()<.0001,'rate returns to native')
+   f.reset()
+   assert.equal(f.axisName,'');assert.equal(f.axisArc,0)
  }
 })
-test('Acro never overrides ground steering, low approach, or brakes',()=>{
- const a=new Flight(floor,2),b=new Flight(floor,2)
- a.acro=true
- for(let i=0;i<120*6;i++){
-   const cmd={power:1,yaw:.06}
-   a.step(cmd);b.step(cmd)
-   assert.equal(a.activeAcro,false);assert.deepEqual(a.state,b.state)
+test('All small inputs and even full rolls keep the exact original WebAssembly response',()=>{
+ for(const cmd of [{pitch:.6,yaw:-.78,roll:.14},{pitch:-.6,yaw:.78},{roll:1},{roll:-1}]){
+   const a=new Flight(floor),b=new Flight(floor)
+   for(let j=0;j<360;j++){
+     a.step(cmd)
+     b.api.step(cmd.pitch||0,cmd.roll||0,cmd.yaw||0,b.throttle,0,0,0,1,dt)
+     assert.deepEqual(a.state,b.state)
+   }
  }
- a.reset(7)
- while(a.agl>7.6&&!a.ended)a.step()
- a.acro=true;a.step({yaw:1})
- assert.equal(a.activeAcro,false)
+})
+test('Ground steering, liftoff, flare and brakes cannot be overridden by full controls',()=>{
+ for(const route of [2,7]){
+   const a=new Flight(floor,route),b=new Flight(floor,route)
+   for(let i=0;i<120;i++){
+     a.step({yaw:1,pitch:1,wheelBrake:true})
+     b.api.step(1,0,1,b.throttle,0,1,1,1,dt)
+     assert.deepEqual(a.state,b.state)
+     assert.equal(a.turn.lengthSq(),0)
+   }
+ }
+})
+test('Outer pitch ramps smoothly both ways and changes the trajectory without forcing speed',()=>{
+ for(const sign of [-1,1]){
+   let last=0
+   for(const n of [.60,.65,.70,.75,.80,.85,.90,.95,1]){
+     const f=new Flight(floor)
+     for(let i=0;i<120;i++)f.step({pitch:sign*n})
+     assert.ok(f.pitch*sign>last)
+     last=f.pitch*sign
+     assert.ok(sign*f.v.y>10&&Math.abs(f.aoa)<.16)
+   }
+   assert.ok(last>.53)
+ }
+ // The first augmented substep is a rotation only, preserving kinetic energy
+ // and the direction of the airflow relative to the body.
+ const a=new Flight(floor),b=new Flight(floor)
+ a.step({pitch:1,yaw:-1})
+ b.api.step(1,0,-1,b.throttle,0,0,0,1,dt);b.read()
+ assert.ok(Math.abs(a.speed-b.speed)<.0001)
+ assert.ok(a.v.clone().applyQuaternion(a.inverse).distanceTo(b.v.clone().applyQuaternion(b.inverse))<.0001)
+})
+test('Rapid input reversals and mixed axes stay finite and release without a latch',()=>{
+ const f=new Flight(floor,5),q=new Quaternion()
+ for(let i=0;i<120*8;i++){
+   q.copy(f.q)
+   f.step({pitch:Math.sign(Math.sin(i*.04)),yaw:Math.cos(i*.012),roll:Math.sin(i*.021)})
+   assert.ok(f.q.angleTo(q)<.065)
+   assert.ok(f.turn.length()<1.02)
+   assert.equal(f.ended,'')
+ }
+ for(let i=0;i<180;i++)f.step()
+ assert.equal(f.turn.lengthSq(),0)
 })
 test('Agy sample-and-hold matches frame duration at 30, 60 and 120 fps',()=>{
  for(const rate of [30,60,120]){

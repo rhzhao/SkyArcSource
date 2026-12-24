@@ -1,4 +1,5 @@
-import {fittings,lettering} from './airframe.js'
+import {curvedSurface} from './livery-curves.js'
+import {fittings,lettering,wheels} from './airframe.js'
 import * as T from 'three'
 import arc from '../assets/arc.mesh'
 import gear from '../assets/gear.mesh'
@@ -32,15 +33,23 @@ uniform vec3 uStick;
 varying vec3 vP,vN,vLocal;varying vec4 vC;
 void main(){
  vLocal=position;
- vec3 p=position;
+ vec3 p=position,n=normal;
  float side=sign(p.x),w=abs(p.x);
  if(w>2.23&&abs(p.y)<.4){
    float edge=4.52-(w-1.33)*.17,hinge=edge-(1.-.112*(w-1.3))*1.97;
-   if(p.z<edge+.15)p.y+=max(0.,p.z-hinge)*(.16*side*uStick.x-.082*uStick.z);
-   else if(p.z>5.3)p.y+=max(0.,p.z-5.3-(w-1.3)*.352)*uStick.y*.19;
+   float slope=.16*side*uStick.x-.082*uStick.z;
+   if(p.z>edge+.15){
+     hinge=5.3+(w-1.3)*.352;
+     slope=uStick.y*.19;
+   }
+   if(p.z>hinge){
+     float a=smoothstep(2.23,2.86,w)*slope;
+     p.y+=(p.z-hinge)*a;
+     n.z-=a*n.y;
+   }
  }
  vP=(modelMatrix*vec4(p,1.)).xyz;
- vN=mat3(modelMatrix)*normal;
+ vN=mat3(modelMatrix)*n;
  vC=paint;gl_Position=projectionMatrix*viewMatrix*vec4(vP,1.);
 }`
 const fragment=`
@@ -50,7 +59,7 @@ uniform float uHeat;
 uniform sampler2D uLetters;
 vec3 label(vec3 base,vec2 uv,float row){
   if(min(uv.x,uv.y)<.0||max(uv.x,uv.y)>1.)return base;
-  vec4 ink=texture2D(uLetters,vec2(uv.x,(uv.y+row)*.5));
+  vec4 ink=texture2D(uLetters,vec2(uv.x,(1.-uv.y+row)*.25));
   return mix(base,ink.rgb,ink.a*.95);
 }
 float edgeBox(vec2 p,vec2 size,float r){
@@ -70,40 +79,56 @@ void main(){
   float nv=sat(dot(N,V)),nl=sat(dot(N,L));
   float metal=1.-step(.35,abs(vC.a-2.)),glass=1.-step(.35,abs(vC.a-3.));
   vec3 albedo=vC.rgb;
-  if(albedo.r>.82&&albedo.g<.33)albedo=vec3(1.,.324,.046);
+  if(vC.a<2.5&&albedo.r>.82&&albedo.g<.33)albedo=vec3(1.,.363,.042);
   float seam=0.;
   if(vC.a<2.5){
     vec2 uv=vec2((s+p.y*.7)*1.54+.29,z*.76+.11);
     if(s>2.09&&p.y<.45){
-      float t=clamp((s-1.24)/6.43,0.,1.);
-      float chord=(z+4.30-t*5.97)/(8.82-7.*t);
-      uv=vec2(t*6.1+.22,chord*4.37+.13);
-      if(z>4.72)uv=vec2(s*1.83,(z-.52*s)*1.33);
-      float access=edgeBox(vec2(s-3.02,z-1.21),vec2(.29,.43),.056);
-      seam+=access*.45;
-      seam+=.34*edgeBox(vec2(s-5.05,z-2.33),vec2(.26,.21),.068);
-      seam+=.28*band(uv.y*2.,.006)*step(.79,chord);
-      if(p.y>-.19&&z<3.9){
-        vec2 tag=vec2((s-4.1)/1.91,(2.476-z)/.53)+.5;
-        if(p.x<0.)tag.x=1.-tag.x;
-        albedo=label(albedo,tag,0.);
+      float leading=-4.30+(s-1.04)*.86;
+      float trailing=4.52-(s-1.33)*.17;
+      float chord=(z-leading)/(trailing-leading);
+      uv=vec2((s-1.04)*.99+.27*chord,chord*4.37+.13);
+      if(z>4.72){
+        uv=vec2(s*1.83,(z-.52*s)*1.33);
+        seam+=.37*edgeBox(vec2(s-2.788,z-5.864),vec2(.263,.129),.041);
+      }else{
+        seam+=.4*edgeBox(vec2(s-3.02,z-1.21),vec2(.29,.43),.056);
+        seam+=.32*edgeBox(vec2(s-5.36,z-1.96),vec2(.21,.29),.068);
+        seam+=.28*band(uv.y*2.,.006)*step(.79,chord);
+        // One registration on the port wing, one wordmark to starboard.
+        if(p.y>-.055*(s-3.8)-.055){
+          vec2 tag=vec2((s-4.195)*sign(p.x)/2.13,(2.245-z)/.59)+.5;
+          albedo=label(albedo,tag,step(p.x,0.));
+        }
+        float pin=abs(z-leading-.102*(trailing-leading));
+        float hairline=1.-smoothstep(.008,.012+fwidth(pin)*.6,pin);
+        albedo=mix(albedo,vec3(.984,.471,.108),hairline*.78*step(s,5.85));
       }
     }else if(s>1.88&&p.y>1.35){
       uv=vec2(p.y*1.82+.47,(z-.55*p.y)*1.053+.16);
-      albedo=label(albedo,vec2((5.16-z)*sign(p.x*(s-1.52-1.62*(p.y-.24)/3.10))/1.67,(p.y-2.895)/.47)+.5,1.);
+      float face=sign(p.x*(s-1.52-1.62*(p.y-.24)/3.10));
+      albedo=label(albedo,vec2((5.155-z)*face/1.63,(p.y-2.891)/.479)+.5,1.);
+      albedo=label(albedo,vec2((5.598-z)*face/1.38,(p.y-1.959)/.59)+.5,2.);
     }else if(z< -3.8&&s>.34){
-      albedo=label(albedo,vec2((-6.4-z)*sign(p.x)/1.83,(p.y-.32)/.354)+.5,1.);
+      albedo=label(albedo,vec2((-6.45-z)*sign(p.x)/1.956,(p.y-.364)/.417)+.5,3.);
       seam+=.31*edgeBox(vec2(z+7.78,p.y-.18),vec2(.219,.114),.039);
+    }else if(z>-.8&&s<1.89&&p.y>.53){
+      uv=vec2(s*1.91+.23,z*1.26+.32);
+      seam+=.35*edgeBox(vec2(s-1.14,z-2.28),vec2(.285,.728),.18);
+      seam+=.4*edgeBox(vec2(s-1.094,z-3.973),vec2(.279,.442),.083);
+      seam+=.36*edgeBox(vec2(s,z-3.41),vec2(.24,.264),.076);
+      float cap=length(vec2(s-1.11,z-3.956));
+      seam+=.33*(1.-smoothstep(.006,.009+fwidth(cap),abs(cap-.119)));
     }
     float line=max(band(uv.x,.0029),band(uv.y,.0033));
     float rivet=band(uv.x+.028,.009)*band(uv.y*10.,.071)+band(uv.y+.022,.008)*band(uv.x*13.,.068);
-    seam+=.111*line+.16*rivet;
     float pixels=max(fwidth(uv.x),fwidth(uv.y));
-    seam*=1.-smoothstep(.046,.21,pixels);
-    albedo*=1.-seam;
-    albedo*=.947+.098*noise(uv*.35)+.085*(noise(floor(uv)*.21)-.47);
-    albedo+=.051*(noise(vLocal.xz*1.56)-.51);
-    albedo+=.034*band(uv.y+.009,.005);
+    float detail=1.-smoothstep(.038,.155,pixels);
+    seam=sat((seam+.131*line+.235*rivet)*detail);
+    albedo*=1.-.81*seam;
+    albedo*=1.+.056*(noise(floor(uv)*.21)-.5);
+    albedo+=.021*(noise(vLocal.xz*1.56)-.51);
+    albedo+=.039*band(uv.y+.013,.004)*detail;
   }
   float fres=pow(1.-nv,3.);
   float H=sat(dot(normalize(V+L),N));
@@ -117,13 +142,22 @@ void main(){
   vec3 ambient=mix(vec3(.26,.34,.42),vec3(.851,.886,.89),sky);
   vec3 colour=albedo*(ambient*occ*(.93+.07*lit)+uWarm*(lit*nl*.53+.028))*(.84+.21*uWarm.z);
   colour+=lit*uWarm*(nl*.06+spec*(.47+.53*metal));
-  float gloss=pow(H,412.)*.36+pow(H,29.)*.074;
-  colour+=lit*uRadiance*gloss;
-  colour=mix(colour,reflection,.062+.245*metal+.36*fres);
+  // Dual-width clear coat. The broad lobe carries the sky gradient through
+  // a bank while the fine highlight breaks at a recessed panel border.
+  float gloss=pow(H,416.)*.46+pow(H,30.)*.062;
+  float polish=1.-.87*seam;
+  colour+=lit*uRadiance*gloss*polish;
+  colour=mix(colour,reflection,polish*(.068+.205*metal+.36*fres));
+  colour+=vec3(.031,.045,.069)*polish*(1.-metal)*smoothstep(.18,.91,R.y);
   if(metal>.5&&z>5.41&&s<1.87){
     float hot=smoothstep(5.52,7.08,z);
     colour*=mix(vec3(.879,.91,1.),vec3(1.16,.943,.793),hot);
-    colour+=.103*(noise(vec2(atan(p.y,s-1.),p.z)*vec2(.14,.81))-.51);
+    vec2 q=vec2((s-1.)/.663,p.y/.54);
+    float rim=length(q);
+    float bore=(1.-smoothstep(.948,1.025,rim))*smoothstep(6.41,6.7,z);
+    colour*=1.-.48*bore;
+    colour+=vec3(1.,.315,.046)*(.117+.627*uHeat)*bore;
+    colour+=.066*(noise(vec2(atan(p.y,s-1.),p.z)*vec2(.14,.81))-.51);
   }
   colour+=vec3(1.,.85,.64)*.17*fres*max(dot(N,L)+.4,0.);
   if(glass>.5){
@@ -131,16 +165,20 @@ void main(){
     vec3 coating=mix(vec3(.64,.861,.91),vec3(1.18,.797,.435),smoothstep(.065,.7,fres+.26*(R.y+.4)));
     colour=mix(tint,reflection*coating,.42+.54*fres);
     colour+=lit*uWarm*(spec*.87+pow(sat(dot(R,L)),62.));
-    colour+=vec3(.33,.163,.054)*pow(1.-abs(R.y),8.);
+    colour+=vec3(.33,.163,.054)*pow(sat(1.-abs(R.y)),8.);
     colour+=vec3(.09,.14,.184)*noise(R.xy*.57)*smoothstep(.05,.22,R.y);
   }else if(vC.a>4.5&&vC.a<5.5){
-    float radius=length(vec2((s-1.)/.50,p.y/.40));
-    colour=mix(vec3(.093,.035,.027),vec3(1.,.223,.025),.37+uHeat*.61);
-    colour+=vec3(1.,.58,.16)*pow(sat(1.-radius),2.)*(.55+uHeat*2.);
-    colour+=vec3(.55,.38,.14)*smoothstep(.77,.94,radius);
-    float angle=atan(p.y,s-1.);
-    colour*=.68+.32*abs(cos(angle*19.+radius*2.))*smoothstep(.29,.9,radius);
-    colour+=vec3(.63,.176,.04)*exp(-abs(radius-.77)*37.);
+    vec2 q=vec2((s-1.)/.506,p.y/.409);
+    float radius=length(q);
+    float angle=atan(q.y,q.x);
+    float pulse=1.+.039*sin(uTime*24.+p.x*6.)+.012*sin(uTime*31.);
+    float core=exp(-abs(radius-.47)*12.)+.74*exp(-abs(radius-.833)*29.);
+    float energy=(.162+1.025*uHeat)*pulse;
+    float ribs=.82+.18*cos(32.*angle+radius*3.);
+    colour=vec3(.146,.058,.039)+vec3(1.,.325,.079)*energy*(.85+core)*ribs;
+    colour+=vec3(1.,.855,.44)*energy*energy*core;
+  }else if(vC.a>6.5){
+    colour=albedo*(.75+.618*sky+.65*lit*nl)+vec3(.108,.124,.136)*fres;
   }else if(vC.a>5.5){
     colour=albedo*(.55+2.1*step(.925,fract(uTime*.94)));
   }else if(vC.a>3.5&&vC.a<4.5){
@@ -155,25 +193,6 @@ void main(){
   colour=mix(colour,vec3(.77,.845,.914),uMist*.23);
   gl_FragColor=vec4(colour,glass>.5?.49+.49*fres:1.);
 }`
-// Keep the vertex streams shared while actuating the three struts independently.
-function wheels(hull,material){
-  const ix=hull.index.array, pos=hull.attributes.position
-  const parts=[[],[],[]],group=new T.Group()
-  for(let i=0;i<ix.length;i+=3){
-    const a=ix[i],b=ix[i+1],c=ix[i+2]
-    const which=pos.getZ(a)<-1?0:pos.getX(a)<0?1:2
-    parts[which].push(a,b,c)
-  }
-  for(const [i,part] of parts.entries()){
-    const geo=new T.BufferGeometry()
-    geo.attributes={...hull.attributes};geo.setIndex(part)
-    const wheel=new T.Mesh(geo,material)
-    wheel.position.set([0,-.30,.30][i],0,i?-1.33:-.48)
-    wheel.layers.enable(1)
-    group.add(wheel)
-  }
-  return group
-}
 function splitGlass(hull){
   const paint=hull.attributes.paint,ix=hull.index.array
   const panes=[],solid=[]
@@ -192,7 +211,7 @@ export class Plane {
   constructor(scene,light){
     const uniforms={uHeat:{value:.5},uStick:{value:new T.Vector3()},uLetters:{value:lettering()}}
     const m=this.material=light.material(vertex,fragment,uniforms)
-    const hull=convert(arc),window=splitGlass(hull)
+    const hull=curvedSurface(convert(arc),true),window=splitGlass(hull)
     this.model=new T.Mesh(hull,m)
     const glazing=new T.Mesh(window,light.material(vertex,fragment,uniforms,{transparent:true,depthWrite:false,side:T.DoubleSide,forceSinglePass:true}))
     glazing.renderOrder=6
@@ -207,6 +226,7 @@ export class Plane {
     this.vectors.add(this.drag)
     this.root.add(glazing,this.details,this.vectors)
     this.gear=wheels(convert(gear),m)
+    this.lastTime=0
     this.root.add(this.model,this.gear)
     const n=96,img=new Uint8Array(n*n)
     for(let j=0;j<n;j++)for(let i=0;i<n;i++){
@@ -245,14 +265,24 @@ export class Plane {
       }
       this.drag.setLength(.35+Math.min(7,Math.abs(f.dragForce)*.00015),.65,.34)
     }
-    for(const g of this.glows)g.material.uniforms.power.value=.14+heat*.92
-    for(let i=0;i<3;i++){
-      const leg=this.gear.children[i]
-      leg.scale.y=1-(f.compression[i]-(i?0:.10))/1.75
-      leg.position.y=-.25*(1-leg.scale.y)
-    }
+    for(const g of this.glows)g.material.uniforms.power.value=.051+heat*.735
+    // Compress the oleo independently from the tire. Both parts then swing
+    // around the upper pin. Driving this from gear travel also handles reversal.
     this.gear.visible=f.gear>.01
-    this.gear.scale.y=Math.max(.01,f.gear)
-    this.gear.position.y=-.24*(1-f.gear)
+    const dt=T.MathUtils.clamp(f.time-this.lastTime,0,.08)
+    this.lastTime=f.time
+    const fold=1-T.MathUtils.smoothstep(f.gear,.015,.985)
+    if(this.gear.visible)for(let i=0;i<3;i++){
+      const leg=this.gear.children[i],[strut,wheel]=leg.children
+      const length=i?1.33:1.43
+      // Shorten at the end of travel so the paired hubs clear each other.
+      const stroke=f.compression[i]-(i?0:.10)+.213*fold*fold
+      strut.scale.y=1-stroke/length
+      wheel.position.y=-length+stroke
+      if(f.ground)wheel.rotation.x=(wheel.rotation.x-dt*f.speed/(i?.4:.3))%(2*Math.PI)
+      leg.position.y=-.27+(i?.087:.204)*fold
+      if(i)leg.rotation.z=(i===1?1:-1)*1.89*fold
+      else leg.rotation.x=1.74*fold
+    }
   }
 }

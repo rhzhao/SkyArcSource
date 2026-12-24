@@ -6,7 +6,7 @@ const axis=x=>clamp(x,-1,1)
 const dz=(x=0,d=.08)=>Math.sign(x)*Math.max(0,(Math.abs(x)-d)/(1-d))
 const pressed=(keys,a,b)=>keys.has(a)||keys.has(b)
 const button=(pad,i)=>!!pad?.buttons[i]?.pressed
-export const defaults={profile:0,stick:0,hand:0,gain:1,reverse:0,show:0,trace:0,quality:0}
+export const defaults={profile:0,stick:0,hand:0,gain:1,reverse:0,show:0,trace:0,quality:2}
 export function preferences(){
   const options={...defaults}
   try{

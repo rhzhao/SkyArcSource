@@ -1,3 +1,4 @@
+import {waterLevel} from './lakebeds.js'
 import {ground} from './world.js'
 import {gates} from './physics.js'
 let chart
@@ -8,6 +9,12 @@ export function compassMap(){
   const c=map.getContext('2d')
   for(let y=0;y<512;y++)for(let x=0;x<512;x++){
     const h=ground((x-256)*64,(y-256)*64)
+    const lake=waterLevel((x-256)*64,(y-256)*64)
+    if(lake>0&&h<lake){
+      c.fillStyle=lake>900?'#58cbe9':'#1eb3a1'
+      c.fillRect(x,y,1,1)
+      continue
+    }
     const side=ground((x-256)*64-64,(y-256)*64-64)
     c.fillStyle=h<=0?'#102d43':h<55?'#537c74':h<400?'#315d53':h<800?'#486a5d':h<1150?'#787865':h<1600?'#8f938b':'#c9d5d6'
     c.fillRect(x,y,1,1)
@@ -42,7 +49,7 @@ export function mapView(canvas,flight,history){
   ctx.save()
   ctx.shadowColor='#021323';ctx.shadowBlur=9
   ctx.font='600 27px system-ui'
-  for(const [name,x,y] of [['雪岭海湾',310,471],['港湾新城',640,432],['海岛机场',570,723],['峡湾航道',326,658],['云杉溪谷',678,632]])ctx.fillText(name,x,y)
+  for(const [name,x,y] of [['雪岭海湾',310,471],['港湾新城',640,432],['海岛机场',570,723],['峡湾航道',326,658],['云杉溪谷',678,632],['翡翠群岛',193,724],['冰川蓝湖',701,171],['灯塔渔港',363,621]])ctx.fillText(name,x,y)
   ctx.restore()
   ctx.translate(512,512)
   if(flight.route===3){

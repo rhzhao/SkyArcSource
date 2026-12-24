@@ -15,7 +15,7 @@ export const skies=[
 ]
 export class Lighting{
   constructor(){
-    this.u={uLow:{value:0},uFlow:{value:new T.Vector4()},uMist:{value:0},uTrace:{value:0},uTerrain:{value:null},uCityDepth:{value:null},uCityMatrix:{value:new T.Matrix4()},uShadowOn:{value:0},uLightMatrix:{value:new T.Matrix4()},uOcclusion:{value:null},uTime:{value:0},uNoise:{value:tex(tile,512,T.RGBAFormat,true)},uShade:{value:tex(mask,1024,T.RedFormat)},
+    this.u={uLow:{value:0},uFlow:{value:new T.Vector4()},uMist:{value:0},uTrace:{value:0},uTerrain:{value:null},uAirportDepth:{value:null},uAirportMatrix:{value:new T.Matrix4()},uCityDepth:{value:null},uCityMatrix:{value:new T.Matrix4()},uShadowOn:{value:0},uLightMatrix:{value:new T.Matrix4()},uOcclusion:{value:null},uTime:{value:0},uNoise:{value:tex(tile,512,T.RGBAFormat,true)},uShade:{value:tex(mask,1024,T.RedFormat)},
       uPlane:{value:new T.Vector3()},uClouds:{value:1}}
     this.set(0)
   }
@@ -56,8 +56,10 @@ vec3 air(vec3 col,vec3 p){
   vec3 ray=p-cameraPosition;
   float dist=length(ray);vec3 d=ray/max(dist,.0001);
   float dust=uAir*(.65+.85*exp(-max(0.,p.y)*.00155));
-  float fog=1.-exp(-pow(max(0.,dist*.000096*dust),1.25));
-  vec3 haze=mix(vec3(.346,.539,.727)*(.93+.08*uWarm.b),horizon(d),smoothstep(1200.,14400.,dist));
+  float lowAir=exp(-max(0.,.42*cameraPosition.y+.58*p.y)*.0024);
+  float valley=lowAir*(1.-smoothstep(.055,.39,abs(d.y)));
+  float fog=1.-exp(-pow(max(0.,dist*.000086*dust),1.26)-.22*valley*smoothstep(620.,7350.,dist));
+  vec3 haze=mix(mix(vec3(.363,.43,.592),vec3(.352,.546,.724),uWarm.b),horizon(d),smoothstep(1200.,14400.,dist));
   haze+=uRadiance*(.42*pow5(max(0.,dot(d,uSun))))*uStrength*(1.-smoothstep(3000.,15500.,dist));
   col=mix(col,haze,sat(fog));
   if(dist>11500.)col=mix(col,atmosphere(d),smoothstep(11500.,16100.,dist));
@@ -68,7 +70,13 @@ vec3 atmosphere(vec3 d){
   float a=max(0.,dot(uSun,d));
   vec3 c=mix(horizon(d),uDeep,1.-exp(-max(0.,d.y)*5.1));
   c+=uRadiance*(.105*pow(a,14.)+.19*pow(a,72.)+.44*pow(a,650.))*uStrength;
-  c+=vec3(1.,.98,.76)*smoothstep(.99981,.99991,a)*1.6;
+  // Solar aureole with a sharp core and broad forward-scattering fringe.
+  float lobe=max(.0,1.-a);
+  c+=uRadiance*(.23*exp(-lobe*470.)+.47*exp(-lobe*5600.));
+  c+=vec3(1.,.98,.815)*(1.-smoothstep(.000021,.000046,lobe))*1.9;
+  float dusk=1.-smoothstep(.04,.28,uSun.y);
+  c+=vec3(.116,.026,.012)*exp(-pow(abs(d.y-.055)*9.,2.))*dusk*(.35+.65*a);
+  c*=1.-.115*dusk*smoothstep(.24,.79,d.y);
   return mix(c,cloudLight(d),uMist);
 }
 uniform sampler2D uTerrain;
@@ -103,18 +111,30 @@ vec3 bounce(vec3 start,vec3 ray,vec3 sky){
   if(p.y<0.)ground=vec3(.044,.215,.279);
   return mix(ground,sky,.085+.915*smoothstep(550.,12300.,t));
 }
-uniform sampler2D uCityDepth;
-uniform mat4 uCityMatrix;
+uniform sampler2D uCityDepth,uAirportDepth;
+uniform mat4 uCityMatrix,uAirportMatrix;
+// Bias the lookup according to receiver slope, with sub-texel interpolation
+// between neighbouring depth comparisons for stable shadows in motion.
+float sunShadow(sampler2D atlas,vec3 l,float size,float bias){
+  vec3 uv=l*.5+.5;
+  if(any(greaterThan(abs(uv-.5),vec3(.498))))return 0.;
+  vec2 f=fract(uv.xy*size-.5),t=(floor(uv.xy*size-.5)+.5)/size;
+  float sum=0.;
+  for(int j=-1;j<=2;j++)for(int i=-1;i<=2;i++){
+    vec2 k=vec2(float(i),float(j));
+    vec2 w=clamp(2.-abs(k-f),0.,1.);
+    float delta=uv.z-texture2D(atlas,t+k/size).r;
+    sum+=w.x*w.y*smoothstep(bias,bias*2.25,delta);
+  }
+  return sum/9.;
+}
 float cityShade(vec3 p){
   if(any(greaterThan(abs(p.xz-vec2(2530.,-3000.)),vec2(1960.,2860.))))return 0.;
-  vec3 l=(uCityMatrix*vec4(p,1.)).xyz*.5+.5;
-  if(any(greaterThan(abs(l-.5),vec3(.497))))return 0.;
-  float s=0.;
-  for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){
-    float front=texture2D(uCityDepth,l.xy+vec2(float(i),float(j))*.00055).r;
-    s+=smoothstep(.00081,.0017,l.z-front);
-  }
-  return s/9.;
+  return sunShadow(uCityDepth,(uCityMatrix*vec4(p,1.)).xyz,2560.,.000208);
+}
+float airportShade(vec3 p){
+  if(any(greaterThan(abs(p.xz-vec2(1330.,6140.)),vec2(440.,1810.))))return 0.;
+  return sunShadow(uAirportDepth,(uAirportMatrix*vec4(p,1.)).xyz,2048.,.000145);
 }
 uniform sampler2D uOcclusion;
 uniform float uShadowOn;
@@ -125,7 +145,7 @@ float castShadow(vec3 p){
   if(any(greaterThan(abs(l-.5),vec3(.497))))return 0.;
   float shade=0.;
   for(int j=-1;j<=1;j++)for(int i=-1;i<=1;i++){
-    float front=texture2D(uOcclusion,l.xy+vec2(float(i),float(j))*.00138).r;
+    float front=texture2D(uOcclusion,l.xy+vec2(float(i),float(j))*.00079).r;
     shade+=smoothstep(.00085,.0023,l.z-front);
   }
   return shade/9.;

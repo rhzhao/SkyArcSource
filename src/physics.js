@@ -1,3 +1,5 @@
+import {waterLevel} from './lakebeds.js'
+import {PitchResponse,smooth} from './response.js'
 import {Vector3,Quaternion} from 'three'
 import {solver} from './solver.js'
 export const dt=1/120
@@ -11,7 +13,9 @@ export const routes=[
   {name:'云海破音',type:'跨音速试飞',at:[-240,3630,6840],speed:291,yaw:0,light:0,angle:1.05,throttle:1},
   {name:'穿云长廊',type:'云层穿越',at:[-500,2170,-4290],speed:214,yaw:0,light:1,angle:.94,throttle:.52},
   {name:'海岛进近',type:'着陆练习',at:[1160,44,7940],speed:104,yaw:0,light:1,angle:.86,throttle:.12},
-  {name:'镜湾掠海',type:'海面低飞',at:[-270,49,9030],speed:267,yaw:-.038,light:0,angle:.6,throttle:.165}
+  {name:'镜湾掠海',type:'海面低飞',at:[-270,49,9030],speed:267,yaw:-.038,light:0,angle:.6,throttle:.165},
+  {name:'翡翠群岛',type:'高湖巡航',at:[-8500,1002,4820],speed:148,yaw:-1.36,light:1,angle:.54,throttle:.32},
+  {name:'冰川蓝湖',type:'雪山巡航',at:[9630,1545,-6780],speed:164,yaw:.735,light:0,angle:-.415,throttle:.37}
 ]
 export const gates=[[180,510,3450],[180,510,2550],[65,545,1640],[-135,570,670],[-260,575,-280],[-190,540,-1210],[30,530,-2220],[200,560,-3250]]
 export const runway=(x,z)=>Math.abs(x-1160)<=59 && Math.abs(z-6200)<=1630
@@ -20,6 +24,8 @@ const deg=180/Math.PI
 export class Flight {
   p=new Vector3();v=new Vector3();w=new Vector3();q=new Quaternion()
   inverse=new Quaternion();dq=new Quaternion();tmp=new Vector3()
+  pitchControl=new PitchResponse()
+  previous=new Quaternion();turn=new Vector3()
   compression=new Float32Array(3)
   constructor(readFloor,route=0){
     this.floor=readFloor
@@ -31,7 +37,7 @@ export class Flight {
     const {at,speed,yaw,throttle}=routes[route]
     this.route=route;this.time=0;this.gate=0;this.ended=''
     this.throttle=throttle;this.ground=!speed;this.tookOff=!!speed
-    this.sas=true;this.acro=false;this.activeAcro=false
+    this.sas=true;this.turn.setScalar(0);this.pitchControl.update(0,0,0,0)
     this.axisName="";this.axisArc=0;this.axisTime=-1
     this.gearCmd=this.ground||route===7;this.gearMode=this.gearCmd?'down':'up'
     this.airbrake=this.wheelBrake=false;this.touchdown=null;this.rollout=0;this.inAir=0
@@ -54,6 +60,7 @@ export class Flight {
   // Set an initial condition for replay, independent of primitive struct layout.
   setPose(){
     const a=this.state
+    this.turn.setScalar(0)
     this.p.toArray(a);this.v.toArray(a,3);this.w.toArray(a,6);this.q.normalize().toArray(a,9)
     a[13]=this.gear
     this.api.setBody()
@@ -80,26 +87,46 @@ export class Flight {
       this.bank=Math.atan2(-2*(x*y+z*w),1-2*(x*x+z*z))
     }
   }
-  // Explicit arcade assist, separate from the native game model. It drives
-  // body rates only. Position, air loads, engine and gear stay in the solver.
-  rotateFree(pitch,roll,yaw,h){
-    const w=this.w,a=this.state
-    const response=1-Math.exp(-h*8.2)
-    w.x+=(pitch*1.55-w.x)*response
-    w.y+=(-yaw*1.62-w.y)*response
-    w.z+=(-roll*3.09-w.z)*response
-    const rate=w.length(),half=.5*rate*h,k=rate>1e-9?Math.sin(half)/rate:h*.5
-    // Count the dominant body axis, never an Euler heading wrapped at 360.
-    const x=Math.abs(w.x),y=Math.abs(w.y),z=Math.abs(w.z)
-    if(Math.max(x,y,z)>.05||Math.max(Math.abs(pitch),Math.abs(roll),Math.abs(yaw))>.02){
-      const name=x>=y&&x>=z?'俯仰':y>=z?'偏航':'滚转'
-      if(name!==this.axisName||this.time-this.axisTime>.48)this.axisArc=0
-      this.axisName=name;this.axisTime=this.time
-      this.axisArc+=(name==='俯仰'?w.x:name==='偏航'?-w.y:-w.z)*h*deg
-    }
-    this.q.multiply(this.dq.set(w.x*k,w.y*k,w.z*k,Math.cos(half))).normalize()
-    w.toArray(a,6);this.q.toArray(a,9)
+  // Add curvature only at the outer travel. Rotate the solved velocity
+  // and attitude together: same airspeed, angle of attack and sideslip.
+  // Keep the solver's angular velocities separate so its damping does
+  // not try to fight a second set of controls.
+  extendTurn(targetX,yaw,h,liftOff){
+    const a=this.state,turn=this.turn
+    if(!liftOff||a[27]){turn.setScalar(0);return 0}
+    const pedal=smooth(.78,1,Math.abs(yaw))
+    if(!targetX&&!pedal&&turn.lengthSq()===0)return 0
+    const response=1-Math.exp(-h*8)
+    const targetY=-pedal*yaw*.84
+    // Bound diagonal gestures as a vector instead of clipping either axis.
+    const magnitude=Math.max(1,Math.hypot(targetX,targetY))
+    turn.x+=(targetX/magnitude-turn.x)*response
+    turn.y+=(targetY/magnitude-turn.y)*response
+    if(!targetX&&Math.abs(turn.x)<.0001)turn.x=0
+    if(!pedal&&Math.abs(turn.y)<.0001)turn.y=0
+    const t=turn.length(),half=.5*h*liftOff*t
+    if(t===0)return 0
+    const k=Math.sin(half)/t
+    const q=this.q.fromArray(a,9).normalize()
+    const correction=this.dq.set(turn.x*k,turn.y*k,0,Math.cos(half))
+    this.tmp.fromArray(a,3).applyQuaternion(this.inverse.copy(q).conjugate())
+    q.multiply(correction).normalize().toArray(a,9)
+    this.tmp.applyQuaternion(q).toArray(a,3)
     this.api.setBody()
+    return liftOff
+  }
+  // Actual incremental rotation in body space, independent of compass wrap.
+  recordRotation(pitch,roll,yaw){
+    const d=this.dq.copy(this.previous).conjugate().multiply(this.q)
+    const x=Math.abs(d.x),y=Math.abs(d.y),z=Math.abs(d.z)
+    const name=x>=y&&x>=z?'俯仰':y>=z?'偏航':'滚转'
+    const amount=name==='俯仰'?d.x:name==='偏航'?-d.y:-d.z
+    const stick=name==='俯仰'?pitch:name==='偏航'?yaw:roll
+    const coasting=name===this.axisName&&this.time-this.axisTime<.1&&Math.abs(amount)>.0005
+    if(this.ground||Math.abs(stick)<.02&&!coasting)return
+    if(this.axisName!==name||this.time-this.axisTime>.48)this.axisArc=0
+    this.axisName=name;this.axisTime=this.time
+    this.axisArc+=2*Math.atan2(amount,d.w)*deg
   }
   // Match FlightDemoSession: sample once per visual frame, then repeat that
   // exact command for all 120 Hz substeps, including the throttle setpoint.
@@ -127,12 +154,18 @@ export class Flight {
       if(this.agl<65&&(this.speed<135||runway(this.p.x,this.p.z)))this.gearCmd=true
     }
     const wasGround=this.ground,vy=this.v.y
-    this.activeAcro=this.acro&&!wasGround&&this.agl>8
-    this.api.step(pitch,roll,yaw,this.throttle,+this.airbrake,+this.wheelBrake,+this.gearCmd,+(this.sas&&!this.activeAcro),h)
-    if(this.activeAcro)this.rotateFree(pitch,roll,yaw,h)
-    else{this.axisName="";this.axisArc=0}
+    this.previous.copy(this.q)
+    // Preserve original runway rotation and flare, even during gear movement.
+    const near=8+52*this.gear
+    const airborne=wasGround?0:smooth(near,near+24,this.agl)
+    // This game's ambient wind is zero. The solver and rendering share TAS.
+    this.pitchControl.update(pitch,this.speed,pitch&&airborne?this.api.density(this.p.y):0,airborne,this.sas)
+    this.api.step(this.pitchControl.command,roll,yaw,this.throttle,+this.airbrake,+this.wheelBrake,+this.gearCmd,+this.sas,h)
+    const scale=this.extendTurn(this.pitchControl.extra,yaw,h,airborne)
     this.read()
     this.ground=!!this.state[27]
+    this.w.addScaledVector(this.turn,scale)
+    this.recordRotation(pitch,roll,yaw)
     const {x,y,z}=this.p
     if(!Number.isFinite(x+y+z+this.speed+this.q.w)){this.ended='飞行状态异常';return}
     if(Math.max(Math.abs(x),Math.abs(z))>15400){this.ended='已飞出航区';return}
@@ -140,11 +173,11 @@ export class Flight {
       for(const xyz of probes){
         const pt=this.tmp.fromArray(xyz).applyQuaternion(this.q).add(this.p)
         const h0=this.floor(pt.x,pt.z)
-        if(pt.y<=h0){this.ended=h0<.1?'接触水面':runway(x,z)?'机身触地':'触及地面';return}
+        if(pt.y<=h0){this.ended=h0<=waterLevel(pt.x,pt.z)+.001?'接触水面':runway(x,z)?'机身触地':'触及地面';return}
       }
     }
     if(this.ground){
-      if(!runway(x,z)){this.ended=this.tookOff?'触及地面':'驶离跑道';return}
+      if(!runway(x,z)){this.ended=this.floor(x,z)<=waterLevel(x,z)+.001?'接触水面':this.tookOff?'触及地面':'驶离跑道';return}
       if(!wasGround&&this.tookOff){
         if(this.gear<.96||Math.abs(this.bank)>.22||vy< -7.6){
           this.ended='重着陆';return
