@@ -124,7 +124,7 @@ fn city_query(p:vec3f,ray:vec3f,limit:f32,shadow:bool)->CityHit{
 }
 fn building_light(o:vec3f,ray:vec3f,hit:CityHit,fp:f32,dist:f32)->vec3f{
  let q=o+ray*hit.d;
- let sun=sat(dot(hit.face,g.sun.xyz));
+ let sun=select(sat(dot(hit.face,g.sun.xyz)),0.,sunset());
  let wall=hit.color.xyz*(vec3f(.135,.167,.215)+.95*sun*sunColor());
  if hit.color.w<0. {return wall;}
  var result=wall;
@@ -137,7 +137,7 @@ fn building_light(o:vec3f,ray:vec3f,hit:CityHit,fp:f32,dist:f32)->vec3f{
        result=mix(wall,finish*(vec3f(.15,.167,.215)+.95*sun*sunColor()),.64);
     }
     let filtered=mix(band.x*band.y,.35,smoothstep(.48,2.7,fp*(1.+hit.d/max(12.,dist))));
-    let glazing=vec3f(.022,.048,.072)+skyBase(reflect(ray,hit.face))*.19;
+    let glazing=vec3f(.022,.048,.072)+sky_from(q,reflect(ray,hit.face))*.19;
     result=mix(result,glazing,filtered*select(.51,.91,hit.color.w>0.));
  }else{
     result=mix(wall,vec3f(.21,.236,.247)*(.29+.69*sun),.51);

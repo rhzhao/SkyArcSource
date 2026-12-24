@@ -11,6 +11,7 @@ pub(super) mod slot {
     pub const LETTERS: u64 = 2;
     pub const GROVE: u64 = 3;
     pub const RIDGE_MASK: u64 = 4;
+    pub const TWILIGHT: u64 = 11;
     pub const REPEAT: u64 = 0;
     pub const SHADOW: u64 = 1;
     pub const BLOCKS: u64 = 4;
@@ -26,6 +27,7 @@ pub(super) struct Inputs {
     letters: Texture,
     grove: Texture,
     ridge_mask: Texture,
+    twilight: Texture,
     repeat: SamplerState,
     shadow: SamplerState,
     blocks: Buffer,
@@ -148,6 +150,10 @@ impl Inputs {
             4,
             bytemuck::cast_slice(ridge),
         )?;
+        let twilight = upload(
+            d, "Map-fixed twilight clouds", [crate::world::lighting::CLOUD_SIDE;2],
+            MTLPixelFormat::RG8Unorm, 2, crate::world::lighting::CLOUDS,
+        )?;
         let zero = [[0f32; 4]];
         let cells = if blocks.is_empty() { &zero[..] } else { blocks };
         let blocks = buffer(d, bytemuck::cast_slice(cells))
@@ -159,6 +165,7 @@ impl Inputs {
             letters,
             grove,
             ridge_mask,
+            twilight,
             repeat: sampler(d, true),
             shadow: sampler(d, false),
             blocks,
@@ -172,6 +179,7 @@ impl Inputs {
             (slot::LETTERS, &self.letters),
             (slot::GROVE, &self.grove),
             (slot::RIDGE_MASK, &self.ridge_mask),
+            (slot::TWILIGHT, &self.twilight),
         ];
         for (i, t) in textures {
             enc.set_vertex_texture(i, Some(t));

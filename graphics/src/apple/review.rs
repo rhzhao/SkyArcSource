@@ -30,7 +30,9 @@ fn capture(d: &DeviceRef, q: &CommandQueueRef, s: &mut Scene, dir: &Path) {
         assert!(s.supports_rt(), "hardware ray path required");
     }
     let flight = Session::new(0, true);
+    let tw = std::env::var_os("SKYARC_TWILIGHT_REVIEW").is_some();
     for n in (1..=40u8).chain(45..=48) {
+        if tw && n>7 { continue; }
         if !take.is_empty() && !take.contains(&n) {
             continue;
         }
@@ -48,7 +50,14 @@ fn capture(d: &DeviceRef, q: &CommandQueueRef, s: &mut Scene, dir: &Path) {
                 rays: rays && !economy,
             };
             let mut session = None;
-            if v.map {
+            if tw {
+                let (p, yaw, pitch) = crate::period::twilight_camera(n);
+                v.period = 2;
+                v.pose.p = p;
+                let rot = Quat::from_rotation_y(-yaw)*Quat::from_rotation_x(pitch);
+                v.vp = Mat4::perspective_infinite_reverse_rh(43f32.to_radians(), 1.6, 0.15)
+                    * Mat4::from_quat(rot.conjugate());
+            } else if v.map {
                 let (poses, index, id) = if n >= 45 {
                     v.period = if n % 2 == 1 { 1 } else { 2 };
                     (
@@ -161,7 +170,7 @@ fn capture(d: &DeviceRef, q: &CommandQueueRef, s: &mut Scene, dir: &Path) {
                 (end - start) * 1000.
             };
             let mut png = png::Encoder::new(
-                std::fs::File::create(dir.join(format!("{n:02}.png"))).unwrap(),
+                std::fs::File::create(dir.join(format!("{}{n:02}.png", if tw {"TW"} else {""}))).unwrap(),
                 1024,
                 640,
             );
@@ -565,7 +574,7 @@ fn shader_cycle() {
     ids.dedup();
     let variants = env::var("SKYARC_CANDIDATES").unwrap();
     assert!(!variants.is_empty());
-    if mode != "time" {
+    if counters {
         assert_eq!(
             variants.len(),
             1,
@@ -597,6 +606,7 @@ fn shader_cycle() {
         let q = d.new_command_queue();
         let mut scene = Scene::build(&d, &q, Default::default()).unwrap();
         assert!(scene.supports_rt());
+        scene.use_reference();
         let t = Targets::new(&d, [1536, 1081]).unwrap();
         if counters {
             setup_passes(&d);
@@ -611,8 +621,8 @@ fn shader_cycle() {
                 continue;
             }
             for candidate in variants.chars() {
-                assert!("ANTCBHXZY".contains(candidate));
-                let name = if "NT".contains(candidate) {
+                assert!("ADZBNTVRWUIOPFXSK78CGHJLMEQY".contains(candidate));
+                let name = if false {
                     format!("{candidate}{period}")
                 } else {
                     candidate.to_string()
@@ -669,8 +679,8 @@ fn shader_cycle() {
                         let u =
                             super::frame::make(vp, eye, &v.pose, Some(&flight), t.size, time, 1, 0);
                         assert_eq!(u.optics[..2], [1., 1.]);
-                        assert_eq!(u.sun[3], [1., 0.24, 0.12, 0.][period]);
-                        assert_eq!(u.canopy_origin[3], if period == 2 { 31. } else { 0. });
+                        assert_eq!(u.sun[3], [1., 0.24, 0., 0.][period]);
+                        assert_eq!(u.canopy_origin[3], if period == 2 { 23. } else { 0. });
                         for rep in 0..reps {
                             let order: &[bool] = if mode != "time" {
                                 &[true]
@@ -681,10 +691,12 @@ fn shader_cycle() {
                             };
                             for (slot, &use_other) in order.iter().enumerate() {
                                 let tag = if use_other { candidate } else { 'A' };
+                                scene.isolation = tag as u8;
+                                scene.invalidate_shadows();
                                 if let Some(o) = other.as_mut().filter(|_| use_other) {
                                     scene.swap_experiment(o);
                                 }
-                                let warm: usize = if frames == 1 { 0 } else { 3 };
+                                let warm: usize = 3;
                                 for idx in 0..(warm + frames) {
                                     objc::rc::autoreleasepool(|| {
                                         let now = Instant::now();
@@ -699,7 +711,7 @@ fn shader_cycle() {
                                         );
                                         let cpu = now.elapsed().as_secs_f64() * 1e3;
                                         assert!(!scene.streaming(), "unsettled terrain at {id}");
-                                        let read = (frames == 1).then(|| {
+                                        let read = (frames == 1 && idx == warm).then(|| {
                                             SampledFrame::take(
                                                 &d,
                                                 cmd,

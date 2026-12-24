@@ -44,7 +44,11 @@ fn terrain_irradiance(p:vec3f,n:vec3f)->vec3f{
 fn architectural_surface(part:f32)->bool{
  return part==1. || part==3. || part==3.5 || part==8. || part==9. || part==85.;
 }
-fn land_radiance(albedo:vec3f,p:vec3f,n:vec3f,dist:f32,visibility:f32,part:f32,transfer:vec3f)->vec3f{
+fn land_radiance(albedo:vec3f,p:vec3f,n:vec3f,dist:f32,sunlit:f32,part:f32,transfer:vec3f)->vec3f{
+ // Twilight: every receiver is in the uniform solar umbra. No incidence,
+ // beam or shadow pattern; sky fill and contact darkening are kept.
+ let nosun=no_direct_sun();
+ let visibility=select(sunlit,0.,nosun);
  let up=sat(n.y);
  let day=g.sun.w;
  let wet=sat(g.climate.x-1.);
@@ -68,7 +72,7 @@ fn land_radiance(albedo:vec3f,p:vec3f,n:vec3f,dist:f32,visibility:f32,part:f32,t
       ambient+=pigment*fill*(.29*blend*(1.-up)/(1.+dh*.026));
     }
  }
- let incidence=sat(dot(n,g.sun.xyz));
+ let incidence=select(sat(dot(n,g.sun.xyz)),0.,nosun);
  if architectural_surface(part) {
     let side=(1.-up)*sat(1.-g.climate.x*.39);
     ambient*=mix(vec3f(1.),vec3f(.84,.94,1.06),side*(1.-smoothstep(0.,.42,incidence*visibility)));
@@ -104,7 +108,7 @@ fn water_reflection_visibility(local:vec3f)->f32 {
 
 // Elevated and inland water uses the same scene as the ocean.
 fn water_radiance(p:vec3f,r:vec3f,dist:f32)->vec3f{
- let sky=skyBase(vec3f(r.x,max(.018,r.y),r.z));
+ let sky=sky_from(p,vec3f(r.x,max(.018,r.y),r.z));
  if g.optics.x<.5 || g.origin.w>.5 || dist>=3900. || r.y<=0. {return sky;}
  let hit=scene_ray(p+vec3f(0.,.04,0.),r,dist*.001,dist,true);
  return mix(sky,hit.rgb,hit.weight*(1.-smoothstep(2350.,3900.,dist)));

@@ -2,7 +2,7 @@
 //! screen rectangle fails for narrow sea channels and for repeat-addressed
 //! water taps. Instead build a union of possible taps, then occlude its
 //! complement in reverse Z. Never crop or rescale the actual projection.
-use crate::world::{NODES, SPAN};
+use crate::world::{Tile, NODES, SPAN};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
 const W: usize = 64;
@@ -103,17 +103,19 @@ impl Cover {
         dim: [u32; 2],
         cutoff: f32,
         out: &mut Vec<[f32; 4]>,
-    ) {
+    ) -> Rows {
         out.clear();
         // Below 334 px a horizontal bilinear footprint after smudging can
         // wrap to the opposite edge. Keep the full mirror in small windows.
         if !eye.is_finite()
+            || !vp.is_finite()
+            || !local.is_finite()
             || !self.above(eye)
             || dim[0] < 384
             || dim[1] < 192
             || local.length_squared() > 256. * 256.
         {
-            return;
+            return Rows::full(dim);
         }
         // Camera-relative coordinates avoid subtracting the entire world
         // position. Homogeneous directions are affine across the image.
@@ -124,7 +126,7 @@ impl Cover {
         };
         let d = dir(0., 0.);
         if !d.is_finite() || !(0.98..1.02).contains(&d.length()) {
-            return;
+            return Rows::full(dim);
         }
         let dx = dir(1., 0.) - d;
         let dy = dir(0., 1.) - d;
@@ -179,6 +181,108 @@ impl Cover {
         rows[0] = u64::MAX;
         rows[H - 1] = u64::MAX;
         rectangles(&rows, out);
+        Rows { kept: rows, dim }
+    }
+}
+
+/// One bit per potentially sampled cell, in exactly the order used by
+/// `rectangles`. Returned by value so a skipped mask cannot reuse an old one.
+pub(super) struct Rows {
+    kept: [u64; H],
+    dim: [u32; 2],
+}
+
+impl Rows {
+    fn full(dim: [u32; 2]) -> Self {
+        Self {
+            kept: [u64::MAX; H],
+            dim,
+        }
+    }
+
+    /// Use the *reflected* vertex uniforms. The mask itself was generated
+    /// with the main camera, but it occludes draws made with the mirror VP.
+    pub(super) fn project(self, vp: Mat4, origin: Vec3) -> Option<TileCull> {
+        let z = vp.row(2);
+        if self.kept.iter().all(|&r| r == u64::MAX)
+            || !origin.is_finite()
+            || !vp.is_finite()
+            || z.truncate() != Vec3::ZERO
+            || z.w <= 0.
+        {
+            return None;
+        }
+        // Metal raster rows start at the top. Flip clip Y exactly once.
+        let x = vp.row(0).truncate();
+        let y = -vp.row(1).truncate();
+        let w = vp.row(3).truncate();
+        let ww = w.length_squared();
+        if !(0.98..1.02).contains(&ww) {
+            return None;
+        }
+        Some(TileCull {
+            kept: self.kept,
+            vp,
+            origin,
+            aa: Vec2::new(x.length_squared(), y.length_squared()),
+            aw: Vec2::new(x.dot(w), y.dot(w)),
+            ww,
+            w_len: ww.sqrt(),
+            // Two extra mirror pixels on each edge for raster rounding.
+            guard: Vec2::new(4. / self.dim[0] as f32, 4. / self.dim[1] as f32),
+        })
+    }
+}
+
+pub(super) struct TileCull {
+    kept: [u64; H],
+    vp: Mat4,
+    origin: Vec3,
+    aa: Vec2,
+    aw: Vec2,
+    ww: f32,
+    w_len: f32,
+    guard: Vec2,
+}
+
+impl TileCull {
+    /// Only for draws whose post-vertex-shader positions are enclosed by the
+    /// source sphere (static facades and ridges, never animated settlements).
+    pub(super) fn occludes(&self, tile: &Tile) -> bool {
+        let p = self.vp * (tile.center - self.origin).extend(1.);
+        // Cover world-space subtraction and matrix rounding. Reverse-Z cover
+        // writes 1, but equal depth passes, so retain near-plane candidates.
+        let r = tile.radius + 0.25;
+        let dw = r * self.w_len;
+        let front = p.w - dw;
+        if !p.is_finite() || !tile.radius.is_finite() || tile.radius <= 0. || front <= p.z + 1. {
+            return false;
+        }
+
+        // Project the entire sphere, including the variation in W. For each
+        // axis with row a and clip coordinate A, a projected value u requires
+        // (u*p.w - A)^2 <= r^2 * |a - u*w|^2. Solve about q = A/p.w.
+        let q = Vec2::new(p.x, -p.y) / p.w;
+        let k = r * r / (front * (p.w + dw));
+        let shift = (q * self.ww - self.aw) * k;
+        let half2 = shift * shift + (self.aa + q * (q * self.ww - 2. * self.aw)) * k;
+        let half = Vec2::new(half2.x.sqrt(), half2.y.sqrt()) + self.guard;
+        let lo = q + shift - half;
+        let hi = q + shift + half;
+        if !lo.is_finite() || !hi.is_finite() || lo.min_element() <= -1. || hi.max_element() >= 1. {
+            return false;
+        }
+        let scale = Vec2::new(W as f32, H as f32) * 0.5;
+        let a = ((lo + 1.) * scale).as_uvec2();
+        let b = ((hi + 1.) * scale).as_uvec2();
+        // Adding one can round an interior endpoint up to the grid boundary.
+        if b.x >= W as u32 || b.y >= H as u32 {
+            return false;
+        }
+        let columns = (u64::MAX << a.x) & (u64::MAX >> (W as u32 - 1 - b.x));
+        self.kept[a.y as usize..=b.y as usize]
+            .iter()
+            .all(|row| row & columns == 0)
     }
 }
 
@@ -249,6 +353,83 @@ mod tests {
             peak: vec![6.; SIZE * SIZE],
         }
     }
+    fn tile(center: Vec3, radius: f32) -> Tile {
+        Tile {
+            center,
+            radius,
+            reach: f32::INFINITY,
+            id: 0,
+            far: 0..3,
+        }
+    }
+    fn mirror(origin: Vec3, near: f32) -> Mat4 {
+        Mat4::perspective_infinite_reverse_rh(std::f32::consts::FRAC_PI_2, 1., near)
+            * Mat4::from_translation(Vec3::Y * (-2. * origin.y))
+            * Mat4::from_scale(Vec3::new(1., -1., 1.))
+    }
+    fn mask_window() -> Rows {
+        let mut rows = Rows::full([1024, 768]);
+        for row in &mut rows.kept[32..40] {
+            *row &= !(0xff_u64 << 28);
+        }
+        rows
+    }
+    #[test]
+    fn mirror_uses_world_origin_and_top_down_rows() {
+        let origin = Vec3::new(4096., 200., -2048.);
+        let center = origin + Vec3::new(0., 100., -1000.);
+        let vp = mirror(origin, 0.55);
+        let mut rows = mask_window();
+        let mut rects = vec![];
+        rectangles(&rows.kept, &mut rects);
+        // Reflected centre is at NDC (0, -0.5), grid point (32, 36).
+        assert_eq!(rects.len(), 1);
+        assert!(rects[0][1] < -0.5 && rects[0][3] > -0.5);
+        let cull = mask_window().project(vp, origin).unwrap();
+        assert!(cull.occludes(&tile(center, 80.)));
+        assert!(!cull.occludes(&tile(center, 140.)));
+        // Even one sampled cell in the interior must keep the whole draw.
+        rows.kept[35] |= 1 << 31;
+        assert!(!rows
+            .project(vp, origin)
+            .unwrap()
+            .occludes(&tile(center, 80.)));
+    }
+    #[test]
+    fn tangent_and_pixel_guard_keep_edge_samples() {
+        let vp = mirror(Vec3::ZERO, 0.55);
+        let mut rows = mask_window();
+        rows.kept[32..40].fill(0);
+        rows.kept[36] = 1 << 31;
+        rows.kept[36] |= 1 << 50;
+        let cull = rows.project(vp, Vec3::ZERO).unwrap();
+        let center = Vec3::new(10., 500., -1000.);
+        assert!(cull.occludes(&tile(center, 3.)));
+        // Its left tangent is within two pixels of column 31.
+        assert!(!cull.occludes(&tile(center, 8.)));
+        // Centre-depth projection reaches x=0.55, but the right tangent
+        // crosses into column 50 (x=0.5625) on the near side of the sphere.
+        assert!(!cull.occludes(&tile(Vec3::new(450., 500., -1000.), 100.)));
+    }
+    #[test]
+    fn near_plane_and_invalid_inputs_cannot_reject_draws() {
+        let origin = Vec3::ZERO;
+        let vp = mirror(origin, 30.);
+        let cull = mask_window().project(vp, origin).unwrap();
+        assert!(!cull.occludes(&tile(Vec3::new(0., 15., -30.), 0.1)));
+        assert!(!cull.occludes(&tile(Vec3::new(0., -15., 30.), 0.1)));
+        let center = Vec3::new(0., 500., -1000.);
+        for r in [0., -1., f32::NAN, f32::INFINITY] {
+            assert!(!cull.occludes(&tile(center, r)));
+        }
+        let bad = Vec3::splat(f32::NAN);
+        assert!(!cull.occludes(&tile(bad, 1.)));
+        assert!(mask_window().project(vp, bad).is_none());
+        assert!(mask_window().project(Mat4::IDENTITY, origin).is_none());
+        let mut invalid = vp;
+        invalid.x_axis.x = f32::INFINITY;
+        assert!(mask_window().project(invalid, origin).is_none());
+    }
     #[test]
     fn rounded_last_post_is_uncertain() {
         let edge = f32::from_bits(HALF.to_bits() - 1);
@@ -271,7 +452,7 @@ mod tests {
             ([768, 541], Vec3::X * 512., true),
         ] {
             rects.push([1.; 4]);
-            cover.mask(
+            let rows = cover.mask(
                 vp,
                 local,
                 Vec3::Y * 120.,
@@ -282,6 +463,8 @@ mod tests {
                 &mut rects,
             );
             assert_eq!(rects.is_empty(), full);
+            let origin = Vec3::Y * 120. - local;
+            assert_eq!(rows.project(mirror(origin, 0.55), origin).is_none(), full);
         }
     }
     #[test]

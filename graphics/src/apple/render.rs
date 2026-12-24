@@ -525,6 +525,7 @@ impl Renderer {
         if let Some(scene) = &mut self.scene {
             v.rays &= !self.disable_rt;
             let before = std::time::Instant::now();
+            scene.isolation = trial.as_ref().map_or(b'A', |t| t.iso);
             scene.mist_test = trial.as_ref().map(|t| t.mist_test).unwrap_or_default();
             scene.full_mirror = trial.as_ref().is_some_and(|t| t.full_mirror);
             scene.encode(
@@ -533,7 +534,9 @@ impl Renderer {
                 &s.targets,
                 &v,
                 session,
-                trial.as_ref().is_some_and(|t| t.photos || t.diagnostic),
+                trial
+                    .as_ref()
+                    .is_some_and(|t| t.photos || (t.diagnostic && !t.sweep) || (t.fixed && !t.moving) || t.entrance_settle()),
             );
             if let Some(t) = trial.as_mut() {
                 t.enc = before.elapsed().as_secs_f64() * 1e3;
@@ -577,6 +580,7 @@ impl Renderer {
         enc.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
         enc.end_encoding();
         if let Some(t) = trial.as_mut() {
+            t.tele=self.scene.as_ref().map_or([0;6],Scene::telemetry);
             t.observe(
                 cmd,
                 drawable,
@@ -590,6 +594,9 @@ impl Renderer {
             );
         }
         cmd.present_drawable(drawable);
+        if let Some(t) = trial.as_mut() {
+            t.committed(); // entrance020-03
+        }
         cmd.commit();
         // Track only committed work; a frame dropped for lack of a drawable
         // never reaches the GPU and must not pin the HUD texture.

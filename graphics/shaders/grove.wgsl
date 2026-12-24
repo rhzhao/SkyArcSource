@@ -1,6 +1,9 @@
 // Terrain xy carries the horizon mask and zw the day and evening
 // canopy masks. Suppress the latter before the tiles stream out.
 fn grove_occlusion(c:vec4f,p:vec3f)->f32{
+    // Both layers are baked solar shadows. Twilight has no direct sun, so
+    // no horizon or canopy shadow. Night keeps its previous payload.
+    if no_direct_sun() && !at_night() {return 0.;}
     let layers=select(c.yw,c.xz,g.sun.w>.5);
     let dist=length(p-g.origin.xyz-g.eye.xyz);
     let reach=smoothstep(360.,620.,dist)*(1.-smoothstep(2880.,4540.,dist));
@@ -103,6 +106,14 @@ fn grove_occlusion(c:vec4f,p:vec3f)->f32{
     let n=normalize(point/scale);
     let pos=s.p+g.origin.xyz+(point-s.n)*scale;
     if at_night(){return tonemap(fog(pigment*vec3f(.014,.036,.078)*(.71+.29*point.y),s.p));}
+    if afterglow(){
+        let h=sat(.54+.46*point.y);
+        let fillSky=vec3f(.174,.225,.272)*(.76+.24*sat(n.y))+.051;
+        let tint=smoothstep(.69,.92,k)*smoothstep(.41,.76,h);
+        let colour=mix(pigment,pigment*vec3f(1.42,1.06,.77),tint);
+        let ambient=late_fill()*fillSky*(1.-twilight()*.55);
+        return tonemap(fog(colour*ambient*(.73+.41*h),s.p));
+    }
     let incidence=dot(n,g.sun.xyz);
     let key=sq(sat((incidence+.28)/1.28))*.52+.69*sat(incidence);
     let height=sat(.54+.46*point.y);

@@ -179,6 +179,7 @@ impl Pose {
     }
 }
 /// Shared by the physical device and the offline Metal reference.
+#[cfg(feature = "apple-native")]
 pub fn fly(s: &mut crate::session::Session, i: usize, t: f32) {
     let time = t + start(i);
     let ticks = 2 + ((time + 2.) * 120.).round() as u32;

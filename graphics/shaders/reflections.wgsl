@@ -106,7 +106,8 @@ fn relief_hit(p:vec3f,r:vec3f,best:Bounce,water:bool)->Bounce{
        let variation=noise(h.xz*.0059)+.46*noise(h.xz*.023);
        let snow=snow_coverage(h.xz,level);
        let albedo=mix(mix(slope_albedo(h.xz,min(970.,level)),vec3f(.173,.162,.161),rock),vec3f(.73,.81,.87),snow);
-       var sun=sat(dot(n,g.sun.xyz));
+       // No direct sun in twilight: skip the solar ridge mask as well.
+       var sun=select(sat(dot(n,g.sun.xyz)),0.,no_direct_sun());
        if water && period_has(PERIOD_SUNSET_RIDGES) && sun>0. {
           // A lit lake may reflect a slope in the lee of another ridge.
           // Sample at the refined terrain hit, including half-texel centres.

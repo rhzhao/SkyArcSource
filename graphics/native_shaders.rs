@@ -32,7 +32,7 @@ fn scene(rt: bool) -> String {
     source.push_str(section(&sun, "fn crown_angle(", "fn crown_sun("));
     if rt {
         source.push_str(r#"
- @group(0) @binding(10) var<uniform> nativeScene:vec4f;
+ @group(0) @binding(15) var<uniform> nativeScene:vec4f;
  @group(0) @binding(11) var<storage,read> surfaceColors:array<vec4f>;
  @group(0) @binding(12) var<uniform> nativeRelief:vec4f;
  @group(0) @binding(13) var<uniform> nativeVehicle:vec4f;
@@ -170,8 +170,8 @@ fn scene(rt: bool) -> String {
  // comes from the far side of the lake and can still show a bright facade.
  ("let shade_lake=mix(select(.26,.115,period_has(PERIOD_LIT_WATER)),1.,light*vis);","let shade_lake=mix(select(.46,.24,period_has(PERIOD_LIT_WATER)),1.,sat(light*vis));"),
  ("let shore=water_radiance(p,mirror_ray,dist)*exposure;", "let shore=water_radiance(p,mirror_ray,dist)*mix(1.,exposure,.14+.6*rapid);"),
- ("let packed=u32(blocks[cell.x+768u*cell.y].w);", "let bounds=blocks[cell.x+768u*cell.y].zw;let limits=u32(bounds.x);let packed=select(select(limits>>12u,limits&4095u,g.sun.w>.5),u32(bounds.y)>>12u,sunset());"),
- ("let reflectedSky=city_reflection(p,n,paneRay,footprint,window_sky(paneRay,light*vis*sat(dot(n,g.sun.xyz))));", "var reflectedSky=vec3f(0.); if window>0. {reflectedSky=city_reflection(p,n,paneRay,footprint,window_sky(paneRay,light*vis*sat(dot(n,g.sun.xyz))));}"),
+ ("let packed=u32(blocks[cell.x+768u*cell.y].w);", "let limits=u32(blocks[cell.x+768u*cell.y].z);let packed=select(limits>>12u,limits&4095u,g.sun.w>.5);"),
+ ("let reflectedSky=city_reflection(p,n,paneRay,footprint,window_sky(p,paneRay,light*vis*sat(dot(n,g.sun.xyz))));", "var reflectedSky=vec3f(0.); if window>0. {reflectedSky=city_reflection(p,n,paneRay,footprint,window_sky(p,paneRay,light*vis*sat(dot(n,g.sun.xyz))));}"),
  ("parallel_field:vec4f,", "parallel_field:vec4f, leaf_center:vec4f,"),
  ("arrayLength(&blocks)", "u32(g.canopy_origin.x)"),
  ("let layers=select(c.yw,c.xz,g.sun.w>.5);","let layers=vec2f(periodShade(p,select(c.y,c.x,g.sun.w>.5)),select(c.w,c.z,g.sun.w>.5));"),
@@ -248,6 +248,7 @@ fn compile(source: &str, rt: bool) -> String {
                         "reflected",
                         "leafDepth",
                         "shock_layer",
+                        "twilight_map",
                     ]
                     .iter()
                     .position(|&s| s == name)
@@ -333,6 +334,24 @@ fn compile(source: &str, rt: bool) -> String {
 
     out
 }
+// Apply the approved D substitution to the final MSL, as in Build 189.
+// Keep every entry point, argument, hardware intersection and sampling site.
+// An emitter change that affects the function boundary must fail the build.
+fn daylight_library(mut msl: String) -> String {
+    for name in ["at_night", "period_has"] {
+        let marker = format!("\nbool {name}(\n");
+        assert_eq!(msl.matches(&marker).count(), 1, "expected unique {name}");
+        let i = msl.find(&marker).unwrap();
+        let start = i + msl[i..].find(") {\n").unwrap() + 4;
+        let end = start + msl[start..].find("\n}\n").unwrap();
+        let body = &msl[start..end];
+        assert!(body.contains("return ") && !body.contains('{') && !body.contains('}'));
+        assert!(body.contains(if name == "at_night" { "g.sun.w" } else { "g.canopy_origin.w" }));
+        msl.replace_range(start..end, "    return false;");
+    }
+    msl
+}
+
 pub(super) fn generate() {
     println!("cargo:rerun-if-changed=src/apple/lighting.wgsl");
     println!("cargo:rerun-if-changed=src/apple/condensation.wgsl");
@@ -340,11 +359,13 @@ pub(super) fn generate() {
     let dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     for (name, rt) in [("apple", false), ("hardware", true)] {
         let source = scene(rt);
-        fs::write(dir.join(format!("{name}.metal")), compile(&source, rt)).unwrap();
+        let library = compile(&source, rt);
+        fs::write(dir.join(format!("{name}.metal")), &library).unwrap();
         if rt {
+            fs::write(dir.join("daylight.metal"), daylight_library(library)).unwrap();
             // Build from the same hardware source. The runtime guard mirrors this
             // exact predicate, so a change to the WGSL must be reviewed here.
-            let predicate = "fn at_night()->bool {return g.sun.w==0.;}";
+            let predicate = "fn at_night()->bool {return g.sun.w==0.&&!sunset();}";
             assert_eq!(
                 source.matches(predicate).count(),
                 1,

@@ -15,7 +15,8 @@ fn unpack_survey(vertex:Survey)->MeshIn{
 @vertex fn ridge_vs(input:Survey)->Surface {
  let v=unpack_survey(input);
  let p=v.p-g.origin.xyz;
- let painted=vec4f(0.,0.,0.,select(v.c.y,v.c.x,g.sun.w>.5));
+ // Twilight and night: the baked solar ridge mask casts no shadow.
+ let painted=vec4f(0.,0.,0.,select(select(v.c.y,v.c.x,g.sun.w>.5),0.,no_direct_sun()));
  return Surface(g.vp*vec4f(p,1.),p,v.n,painted,v.p,0.,vec2f(0.));
 }
 // A common set of warped erosion channels, bedding planes and fracture
@@ -158,8 +159,15 @@ fn hills(s:Surface)->vec4f{
  }
  var rock=city_floor(ridge_color(p,n),p,footprint);
  if airport {rock=runway(rock,q,.5,length(s.p-g.eye.xyz),footprint);}
- let direct=sat(dot(n,g.sun.xyz))*(1.-.97*s.paint.w);
- let cloud=1.-.52*smoothstep(.42,.72,noise((p.xz+g.sun.xz*(2600.-p.y)/g.sun.y)*.0005));
+ // No direct sun (twilight): no direct term, no cloud shadow projected
+ // along a below-horizon sun. The sky fill below is unchanged.
+ let nosun=no_direct_sun();
+ var direct=0.;
+ var cloud=1.;
+ if !nosun {
+    direct=sat(dot(n,g.sun.xyz))*(1.-.97*s.paint.w);
+    cloud=1.-.52*smoothstep(.42,.72,noise((p.xz+g.sun.xz*(2600.-p.y)/max(.02,g.sun.y))*.0005));
+ }
  let dusk=twilight();
  let lit=rock*(1.-s.paint.w*.2)*(sunColor()*(direct*(1.19+.64*dusk)*cloud)+late_fill()*vec3f(.184,.225,.266)*(.67+.33*n.y)*(1.-dusk*(.51-.31*direct)));
  return tonemap(fog(lit,s.p));
@@ -172,6 +180,8 @@ fn water_light(exposure:f32)->f32{
  return mix(.18,1.,smoothstep(.045,.83,exposure));
 }
 fn water_shadow(p:vec3f)->f32{
+ // A below-horizon sun would march every ray into the terrain.
+ if no_direct_sun() {return 0.;}
  if !period_has(PERIOD_SUNSET_RIDGES) || g.optics.x>=0. {return ridge_eclipse(p);}
  // Economy has no scene rays. A few height samples at water vertices
  // approximate the silhouette of the mountains.
@@ -271,12 +281,15 @@ fn place(v:MeshIn)->Surface{
  // Preserve small derivatives on building faces even when a sightseeing
  // camera is several kilometres from the aircraft and world origin.
  let local=select(world,p-g.eye.xyz,v.part==3.5);
+ // Twilight and night: no baked or traced solar occlusion on water and rock.
  var ridge=0.;
- if v.part==7. {
-    if v.c.w<=-1. {ridge=-1.-v.c.w;}
-    else {ridge=water_shadow(world);}
+ if !no_direct_sun() {
+    if v.part==7. {
+       if v.c.w<=-1. {ridge=-1.-v.c.w;}
+       else {ridge=water_shadow(world);}
+    }
+    else if v.part==86. || v.part==89. {ridge=ridge_eclipse(world);}
  }
- else if v.part==86. || v.part==89. {ridge=ridge_eclipse(world);}
  return Surface(g.vp*vec4f(p,1.),p,normal,payload,local,v.part,vec2f(ridge,0.));
 }
 // Identical footprint to sky_world::pavement. Keep threshold numerals clear.
@@ -575,20 +588,27 @@ fn landscape(s:Surface)->vec4f{
  let runway_q=p.xz-g.pavement[0].xy;
  let airport=abs(runway_q.x+150.)<710.&&abs(runway_q.y)<2210.;
  if base&&dist>=5180.&&!airport{return hills(s);}
- var vis=flight_sun(s.p)*crown_sun(p,dist);
- if base || s.part==1. || s.part==7. || s.part==86. || s.part==89. || s.part==90. || s.part==3. {vis*=detail_sun(p,dist);}
- if g.optics.x<.5 {
-    vis*=district_shadow(s.p);
- }else if g.origin.w<.5 {
-    vis*=town_sun(p,dist);
+ // Twilight: no solar shadow rays or shadow maps. Every receiver takes the
+ // uniform umbra state (vis 0), so sky fill, contact darkening and
+ // reflections remain while the direct and cast-shadow terms vanish.
+ let nosun=no_direct_sun();
+ var vis=0.;
+ if !nosun {
+    vis=flight_sun(s.p)*crown_sun(p,dist);
+    if base || s.part==1. || s.part==7. || s.part==86. || s.part==89. || s.part==90. || s.part==3. {vis*=detail_sun(p,dist);}
+    if g.optics.x<.5 {
+       vis*=district_shadow(s.p);
+    }else if g.origin.w<.5 {
+       vis*=town_sun(p,dist);
+    }
+    if s.part==7. || s.part==86. || s.part==89. {vis*=1.-.97*s.occlusion.x;}
+    if architectural_surface(s.part) && vis>.04 && dot(n,g.sun.xyz)>.0 {
+      vis*=1.-.97*ridge_eclipse(p);
+    }
  }
- if s.part==7. || s.part==86. || s.part==89. {vis*=1.-.97*s.occlusion.x;}
  var c=s.paint.rgb;
- if architectural_surface(s.part) && vis>.04 && dot(n,g.sun.xyz)>.0 {
-   vis*=1.-.97*ridge_eclipse(p);
- }
  let shade=fbm(p.xz*.00073);
- let light=(.9+.1*shade)*sun_visibility(p);
+ let light=select((.9+.1*shade)*sun_visibility(p),1.,nosun);
  if s.part==7.{
     let a=packet(p.xz,g.eye.w,vec4f(.106,.069,.043,.026),vec4f(.198,.276,.236,.406),vec4f(-.144,-.118,-.279,.082),vec4f(3.24,1.36,4.91,.77));
     let flow=sat(s.paint.x);
@@ -636,7 +656,8 @@ fn landscape(s:Surface)->vec4f{
     if period_has(PERIOD_COAST_SPRAY) && flow<.95 && depth<4.2 && dist<1960. {
        foam=max(foam,shore_wash(p.xz,depth,dist,1.,braid)*(1.-flow));
     }
-    let exposure=select(mix(.65,1.,sat(light*vis)),water_light(light*vis),period_has(PERIOD_LIT_WATER));
+    // Reflected sky and scene keep full strength without a solar umbra.
+    let exposure=select(select(mix(.65,1.,sat(light*vis)),water_light(light*vis),period_has(PERIOD_LIT_WATER)),1.,nosun);
     let shade_lake=mix(select(.26,.115,period_has(PERIOD_LIT_WATER)),1.,light*vis);
     let shore=water_radiance(p,mirror_ray,dist)*exposure;
     let foot=abs(p.xz-vec2f(-7936.,4912.));
@@ -777,7 +798,7 @@ fn landscape(s:Surface)->vec4f{
    }
 
  }else if s.part>=90.{
-    let env=skyBase(reflect(normalize(s.p-g.eye.xyz),n));
+    let env=sky_from(p,reflect(normalize(s.p-g.eye.xyz),n));
     if s.paint.w==4.{return tonemap(fog(c*2.5,s.p));}
     if s.paint.w==3.{c=.42*c+.61*env;}
     if s.paint.w==2.{c=mix(c,env,.29);}
@@ -789,7 +810,7 @@ fn landscape(s:Surface)->vec4f{
     c*=.965+.062*noise(p.xz*3.7);
  }else if s.part==88.{
     let v=normalize(s.p-g.eye.xyz);
-    let reflected_sky=skyBase(reflect(v,n));
+    let reflected_sky=sky_from(p,reflect(v,n));
     if c.b>c.r+.06 {
       let tint=.24+.53*pow(sat(1.-abs(dot(v,n))),4.);
       let band=1.-smoothstep(.06,.23,abs(fract((p.x+p.z)*.72)-.5));
@@ -837,7 +858,7 @@ fn landscape(s:Surface)->vec4f{
     if s.paint.w==47. || s.paint.w==53. {return tonemap(fog(c*mix(4.2,.79,smoothstep(.24,.79,g.sun.w)),s.p));}
     if s.paint.w==49. {
        let ray=reflect(normalize(s.p-g.eye.xyz),n);
-       let soft=skyBase(ray)*.092+vec3f(.008,.012,.018);
+       let soft=sky_from(p,ray)*.092+vec3f(.008,.012,.018);
        return tonemap(fog(soft+c*(.34+.12*sat(n.y)),s.p));
     }
     let material=round(s.paint.w);
@@ -889,7 +910,7 @@ fn landscape(s:Surface)->vec4f{
    let window=mix(mask.x*mask.y,glazing,blur);
    let view=normalize(s.p-g.eye.xyz);
    let paneRay=reflect(view,n);
-   let reflectedSky=city_reflection(p,n,paneRay,footprint,window_sky(paneRay,light*vis*sat(dot(n,g.sun.xyz))));
+   let reflectedSky=city_reflection(p,n,paneRay,footprint,window_sky(p,paneRay,light*vis*sat(dot(n,g.sun.xyz))));
    let paneColor=vec3f(.022,.052,.079)+reflectedSky*(.086+.11*k)+.082*mix(noise(floor(uv)),.5,blur);
    let stripe=1.-smoothstep(.19,.22,abs(fract(p.y*.028+k)-.5));
    c=mix(c,paneColor,window)*(.8+.2*smoothstep(8.,62.,p.y))*(1.-.153*stripe);
@@ -957,7 +978,10 @@ fn grid_axis(v:f32)->f32{return v*(65.+v*v*(850.+v*v*v*v*35000.));}
  let depth=-bed(xy);
  let p=vec3f(xz.x,water.x*swell_depth(depth)-g.origin.y,xz.y);
  let norm=vec3f(-water.y,1.,-water.z);
- return Surface(g.vp*vec4f(p,1.),p,norm,vec4f(depth,0.,0.,0.),vec3f(xy,water.x),0.,vec2f(water_shadow(vec3f(xy.x,0.,xy.y)),sun_visibility(vec3f(xy.x,0.,xy.y))));
+ // Twilight and night: no solar occlusion query (Apple maps it to ridge_eclipse).
+ var eclipse=0.;
+ if !no_direct_sun() {eclipse=water_shadow(vec3f(xy.x,0.,xy.y));}
+ return Surface(g.vp*vec4f(p,1.),p,norm,vec4f(depth,0.,0.,0.),vec3f(xy,water.x),0.,vec2f(eclipse,sun_visibility(vec3f(xy.x,0.,xy.y))));
 }
 fn gradient(u:vec2f)->vec2f{
  let v=u*256.;
@@ -1002,7 +1026,7 @@ fn gradient(u:vec2f)->vec2f{
  let chop=(slopes+glint*catspaw*(.37+1.47*fetch+.45*broad))*select(1.,1.22,period_has(PERIOD_STRONG_WAVES));
  let n=normalize(vec3f(chop.x,1.,chop.y));
  let nv=sat(dot(n,v));let r=reflect(-v,n);
- let sky=skyBase(vec3f(r.x,max(.018,r.y),r.z));
+ let sky=sky_from(g.origin.xyz+s.p,vec3f(r.x,max(.018,r.y),r.z));
  let light=g.sun.xyz;let foamNoise=fbm(w*.52);
  if at_night(){
     let uv=clamp(s.clip.xy/g.size.xy+chop*.065*steady,vec2f(.002),vec2f(.998));
@@ -1031,7 +1055,8 @@ fn gradient(u:vec2f)->vec2f{
  var bottom=mix(vec3f(.014,.114,.105),vec3f(.105,.368,.34),smoothstep(.09,.86,kelp+.24*sand));
  if g.optics.x>.5 && depth<6. && dist<360. && depth>.05 {
     let floor=vec3f(xz.x,-depth,xz.y);
-    let reef=detail_sun(floor,dist);
+    var reef=0.;
+    if !no_direct_sun() {reef=detail_sun(floor,dist);}
     bottom*=mix(.32,1.,reef);
     if all(abs(xz-vec2f(3690.,21584.))<vec2f(44.,65.)) {
        let rayIn=refract(-v,n,.751);
@@ -1047,15 +1072,21 @@ fn gradient(u:vec2f)->vec2f{
  // Mean of smoothstep(-.22,.92,h) over the swell field at that amplitude
  // (offline fit of waves.wgsl, max error .001): .097 flat, .336 full swell.
  let crest=mix(smoothstep(-.22,.92,s.local.z),.097+.336*swellSq/(swellSq+.4),aerial);
- let scattering=vec3f(.005,.087,.066)*crest*(.38+sat(dot(v,-light)));
+ // Twilight: no forward sun scatter, shadow rays or solar umbra pattern.
+ // Body and foam take the uniform umbra; reflections keep full exposure.
+ let nosun=no_direct_sun();
+ let scattering=vec3f(.005,.087,.066)*crest*(.38+select(sat(dot(v,-light)),0.,nosun));
  // The setting sun also shades the reflected environment and foam.
- var vis=flight_sun(s.p)*(1.-.97*s.occlusion.x);
- if g.optics.x>.5 {vis*=town_sun(g.origin.xyz+s.p,dist);}
- else {vis*=district_shadow(s.p);}
- let water_world=g.origin.xyz+s.p;
- if depth<24. {vis*=detail_sun(water_world,dist)*crown_sun(water_world,dist);}
+ var vis=0.;
+ if !nosun {
+    vis=flight_sun(s.p)*(1.-.97*s.occlusion.x);
+    if g.optics.x>.5 {vis*=town_sun(g.origin.xyz+s.p,dist);}
+    else {vis*=district_shadow(s.p);}
+    let water_world=g.origin.xyz+s.p;
+    if depth<24. {vis*=detail_sun(water_world,dist)*crown_sun(water_world,dist);}
+ }
  let direct=vis*s.occlusion.y;
- let exposure=select(1.,water_light(direct),period_has(PERIOD_LIT_WATER));
+ let exposure=select(select(1.,water_light(direct),period_has(PERIOD_LIT_WATER)),1.,nosun);
  let swellTone=mix(broad,.5,.55*aerial);
  var body=(absorb*(.54+.48*swellTone)+scattering*.74)*mix(vec3f(.135,.176,.24),vec3f(1.),direct);
  var whitecap=vec3f(.784,.895,.859)*mix(.23,1.,direct);
@@ -1080,7 +1111,8 @@ fn gradient(u:vec2f)->vec2f{
  let warp=vec2f(dot(chop,vec2f(g.vp[0].x,g.vp[2].x)),dot(chop,vec2f(g.vp[0].y,g.vp[2].y)));
  let lookup=clamp(uv+warp*vec2f(.079,.134)*steady+vec2f(0.,s.local.z*.009*(1.-aerial)),vec2f(.002),vec2f(.998));
  var reflection=vec3f(0.);
- let shine=sat(dot(r,light));
+ // No solar lobe in twilight, so the mirror is not dimmed towards the sun.
+ let shine=select(sat(dot(r,light)),0.,nosun);
  // Fraction of the sun path hidden behind a mirrored island, ridge, hull or
  // building. The mirror pass writes alpha 1 for geometry and 0 for its sky
  // (clouds and haze included), so open sea in any weather keeps the glint.
@@ -1127,7 +1159,17 @@ fn gradient(u:vec2f)->vec2f{
     let bounce=mix(body,hit.rgb*exposure*select(vec3f(.77,.88,.94),mirrorTint,period_has(PERIOD_LIT_WATER)),select(spec,specular,period_has(PERIOD_LIT_WATER)));
     c=mix(c,mix(bounce,whitecap,foam),coverage);
  }
- let value=tonemap(fog(c,s.p)).rgb;
+ var value=tonemap(fog(c,s.p)).rgb;
+ let off=length(ray.xz);
+ if afterglow() && off>23500. {
+    let rd=-v;
+    if g.atmosphere.x<=0. && g.climate.x==0. {
+       let eye=g.origin.xyz+g.eye.xyz;
+       let veil=(1.-smoothstep(.0,.046,abs(rd.y)))*exp(-max(0.,eye.y)*.00144);
+       let far=mix(twilight_distance(rd,eye),marine_scatter(rd),.24*veil);
+       value=mix(value,tonemap(far).rgb,smoothstep(23500.,34500.,off));
+    }
+ }
  let baseReflect=select(.163,mix(.062,.19,smoothstep(.18,.84,1.-nv)),g.optics.x>.5);
  let factor=(1.-coverage)*water_reflection_visibility(s.p)*g.atmosphere.w*sat((baseReflect+.72*fres)*(1.-foam)*(1.-.75*smoothstep(.967,.999,shine)*(1.-blocked)));
  return vec4f(mix(value,reflection*mirrorTint*sqrt(exposure),factor),1.);

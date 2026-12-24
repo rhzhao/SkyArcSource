@@ -9,7 +9,10 @@ use crate::period::TimeOfDay;
 pub(crate) const DAY_SUN: [f32; 3] = [0.63, 0.92, 0.42];
 /// Low sun of the dusk channel. Night keeps this vector with zero intensity.
 pub(crate) const LOW_SUN: [f32; 3] = [-0.46, 0.162, -1.];
-/// Last light. Drives its own terrain, skyline, canopy and ridge masks.
+/// Same azimuth as slot 2 in Build 190. The sun is below the horizon.
+/// This direction is for scattering, never a ray to a direct light.
+pub(crate) const TWILIGHT_SUN: [f32; 3] = [-0.285, -0.038128457, -1.];
+/// Historical +4.73° reference. No current period selects this bake.
 pub(crate) const SUNSET_SUN: [f32; 3] = [-0.285, 0.086, -1.];
 
 /// Smoothstep fade by eye height above the sea, 1 at `start`, 0 at `end`.
@@ -64,9 +67,9 @@ pub(crate) mod bits {
 pub(crate) struct Look {
     /// Sun direction before normalisation.
     pub sun: [f32; 3],
-    /// `g.sun.w`. Exactly 0 means night (`at_night()` compares with ==).
+    /// `g.sun.w`. Direct intensity. Both twilight and night are unlit.
     pub intensity: f32,
-    /// Baked terrain/ridge channel. Sunset owns a separate low-sun mask.
+    /// Baked direct-light channels. Night denotes no direct-light bake.
     pub ridges: Bake,
     /// `g.atmosphere.y`: purple sunset sky, late fill and `sunset()` gate.
     pub purple_sky: f32,
@@ -128,9 +131,9 @@ pub(crate) const fn look(time: TimeOfDay) -> Look {
             mirror_fallback: MIRROR_FALLBACK,
         },
         TimeOfDay::Sunset => Look {
-            sun: SUNSET_SUN,
-            intensity: 0.12,
-            ridges: Bake::Sunset,
+            sun: TWILIGHT_SUN,
+            intensity: 0.,
+            ridges: Bake::Night,
             purple_sky: 1.,
             lit_water: true,
             strong_waves: true,
@@ -185,9 +188,22 @@ mod tests {
             let sunset = t == TimeOfDay::Sunset;
             assert_eq!(l.bits() != 0, sunset);
             assert_eq!(l.purple_sky == 1., sunset);
-            assert_eq!(l.intensity == 0., t == TimeOfDay::Night);
+            assert_eq!(l.intensity == 0., sunset || t == TimeOfDay::Night);
         }
-        assert_eq!(look(TimeOfDay::Sunset).bits(), 31);
+        assert_eq!(look(TimeOfDay::Sunset).bits(), 23);
+    }
+
+    #[test]
+    fn twilight_direction_does_not_select_a_direct_bake() {
+        let t = TimeOfDay::Sunset;
+        let l = t.look();
+        let [x, y, z] = sun_unit(&l).unwrap();
+        assert!((y.asin().to_degrees() + 2.1).abs() < 0.001);
+        assert!((x.atan2(-z).to_degrees() + 15.91).abs() < 0.02);
+        assert!(!t.direct_sun() && t != TimeOfDay::Night);
+        assert!(!l.ridges.needs(true) && !l.ridges.needs(false));
+        assert_eq!(l.bits() & bits::SUNSET_RIDGES, 0);
+        assert!(l.lit_water && l.strong_waves && l.coast_spray);
     }
 
     // Unit sun as uploaded to `g.sun.xyz` (same arithmetic as glam's
@@ -211,7 +227,7 @@ mod tests {
         match t {
             TimeOfDay::Day => "day",
             TimeOfDay::Dusk => "dusk",
-            TimeOfDay::Sunset => "sunset",
+            TimeOfDay::Sunset => "twilight",
             TimeOfDay::Night => "night",
         }
     }
@@ -233,7 +249,7 @@ mod tests {
         let rows: [Row; 4] = [
             (TimeOfDay::Day, DAY_SUN, 1., Bake::Sun(true), 0., [false; 3], (540., 1050.), (1180., 1900.), 0),
             (TimeOfDay::Dusk, LOW_SUN, 0.24, Bake::Sun(false), 0., [false; 3], (540., 1050.), (1180., 1900.), 0),
-            (TimeOfDay::Sunset, SUNSET_SUN, 0.12, Bake::Sunset, 1., [true; 3], (540., 1050.), (1180., 1900.), 31),
+            (TimeOfDay::Sunset, TWILIGHT_SUN, 0., Bake::Night, 1., [true; 3], (540., 1050.), (1180., 1900.), 23),
             (TimeOfDay::Night, LOW_SUN, 0., Bake::Night, 0., [false; 3], (540., 1050.), (540., 1050.), 0),
         ];
         assert_eq!(DAY_SUN, [0.63, 0.92, 0.42]);

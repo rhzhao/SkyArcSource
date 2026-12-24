@@ -50,7 +50,7 @@
 // A local receiver needs a small slope-dependent offset and a single
 // bilinear comparison. Only distant receivers need the expanding solar disc.
 fn fuselage_sun(p:vec3f,n:vec3f,nl:f32)->f32{
- if at_night(){return 1.;}
+ if no_direct_sun(){return 1.;}
  let pitch=24./f32(textureDimensions(shadow_tex).x);
  let v=g.light*vec4f(p+n*pitch*(1.14-.55*nl),1.);
  let uv=.5+v.xy*vec2f(.5,-.5);
@@ -59,7 +59,7 @@ fn fuselage_sun(p:vec3f,n:vec3f,nl:f32)->f32{
  return smoothstep(.08,.92,lit);
 }
 fn flight_sun(local:vec3f)->f32{
- if g.canopy_origin.z>.5 || at_night(){return 1.;}
+ if g.canopy_origin.z>.5 || no_direct_sun(){return 1.;}
  let sun=g.sun.xyz;
  let depth=-dot(local,sun);
  let radial=local+depth*sun;
@@ -88,7 +88,7 @@ fn flight_sun(local:vec3f)->f32{
 // Stable, bounded visibility queries for architecture. Cell headers contain
 // a conservative upper bound over the sunward corridor, including empty cells.
 fn town_sun(p:vec3f,dist:f32)->f32{
- if at_night(){return 1.;}
+ if no_direct_sun(){return 1.;}
  // All callers use scene rays. Economy and preview use district_shadow directly.
  if dist>3250. || any(abs(p.xz)>=vec2f(24576.)){return 1.;}
  let cell=vec2u((p.xz+24576.)/64.);
@@ -102,7 +102,7 @@ fn town_sun(p:vec3f,dist:f32)->f32{
 // Sky-facing visibility for water, where the terrain vertex mask is not
 // available. The longer dusk ray reaches across the valley to the next ridge.
 fn ridge_eclipse(p:vec3f)->f32{
- if g.optics.x<0. || at_night(){return 0.;}
+ if g.optics.x<0. || no_direct_sun(){return 0.;}
  let cell=vec2i(floor((p.xz+vec2f(2048.,7168.))/64.));
  if all(cell>=vec2i(0)) && all(cell<vec2i(128)){
     let h=blocks[arrayLength(&blocks)-16384u+u32(cell.x+128*cell.y)];
@@ -126,11 +126,11 @@ fn crown_angle(root:vec3f)->f32{
  return 6.2831853*fract(dot(root.xz,vec2f(.12371,.39453)));
 }
 fn crown_sun(p:vec3f,dist:f32)->f32{
- if at_night(){return 1.;}
+ if no_direct_sun(){return 1.;}
  return canopy_visibility(p,dist,vec3f(1e6));
 }
 fn canopy_visibility(p:vec3f,dist:f32,owner:vec3f)->f32{
- if g.optics.x<0. {return 1.;}
+ if no_direct_sun() || g.optics.x<0. {return 1.;}
  if dist>=620. || p.y>1450. || g.origin.w>.5 {return 1.;}
  let sun=g.sun.xyz;
  let right=normalize(cross(sun,vec3f(0.,1.,0.)));
@@ -175,7 +175,7 @@ fn canopy_visibility(p:vec3f,dist:f32,owner:vec3f)->f32{
 // Groups 6 and 7 hold static world triangles. Each triangle keeps its
 // actual silhouette, including thin reef branches and open hangar doors.
 fn detail_sun(p:vec3f,dist:f32)->f32{
- if at_night(){return 1.;}
+ if no_direct_sun(){return 1.;}
  if g.optics.x<.5 || dist>1650. || g.origin.w>.5 {return 1.;}
  let field=all(abs(p.xz-g.pavement[0].xy)<vec2f(850.,2580.));
  let inland=p.x>3500. && p.x<10200. && p.z< -500. && p.z> -8600.;

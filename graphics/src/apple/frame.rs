@@ -106,7 +106,7 @@ pub(super) fn make(
     let map = session.is_none();
     let cabin = camera == CABIN;
     let quad = session.is_some_and(Session::is_quad);
-    let night = time == TimeOfDay::Night;
+    let direct = time.direct_sun();
     let look = time.look();
     let sun = time.sun();
     let visibility = session.map_or(0., Session::visibility_m);
@@ -143,7 +143,7 @@ pub(super) fn make(
         atmosphere: [
             visibility,
             look.purple_sky,
-            if night || quality == ECONOMY {
+            if !direct || quality == ECONOMY {
                 0.
             } else {
                 world::lighting::eclipse(s.p, sun)
@@ -291,7 +291,7 @@ mod tests {
                 assert_eq!(u.page, [0.; 4]);
                 assert_eq!(u.pavement, sky_world::FIELD);
                 assert_eq!(u.parallel_field, sky_world::PARALLEL);
-                if quality == -1 || time == TimeOfDay::Night {
+                if quality == -1 || !time.direct_sun() {
                     assert_eq!(u.atmosphere[2], 0.);
                 }
             }

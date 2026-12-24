@@ -168,7 +168,7 @@ impl Draw {
                 if settings.time_of_day == crate::gpu::TimeOfDay::Night {
                     "NIGHT"
                 } else if settings.time_of_day == crate::gpu::TimeOfDay::Sunset {
-                    "SUNSET"
+                    "TWILIGHT"
                 } else if settings.time_of_day.daylight() {
                     "DAYLIGHT"
                 } else {

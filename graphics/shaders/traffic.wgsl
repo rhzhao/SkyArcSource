@@ -11,9 +11,13 @@ fn car_rot(q:vec4f,v:vec3f)->vec3f{
 }
 @fragment fn traffic_fs(s:Surface)->@location(0) vec4f{
  let n=normalize(s.n);
- var direct=flight_sun(s.p)*crown_sun(g.origin.xyz+s.p,length(s.p-g.eye.xyz));
- if g.optics.x>.5 {direct*=town_sun(g.origin.xyz+s.p,length(s.p-g.eye.xyz));}
- else {direct*=district_shadow(s.p);}
+ // Twilight: no solar shadow queries and no direct or glint term.
+ var direct=0.;
+ if !no_direct_sun() {
+    direct=flight_sun(s.p)*crown_sun(g.origin.xyz+s.p,length(s.p-g.eye.xyz));
+    if g.optics.x>.5 {direct*=town_sun(g.origin.xyz+s.p,length(s.p-g.eye.xyz));}
+    else {direct*=district_shadow(s.p);}
+ }
  let sun=sat(dot(n,g.sun.xyz))*direct;
  let kind=s.paint.w;
  let view=normalize(s.p-g.eye.xyz);

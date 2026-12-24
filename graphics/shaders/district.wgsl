@@ -116,10 +116,10 @@ fn district_road(tag:f32,a:vec3f,p:vec3f,fp:f32)->vec3f{
 }
 // Atmospheric sky stays visible in shade. Only the solar disc and its
 // narrow halo depend on an unblocked ray from the pane towards the sun.
-fn window_sky(dir:vec3f,exposure:f32)->vec3f{
+fn window_sky(p:vec3f,dir:vec3f,exposure:f32)->vec3f{
  let a=sat(dot(dir,g.sun.xyz));
  let disc=.454*pow(a,23.)+.81*pow(a,162.)+1.02*pow(a,920.);
- return max(vec3f(0.),skyBase(dir)-sunColor()*disc*(1.-sat(exposure)));
+ return max(vec3f(0.),sky_from(p,dir)-sunColor()*disc*(1.-sat(exposure)));
 }
 fn district_paving(a:vec4f,p:vec3f,fp:f32,n:vec3f,light:f32)->vec3f{
  let k=round(a.w);
@@ -163,7 +163,7 @@ fn district_paving(a:vec4f,p:vec3f,fp:f32,n:vec3f,light:f32)->vec3f{
    let fresnel=.041+.122*pow(1.-sat(dot(-ray,ripple)),3.);
    let wall=smoothstep(.76,1.,abs(a.y));
    let river=select(vec3f(.014,.077,.071),vec3f(.031,.017,.039),period_has(PERIOD_LIT_WATER));
-   return (river*(.72+.43*a0+.19*a1)*mix(.23,1.,light)+reflected*(fresnel+select(0.,.107,period_has(PERIOD_LIT_WATER)))*select(1.,water_light(light),period_has(PERIOD_LIT_WATER)))*(1.-.46*wall);
+   return (river*(.72+.43*a0+.19*a1)*mix(.23,1.,light)+reflected*(fresnel+select(0.,.107,period_has(PERIOD_LIT_WATER)))*select(select(1.,water_light(light),period_has(PERIOD_LIT_WATER)),1.,no_direct_sun()))*(1.-.46*wall);
  }
  let near=1.-smoothstep(.35,1.8,fp);
  if k>=1.&&k<=5.&&abs(n.y)<.58{
@@ -186,8 +186,8 @@ fn district_paving(a:vec4f,p:vec3f,fp:f32,n:vec3f,light:f32)->vec3f{
    let fade=smoothstep(.75,3.8,fp);
    let mask=mix(band.x*band.y,w.x*w.y*4.,fade);
    let dir=reflect(normalize(p-g.origin.xyz-g.eye.xyz),n);
-   let exposure=sat(dot(n,g.sun.xyz))*light;
-   let sky=window_sky(dir,exposure);
+   let exposure=select(sat(dot(n,g.sun.xyz))*light,0.,no_direct_sun());
+   let sky=window_sky(p,dir,exposure);
    let room=mix(noise(floor(cells)),.5,fade);
    let room_cluster=noise(floor(cells*vec2f(.25,.5))+vec2f(k,12.));
    let level=noise(vec2f(floor(cells.y),k*7.14));
@@ -270,9 +270,11 @@ fn district_paving(a:vec4f,p:vec3f,fp:f32,n:vec3f,light:f32)->vec3f{
 fn facade_glass(p:vec3f,n:vec3f,tint:vec3f,light:f32,fp:f32,framed:bool)->vec3f{
  let eyeRay=normalize(p-g.origin.xyz-g.eye.xyz);
  let ray=reflect(eyeRay,n);
- let exposure=light*sat(dot(n,g.sun.xyz));
- var environment=window_sky(ray,exposure);
- if g.optics.x>.5 && ray.y>.025 {
+ // Twilight: reflections stay, the sunlit-pane and gloss terms go to zero.
+ let nosun=no_direct_sun();
+ let exposure=select(light*sat(dot(n,g.sun.xyz)),0.,nosun);
+ var environment=window_sky(p,ray,exposure);
+ if g.optics.x>.5 && ray.y>.025 && !afterglow() {
     let cloud=mass(wind_coord(p+ray*max(1.,(2450.-p.y)/ray.y)));
     environment=mix(environment,vec3f(.69,.74,.79)*(.44+.56*g.sun.w),.64*smoothstep(.43,.68,cloud+.035*g.climate.x));
  }
@@ -290,7 +292,7 @@ fn facade_glass(p:vec3f,n:vec3f,tint:vec3f,light:f32,fp:f32,framed:bool)->vec3f{
  }
  let env=city_reflection(p,n,ray,fp,environment);
  let fresnel=.055+.945*pow(1.-sat(abs(dot(eyeRay,n))),5.);
- let gloss=pow(sat(dot(ray,g.sun.xyz)),1650./(1.+min(fp,3.)*2.));
+ let gloss=select(pow(sat(dot(ray,g.sun.xyz)),1650./(1.+min(fp,3.)*2.)),0.,nosun);
  let back=tint*(.28+.23*g.sun.w)+vec3f(.009,.016,.021);
  // Recessed smoke and bronze sashes reveal a dark interior head-on.
  let clear=1.-smoothstep(.049,.084,tint.r);
@@ -433,7 +435,8 @@ fn kovik_surface(k:f32,albedo:vec3f,p:vec3f,n:vec3f,d:f32,fp:f32,sun:f32)->vec3f
  let finish=albedo*(.92+.16*noise(vec2f(u,p.y)*.28))*(1.-.24*lintel*(1.-blur));
  let plaster=land_radiance(mix(finish,frames,casing),p,n,d,sun,3.5,albedo);
  let cell=mix(noise(floor(uv)+floor(p.xz*.021)),.5,blur);
- let aperture=vec3f(.02,.044,.066)*(.56+cell)*(1.+sat(dot(n,g.sun.xyz))*sun*.35);
- let sash=frames*(.135+.68*sun*sat(dot(n,g.sun.xyz)));
+ let facing=select(sat(dot(n,g.sun.xyz))*sun,0.,no_direct_sun());
+ let aperture=vec3f(.02,.044,.066)*(.56+cell)*(1.+facing*.35);
+ let sash=frames*(.135+.68*facing);
  return mix(plaster,mix(aperture,sash,wood),mask);
 }

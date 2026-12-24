@@ -95,7 +95,7 @@ impl Game {
             opt: Settings {
                 time_of_day: if flags("--night") {
                     gpu::TimeOfDay::Night
-                } else if flags("--sunset") {
+                } else if flags("--sunset") || flags("--twilight") {
                     gpu::TimeOfDay::Sunset
                 } else {
                     flags("--day").into()

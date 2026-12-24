@@ -108,10 +108,13 @@ fn mist_volume(rd:vec3f,stop:f32,px:vec2f)->MistPixel{
  var p=eye+v*(start+dt*offset);
  var remain=1.;var col=vec3f(0.);
  let to_sun=(basis*vec4f(g.sun.xyz,0.)).xyz;
- let glare=pow(sat(dot(rd,g.sun.xyz)),5.);
- let moist=1.+.127*g.climate.x;
  let night=at_night();
- let sun=sunColor();
+ // Twilight: no solar glare or rim. The vapour stays visible, lit by the
+ // twilight sky through horizon() instead of the zero sun colour.
+ let dim=no_direct_sun() && !night;
+ let glare=select(pow(sat(dot(rd,g.sun.xyz)),5.),0.,dim);
+ let moist=1.+.127*g.climate.x;
+ let sun=select(sunColor(),horizon()*2.,dim);
  for (var i=0;i<steps;i++){
     let d=condensate(p);
     if d>.003{
@@ -120,7 +123,7 @@ fn mist_volume(rd:vec3f,stop:f32,px:vec2f)->MistPixel{
 
        let extinction=1.-exp(-d*dt*1.15*moist);
        if !night {
-       let face=dot(normalize(vec3f(p.xy,.34)),to_sun);
+       let face=select(dot(normalize(vec3f(p.xy,.34)),to_sun),0.,dim);
        let silhouette=smoothstep(.04,.31,d)*(1.-smoothstep(.32,.79,d));
        let selfShade=select(0.,.105*sat(d)*sat(1.2-p.y*.53),wing_only);
        let light=sat(.36+p.y*.043+.42*glare+.197*(1.-d)+.162*face-selfShade);
@@ -164,6 +167,7 @@ struct Eddy{
  let shear=exp(-16.*sq(s.uv.y+.64*curl));
  let depth=(.70*exp(-4.3*edge*edge)+.27*braid+.16*shear)*(1.-smoothstep(.57,1.,abs(s.uv.x))*.58);
 
- let light=mix(vec3f(.66,.78,.86),sunColor()*1.18,.5+.35*n);
+ // Twilight: sky-lit vortex core instead of the zero sun colour.
+ let light=mix(vec3f(.66,.78,.86),select(sunColor()*1.18,horizon()*2.,no_direct_sun() && !at_night()),.5+.35*n);
  return vec4f(select(light,tonemap(NIGHT_CLOUD*(1.+.5*n)).rgb,at_night()),sat(s.gain.x*depth*(.62+.59*n)));
 }

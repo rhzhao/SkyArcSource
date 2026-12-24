@@ -86,7 +86,12 @@ fn mirror_weight(height: f32, time: TimeOfDay, rays: bool) -> f32 {
 #[test]
 fn mirror_fades_before_the_pass_stops() {
     for time in [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset, TimeOfDay::Night] {
-        assert_eq!(time.sun(), time.bake().direction(time.daylight()));
+        if time == TimeOfDay::Sunset {
+            assert!(!time.direct_sun() && time.sun().y < 0.);
+            assert_eq!(time.bake(), TimeOfDay::Night.bake());
+        } else {
+            assert_eq!(time.sun(), time.bake().direction(time.daylight()));
+        }
         assert_eq!(mirror_weight(800., time, true), mirror_weight(800., TimeOfDay::Night, true));
         assert!(mirror_weight(1051., time, true) == 0. && mirror_weight(539., time, true) == 1.);
         for rays in [true, false] {
@@ -494,6 +499,7 @@ struct SceneBindings {
     grove:w::TextureView,
     flight_bvh:w::Buffer,
     ridge_mask:w::TextureView,
+    twilight:w::TextureView,
 }
 impl SceneBindings {
     fn group(&self,d:&w::Device,frame:&w::Buffer,blocks:&w::Buffer,crowns:&w::Buffer)->w::BindGroup{
@@ -502,7 +508,7 @@ impl SceneBindings {
             frame.as_entire_binding(),TextureView(&self.map),Sampler(&self.sampler),
             TextureView(&self.height),TextureView(&self.letters),TextureView(&self.grove),
             blocks.as_entire_binding(),self.flight_bvh.as_entire_binding(),
-            crowns.as_entire_binding(),TextureView(&self.ridge_mask),
+            crowns.as_entire_binding(),TextureView(&self.ridge_mask),TextureView(&self.twilight),
         ])
     }
 }
@@ -580,8 +586,8 @@ fn daylight_cycle_reaches_an_unlit_night_and_resets() {
     assert_eq!(dusk, TimeOfDay::Dusk);
     let sunset = dusk.next();
     assert_eq!(sunset, TimeOfDay::Sunset);
-    assert!(sunset.sun().y > 0. && sunset.sun().y < dusk.sun().y);
-    assert!(sunset.bake().needs(false) && !sunset.bake().needs(true));
+    assert!(sunset.sun().y < 0. && dusk.direct_sun() && !sunset.direct_sun());
+    assert!(!sunset.bake().needs(false) && !sunset.bake().needs(true));
     assert_eq!(sunset.next().look().intensity, 0.);
     assert_eq!(sunset.next().next(), TimeOfDay::Day);
 }
@@ -896,9 +902,11 @@ impl Renderer {
                     min_binding_size: None,
                 },
                 tex(w::TextureSampleType::Float { filterable: true }),
+                tex(w::TextureSampleType::Float { filterable: true }),
             ],
         );
-        let shared=SceneBindings { base,map,sampler,height,letters,grove,flight_bvh,ridge_mask };
+        let twilight = bytes_map(gpu, world::lighting::CLOUD_SIDE, w::TextureFormat::Rg8Unorm, world::lighting::CLOUDS);
+        let shared=SceneBindings { base,map,sampler,height,letters,grove,flight_bvh,ridge_mask,twilight };
         let base=&shared.base;
         let group=shared.group(d,&uniforms,&blocks,&crowns);
         let mirror_buf = array(
@@ -1378,7 +1386,8 @@ impl Renderer {
         }
         let terrain = self.terrain.borrow();
         let night = settings.time_of_day == TimeOfDay::Night;
-        let crown_origin = if night || quality == SceneQuality::Economy {
+        let direct = settings.time_of_day.direct_sun();
+        let crown_origin = if !direct || quality == SceneQuality::Economy {
             glam::Vec2::ZERO
         } else {
             self.crown_cache.update(
@@ -1446,7 +1455,7 @@ impl Renderer {
         // Economy and map drag share the detailed raster shadow cache.
         let changed = self
             .shadow_cell
-            .replace((district_shadows && !night).then_some(cell))
+            .replace((district_shadows && direct).then_some(cell))
             != Some(cell);
         let aim = light_basis.transform_vector3(Vec3::new(
             cell.0 as f32 * 192.,
@@ -1489,7 +1498,7 @@ impl Renderer {
             atmosphere: [
                 visibility,
                 look.purple_sky,
-                if night || quality == SceneQuality::Economy { 0. } else { world::lighting::eclipse(s.p, sun) },
+                if !direct || quality == SceneQuality::Economy { 0. } else { world::lighting::eclipse(s.p, sun) },
                 mirror_mix,
             ],
             optics: [
@@ -1637,7 +1646,7 @@ impl Renderer {
             (false, &self.shadow, &self.shade_pipe),
             (true, &self.district, &self.city[0].depth),
         ] {
-            if night || (is_scene && (!district_shadows || !changed)) || (!is_scene && map) {
+            if !direct || (is_scene && (!district_shadows || !changed)) || (!is_scene && map) {
                 continue;
             }
             let mut p = encoder.begin_render_pass(&w::RenderPassDescriptor {

@@ -273,19 +273,11 @@ impl TraceBuilder {
         };
         let day = project(TimeOfDay::Day.sun());
         let dusk = project(TimeOfDay::Dusk.sun());
-        let bounds = project(TimeOfDay::Sunset.sun());
-        for (i, (block, high)) in blocks.iter_mut().zip(bounds).enumerate() {
+        // The former third corridor is obsolete. Keep the low 12-bit
+        // source field intact for the generic grid and the two live bounds in z.
+        for (i, block) in blocks.iter_mut().take(tops.len()).enumerate() {
             let x = i as i32 % N;
             let z = i as i32 / N;
-            // Geometry beyond the survey boundary may still occlude a receiver.
-            let high = if x.min(z).min(N - 1 - x).min(N - 1 - z) < 20 {
-                4095
-            } else {
-                high
-            };
-            // The native backend has no oriented-box traversal. Header.z
-            // is free after reflection_grid finishes. Keep x/y (lamp and
-            // contact ranges), and both 12-bit values in w, unchanged.
             let original = block[3] as u32;
             let guard = x.min(z).min(N - 1 - x).min(N - 1 - z) < 20;
             let cap = |h: u16| {
@@ -297,7 +289,6 @@ impl TraceBuilder {
             };
             block[2] = (cap(day[i]) | (cap(dusk[i]) << 12)) as f32;
             debug_assert!((0.0..=4095.).contains(&block[3]) && block[3].fract() == 0.);
-            block[3] += high as f32 * 4096.;
         }
     }
 
@@ -724,7 +715,7 @@ fn sun_corridors_preserve_edge_cells_and_real_hits() {
     b.classes[1].push([target, target + Vec3::X, target + Vec3::Z], [0.; 4]);
     let mut headers = vec![[0., 0., 0., 345.]; 768 * 768];
     b.sun_bounds(&mut headers);
-    for time in [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset] {
+    for time in [TimeOfDay::Day, TimeOfDay::Dusk] {
         let sun = time.sun();
         for n in 0..=11500 {
             let p = target - sun * (n as f32 * 0.1);
@@ -748,5 +739,5 @@ fn sun_corridors_preserve_edge_cells_and_real_hits() {
         assert!(header[2] as u32 & 4095 <= 345 && header[2] as u32 >> 12 <= 345);
     }
     assert_eq!(headers[384 * 768 + 384][3], 345.);
-    assert_eq!(headers[0][3], (4095 * 4096 + 345) as f32);
+    assert!(headers.iter().all(|h| h[3] == 345.));
 }

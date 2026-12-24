@@ -137,12 +137,19 @@ fn night_air_reflection(p:vec3f,n:vec3f,r:vec3f,rough:f32)->vec3f {
  let v=normalize(g.eye.xyz-s.p);
  let normal=select(normalize(cross(dpdx(s.p),dpdy(s.p))),normalize(s.n),length(s.n)>.1);
  let n=select(-normal,normal,dot(normal,v)>0.);
- let l=g.sun.xyz;let nl=sat(dot(n,l));
- let sunMask=fuselage_sun(s.p,n,nl);
+ // Twilight: no shadow-map sample, shadow ray or solar key, lobe or
+ // highlight. Sky fill, reflections and lamps stay. Night is unchanged.
+ let nosun=no_direct_sun();
+ let l=g.sun.xyz;let nl=select(sat(dot(n,l)),0.,nosun && !at_night());
+ var sunMask=1.;
+ var vis=0.;
+ if !nosun {
+    sunMask=fuselage_sun(s.p,n,nl);
+    vis=sunMask*(1.-.96*g.atmosphere.z)*sun_visibility(g.origin.xyz+s.p);
+    if g.optics.x>.5 {vis*=town_sun(s.p+g.origin.xyz,0.);}
+    else {vis*=district_shadow(s.p);}
+ }
  let evening=(1.-smoothstep(.16,.58,l.y))*(1.-.74*sat(g.climate.x));
- var vis=sunMask*(1.-.96*g.atmosphere.z)*sun_visibility(g.origin.xyz+s.p);
- if g.optics.x>.5 {vis*=town_sun(s.p+g.origin.xyz,0.);}
- else {vis*=district_shadow(s.p);}
  let r=reflect(-v,n);let nv=sat(dot(n,v));
  if s.part>=20. {
     let base=s.paint.rgb*s.paint.rgb;
@@ -371,7 +378,7 @@ fn night_air_reflection(p:vec3f,n:vec3f,r:vec3f,rough:f32)->vec3f {
  }
  let land=vec3f(.042,.086,.101);
  let sky=mix(land,skyBase(r),smoothstep(-.12,.09,r.y));
- let light=select(sat(dot(r,g.sun.xyz)),0.,at_night());
+ let light=select(sat(dot(r,g.sun.xyz)),0.,at_night()||no_direct_sun());
  let haze=pow(light,37.)*.076+pow(light,470.)*1.83;
  let coat=mix(vec3f(.011,.041,.065),vec3f(.21,.108,.045),grazing)*select(1.,.076,at_night());
  // Keep the pilot visible at normal incidence. Approximate the second

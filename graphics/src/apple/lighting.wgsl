@@ -1,13 +1,14 @@
 // Day and dusk are baked together. The third solar elevation has its own
 // survey texture so switching the clock never invalidates resident tiles.
 fn periodShade(p:vec3f,standard:f32)->f32{
+ if sunset(){return 0.;}
  if !period_has(PERIOD_SUNSET_RIDGES) {return standard;}
  let dim=vec2f(textureDimensions(ridge_mask));
  let uv=(clamp(p.xz/49152.+.5,vec2f(0.),vec2f(1.))*(dim-1.)+.5)/dim;
  return textureSampleLevel(ridge_mask,repeat_samp,uv,0.).r;
 }
 fn ridge_eclipse(p:vec3f)->f32{
- if at_night() || (g.optics.x<0. && !sunset()){return 0.;}
+ if no_direct_sun() || (g.optics.x<0. && !sunset()){return 0.;}
  if !sunset(){
     let cell=vec2i(floor((p.xz+vec2f(2048.,7168.))/64.));
     if all(cell>=vec2i(0)) && all(cell<vec2i(128)){
@@ -104,7 +105,7 @@ struct LeafDepth { @builtin(position) position: vec4f, @location(0) uv:vec2f }
  if textureSampleLevel(grove_atlas,repeat_samp,f.uv,0.).a<.415 {discard;}
 }
 fn canopy_visibility(p:vec3f,dist:f32,owner:vec3f)->f32{
- if g.optics.x<0. || dist>=620. || p.y>1450. || g.origin.w>.5 || at_night(){return 1.;}
+ if g.optics.x<0. || dist>=620. || p.y>1450. || g.origin.w>.5 || no_direct_sun(){return 1.;}
  let c=leaf_space(p);
  let uv=c.xy*vec2f(.5,-.5)+.5;
  let tree=owner.x<1e5;
@@ -114,7 +115,7 @@ fn canopy_visibility(p:vec3f,dist:f32,owner:vec3f)->f32{
 }
 fn crown_sun(p:vec3f,dist:f32)->f32{return canopy_visibility(p,dist,vec3f(1e6));}
 fn detail_sun(p:vec3f,dist:f32)->f32{
- if at_night(){return 1.;}
+ if no_direct_sun(){return 1.;}
  if g.optics.x<.5 || dist>1650. || g.origin.w>.5 {return 1.;}
  let field=all(abs(p.xz-g.pavement[0].xy)<vec2f(850.,2580.));
  let inland=p.x>3500. && p.x<10200. && p.z< -500. && p.z> -8600.;

@@ -10,6 +10,7 @@ struct Globals {
 @group(0) @binding(3) var height_tex:texture_2d<f32>;
 @group(0) @binding(4) var letters:texture_2d<f32>;
 @group(0) @binding(5) var grove_atlas:texture_2d<f32>;
+@group(0) @binding(10) var twilight_map:texture_2d<f32>;
 @group(1) @binding(0) var shadow_tex:texture_depth_2d;
 @group(1) @binding(1) var shadow_sampler:sampler_comparison;
 @group(1) @binding(2) var sky_volume:texture_2d<f32>;
@@ -49,7 +50,8 @@ fn bed(xz:vec2f)->f32{
  return select(a+(b-a)*d.x+(c-a)*d.y,e+(c-e)*(1.-d.x)+(b-e)*(1.-d.y),d.x+d.y>1.);
 }
 fn district_shadow(p:vec3f)->f32{
- if at_night(){return 1.;}
+ // No direct sun (night or twilight): never sample the solar depth map.
+ if no_direct_sun(){return 1.;}
  if g.optics.x>.5{return 1.;}
  let v=g.district*vec4f(p,1.);
  let uv=v.xy*vec2f(.5,-.5)+.5;
@@ -62,8 +64,7 @@ fn tonemap(c:vec3f)->vec4f{
  let x=max(vec3f(.0),c*1.02);
  return vec4f(clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),vec3f(.0),vec3f(1.)),1.);
 }
-// g.sun.w is the time channel. Keep the basis finite for projection math.
-// The last light uses the existing low-sun buffers and cloud march.
+// g.sun.w is the direct gain. The mode flags separate twilight from night.
 // Build157 period switches, packed by world/lighting/period.rs (Look::bits)
 // into canopy_origin.w.
 const PERIOD_PURPLE_SKY=1u;
@@ -76,14 +77,20 @@ fn sunset()->bool{return period_has(PERIOD_PURPLE_SKY);}
 fn late_fill()->vec3f{
  return mix(vec3f(1.),vec3f(.81,.66,1.08),g.atmosphere.y*(1.-.40*sat(g.climate.x)));
 }
-fn at_night()->bool {return g.sun.w==0.;}
+// Twilight (slot 2, sunset bit, sun.w=0, sun about -2.1 deg) is not night.
+// native_shaders.rs matches this exact line for night.metal.
+fn at_night()->bool {return g.sun.w==0.&&!sunset();}
+// Direct sun, its shadows and its specular highlight are off at night and
+// in twilight. g.sun.xyz remains the scattering direction.
+fn no_direct_sun()->bool{return g.sun.w<=0.;}
+fn afterglow()->bool{return sunset()&&no_direct_sun();}
 // Warm light from the same street network reaches both cloud layers.
 // Keep a weak blue component so midnight cloud shadows remain blue.
 // One celestial direction for the disc, ice, water and canopy.
 const MOON=vec3f(-.48,.60,-.64);
 fn moon_strength()->f32{return 1.-.84*sat(g.climate.x*.76);}
 fn twilight()->f32{
- return select(0.,1.-.78*sat(g.climate.x),g.sun.w>0.&&g.sun.w<.5);
+ return select(0.,1.-.78*sat(g.climate.x),(g.sun.w>0.&&g.sun.w<.5)||afterglow());
 }
 const NIGHT_CLOUD=vec3f(.005,.011,.031);
 const CITY_UPLIGHT=vec3f(.145,.078,.012);
@@ -93,7 +100,7 @@ fn city_halo(p:vec2f)->f32{
  return exp2(-dot(core,core))+.46*exp2(-dot(port,port));
 }
 fn sunColor()->vec3f{
- if at_night(){return vec3f(0.);}
+ if no_direct_sun(){return vec3f(0.);}
  let dry=select(mix(vec3f(1.,.592,.303),vec3f(1.05,.959,.833),g.sun.w),vec3f(1.08,.465,.216),sunset());
  return dry*(1.-.105*g.climate.x-.16*sat(g.climate.x-1.));
 }
@@ -112,11 +119,98 @@ fn marine_scatter(rd:vec3f)->vec3f{
  let phase=sat(dot(rd,g.sun.xyz));
  let aligned=sq(sq(phase));
  if sunset(){
-    return vec3f(.091,.090,.174)+vec3f(.235,.101,.044)*aligned*(.32+.68*aligned)*(1.-.8*sat(g.climate.x*.5));
+    return vec3f(.081,.110,.176)+vec3f(.235,.101,.044)*aligned*(.32+.68*aligned)*(1.-.8*sat(g.climate.x*.5));
  }
  return horizon()*vec3f(.80,.853,.914)+sunColor()*aligned*(.043+.13*aligned);
 }
-fn skyBase(rd:vec3f)->vec3f{
+// ---- Twilight (sun centre about -2.1 deg, no direct sun) ------------------
+// Sky bands by azimuth from the sun: sunward orange band, side lavender,
+// antisolar Earth shadow with the Venus belt above it, cool zenith.
+fn twilight_sky(rd:vec3f)->vec3f{
+ let y=max(rd.y,0.);
+ let az=dot(rd.xz,normalize(g.sun.xz));
+ let fwd=sat(az);
+ let back=sat(-az);
+ let dep=max(-g.sun.y,0.);
+ let moist=sat(g.climate.x*.5);
+ let haze=moist*(1.-smoothstep(2300.,4200.,g.origin.y+g.eye.y));
+ let zenith=mix(vec3f(.065,.095,.183),vec3f(.036,.061,.156),smoothstep(.30,.96,y));
+ var c=mix(vec3f(.180,.170,.222),zenith,1.-exp(-y*4.3));
+ c+=vec3f(.95,.195,.008)*exp(-y*36.)*fwd*fwd*fwd;
+ c+=vec3f(.44,.148,.010)*exp(-sq((y-.046)*18.))*fwd*fwd;
+ c+=vec3f(.150,.058,.074)*exp(-sq((y-.145)*8.5))*fwd*(.4+.6*fwd);
+ c+=vec3f(.039,.027,.050)*exp(-sq((y-.29)*5.))*(.35+.65*fwd);
+ // The Earth shadow rises with the solar depression.
+ let top=.016+.95*dep;
+ let reach=smoothstep(.05,.85,back);
+ let shadow=1.-smoothstep(top-.028,top+.025,y);
+ c=mix(c,vec3f(.055,.134,.215),shadow*reach*.94);
+ c+=vec3f(.125,.047,.062)*exp(-sq((y-top-.062)/.048))*reach;
+ return mix(c,vec3f(.148,.122,.190),haze*.85);
+}
+// Cloud catalog v2 (world/lighting/cloud_map.rs). Two optical coverage
+// fields in RG; the horizon, view, weather and scattering are evaluated live.
+const TW_HIGH_ALT=8500.;
+const TW_MID_ALT=3000.;
+const EARTH_RADIUS=6371000.;
+// Sun visibility at a world point from its own horizon (small-angle sphere,
+// no refraction). About 4.28 km above the map origin at -2.1 deg.
+fn tw_sun_reach(p:vec3f)->f32{
+ let dep=-g.sun.y-dot(p.xz,normalize(g.sun.xz))/EARTH_RADIUS;
+ return smoothstep(-.0046,.0046,sqrt(2.*max(p.y,0.)/EARTH_RADIUS)-dep);
+}
+// Approximate pixel footprint on a horizontal sheet, in metres.
+fn tw_footprint(t:f32,rd:vec3f)->f32{return t*1.1/max(g.size.y,240.)/max(abs(rd.y),.06);}
+fn tw_sheet(c:vec3f,eye:vec3f,rd:vec3f,limit:f32,high:bool)->vec3f{
+ let alt=select(TW_MID_ALT,TW_HIGH_ALT,high);
+ let t=(alt-eye.y)/(select(-1.,1.,rd.y>=0.)*max(abs(rd.y),.00001));
+ let far=select(vec2f(24000.,52000.),vec2f(42000.,88000.),high);
+ if t<=0.||t>=limit||t>=far.y{return c;}
+ let w=eye.xz+rd.xz*t;
+ let blur=tw_footprint(t,rd);
+ let uv=w/245760.+.5;
+ if any(abs(uv-.5)>vec2f(.499)){return c;}
+ let cover=textureSampleLevel(twilight_map,repeat_samp,uv,0.).rg;
+ let amount=select(cover.y,cover.x,high);
+ if amount<.002{return c;}
+ let wisps=noise(rotate(w,-.47)*vec2f(.003,.009));
+ let grit=noise(w*.0137);
+ let dens=amount*mix(.52+.65*wisps+.30*grit,1.,smoothstep(48.,260.,blur));
+ let alpha=dens*smoothstep(0.,60.,t)*(1.-smoothstep(far.x,far.y,t));
+ if alpha<.002{return c;}
+ // High cloud keeps a pink-gold rim where it still sees the sun; the
+ // middle layer is mostly lit by the violet sky (cool belly).
+ let lit=tw_sun_reach(vec3f(w.x,alt,w.y))*(1.-.62*sat(g.climate.x*.5));
+ let phase=sat(dot(rd,g.sun.xyz));
+ let thin=1.-smoothstep(.12,.68,dens);
+ let shade=select(vec3f(.074,.060,.132),vec3f(.118,.090,.156),high);
+ let warm=mix(vec3f(.64,.24,.27),vec3f(.90,.47,.23),sq(sq(phase)));
+ let light=shade*(.86+.14*thin)+warm*lit*(.30+.42*thin)*(.55+.95*phase*phase*phase);
+ return mix(c,mix(light,marine_scatter(rd),.75*(1.-exp(-t/46000.))),alpha);
+}
+// Both sheets along one ray, farther sheet first. limit clips at a surface.
+fn twilight_clouds(c:vec3f,eye:vec3f,rd:vec3f,limit:f32)->vec3f{
+ if eye.y<(TW_MID_ALT+TW_HIGH_ALT)*.5{
+   return tw_sheet(tw_sheet(c,eye,rd,limit,true),eye,rd,limit,false);
+ }
+ return tw_sheet(tw_sheet(c,eye,rd,limit,false),eye,rd,limit,true);
+}
+// Geometry path: the same sheets in front of a surface (peaks, look-down).
+fn twilight_veil(c:vec3f,ray:vec3f,d:f32)->vec3f{
+ if !afterglow(){return c;}
+ return twilight_clouds(c,g.origin.xyz+g.eye.xyz,ray/max(.001,d),d);
+}
+// At altitude the horizon is beyond the finite square wave grid. Both
+// the last ocean patches and the part below the horizon in sky_fs use
+// this continuation. Do not extend terrain, RT, or the wave mesh.
+fn twilight_distance(rd:vec3f,eye:vec3f)->vec3f{
+ let dep=sqrt(2.*max(eye.y,0.)/EARTH_RADIUS);
+ let sea=smoothstep(max(0.,dep-.005),dep+.005,-rd.y);
+ let haze=mix(twilight_sky(rd),marine_scatter(rd)*.82,sea);
+ return twilight_clouds(haze,eye,rd,1e9);
+}
+fn skyBase(rd:vec3f)->vec3f{return sky_from(g.origin.xyz+g.eye.xyz,rd);}
+fn sky_from(world:vec3f,rd:vec3f)->vec3f{
  if at_night(){
     let y=max(0.,rd.y);
     let air=exp(-5.2*y);
@@ -127,6 +221,10 @@ fn skyBase(rd:vec3f)->vec3f{
  let clear=mix(vec3f(.024,.096,.202),vec3f(.015,.094,.295),g.sun.w);
  let moist=sat(g.climate.x*.5);
  let above=smoothstep(2300.,4200.,g.origin.y+g.eye.y);
+ if afterglow(){
+    if world.y>0. && rd.y<0. {return twilight_distance(rd,world);}
+    return twilight_clouds(twilight_sky(rd),world,rd,1e9);
+ }
  if sunset(){
     // Warm horizon in the solar direction only. Keep the antisolar belt
     // distinct from the cooler atmosphere directly above the viewer.
@@ -197,13 +295,13 @@ fn fog(c:vec3f,p:vec3f)->vec3f{
  let attenuation=max(d*(clear+path*extinction)*reach,3.912*ratio);
  let hue=marine_scatter(rd);
  let transmittance=exp(-attenuation)*(1.-smoothstep(.96,1.32,ratio));
- if transmittance<.002{return hue;}
+ if transmittance<.002{return twilight_veil(hue,ray,d);}
  let eye=g.origin.xyz+g.eye.xyz;
  var shaded=c;
  if eye.x>3800. && eye.x<10300. && eye.z< -2700. && eye.z> -8500. {
    shaded=plunge_mist(c,eye,rd,d);
  }
- return aerial_clouds(mix(hue,shaded,transmittance),p,ray);
+ return twilight_veil(aerial_clouds(mix(hue,shaded,transmittance),p,ray),ray,d);
 }
 struct Quad { @builtin(position) clip:vec4f,@location(0) uv:vec2f }
 @vertex fn sky_vs(@builtin(vertex_index) i:u32)->Quad{
@@ -215,6 +313,9 @@ struct Quad { @builtin(position) clip:vec4f,@location(0) uv:vec2f }
 const LOW=1660.;
 const HIGH=3760.;
 fn wind_coord(p:vec3f)->vec3f{
+ // Weather can still add an overcast bank. Anchor it to the same map as
+ // the two twilight layers, including erosion used by the cockpit.
+ if afterglow(){return p*vec3f(.00037,.00064,.00037)+vec3f(0.,42.,3.81);}
  let shear=(p.y-2560.)*.00034;
  let low=marine_drift();
  let drift=vec3f(9.6+shear*5.,.25,-3.2)*g.eye.w-vec3f(low.x,0.,low.y)*1.54;
@@ -224,13 +325,14 @@ fn mass(q:vec3f)->f32{return .59*noise3(q)+.26*noise3(q*2.16)+.125*noise3(q*4.48
 // Band-limit the erosion noise to the length of this ray segment.
 // Replace unresolved octaves with their mean, fading before skipping reads.
 fn cloud_density(pos:vec3f,ds:f32)->f32{
+ if afterglow() && g.climate.x==0. {return 0.;}
  let q=wind_coord(pos);
  let h=(pos.y-LOW)/(HIGH-LOW);
  let bulk=mass(q)-select(.576,.536,at_night())-.285*sq((pos.y-2660.)/958.)+.052*g.climate.x;
  // Conservative bound for the three erosion terms and the curl of
  // the crown. Keep it in sync with the .021 perturbation below.
  if bulk< -.174{return 0.;}
- let b=noise3(q*10.1+vec3f(0.,-g.eye.w*.009,0.));
+ let b=noise3(q*10.1+vec3f(0.,select(-g.eye.w*.009,0.,afterglow()),0.));
  var curl=.5;
  var grit=.5;
  if ds<360. {curl=mix(noise3(q*23.+b),.5,smoothstep(96.,360.,ds));}
@@ -244,7 +346,8 @@ fn cloud_density(pos:vec3f,ds:f32)->f32{
 }
 fn field(pos:vec3f)->f32{return cloud_density(pos,0.);}
 fn sun_visibility(p:vec3f)->f32{
- if at_night(){return 0.;}
+ // Also keeps a negative sun.y out of the division below.
+ if no_direct_sun(){return 0.;}
  if p.y>=HIGH{return 1.;}
  let q=wind_coord(p+g.sun.xyz*max(0.,(2600.-p.y)/g.sun.y));
  return 1.-smoothstep(.463,.695,mass(q)+g.climate.x*.052)*(.43+.058*g.climate.x);
@@ -289,7 +392,9 @@ fn density_color(pl:vec3f,den:f32,sun:f32,ds:f32)->vec3f{
     let base=mix(vec3f(.058,.038,.098),vec3f(.209,.141,.261),k);
     let shade=base*(.65+.35*multiple)+vec3f(.038,.012,.030)*under;
     let rim=mix(vec3f(.66,.221,.243),vec3f(1.19,.515,.223),sq(sq(sun)));
-    let lit=direct*(.36+.60*edge)*forward+.092*edge+.36*silver;
+    // Twilight: only cloud above its own horizon sees the sun.
+    let reach=select(1.,tw_sun_reach(pl),afterglow());
+    let lit=(direct*(.36+.60*edge)*forward+.092*edge+.36*silver)*reach;
     return mix(shade+rim*lit,scattered*vec3f(.83,.75,.9)+rim*lit*.35,wet);
  }
  let warm=mix(vec3f(1.26,.71,.40),vec3f(1.),g.sun.w);
@@ -298,7 +403,7 @@ fn density_color(pl:vec3f,den:f32,sun:f32,ds:f32)->vec3f{
 // Non-uniform ray intervals concentrate samples close to the eye inside the layer.
 // RGB stores premultiplied in-scattering. A stores residual transmittance.
 fn volume(p:vec3f,rd:vec3f,span:vec2f,seed:f32,n:f32)->vec4f{
- if span.y<=span.x{return vec4f(0.,0.,0.,1.);}
+ if span.y<=span.x || (afterglow() && g.climate.x==0.) {return vec4f(0.,0.,0.,1.);}
  let sun=sat(dot(rd,g.sun.xyz));
  let distant=skyBase(rd);
  var trans=1.;var inscatter=vec3f(0.);
@@ -376,7 +481,8 @@ fn aerial_clouds(c:vec3f,p:vec3f,ray:vec3f)->vec3f{
     let haze=smoothstep(.36,.72,veil)*city_halo(deck)*smoothstep(.01,.19,rd.y)*(1.-smoothstep(600.,1200.,p.y));
     col+=vec3f(.18,.24,.31)*star*smoothstep(.15,.44,rd.y)*(1.-sat(g.climate.x));
     col+=CITY_UPLIGHT*.43*haze;
- }else if rd.y>.004 {
+ }else if rd.y>.004 && !afterglow() {
+    // Twilight replaces this view-anchored cirrus with the map-fixed sheets.
     let u=p.xz*.00014+rd.xz/(rd.y+.39)*1.24;
     let stretch=rotate(u,.28);
     let high=fbm(stretch*vec2f(2.,8.3));
@@ -396,7 +502,7 @@ fn aerial_clouds(c:vec3f,p:vec3f,ray:vec3f)->vec3f{
    layer=sky_lookup(in.uv*vec2f(.5,-.5)+.5);
  }
  let veil=(1.-smoothstep(.0,.046+.083*g.climate.x,abs(rd.y)))*exp(-max(0.,p.y)*.00144);
- let coverage=mix(.66,.997,sat(g.climate.x));
+ let coverage=mix(select(.66,.24,afterglow()),.997,sat(g.climate.x));
  let limit=g.atmosphere.x;
  let blanket=select(0.,1.-smoothstep(.015,.185+min(1.,max(0.,p.y)/max(1.,limit)),rd.y),limit>0.);
  // Alpha 0 marks open sky in the planar mirror only (sea_fs reads it as

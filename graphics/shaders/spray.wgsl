@@ -38,7 +38,8 @@ fn shore_spray(v:TrailIn,vid:u32)->Particle{
  let fade=smoothstep(.0,.095,t)*(1.-smoothstep(.54,1.,t*5.2/speed))*(1.-smoothstep(44.,128.,range));
  let size=select(vec2f(.027,.056)*(.5+c),vec2f(1.53,.48)*(.86+c+t),foglet)*k;
  let alpha=fade*select(.89,.27,foglet);
- let tint=mix(vec3f(.48,.39,.59),vec3f(.98,.74,.70),sat(y*.54+.21*b))*sqrt(water_light(v.flow.z));
+ // Twilight: the baked solar exposure becomes the uniform umbra.
+ let tint=mix(vec3f(.48,.39,.59),vec3f(.98,.74,.70),sat(y*.54+.21*b))*sqrt(water_light(select(v.flow.z,0.,no_direct_sun() && !at_night())));
  return billboard(p,corner(vid%6u),select(vec2f(0.),size,alpha>.001),(a-.5)*.5,vec4f(tint,alpha),vec2f(select(0.,1.,foglet),seed));
 }
 @vertex fn spray_vs(v:TrailIn,@builtin(vertex_index) vid:u32)->Particle{
@@ -200,7 +201,7 @@ struct Crest{@builtin(position) pos:vec4f,@location(0) st:vec3f,@location(1) amp
  let t=v.st.y;
  let k=1.-smoothstep(.72,1.15,t+.38*(.48-n));
  let white=smoothstep(.1,.78,t)*(.28+.8*n);
- let sunlight=sat(dot(normalize(vec3f(.23,1.,t-.4)),g.sun.xyz));
+ let sunlight=select(sat(dot(normalize(vec3f(.23,1.,t-.4)),g.sun.xyz)),0.,no_direct_sun() && !at_night());
  let thin=smoothstep(.53,.99,t);
  let backlit=mix(vec3f(.263,.418,.476),vec3f(.84,.897,.916)*sunColor(),.45+.51*sunlight);
  let c=mix(vec3f(.022,.167,.232),backlit,white)+thin*vec3f(.049,.068,.076);

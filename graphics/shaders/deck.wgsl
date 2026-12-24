@@ -246,7 +246,10 @@ fn standby(p:vec2f,right:bool)->vec3f{
  let metal=.67+.32*(1.-smoothstep(.24,.63,rough));
  let fibre=.91+.17*noise(brush*422.)+weave*threads*.185*grain;
  let linear=1.+grain*.23*metal*(noise(brush*vec2f(23.,700.))-.5);
- let reach=deck_light(p);
+ // Twilight: no solar penumbra projection; direct and glint terms vanish.
+ let nosun=no_direct_sun();
+ var reach=0.;
+ if !nosun {reach=deck_light(p);}
  let sun=sat(dot(n,g.sun.xyz))*reach;
  let rim=pow(1.-sat(dot(n,eye)),3.);
  let environment=reflect(-eye,n);
@@ -265,7 +268,7 @@ fn standby(p:vec2f,right:bool)->vec3f{
     } else {
         let hit=city_ray(origin,environment,620.);
         if hit.d<620. {
-            let incident=.16+.69*sat(dot(hit.face,g.sun.xyz));
+            let incident=.16+select(.69*sat(dot(hit.face,g.sun.xyz)),0.,nosun);
             env=mix(light,hit.color.rgb*incident,1.-smoothstep(410.,620.,hit.d));
         }
     }

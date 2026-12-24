@@ -26,6 +26,11 @@ impl TimeOfDay {
     pub(crate) fn bake(self) -> world::lighting::Bake {
         self.look().ridges
     }
+    /// Separate illumination from the time slot and the scattering direction.
+    pub(crate) fn direct_sun(self) -> bool {
+        let l = self.look();
+        l.intensity > 0. && l.sun[1] > 0.
+    }
     pub(crate) fn sun(self) -> Vec3 {
         Vec3::from_array(self.look().sun).normalize()
     }
@@ -38,4 +43,18 @@ impl From<bool> for TimeOfDay {
             Self::Dusk
         }
     }
+}
+
+// TW01–07 use the same world coordinates and solar azimuth as the
+// independent Blender reference. Kept separate from the 01–56 route.
+#[cfg(test)]
+pub(crate) fn twilight_camera(id: u8) -> (Vec3, f32, f32) {
+    let (y, yaw, pitch) = match id {
+        1..=4 => (15., 90. * f32::from(id - 1), 0f32),
+        5 => (15., 0., 90.),
+        6 => (3100., 0., -3.),
+        7 => (11000., 0., -46.),
+        _ => unreachable!(),
+    };
+    (Vec3::new(26000., y, 19000.), (344.09245 + yaw).to_radians(), pitch.to_radians())
 }

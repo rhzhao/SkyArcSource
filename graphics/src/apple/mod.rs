@@ -60,6 +60,30 @@ enum Action {
     Brake,
     Reset,
     RT,
+    // Build 158 flight screen.
+    /// Open a flyout page (0 closes): 1 scenes, 2 settings, 3 quality,
+    /// 4 ray tracing, 5 touch layout.
+    Flyout(u8),
+    /// Flyout background; swallows taps and scrolls.
+    Panel,
+    /// Eye button: hide or show the controls.
+    Clean,
+    Debug,
+    /// ARCADE+ → SIM → WEB.
+    Handle,
+    /// Initial ↔ tracking camera.
+    Track,
+    Recenter,
+    SetQuality(u8),
+    Scene(bool),
+    Hand,
+    Large,
+    /// Floating stick surface; diameter in points.
+    Stick(u16),
+    Lever,
+    Rudder,
+    /// Drone stick, left or right.
+    Quad(bool),
 }
 struct Hit {
     x: f32,
@@ -76,11 +100,15 @@ struct Ui {
     rt: bool,
     fps: u32,
     alt: i32,
-    speed: i32,
-    heading: i32,
+    /// Ground speed (m/s), Mach, vertical speed and height above terrain.
+    mps: f32,
+    mach: f32,
+    climb: f32,
+    agl: f32,
     throttle: i32,
     paused: bool,
     gear: bool,
+    gear_pos: f32,
     view: u8,
     tool: u8,
     count: usize,
@@ -90,12 +118,33 @@ struct Ui {
     lines: Vec<(bool, Vec<(f32, f32)>)>,
     drone: bool,
     cold: bool,
+    flyout: u8,
+    scroll: f32,
+    clean: bool,
+    debug: bool,
+    /// Stick on the left, controls on the right.
+    left: bool,
+    large: bool,
+    /// 0 ARCADE+, 1 SIM, 2 WEB.
+    handle: u8,
+    finished: bool,
+    /// Live control feedback: stick anchor and knob offset, drone knobs,
+    /// lever while held, rudder and brake.
+    stick: Option<[f32; 4]>,
+    quad: [[f32; 2]; 2],
+    lever: Option<f32>,
+    yaw: f32,
+    braking: bool,
 }
 struct Touch {
     start: Vec2,
     p: Vec2,
     action: Option<Action>,
-    left: bool,
+    /// Hit rectangle of `action` (x, y, w, h).
+    rect: [f32; 4],
+    dragged: bool,
+    /// Menu taps fire on release without a drag, so the list can scroll.
+    deferred: bool,
 }
 struct Client {
     gpu: Renderer,
@@ -208,9 +257,12 @@ impl Client {
         self.points.clear();
         match a {
             Home | Map => {
+                self.release_controls();
                 self.session = None;
                 self.ui.mode = if a == Home { 0 } else { 1 };
                 self.ui.paused = false;
+                self.ui.flyout = 0;
+                self.ui.clean = false;
                 self.ui.tool = 0;
                 self.preview = None;
                 self.ui.message.clear();
@@ -218,6 +270,9 @@ impl Client {
             Aircraft => self.ui.drone = !self.ui.drone,
             Cold => self.ui.cold = !self.ui.cold,
             Fly | Start | Reset => {
+                self.release_controls();
+                self.ui.flyout = 0;
+                self.ui.finished = false;
                 let id = if self.ui.cold { 15 } else { 0 };
                 self.session = Some(if self.ui.drone {
                     Session::quadcopter(id)
@@ -235,8 +290,45 @@ impl Client {
                 self.preview = None;
                 self.ui.message.clear();
             }
-            Period(p) => self.ui.period = p,
+            Period(p) => {
+                self.ui.period = p;
+                self.ui.flyout = 0
+            }
             Quality => self.ui.quality = (self.ui.quality + 1) % 3,
+            SetQuality(q) => self.ui.quality = q.min(2),
+            Flyout(p) => {
+                self.release_controls();
+                self.ui.flyout = p;
+                self.ui.scroll = 0.
+            }
+            Clean => {
+                self.release_controls();
+                self.ui.debug = false;
+                self.ui.clean = !self.ui.clean
+            }
+            Debug => self.ui.debug = !self.ui.debug,
+            Handle => {
+                if let Some(s) = self.session.as_mut().filter(|s| !s.is_quad()) {
+                    s.switch_handling()
+                }
+            }
+            Track => {
+                self.ui.view = if self.ui.view == 1 { 0 } else { 1 };
+                self.orbit = Vec2::ZERO
+            }
+            Recenter => self.orbit = Vec2::ZERO,
+            Scene(cold) => {
+                self.ui.cold = cold;
+                self.action(Reset)
+            }
+            Hand | Large => {
+                self.release_controls();
+                if a == Hand {
+                    self.ui.left = !self.ui.left
+                } else {
+                    self.ui.large = !self.ui.large
+                }
+            }
             RT => {
                 self.rt = !self.rt;
                 if self.rt && !self.gpu.supports_rt() {
@@ -247,7 +339,10 @@ impl Client {
                 if let Some(s) = self.session.as_mut() {
                     s.paused = !s.paused;
                     self.ui.paused = s.paused;
-                    self.last = Instant::now()
+                    self.last = Instant::now();
+                    if s.paused {
+                        self.release_controls()
+                    }
                 }
             }
             Gear => {
@@ -309,6 +404,7 @@ impl Client {
         }
         use Action::*;
         let a = match k {
+            "Escape" if self.ui.flyout != 0 => Flyout(0),
             "Escape" => Home,
             "KeyM" => Map,
             "KeyR" => RT,
@@ -342,12 +438,13 @@ impl Client {
             return;
         }
         if phase == 0 {
-            let a = self
+            let hit = self
                 .hits
                 .iter()
                 .rev()
                 .find(|r| x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h)
-                .map(|h| h.action);
+                .map(|h| (h.action, [h.x, h.y, h.w, h.h]));
+            let a = hit.map(|h| h.0);
             if self.ui.mode == 1 && a.is_none() {
                 if let Some((_, _, label)) = self
                     .ui
@@ -366,18 +463,23 @@ impl Client {
                     self.points.clear()
                 }
             }
+            let deferred = self.ui.mode == 2 && self.ui.flyout != 0 && a.is_some();
             self.touch.insert(
                 id,
                 Touch {
                     start: p,
                     p,
                     action: a,
-                    left: x < self.size.x / 2.,
+                    rect: hit.map_or([0.; 4], |h| h.1),
+                    dragged: false,
+                    deferred,
                 },
             );
-            if let Some(a) = a {
-                self.action(a)
+            match a {
+                Some(a) if !deferred => self.action(a),
+                _ => {}
             }
+            self.drive(id);
             return;
         }
         let Some(t) = self.touch.get_mut(&id) else {
@@ -386,11 +488,51 @@ impl Client {
         let old = t.p;
         t.p = p;
         let delta = p - old;
-        if t.action.is_some() {
+        t.dragged |= p.distance(t.start) > 6.;
+        let (action, dragged, deferred) = (t.action, t.dragged, t.deferred);
+        if deferred {
+            if phase == 1 && dragged && self.ui.flyout != 0 {
+                let max = ui::flyout_overflow(&self.ui, self.size.x, self.size.y);
+                self.ui.scroll = (self.ui.scroll - delta.y).clamp(0., max);
+                self.dirty = true;
+            }
             if phase >= 2 {
                 self.touch.remove(&id);
+                if let (2, false, Some(a)) = (phase, dragged, action) {
+                    // Rows close the menu like the original buttons did.
+                    if !matches!(a, Action::Flyout(_) | Action::Panel) {
+                        self.ui.flyout = 0;
+                    }
+                    self.action(a);
+                }
             }
             return;
+        }
+        if action.is_some() {
+            if phase >= 2 {
+                self.touch.remove(&id);
+                self.settle();
+            } else {
+                self.drive(id);
+            }
+            return;
+        }
+        // Drag on open sky looks around (FlightScreen "Look" area).
+        if phase == 1
+            && self.ui.mode == 2
+            && dragged
+            && !(cfg!(target_os = "macos") && id == 2)
+        {
+            let turn = if self.ui.view == 1 {
+                std::f32::consts::TAU
+            } else {
+                3.1
+            };
+            self.orbit.x += delta.x / self.size.x.max(1.) * turn;
+            self.orbit.y = (self.orbit.y + delta.y / self.size.y.max(1.) * 1.48).clamp(-1.4, 1.4);
+            if self.ui.paused {
+                self.redraw = true;
+            }
         }
         let other = self
             .touch
@@ -442,6 +584,62 @@ impl Client {
             }
         }
     }
+    /// Mirror held controls into the HUD and the throttle lever.
+    fn drive(&mut self, id: u64) {
+        let Some(t) = self.touch.get(&id) else {
+            return;
+        };
+        let [rx, ry, rw, rh] = t.rect;
+        let (p, start, action) = (t.p, t.start, t.action);
+        match action {
+            Some(Action::Stick(d)) => {
+                let d = f32::from(d);
+                let (x, y) = ui::stick_response(p.x - start.x, p.y - start.y, d);
+                self.ui.stick = Some([start.x, start.y, x * d * 0.31, y * d * 0.31]);
+            }
+            Some(Action::Quad(left)) => {
+                let (x, y) = ui::stick_response(p.x - rx - rw * 0.5, p.y - ry - rh * 0.5, rw);
+                self.ui.quad[usize::from(!left)] = [x * rw * 0.31, y * rw * 0.31];
+            }
+            Some(Action::Lever) => {
+                let v = ui::power_response(p.y - ry, rh);
+                self.ui.lever = Some(v);
+                if let Some(s) = self.session.as_mut().filter(|s| !s.is_quad()) {
+                    // Released lever holds its setting.
+                    s.throttle_target = Some(f64::from(v));
+                }
+            }
+            Some(Action::Rudder) => self.ui.yaw = ui::yaw_response(p.x - rx, rw),
+            Some(Action::Brake) => self.ui.braking = true,
+            _ => return,
+        }
+        // Flight repaints the HUD on a timer; paused flight does not.
+        self.dirty |= self.ui.paused;
+    }
+    fn settle(&mut self) {
+        self.ui.stick = None;
+        self.ui.quad = [[0.; 2]; 2];
+        self.ui.lever = None;
+        self.ui.yaw = 0.;
+        self.ui.braking = false;
+        let ids: Vec<u64> = self.touch.keys().copied().collect();
+        for id in ids {
+            self.drive(id)
+        }
+        self.dirty = true;
+    }
+    /// FlightScreen.releaseControls: drop every held contact.
+    fn release_controls(&mut self) {
+        self.touch.clear();
+        self.points.clear();
+        self.settle();
+    }
+    fn controls_live(&self) -> bool {
+        self.ui.stick.is_some()
+            || self.ui.lever.is_some()
+            || self.ui.yaw != 0.
+            || self.ui.quad != [[0.; 2]; 2]
+    }
     fn mark(&mut self, p: Vec2) {
         if self.ui.tool == 1 && !self.points.is_empty() {
             return;
@@ -470,8 +668,8 @@ impl Client {
             air_brake: key("KeyB") > 0,
             ..Default::default()
         };
-        for (&id, t) in &self.touch {
-            let d = ((t.p - t.start) / 65.).clamp(Vec2::NEG_ONE, Vec2::ONE);
+        for t in self.touch.values() {
+            let [rx, ry, rw, rh] = t.rect;
             match t.action {
                 Some(Action::Brake) => {
                     i.wheel_brake = true;
@@ -479,14 +677,27 @@ impl Client {
                 }
                 Some(Action::Up | Action::ThrottleUp) if self.ui.drone => i.throttle_rate = 1.,
                 Some(Action::Down | Action::ThrottleDown) if self.ui.drone => i.throttle_rate = -1.,
-                None if cfg!(target_os = "macos") && id == 2 => {}
-                None if t.left && cfg!(target_os = "ios") => {
-                    i.axes[2] = d.x.into();
-                    i.throttle_rate = -f64::from(d.y)
+                // Positive y pulls back, as on the 158 stick.
+                Some(Action::Stick(d)) => {
+                    let (x, y) = ui::stick_response(
+                        t.p.x - t.start.x,
+                        t.p.y - t.start.y,
+                        f32::from(d),
+                    );
+                    i.axes[0] = y.into();
+                    i.axes[1] = x.into()
                 }
-                None => {
-                    i.axes[0] = d.y.into();
-                    i.axes[1] = d.x.into()
+                Some(Action::Rudder) => i.axes[2] = ui::yaw_response(t.p.x - rx, rw).into(),
+                Some(Action::Quad(left)) => {
+                    let (x, y) =
+                        ui::stick_response(t.p.x - rx - rw * 0.5, t.p.y - ry - rh * 0.5, rw);
+                    if left {
+                        i.axes[2] = x.into();
+                        i.throttle_rate = -f64::from(y)
+                    } else {
+                        i.axes[0] = y.into();
+                        i.axes[1] = x.into()
+                    }
                 }
                 _ => {}
             }
@@ -648,11 +859,25 @@ impl Client {
             v.pose = f;
             v.camera = self.ui.view;
             self.ui.alt = f.p.y.round() as i32;
-            self.ui.speed = (f.v.length() * 3.6) as i32;
+            self.ui.mps = f.v.length();
+            // ISA speed of sound up to the tropopause.
+            let kelvin = (288.15 - 0.0065 * f.p.y).max(216.65);
+            self.ui.mach = self.ui.mps / (1.4 * 287.05 * kelvin).sqrt();
+            self.ui.climb = f.v.y;
+            self.ui.agl =
+                f.p.y - sky_world::relief::surface(f64::from(f.p.x), f64::from(f.p.z)) as f32;
             self.ui.gear = f.act[3] > 0.1;
-            let dir = f.q * Vec3::NEG_Z;
-            self.ui.heading = dir.x.atan2(-dir.z).to_degrees().rem_euclid(360.) as i32;
+            self.ui.gear_pos = f.act[3];
             self.ui.throttle = (s.cur().extra[0] * 100.) as i32;
+            self.ui.handle = match s.profile() {
+                sky_sim::Profile::Arcade => 0,
+                sky_sim::Profile::Sim => 1,
+                sky_sim::Profile::Legacy => 2,
+            };
+            if s.finished() != self.ui.finished {
+                self.ui.finished = s.finished();
+                self.dirty = true;
+            }
             if now - self.last_fps >= Duration::from_secs(1) {
                 self.ui.fps =
                     (self.frames as f32 / (now - self.last_fps).as_secs_f32()).round() as u32;
@@ -675,7 +900,9 @@ impl Client {
                 t.hud = before.elapsed().as_secs_f64() * 1e3;
             }
         }
-        if self.dirty || (fly || v.map) && (now - self.last_hud).as_millis() > 130 {
+        // Held flight controls refresh at ~30 Hz, telemetry at ~7 Hz.
+        let cadence = if self.controls_live() { 33 } else { 130 };
+        if self.dirty || (fly || v.map) && (now - self.last_hud).as_millis() > cadence {
             self.ui.marks.clear();
             self.ui.lines.clear();
             self.ui.count = self.notes.count();

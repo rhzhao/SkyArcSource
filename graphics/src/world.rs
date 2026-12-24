@@ -1,3 +1,8 @@
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod proxy;
+#[cfg(test)]
+mod proxy_replay;
 pub(crate) mod survey;
 pub(crate) mod quad;
 mod airfield;
@@ -640,13 +645,13 @@ fn map_sites(instanced_trees:bool,bake:lighting::Bake,atlas:Option<u8>)->(Mesh,u
             const RINGS: u32 = 80;
             const SECTORS: u32 = 256;
             let first = m.vertices.len() as u32;
-            let sun = lighting::Bake::Sunset.direction(false);
+            let legacy_shadow = bake == lighting::Bake::Sunset;
             let vertex = |point: Vec3| Vertex {
                 p: point.to_array(),
                 n: Vec3::NEG_Y.to_array(),
                 // Negative w encodes a fixed mountain mask. Positive w is
                 // reserved for rapids. This avoids a ray per vertex per frame.
-                paint: [0., 0., 0., -1. - lighting::eclipse(point, sun)],
+                paint: [0., 0., 0., -1. - if legacy_shadow { lighting::eclipse(point, bake.direction(false)) } else { 0. }],
                 part: 7.,
             };
             m.vertices.push(vertex(center));
