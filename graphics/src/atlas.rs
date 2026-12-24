@@ -218,7 +218,9 @@ unsafe extern "C" fn atlas_pending(ptr: *const Atlas, pump: u8, x: f32, y: f32, 
         return PENDING_FAILED;
     };
     let pending = shield(&a.dead, PENDING_FAILED, || {
-        let Some((_, scene)) = &a.active else { return 0 };
+        let Some((_, scene)) = &a.active else {
+            return 0;
+        };
         let pending = if pump != 0 && x.is_finite() && y.is_finite() && z.is_finite() {
             scene.pump_map(&a.gpu, Vec3::new(x, y, z))
         } else {
@@ -345,7 +347,16 @@ unsafe extern "C" fn atlas_draw(
         let fx = unsafe { fx.as_mut() };
         let picks = pick_len(points, count)
             .map(|len| unsafe { std::slice::from_raw_parts_mut(points, len) });
-        draw(a, gate, [w, h], period, [x, y, z, yaw, pitch, fov, time], economy, picks, fx)
+        draw(
+            a,
+            gate,
+            [w, h],
+            period,
+            [x, y, z, yaw, pitch, fov, time],
+            economy,
+            picks,
+            fx,
+        )
     });
     // Any uncaptured error raised while encoding or submitting is fatal.
     if dead.load(Ordering::Acquire) {
@@ -378,7 +389,11 @@ fn draw(
         // The host view has no layout yet.
         return RETRY;
     }
-    if !size_fits(size[0], size[1], a.gpu.device.limits().max_texture_dimension_2d) {
+    if !size_fits(
+        size[0],
+        size[1],
+        a.gpu.device.limits().max_texture_dimension_2d,
+    ) {
         a.dead.store(true, Ordering::Release);
         return FATAL;
     }
@@ -528,7 +543,6 @@ fn draw(
     }
     DRAWN
 }
-
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]
@@ -694,7 +708,10 @@ mod boundary {
             *mut c_void,
         ) -> i32 = atlas_draw;
         // The callback must stay a nullable C function pointer.
-        assert_eq!(std::mem::size_of::<IsActive>(), std::mem::size_of::<usize>());
+        assert_eq!(
+            std::mem::size_of::<IsActive>(),
+            std::mem::size_of::<usize>()
+        );
     }
 
     #[test]
