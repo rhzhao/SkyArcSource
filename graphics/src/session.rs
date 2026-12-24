@@ -136,6 +136,7 @@ impl Session {
     #[cfg(feature="dev")]
     pub fn start_battle(&mut self) {
         if !self.live || self.is_arc49() || self.quad.is_some() {return;}
+        self.flight.enable_battle_aero();
         let f=self.cur();
         self.battle=Some(sky_battle::Battle::new(sky_battle::Pose{
             p:point(f),q:attitude(f),v:velocity(f)
@@ -354,8 +355,48 @@ impl Session {
             let goal = (input.axes[axis] as f32 + input.keys[axis] as f32).clamp(-1.,1.);
             *value += (goal - *value).clamp(-0.085,0.085);
         }
-        let mut f = self.flight.step(input).expect("flight integration");
+        // Once the airframe has broken up, the wreck integrator owns its pose.
+        // Never step a second invisible aircraft, which could end our flight early.
+        #[cfg(feature="dev")]
+        let wreck = self.battle.as_ref().is_some_and(|b|
+            b.snap.player().status != sky_battle::Status::Flying);
+        #[cfg(not(feature="dev"))]
+        let wreck = false;
+        let mut f = if wreck {
+            let mut frame = *self.cur();
+            frame.tick += 1;
+            frame
+        } else {
+            self.flight.step(input).expect("flight integration")
+        };
         render_pose(&mut f);
+        #[cfg(feature="dev")]
+        if let Some(battle) = self.battle.as_mut() {
+            use sky_battle::{Pose, Status};
+            let pose = Pose {p: point(&f), q: attitude(&f), v: velocity(&f)};
+            battle.step(pose, Vec3::from(self.flight.wind()), sky_battle::DT);
+            let me = battle.snap.player();
+            if me.status != Status::Flying {
+                let Pose {p,q,v} = me.pose;
+                let front = q * Vec3::NEG_Z;
+                f.state[..3].copy_from_slice(&p.to_array());
+                f.state[3..6].copy_from_slice(&v.to_array());
+                f.state[6..9].fill(0.);
+                f.state[9..13].copy_from_slice(&q.to_array());
+                f.state[27] = 0.;
+                f.extra[0] = 0.;
+                f.extra[6] = v.length() as f64;
+                f.extra[7] = (p.y - sky_world::query(p.x,p.z)) as f64;
+                f.extra[8] = q.to_euler(glam::EulerRot::YXZ).2 as f64;
+                f.extra[9] = front.y.clamp(-1.,1.).asin() as f64;
+                f.extra[10] = front.x.atan2(-front.z) as f64;
+                f.end = if me.status == Status::Falling { End::Flying }
+                    else if p.x.abs().max(p.z.abs()) > sky_world::HALF_EXTENT as f32 { End::Outside }
+                    else if sky_world::relief::surface(p.x as f64,p.z as f64) <
+                        sky_world::water(p.x as f64,p.z as f64) { End::Water } else { End::Ground };
+                f.extra[19] = f.end as u8 as f64;
+            }
+        }
         if f.state[27] > 0.5 && !self.flight.parked() {
             self.wheel += f.extra[6] as f32 / 120.;
         }
