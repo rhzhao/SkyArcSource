@@ -1440,9 +1440,13 @@ impl Scene {
                     e.set_vertex_buffer(0, Some(a), 0);
                     e.draw_primitives_instanced(TRI, 0, 12, a.length() / 44);
                 }
+                let sun = time.sun();
                 for tile in &self.land.tiles {
-                    // Keep every original caster, including refined shoreline and off-screen trees.
-                    if key.contains(tile.id) {
+                    if key.contains(tile.id)
+                        && (!scissor_active
+                            || draw_rect == leaf_scissor::Rect::FULL
+                            || leaf_scissor::tile_hits_rect(tile.center, tile.radius, sun, u.leaf_center, draw_rect))
+                    {
                         self.stream.active[&tile.id].shadow_grove(e);
                     }
                 }
