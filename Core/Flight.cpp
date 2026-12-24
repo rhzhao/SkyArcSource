@@ -15,7 +15,9 @@ constexpr Pose regions[RegionCount] = {
     {203,395,-3270,0,0,-0.085f,143},     // Bay Field
     {-6500,1270,10000,0,0,0.12f,150},   // Snow Ridge
     {6400,630,-8400,0,0,0.09f,150},    // Emerald Isles
-    {6600,700,10000,0,0,0.07f,150}       // Red Canyon
+    {6600,700,10000,0,0,0.07f,150},      // Red Canyon
+    {820,298,-2310,0,0,.14f,144},        // Harbor
+    {-3400,288,2500,0,0,2.70f,137}       // Forest
 };
 int validRegion(int32_t region) { return region >= 0 && region < RegionCount ? region : 0; }
 float axis(float v) { return std::isfinite(v) ? std::clamp(v,-1.f,1.f) : 0; }
@@ -29,6 +31,7 @@ struct Flight {
     uint64_t ticks = 0;
 
     int mode = ModeRace, region = 0, stage = Airborne, fault = NoFault;
+    int gearMode = GearAuto;
     float gear = 0, offset = 0;
     bool reverse = false;
 
@@ -46,6 +49,7 @@ struct Flight {
             stage = Airborne;
             pose = start;
         }
+        gearMode = GearAuto;
         gear = stage == Airborne ? 0 : 1;
         prev = pose;
     }
@@ -78,8 +82,12 @@ struct Flight {
             if (p.speed == 0) stage = Parked;
             return;
         }
-        p.speed = std::max(0.f,p.speed + (16.f+12.f*axis(input.throttle))*float(dt));
+        float thrust = axis(input.throttle);
+        float acceleration = 16 + 16*thrust;
+        if (thrust <= -1.f) acceleration -= 6;
+        p.speed = std::max(0.f,p.speed + acceleration*float(dt));
         p.z += p.speed*dt;
+        if (p.z > -200) { recover(MissedRunway); return; }
         if (p.speed > 74) {
             p.pitch = mix(p.pitch,0.14f,0.027f);
             if (p.pitch > .103f) stage = Climbing;
@@ -92,6 +100,11 @@ struct Flight {
         prev = pose;
         auto &p = pose;
         if (stage == Rolling || stage == Braking) { runway(input); return; }
+        // Gear travel is continuous even when the command reverses in flight.
+        const bool automatic = stage == Approach || p.y < 78 + std::max(0.f,-p.speed*std::sin(p.pitch));
+        float target = gearMode == GearDown || (gearMode == GearAuto && automatic) ? 1.f : 0.f;
+        const float travel = float(dt)/1.2f;
+        gear += std::clamp(target-gear,-travel,travel);
         float roll = axis(input.roll), pitch = axis(input.pitch), power = axis(input.throttle);
         if (stage == Approach) {
             // The invisible guide aims for the middle of the touchdown zone.
@@ -116,10 +129,10 @@ struct Flight {
         p.z += d*std::cos(p.pitch)*std::cos(p.heading);
         p.y += d*std::sin(p.pitch);
         if (mode != ModeRace) {
-            if (stage != Approach) gear = std::clamp((78-p.y)*.025f,0.f,1.f);
             const bool onStrip = std::abs(p.x) <= 36 && p.z >= -2200 && p.z <= -200;
             const bool island = std::abs(p.x)<292 && p.z>=-2320 && p.z<=-85;
             if (p.y <= 7 && onStrip && p.pitch <= 0) {
+                if (gear < .999f) { recover(GearNotDown); return; }
                 int direction = std::cos(p.heading) >= 0 ? 1 : -1;
                 float available = direction > 0 ? -200-p.z : p.z+2200;
                 if (std::abs(std::sin(p.heading))>.36f || p.pitch < -.32f ||
@@ -135,7 +148,8 @@ struct Flight {
                 return;
             }
             if (stage == Approach && (p.y<=7 || p.z > -825)) { recover(MissedRunway); return; }
-            if (p.y < (island ? 7.f : groundHeight(p.x,p.z)+2.f)) {
+            const bool city = p.x>=630 && p.x<=1610 && p.z>=-1760 && p.z<=320;
+            if (p.y < (city ? 8.f : island ? 7.f : groundHeight(p.x,p.z)+2.f)) {
                 recover(TerrainContact); return;
             }
             if (p.y>3000 || std::abs(p.x)>WorldHalfX || p.z<WorldMinZ || p.z>WorldMaxZ) {
@@ -163,6 +177,11 @@ void flightBegin(Flight *s,int32_t mode) {
     s->mode = std::clamp(int(mode),int(ModeRace),int(ModeExplore));
     s->spawn();
 }
+void flightSetGear(Flight *s,int32_t mode) {
+    if (mode < GearAuto || mode > GearDown || s->finished()) return;
+    if (mode == GearUp && (s->stage == Rolling || s->stage == Braking)) return;
+    s->gearMode = mode;
+}
 Pose regionPose(int32_t region) { return regions[validRegion(region)]; }
 void flightSetRegion(Flight *s,int32_t region) {
     if (s->mode != ModeExplore) return;
@@ -185,7 +204,12 @@ Snapshot flightUpdate(Flight *s, Stick input, double elapsed) {
            mix(a.bank,b.bank,t),mix(a.pitch,b.pitch,t),mix(a.heading,b.heading,t),
            mix(a.speed,b.speed,t)};
     return {p,routeGate(s->passed),s->passed,s->finished(),s->retries,float(s->ticks*dt),
-            s->stage,s->fault,s->gear,s->offset};
+            s->stage,s->fault,s->gear,s->offset,s->gearMode};
+}
+
+Snapshot flightCityContact(Flight *s) {
+    if (s->stage == Airborne && !s->finished()) s->recover(CityContact);
+    return flightUpdate(s,{},0);
 }
 
 namespace {
@@ -272,6 +296,20 @@ float groundHeight(float x, float z) {
             float mesa = cap*(.92f+.22f*mass)+380.f*ramp(.18f,.84f,mass)-42;
             height = mix(height,mesa,blend);
         }
+    }
+    // A protected inlet under the waterfront and piers. Keep the port clear
+    // of the 32 m shore samples, then ease back into the hills to the east.
+    if (x > 0 && x < 2.65f && z > -2.8f && z < 1.35f) {
+        float shore = std::max(x-1.72f,std::abs(z+.72f)-1.22f);
+        height *= ramp(0,.86f,shore);
+    }
+    // Folded rock faces share a continuous function with flight and the
+    // chart. Only the close mountain mesh resolves the shortest wavelengths.
+    if (height > 760.f) {
+        float u = 10.4f*x+5.7f*z, v = 5.7f*x-10.4f*z;
+        float spine = .36f-std::abs(noise(u+mid,v+folds));
+        float scree = noise(1.72f*v+.58f*u,1.63f*u-.51f*v);
+        height += ramp(760,1320,height)*(42*spine+9*scree);
     }
     // A soft ceiling avoids planar cuts across the highest peaks.
     if (height > 1900) return 1900 + 300*(height-1900)/(height-1600);

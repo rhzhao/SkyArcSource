@@ -68,7 +68,35 @@ final class Session: ObservableObject {
     @Published var fps = 0
     @Published var problem: String?
     @Published private(set) var best = UserDefaults.standard.float(forKey:"bay.best.v1")
-    @Published var throttle: Float = 0
+    // Normalized stick value -1...1 corresponds to the UI's 0...100%.
+    @Published private(set) var throttle: Float = 0
+    var thrustPercent: Int { Int(((1+throttle)*50).rounded()) }
+    func setPower(_ x: Float) {
+        guard phase == .flying, x.isFinite else { return }
+        let value = max(-1,min(1,x))
+        if throttle != value { throttle = value }
+    }
+    func gear(_ command: Int) {
+        guard phase == .flying else { return }
+        flightSetGear(flight,Int32(command))
+        hud = flightUpdate(flight,Stick(),0)
+    }
+
+    func press(_ code: UInt16) {
+        guard phase == .flying else { return }
+        switch code {
+        case 32: gear(GearUp)
+        case 38: gear(GearDown)
+        case 0: gear(GearAuto)
+        case 24: setPower(1)
+        case 27: setPower(-1)
+        case 13,1,123...126:
+            if keys.insert(code).inserted && (code == 13 || code == 1) {
+                setPower(throttle + (code == 13 ? 0.04 : -0.04))
+            }
+        default: break
+        }
+    }
     var stick = SIMD2<Float>.zero
     var keys = Set<UInt16>()
     private let audio = FlightAudio()
@@ -173,15 +201,23 @@ final class Session: ObservableObject {
         clear()
     }
 
-    func frame(_ now: Double) -> Snapshot {
+    func frame(_ now: Double, city: BayCity? = nil) -> Snapshot {
         guard phase == .flying else { return hud }
         let elapsed = now - (last ?? now)
         last = now
         func held(_ code: UInt16) -> Float { keys.contains(code) ? 1 : 0 }
+        let powerChange = held(13)-held(1)
+        if powerChange != 0 {
+            setPower(throttle + powerChange*Float(min(1.0/15,max(0,elapsed)))*0.84)
+        }
         let input = Stick(roll: stick.x + held(124)-held(123),
-                          pitch: stick.y + held(126)-held(125),
-                          throttle: throttle + held(13)-held(1))
-        let state = flightUpdate(flight,input,elapsed)
+                          pitch: stick.y + held(125)-held(126),
+                          throttle: throttle)
+        var state = flightUpdate(flight,input,elapsed)
+        if let city, state.stage == Airborne && state.pose.y < 245 {
+            let p = state.pose, end = V3(p.x,p.y,p.z)
+            if city.intersects(end) { state = flightCityContact(flight) }
+        }
         if state.retries != hud.retries { retryAt = state.seconds }
         if !muted {
             audio.update(speed:state.pose.speed,throttle:input.throttle,grounded:state.grounded)
@@ -223,6 +259,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     let targets: SceneTargets
     let queue: MTLCommandQueue
     private let terrain: Terrain
+    private let city: BayCity
     private let aircraft, ring, wheels, airport: Mesh
     private let game: Session
 
@@ -247,6 +284,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         test.isDepthWriteEnabled = true
         depth = device.makeDepthStencilState(descriptor:test)!
         terrain = Terrain(device)
+        city = BayCity(device)
         airport = Mesh.airport(device)
         wheels = Mesh.wheels(device)
         aircraft = Mesh.aircraft(device)
@@ -285,12 +323,15 @@ final class Renderer: NSObject, MTKViewDelegate {
             u.graphics.x = layer
             bindGeometry(encoder)
             if region.intersects(V3(0,40,-1200),V3(325,46,1160)) { mesh(encoder,airport,4,&u) }
+            u.optics.z = 7
+            encoder.setVertexBytes(&u,length:MemoryLayout<Uniforms>.stride,index:1)
+            city.draw(encoder,camera:camera,light:region,visibility:camera.visibility)
             u.optics.z = 1
             encoder.setVertexBytes(&u,length:MemoryLayout<Uniforms>.stride,index:1)
             terrain.draw(encoder,camera:camera,light:region)
             u.optics.z = 6
             encoder.setVertexBytes(&u,length:MemoryLayout<Uniforms>.stride,index:1)
-            terrain.drawTrees(encoder)
+            terrain.drawTrees(encoder,camera:camera,light:region)
             encoder.endEncoding()
             return true
         }
@@ -303,7 +344,7 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     func draw(in view: MTKView) {
         guard let drawable = view.currentDrawable, let buffer = queue.makeCommandBuffer() else { return }
-        let state = game.frame(CACurrentMediaTime())
+        let state = game.frame(CACurrentMediaTime(),city:city)
         guard encode(state,to:drawable.texture,buffer:buffer) else {
             if game.problem == nil { DispatchQueue.main.async { self.game.problem = "无法创建场景渲染缓冲" } }
             return
@@ -313,6 +354,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
 
     // Offscreen tests supply deterministic snapshots to this same frame encoder.
+    // Low bits enable shadows, volumes, relief. Tests can mask the visible
+    // city (8), forest (16) or fine mountain surface (32) for A/B comparisons.
     func encode(_ state:Snapshot, to output:MTLTexture, buffer:MTLCommandBuffer, features:UInt32 = 7) -> Bool {
         guard let pass = targets.pass(for:output), let sky = targets.sky else { return false }
         let inspecting = game.inspecting
@@ -349,7 +392,10 @@ final class Renderer: NSObject, MTKViewDelegate {
                          gate:V4(state.gear,p.speed,0,0),optics:V4(aspect,tangent,0,state.seconds),
                          light:game.conditions.light(state.seconds),
                          weather:V4(game.conditions.weather.value(at:state.seconds),Float(output.height)))
-        let camera = TerrainCamera(eye:eye,right:right,up:up,forward:forward,aspect:aspect,tangent:tangent)
+        let limit = TerrainCamera.cutoff(rain:u.weather.y,mist:u.weather.z)
+        let camera = TerrainCamera(eye:eye,right:right,up:up,forward:forward,aspect:aspect,tangent:tangent,
+                                   visibility:limit,economy:lighting.profile.steps <= 16)
+        u.range = V4(limit,camera.fineLimit,0,0)
         u.graphics = V4(0,Float(lighting.profile.steps),Float(output.width),Float(features))
         terrain.prepare(eye:eye,buffer:buffer)
         if features & 1 != 0 && u.light.y>0 && u.weather.x<0.98 {
@@ -373,16 +419,18 @@ final class Renderer: NSObject, MTKViewDelegate {
             drawMesh(aircraft,3)
             if state.gear > 0.01 { drawMesh(wheels,5) }
         }
-        let spread = (abs(right.z)*aspect+abs(up.z))*u.optics.y
-        if !(forward.z > spread && eye.z > -55) && !(forward.z < -spread && eye.z < -2350) {
+        let field = V3(0,40,-1200), fieldSize = V3(325,46,1160)
+        if camera.sees(field,fieldSize) && simd_length_squared(simd_max(abs(camera.eye-field)-fieldSize,.zero)) < limit*limit {
             drawMesh(airport,4)
         }
+        uniforms(7)
+        if features & 8 == 0 { city.draw(enc,camera:camera,light:nil,visibility:camera.visibility) }
         uniforms(1)
-        terrain.draw(enc,camera:camera)
+        terrain.draw(enc,camera:camera,fine:features & 32 == 0)
         uniforms(6)
-        terrain.drawTrees(enc)
-        let limit = game.mode == .race ? min(state.passed+3,Int32(RouteLength)) : state.passed
-        for i in state.passed..<limit {
+        if features & 16 == 0 { terrain.drawTrees(enc,camera:camera) }
+        let gateLimit = game.mode == .race ? min(state.passed+3,Int32(RouteLength)) : state.passed
+        for i in state.passed..<gateLimit {
             let g = routeGate(i)
             u.gate = V4(g.x,g.y,g.z,g.radius)
             drawMesh(ring,2)

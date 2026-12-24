@@ -42,7 +42,7 @@ final class Surface: MTKView {
         case 46: session?.mute()
         case 18...21: session?.select(FlightMode.allCases[Int(event.keyCode)-18])
         case 15: session?.reset()
-        case 13,1,123...126: session?.keys.insert(event.keyCode)
+        case 0,1,13,24,27,32,38,123...126: session?.press(event.keyCode)
         default: super.keyDown(with:event)
         }
     }

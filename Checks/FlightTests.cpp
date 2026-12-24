@@ -72,8 +72,35 @@ int main() {
         advance({0,1,0},fps*40);
         assert(state.retries && state.lastFault==MapLimit);
         flightBegin(f, ModeRunway);
-        advance({0,0,-1},fps*25);
-        assert(!state.retries && state.pose.y>7);
+        flightSetGear(f,GearUp);
+        advance({0,0,-1},fps*10);
+        assert(state.stage==Rolling && state.pose.speed==0 && state.gear==1 && state.gearMode==GearAuto);
+        advance({0,0,1},fps*4);
+        assert(state.stage==Climbing);
+        flightSetGear(f,GearDown);
+        advance({0,0,1},fps*10);
+        assert(!state.retries && state.gear==1 && state.pose.speed>230);
+        flightSetGear(f,GearUp);
+        advance({},fps/2);
+        float half = state.gear;
+        assert(half>.49f && half<.69f);
+        flightSetGear(f,GearDown);
+        advance({},fps/4);
+        assert(state.gear>half && state.gear<1);
+        flightSetGear(f,GearAuto);
+        advance({0,0,-1},fps*7);
+        assert(state.gear==0 && state.pose.speed<67);
+        flightBegin(f,ModeLanding);
+        flightSetGear(f,GearUp);
+        advance({},fps*22);
+        assert(state.lastFault==GearNotDown && state.retries==1 && state.gearMode==GearAuto);
+        flightBegin(f,ModeLanding);
+        flightSetGear(f,GearUp);
+        advance({},fps*9);
+        flightSetGear(f,GearDown);
+        advance({},fps*20);
+        assert(state.finished && state.gear==1 && !state.retries);
+        printf("PASS: %d fps throttle extremes, ground lock, reversible gear, missed and successful landing\n",fps);
     }
     // Navigation and terrain remain in the same coordinates at every scale.
     static_assert(2*WorldHalfX*(WorldMaxZ-WorldMinZ) == 4*10800*15200);
@@ -84,11 +111,18 @@ int main() {
         auto initial = flightUpdate(f,{},0);
         assert(initial.pose.x==home.x && initial.pose.z==home.z);
         for (int j=0;j<60*20;++j) state = flightUpdate(f,{},1./60);
-        assert(!state.retries && state.pose.z > home.z + 2800);
+        assert(!state.retries && std::hypot(state.pose.z-home.z,state.pose.x-home.x) > 2800);
         for (int j=0;j<60*30 && !state.retries;++j) state = flightUpdate(f,{0,-1,1},1./60);
         assert(state.retries==1 && state.lastFault==TerrainContact);
         assert(std::abs(state.pose.z-home.z)<5 && std::abs(state.pose.x-home.x)<5);
     }
+    flightSetRegion(f,4);
+    for (int i=0;i<60*10;++i) state = flightUpdate(f,{},1./60);
+    assert(state.pose.z > -1000 && !state.retries);
+    state = flightCityContact(f);
+    assert(state.retries==1 && state.lastFault==CityContact && state.pose.z==regionPose(4).z);
+    flightSetGear(f,73);
+    assert(flightUpdate(f,{},0).gearMode==GearAuto);
     flightSetRegion(f,-1);
     assert(flightUpdate(f,{},0).pose.x==regionPose(0).x);
     flightBegin(f,ModeLanding);
@@ -103,6 +137,8 @@ int main() {
     assert(state.retries==1 && state.lastFault==MapLimit && state.seconds>49.f);
     for (int z=-4200;z<=6000;z+=60)
         for (int x=-480;x<=480;x+=60) assert(groundHeight(x,z)==0);
+    for(int z=-1860;z<420;z+=32)
+        for(int x=510;x<1650;x+=32) assert(groundHeight(x,z)==0);
     int sea=0;
     float summit=0;
     const auto t0=std::chrono::steady_clock::now();
@@ -118,7 +154,7 @@ int main() {
     }
     assert(sea>100000 && sea<850000 && summit>1800);
     const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
-    printf("PASS: four regions, recovery, bounds, %.1f%% sea, peak %.1f m, 1M samples %.1f ms\n",sea*.0001,summit,ms);
+    printf("PASS: six regions, recovery, bounds, %.1f%% sea, peak %.1f m, 1M samples %.1f ms\n",sea*.0001,summit,ms);
     flightReset(f);
     auto begin=std::chrono::steady_clock::now();
     for(int i=0;i<1000000;i++) flightUpdate(f,{.13f,.02f,.1f},1./120);

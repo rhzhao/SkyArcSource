@@ -34,6 +34,7 @@ struct FlightDeck: View {
                 }
                 if game.phase == .flying {
                     HUD(game:game)
+                    PowerPanel(game:game,compact:compact)
                     #if os(iOS)
                     TouchPanel(game:game)
                     #endif
@@ -108,7 +109,7 @@ struct FlightDeck: View {
                 ForEach(0..<3,id:\.self) { _ in
                     Rectangle().frame(width:5,height:14).rotationEffect(.degrees(25))
                 }
-                Text("BAY FIELD   /   06").tracking(2).padding(.leading,5)
+                Text("BAY FIELD   /   07").tracking(2).padding(.leading,5)
             }.font(.system(size:11,weight:.bold,design:.monospaced)).foregroundStyle(lime)
             Text(ready ? "SKYARC" : end ? result : "已暂停")
                 .font(.system(size:small ? 39 : 65,weight:.black,design:.rounded)).italic()
@@ -117,7 +118,7 @@ struct FlightDeck: View {
                     HStack(spacing:6) { modeButton(.runway,small); modeButton(.landing,small) }
                     HStack(spacing:6) { modeButton(.explore,small); modeButton(.race,small) }
                 }
-                Text(game.mode == .explore ? "起点  /  " + ["雾湾机场","雪岭","翡翠群岛","赤岩峡谷"][game.region] + "    ·    区域地图可换起点" : game.mode.note)
+                Text(game.mode == .explore ? "起点  /  " + Atlas.names[game.region] + "    ·    区域地图可换起点" : game.mode.note)
                     .font(.system(size:small ? 12 : 14,weight:.medium))
                     .frame(maxWidth:small ? 265 : 340,alignment:.leading)
                     .fixedSize(horizontal:false,vertical:true)
@@ -148,10 +149,10 @@ struct FlightDeck: View {
                 }
             }.padding(.vertical,small ? 2 : 6)
             #if os(macOS)
-            Text("方向键  飞行    W / S  变速    C  视角    M  静音\n空格  开始或暂停    R  主菜单    1 – 4  选择模式\nG  地图    Y  天气    T  时段    B  昼夜循环    V  赏机")
+            Text("↑  低头    ↓  抬头    ← →  转向    W / S  油门    − / =  最小 / 最大\nU  收轮    J  放轮    A  自动    C  视角    M  静音    V  赏机\n空格  开始或暂停    R  主菜单    1 – 4  选择模式\nG  地图    Y  天气    T  时段    B  昼夜循环")
                 .font(.system(size:13,weight:.medium)).lineSpacing(6)
             #else
-            Text("左手控制方向和俯仰   ·   右手调速")
+            Text("上推低头 · 下拉抬头 · 右侧滑动调油门")
                 .font(.system(size:12,weight:.medium))
             #endif
         }.shadow(color:.black.opacity(0.17),radius:3)
@@ -251,6 +252,8 @@ struct HUD: View {
             switch Int(s.lastFault) {
             case MissedRing: return "漏环  ·  返回检查点"
             case MapLimit: return "飞出海湾  ·  已重置"
+            case CityContact: return "碰到建筑  ·  重新出发"
+            case GearNotDown: return "起落架未放下  ·  重新进场"
             case MissedRunway: return "未落稳  ·  重新进场"
             default: return "触地  ·  重新出发"
             }
@@ -260,7 +263,7 @@ struct HUD: View {
             return "接近边界"
         }
         switch Int(s.stage) {
-        case Rolling: return "跑道滑行  ·  辅助起飞"
+        case Rolling: return game.thrustPercent == 0 ? "油门为零  ·  加油门起飞" : "跑道滑行  ·  辅助起飞"
         case Climbing: return "自动爬升"
         case Braking: return "已接地  ·  自动减速"
         case Approach: return String(format:"进场  ·  距中线 %.0f m",abs(s.pose.x))
@@ -326,6 +329,79 @@ struct HUD: View {
     }
 }
 
+struct PowerPanel: View {
+    @ObservedObject var game: Session
+    let compact: Bool
+
+    private var label: String {
+        if game.hud.grounded { return "地面锁定" }
+        if game.hud.gear < 0.001 { return "已收起" }
+        if game.hud.gear > 0.999 { return "已放下" }
+        return "伸出 \(Int(game.hud.gear*100))%"
+    }
+
+    private func command(_ title: String,_ value: Int) -> some View {
+        let active = game.hud.gearMode == Int32(value)
+        return Button { game.gear(value) } label: {
+            Text(title).frame(width:compact ? 44 : 56,height:44)
+                .foregroundStyle(active ? ink : .white)
+                .background(active ? lime : .white.opacity(0.095),in:RoundedRectangle(cornerRadius:10))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(game.hud.grounded && value == GearUp)
+        .opacity(game.hud.grounded && value == GearUp ? 0.44 : 1)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private var power: some View {
+        VStack(alignment:.leading,spacing:4) {
+            Text("油门  \(game.thrustPercent)%").foregroundStyle(lime)
+            GeometryReader { bar in
+                Capsule().fill(.white.opacity(0.24))
+                    .overlay(alignment:.leading) {
+                        Capsule().fill(lime).frame(width:bar.size.width*CGFloat(game.thrustPercent)/100)
+                    }
+            }.frame(height:4)
+        }.frame(width:compact ? 68 : 88).padding(.horizontal,6)
+    }
+
+    private var gearState: some View {
+        VStack(spacing:3) {
+            Text("起落架").foregroundStyle(.white.opacity(0.8))
+            Text(label).lineLimit(1).minimumScaleFactor(0.76)
+        }.frame(width:compact ? 56 : 76)
+    }
+
+    private var commands: some View {
+        HStack(spacing:compact ? 5 : 7) {
+            command("收轮",GearUp)
+            command("放轮",GearDown)
+            command("自动",GearAuto)
+        }
+    }
+
+    var body: some View {
+        Group {
+            if game.cockpit {
+                VStack(spacing:6) {
+                    HStack(spacing:6) { power; gearState }
+                    commands
+                }
+            } else {
+                HStack(spacing:compact ? 5 : 7) { power; gearState; commands }
+            }
+        }
+        .font(.system(size:compact ? 12 : 14,weight:.semibold,design:.rounded))
+        .monospacedDigit()
+        .padding(5).background(ink.opacity(0.82),in:RoundedRectangle(cornerRadius:15))
+        .padding(.top,game.cockpit ? (compact ? 66 : 82) : 0)
+        .padding(.trailing,game.cockpit ? (compact ? 12 : 24) : 0)
+        .padding(.bottom,game.cockpit ? 0 : (compact ? 10 : 23))
+        .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:game.cockpit ? .topTrailing : .bottom)
+    }
+}
+
 #if os(iOS)
 struct TouchPanel: View {
     @ObservedObject var game: Session
@@ -344,12 +420,12 @@ struct TouchPanel: View {
                         let x = event.location.x-56, y = event.location.y-56
                         let factor = 36/max(36,hypot(x,y))
                         delta = CGSize(width:x*factor,height:y*factor)
-                        game.stick = SIMD2(Float(delta.width/36),Float(-delta.height/36))
+                        game.stick = SIMD2(Float(delta.width/36),Float(delta.height/36))
                     }.onEnded { _ in delta = .zero; game.stick = .zero })
                 Spacer()
                 VStack {
                     Image(systemName:"plus")
-                    Spacer()
+                    Capsule().fill(.white.opacity(0.28)).frame(width:2)
                     Image(systemName:"minus")
                 }.padding(.vertical,12).frame(width:55,height:126)
                     .background(ink.opacity(0.48),in:Capsule())
@@ -357,7 +433,7 @@ struct TouchPanel: View {
                         .offset(y:-CGFloat(game.throttle)*39))
                     .contentShape(Capsule())
                     .gesture(DragGesture(minimumDistance:0).onChanged { e in
-                        game.throttle = max(-1,min(1,Float(63-e.location.y)/39))
+                        game.setPower(Float(63-e.location.y)/39)
                     })
             }
         }.padding(.horizontal,24).padding(.bottom,14)

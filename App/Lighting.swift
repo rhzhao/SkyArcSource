@@ -10,6 +10,7 @@ struct Uniforms {
     // x: shadow pass (0 main, 1 near, 2 far), y: march samples,
     // z: target width, w: feature mask for reproducible offscreen tests.
     var graphics = V4(0, 0, 0, 7)
+    var range = V4(8192,990,0,0) // atmosphere and fine mesh cutoffs in metres
 }
 
 struct RenderProfile {

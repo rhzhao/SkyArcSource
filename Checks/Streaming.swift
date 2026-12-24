@@ -84,6 +84,16 @@ struct StreamingTest {
         validate(.aircraft(device),"Airframe")
         validate(.wheels(device),"Gear")
         validate(.airport(device),"Airport")
+        let city = BayCity(device)
+        precondition(city.intersects(V3(1071.833,241,-684.824)))
+        precondition(!city.intersects(V3(1071.833,244,-684.824)))
+        precondition(!city.intersects(V3(1120,40,-640)))
+        precondition(city.intersects(V3(1120,5.99,-640)))
+        for i in 0..<480 {
+            let p = regionPose(4), t = Float(i)*7
+            precondition(!city.intersects(V3(p.x+sin(p.heading)*t,p.y,p.z+cos(p.heading)*t)))
+        }
+        print("PASS: city tower, street, platform and starting route")
         let terrain = Terrain(device)
         let read = device.makeBuffer(length:terrain.heights.length,options:.storageModeShared)!
         let data = read.contents().bindMemory(to:UInt16.self,capacity:read.length/2)
@@ -99,12 +109,28 @@ struct StreamingTest {
             cmd.waitUntilCompleted()
             precondition(cmd.status == .completed)
         }
+        var ridgeChecks = 0
         func correct(_ t: Tile) -> Bool {
             for tile in t.incoming(from:nil) {
                 for i in [0,13,27,32] {
                     let xz = tile.origin + SIMD2(Float(i*32),Float((32-i)*32))
                     let expected = UInt16(groundHeight(xz.x,xz.y)*16+0.5)
                     if data[tile.slot*Tile.stride+(32-i)*33+i] != expected { return false }
+                }
+            }
+            for tile in t.incoming(from:nil,radius:Tile.nearRadius) {
+                var mountain = false
+                for i in stride(from:0,to:1089,by:7) where data[tile.slot*Tile.stride+i] > 760*16 {
+                    mountain = true
+                    break
+                }
+                if !mountain { continue }
+                for j in [0,5,69,118,128] {
+                    let i = 128-j
+                    let xz = tile.origin + SIMD2(Float(i*8),Float(j*8))
+                    let expected = UInt16(groundHeight(xz.x,xz.y)*16+0.5)
+                    if data[tile.nearBase+j*129+i] != expected { return false }
+                    ridgeChecks += 1
                 }
             }
             return true
@@ -129,6 +155,8 @@ struct StreamingTest {
             frame(Tile(i,i+1),readback:false)
             verify(Tile(-i,3-i)) // Jump before async staging completes.
         }
+        precondition(ridgeChecks>900)
+        print("PASS: 8 m ridge grid readback",ridgeChecks,"comparisons")
         print("PASS: Metal shaders, GPU readback at \(checked) positions, cache payload \(terrain.heights.length), Metal allocation \(actual) bytes.")
     }
 }

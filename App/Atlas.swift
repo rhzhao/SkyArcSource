@@ -10,7 +10,7 @@ struct Atlas: View {
 
     @StateObject private var relief = ReliefRaster()
     private let mapAspect = CGFloat(WorldHalfX * 2) / CGFloat(WorldMaxZ - WorldMinZ)
-    private let names = ["雾湾机场", "雪岭", "翡翠群岛", "赤岩峡谷"]
+    static let names = ["雾湾机场", "雪岭", "翡翠群岛", "赤岩峡谷", "港湾新城", "林海低空"]
     private let lime = Color(red:0.82, green:1, blue:0.37)
     private let dark = Color(red:0.024, green:0.078, blue:0.13)
 
@@ -23,7 +23,7 @@ struct Atlas: View {
             let width = min(420, s.width-edge*mapAspect-gap-2*inset)
             HStack(spacing:gap) {
                 chart(edge)
-                VStack(alignment:.leading,spacing:edge < 350 ? 5 : 10) {
+                VStack(alignment:.leading,spacing:edge < 420 ? 5 : 9) {
                     HStack {
                         Label("区域地图",systemImage:"map.fill")
                             .font(.system(size:edge < 420 ? 19 : 25,weight:.bold))
@@ -42,10 +42,10 @@ struct Atlas: View {
                         if width > 280 { Text("21.6 × 30.4 km").monospacedDigit() }
                     }.font(.system(size:edge < 360 ? 12 : 14,weight:.medium))
                         .foregroundStyle(lime)
-                    ForEach(names.indices,id:\.self) { i in
+                    ForEach(Self.names.indices,id:\.self) { i in
                         row(i,edge:edge)
                     }
-                    if edge >= 320 {
+                    if edge >= 385 {
                         HStack {
                             Image(systemName:"location.north.fill").foregroundStyle(.cyan)
                                 .rotationEffect(.radians(Double(pose.heading)))
@@ -79,7 +79,7 @@ struct Atlas: View {
         let origin = regionPose(Int32(i))
         let dist = hypot(pose.x-origin.x,pose.z-origin.z)
         let on = selectable && selected == i
-        let large = edge > 415
+        let large = edge > 470
         return Button { choose(i) } label: {
             HStack(spacing:large ? 14 : 9) {
                 Text("0\(i+1)")
@@ -88,7 +88,7 @@ struct Atlas: View {
                     .foregroundStyle(on ? dark : .white)
                     .background(on ? lime : .white.opacity(0.12),in:Circle())
                 VStack(alignment:.leading,spacing:4) {
-                    Text(names[i]).font(.system(size:large ? 18 : 14,weight:.semibold))
+                    Text(Self.names[i]).font(.system(size:large ? 18 : 14,weight:.semibold))
                     if large {
                         Text("起点海拔 \(Int(origin.y)) m")
                             .font(.system(size:13)).foregroundStyle(.white.opacity(0.68))
@@ -122,7 +122,7 @@ struct Atlas: View {
     }
 
     private func chart(_ edge: CGFloat) -> some View {
-        let large = edge > 415
+        let large = edge > 470
         let width = edge*mapAspect
         let here = location(pose,edge)
         return ZStack {
@@ -150,11 +150,11 @@ struct Atlas: View {
                 bar.addLine(to:CGPoint(x:x+edge/8,y:y-4))
                 ctx.stroke(bar,with:.color(.white),lineWidth:2)
                 // Place the pin away from the aircraft when both share the same coordinate.
-                for i in names.indices {
+                for i in Self.names.indices {
                     let point = location(regionPose(Int32(i)),edge)
                     var leader = Path()
                     leader.move(to:point)
-                    leader.addLine(to:labelPoint(point,here:here,large:large,width:width))
+                    leader.addLine(to:labelPoint(i,point,here:here,large:large,width:width))
                     ctx.stroke(leader,with:.color(dark),lineWidth:3)
                     ctx.stroke(leader,with:.color(.white),lineWidth:1.5)
                     ctx.fill(Path(ellipseIn:CGRect(x:point.x-3,y:point.y-3,width:6,height:6)),with:.color(.white))
@@ -168,7 +168,7 @@ struct Atlas: View {
             Text("3.8 km").font(.system(size:11,weight:.bold,design:.monospaced))
                 .shadow(color:.black,radius:2)
                 .position(x:15+edge/16,y:edge-30)
-            ForEach(names.indices,id:\.self) { i in
+            ForEach(Self.names.indices,id:\.self) { i in
                 let mark = location(regionPose(Int32(i)),edge)
                 let on = selectable && selected == i
                 Button { choose(i) } label: {
@@ -183,8 +183,8 @@ struct Atlas: View {
                         .contentShape(Rectangle())
                 }
                 .disabled(!selectable)
-                .accessibilityLabel(names[i])
-                .position(labelPoint(mark,here:here,large:large,width:width))
+                .accessibilityLabel(Self.names[i])
+                .position(labelPoint(i,mark,here:here,large:large,width:width))
             }
             Image(systemName:"location.north.fill")
                 .font(.system(size:large ? 19 : 14,weight:.bold))
@@ -200,9 +200,13 @@ struct Atlas: View {
             .overlay(RoundedRectangle(cornerRadius:16).stroke(.white.opacity(0.22)))
     }
 
-    private func labelPoint(_ point: CGPoint, here: CGPoint, large: Bool, width: CGFloat) -> CGPoint {
+    private func labelPoint(_ i: Int,_ point: CGPoint, here: CGPoint, large: Bool, width: CGFloat) -> CGPoint {
         let dx: CGFloat = here.x < point.x ? 1 : -1
         let diff: CGFloat = large ? 41 : 31
+        // The airport and port departures are less than 1.2 km apart.
+        if i==0 { return CGPoint(x:point.x-diff,y:point.y+diff*0.65) }
+        if i==4 { return CGPoint(x:point.x+diff,y:point.y-diff*0.48) }
+        if i==5 { return CGPoint(x:point.x-diff,y:point.y-diff*0.55) }
         let side = point.x < 20 + diff ? 1 : point.x > width-20-diff ? -1 : dx
         return CGPoint(x:point.x+side*diff,y:point.y-(large ? 16 : 10))
     }
@@ -253,6 +257,12 @@ private final class ReliefRaster: ObservableObject {
                     let shade = max(0.52,min(1.33,0.97+slope*0.46))
                     let contour: Float = h.truncatingRemainder(dividingBy:200)<15 ? 0.88 : 1
                     color *= shade*contour
+                }
+                if (630...1610).contains(x) && (-1760...320).contains(z) {
+                    color = (row+col)%3 == 0 ? RGB(162,173,187) : RGB(86,109,132)
+                }
+                if abs(x)<290 && (-2320...(-85)).contains(z) {
+                    color = abs(x)<35 ? RGB(248,226,163) : RGB(92,112,119)
                 }
                 let p = (row*width+col)*4
                 for j in 0..<3 { pixels[p+j] = UInt8(clamping:Int(color[j])) }
