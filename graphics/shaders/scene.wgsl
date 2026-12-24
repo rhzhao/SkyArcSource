@@ -22,11 +22,13 @@ fn unpack_survey(vertex:Survey)->MeshIn{
 // A common set of warped erosion channels, bedding planes and fracture
 // lines on the two sides of the LOD transition. Project in three dimensions
 // so even the steepest cliffs retain a grain at grazing view angles.
-// TERRAIN_BAND: evaluate the far material only where the near/far blend is
-// nonzero, and share the terms both materials have in common.
+// TERRAIN_BAND: no far material where the near/far blend is exactly zero.
+// TERRAIN_SHARE: inside the blend, keep terms both materials have in common.
+// It carries nine scalars through landscape(). Measure it on its own.
 // TERRAIN_DEMAND: skip a layer whose blend weight is exactly zero.
-// Neither switch changes a distance, a filter, a ray or a sample position.
+// No switch changes a distance, a filter, a ray or a sample position.
 const TERRAIN_BAND=true;
+const TERRAIN_SHARE=true;
 const TERRAIN_DEMAND=true;
 struct CragField{tint:vec3f,seam:f32,grit:f32}
 // Terms of landscape() that hills_lit() would otherwise repeat at the same
@@ -188,8 +190,8 @@ fn hills(s:Surface)->vec4f{
  return hills_lit(s,city_shade(s.local,s.p,length(s.p-g.eye.xyz)),
                   max(.01,length(fwidth(s.local))),no_share());
 }
-// The caller takes the footprint before any branch. Derivatives must not be
-// evaluated inside the distance test of the blend.
+// The caller takes the footprint before any varying branch. landscape() must
+// call this, never hills(): a derivative inside a distance test is undefined.
 fn hills_lit(s:Surface,city:f32,footprint:f32,share:TerrainShare)->vec4f{
  let n=normalize(s.n);let p=s.local;
  let q=p.xz-g.pavement[0].xy;
@@ -706,7 +708,7 @@ fn landscape(s:Surface)->vec4f{
  if at_night(){return tonemap(fog(night_scene(s,p,n,footprint),s.p));}
  let runway_q=p.xz-g.pavement[0].xy;
  let airport=abs(runway_q.x+150.)<710.&&abs(runway_q.y)<2210.;
- if base&&dist>=5180.&&!airport{return hills(s);}
+ if base&&dist>=5180.&&!airport{return hills_lit(s,city_shade(p,s.p,dist),footprint,no_share());}
  // Twilight: no solar shadow rays or shadow maps. Every receiver takes the
  // uniform umbra state (vis 0), so sky fill, contact darkening and
  // reflections remain while the direct and cast-shadow terms vanish.
@@ -714,14 +716,16 @@ fn landscape(s:Surface)->vec4f{
  var vis=0.;
  var city=1.;
  var jet=1.;
+ // The only fragments that read the shared terms are the ones that write them.
+ let blended=TERRAIN_SHARE && base && !airport && dist>3290.;
  var share=no_share();
  let landing=airport && (base || (s.part==1. && n.y>.9)) && g.flap.w<.5 && g.controls.w>.90 && g.power.w<12.;
  if !nosun {
     let plane=flight_sun(s.p);
     if landing {jet=plane;}
-    // Past CROWN_END this is exactly 1-avenue_opacity(p,vec3f(1e6),0.).
+    // Past CROWN_END (1240 m) this is exactly 1-avenue_opacity(p,vec3f(1e6),0.).
     let open=crown_sun(p,dist);
-    if TERRAIN_BAND && dist>=CROWN_END {share.open=open;}
+    if blended {share.open=open;}
     vis=select(plane,1.,landing)*open;
     if base || s.part==1. || s.part==7. || s.part==86. || s.part==89. || s.part==90. || s.part==3. {vis*=detail_sun(p,dist);}
     // Keep the value for the blend into hills. Never trace it twice.
@@ -738,7 +742,7 @@ fn landscape(s:Surface)->vec4f{
        let slope=sqrt(max(0.,1.-nl*nl))/max(nl,.14);
        let bias=select(0.,clamp(1.42*slope+.12,.6,10.25),afloat);
        let hull=vessel_sun(p,bias);
-       if TERRAIN_BAND && base {share.hull=hull;}
+       if blended {share.hull=hull;}
        vis*=hull;
     }
     if s.part==86. || s.part==89. {vis*=1.-.97*s.occlusion.x;}
@@ -869,7 +873,7 @@ fn landscape(s:Surface)->vec4f{
    let ledges=.84*rock*(1.-smoothstep(890.,1270.,p.y-400.*rock+(v-.5)*262.));
    if !TERRAIN_DEMAND || ledges>0. {
       let field=crag_field(p);
-      if TERRAIN_BAND {share.crag=field;share.cragged=true;}
+      if blended {share.crag=field;share.cragged=true;}
       c=mix(c,crag_color(field,footprint)*(.61+.57*gulley+.35*v),ledges);
    }
    c*=1.-.19*smoothstep(.42,.76,rock_detail)*rock;
@@ -882,7 +886,7 @@ fn landscape(s:Surface)->vec4f{
       n=normalize(mix(n,rock_face(p,n,footprint),rock*exposed));
    }
    let relief_shadow=relief_umbra(s.paint.w,p);
-   if TERRAIN_BAND {share.relief=relief_shadow;}
+   if blended {share.relief=relief_shadow;}
    vis*=1.-.97*relief_shadow;
    c*=1.-.2*relief_shadow;
    // Shore dunes, crushed rock, dark wet sand and cultivated meadows.
