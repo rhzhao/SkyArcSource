@@ -83,6 +83,8 @@ pub(crate) struct FlowState<'a> {
     pub velocity_body: Vec3,
     pub mach: f32,
     pub airbrake: f32,
+    /// 1 for every archived solver. See `Aerodynamics::brake_gain`.
+    pub brake_gain: f32,
 }
 pub(crate) fn evaluate(
     s: &mut Surface,
@@ -98,6 +100,7 @@ pub(crate) fn evaluate(
         velocity_body,
         mach,
         airbrake,
+        brake_gain,
     } = *state;
     let flow = Body::air_velocity(s.local_position - center, velocity_body, angular_velocity);
     let v = flow.length();
@@ -180,7 +183,7 @@ pub(crate) fn evaluate(
         0.
     };
     let base = foil.cd0_subsonic * skin(s, air, v);
-    let brake = s.brake_drag_cd * airbrake.clamp(0., 1.);
+    let brake = s.brake_drag_cd * brake_gain * airbrake.clamp(0., 1.);
     let induced = (cl * cl / (PI * s.oswald_efficiency.max(0.15) * s.aspect_ratio.max(0.25)))
         * ge_drag.clamp(0.35, 1.);
     let section = if air.flow.uses_sections() {
@@ -245,6 +248,7 @@ mod tests {
             velocity_body: v,
             mach: v.length() / a.speed_of_sound_mps,
             airbrake: 0.,
+            brake_gain: 1.,
         };
         evaluate(&mut s, &state, 1., 1., true);
         s

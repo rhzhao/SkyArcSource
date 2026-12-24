@@ -161,7 +161,7 @@ pub(crate) fn local(m: &Model, alt: f32) -> Air {
     let rho = ((p - vapour) / R + vapour / R_VAPOUR) / t;
     let flow = match m.aerodynamics {
         crate::Aerodynamics::Reference160 => Flow::Reference,
-        crate::Aerodynamics::LocalFlow => Flow::Local,
+        crate::Aerodynamics::LocalFlow | crate::Aerodynamics::Battle237 => Flow::Local,
     };
     let (gamma, gas) = if flow == Flow::Local {
         mixture(vapour / (R_VAPOUR * t * rho))

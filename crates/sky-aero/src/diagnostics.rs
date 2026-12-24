@@ -56,6 +56,7 @@ impl Aircraft {
             velocity_body: b.velocity_world,
             mach,
             airbrake: 0.,
+            brake_gain: 1.,
         };
         let mut total = Vec3::ZERO;
         let mut moment = Vec3::ZERO;
