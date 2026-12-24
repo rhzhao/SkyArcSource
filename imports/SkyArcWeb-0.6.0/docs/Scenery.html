@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-Hans"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SkyArc · 从空中看海湾</title>
+<style>
+*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:76px}
+body{margin:0;background:#0e1822;color:#f3f4f3;font:16px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}
+a{color:inherit;text-decoration:none}button{cursor:pointer;font:inherit;color:inherit;background:none;border:none}a:focus-visible,button:focus-visible{outline:2px solid #ffc24c}
+main,header,nav,footer{width:min(1160px,92vw);margin:auto}header,.bar,nav,.links,.tags,summary,.line,footer{display:flex;align-items:center;justify-content:space-between}
+header{border-bottom:1px solid #36444f;padding:23px 0 20px}header b{letter-spacing:2px;font:italic 900 20px/1.2 system-ui}header em{font-style:normal;font-weight:400;font-size:11px;letter-spacing:1px;padding-left:14px;color:#b3c2d1}
+#start{background:#ffb73d;border-radius:8px;color:#16212d;padding:7px 16px;font-size:14px;font-weight:650}
+.banner{margin-top:36px;padding-bottom:17px}h1,h2,p{margin:0}h1{font-size:clamp(33px,4.4vw,61px);letter-spacing:.045em;line-height:1.3}
+p{color:#becbd5;margin-top:9px;font-size:15px}
+nav{position:sticky;top:0;background:rgba(14,24,34,.96);z-index:2;overflow-x:auto;gap:12px;padding:12px 0;border-bottom:1px solid #3a4854;scrollbar-width:none}
+nav a{color:#bccbd6;display:block;font-size:15px;font-weight:550;white-space:nowrap}
+nav .on,nav a:hover,.links a:hover,footer a{color:#ffbb54}
+article{padding-top:26px;padding-bottom:16px}h2{font-size:clamp(22px,2vw,32px);letter-spacing:.04em}
+.line{gap:20px;margin:0 0 14px;align-items:flex-end}.line p{font-size:14px;margin:4px 0 0}
+.controls{display:flex;gap:4px;color:#c3cdd6;flex-shrink:0;background:#172633;border-radius:8px;padding:4px}button{font-size:13px;border-radius:5px;padding:4px 13px}button[aria-pressed=true]{background:#f8f8f6;color:#142333}
+.compare{--cut:49%;position:relative;aspect-ratio:5/3;isolation:isolate;overflow:hidden;border-radius:12px;background:#1b2b37}
+.compare img,.wipe,.tags{position:absolute;inset:0;width:100%;height:100%;margin:0}
+.compare img+img{clip-path:inset(0 0 0 var(--cut))}
+.tags{pointer-events:none;height:max-content;padding:18px}.tags b{font-weight:550;font-size:13px;letter-spacing:.05em;padding:5px 10px;border-radius:6px;background:#0a1c30b8;color:white}
+.knob{position:absolute;top:0;left:var(--cut);height:100%;border-left:2px solid #fff;box-shadow:0 0 8px #10182077}
+.knob:after{content:"‹  ›";white-space:pre;position:absolute;top:calc(50% - 23px);left:-24px;line-height:46px;width:46px;text-align:center;border-radius:50%;font-size:24px;font-weight:600;background:#fffdf8;color:#101a24;box-shadow:0 3px 15px #00102066}
+.wipe{opacity:0;cursor:ew-resize;touch-action:pan-y}.compare:focus-within{outline:2px solid #ffb73d;outline-offset:3px}.links{color:#becbd5;gap:12px;font-size:13px;margin:9px 0}.links a:after{content:" ↗"}
+footer{gap:12px;padding:24px 0 42px;border-top:1px solid #3a4854;font-size:13px;color:#adbfcc}
+@media(max-width:670px){header{padding:15px 0}header em{font-size:10px;padding-left:6px}header b{font-size:16px}.banner{margin-top:23px;padding-bottom:12px}p{font-size:14px}nav{gap:17px}nav a{font-size:13px}.line{flex-direction:column;align-items:flex-start;gap:8px}.controls{align-self:flex-end}article{padding-top:17px}button{font-size:12px;padding:4px 12px}.tags{padding:9px}.tags b,.links{font-size:11px}.knob:after{width:32px;line-height:32px;top:calc(50% - 16px);left:-17px;font-size:17px}.compare{border-radius:7px}footer{flex-wrap:wrap}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+</style></head>
+<body><header><b>SKYARC<em> 0.3.2　/　0.4.0</em></b><a href="../dist/index.html" id="start">开始飞行 ↗</a></header>
+<main class="banner"><h1>从空中看海湾</h1><p>拖动分界线，查看同一机位的变化。左侧是 0.3.2，右侧是 0.4.0。两版均采用游戏内实时渲染，分辨率为 1680 × 1008。</p></main>
+<nav aria-label="跳到场景"></nav><main id="gallery"></main>
+<footer><span>静态机位用于比较造型和光照。游戏中可从「地景巡览」进入更多视角。</span><a href="Compare.html">查看飞行响应曲线 ↗</a><a href="#">回到顶部 ↑</a></footer>
+<script>
+const pairs=[
+ ['机场','terminal','海岛机场','曲面屋顶下是两座航站楼。登机廊桥、停放客机和地勤车辆沿停机坪展开。'],
+ ['城区','district','港湾新城','运河把社区一分为二。看街边的树阵、拱桥、楼顶花园和跨楼连廊。'],
+ ['山林','woodland','混交山林','云杉和松树之间长出枫树、白杨和灌木。近景可见树冠的分枝和树下的阴影。'],
+ ['雪峰','summit','雪山断崖','雪落在山脊和凹谷中，岩壁上能看见中断的岩层和侧向裂隙。'],
+ ['群岛','emerald','翡翠群岛','海拔 738 米的高山湖。红顶木屋前有浮桥，浅滩逐渐过渡到深水。'],
+ ['冰湖','glacier','冰川蓝湖','冰碛、雪坡与浮冰围绕着海拔 1,264 米的湖面。'],
+ ['渔港','bay','灯塔渔港','沿岸的高脚屋依坡展开，栈桥尽头停着渔船。红白灯塔的光束在游戏中会转动。'],
+ ['云海','skyline','日照雪岭','云塔、低云带和稀薄卷云在不同高度受光，山谷中的雾随观察角度变化。'],
+ ['机身','exterior','SA-07 外观','从机翼上方查看分段金属环、专属涂装、清漆与座舱盖边框。'],
+ ['座舱','cockpit','蓝调时刻','机械仪表、旋钮、护圈和面板缝线围绕三块显示屏，远端可见改建后的塔台。']
+]
+const nav=document.querySelector('nav'),gallery=document.querySelector('#gallery')
+for(const [i,[tab,key,title,description]] of pairs.entries()){
+  const fields=['before','after'].map((suffix,j)=>{
+    const id=51+i*2+j
+    return {url:'v0.4.0/screens/'+id+'-'+key+'-'+suffix+'.png',text:id+'　'+(j?'更新后':'更新前')}
+  })
+  const box=document.createElement('article')
+  nav.insertAdjacentHTML('beforeend','<a href="#'+key+'">'+tab+'</a>')
+  box.id=key
+  box.innerHTML='<div class="line"><div><h2>'+title+'</h2><p>'+description+'</p></div><div class="controls">'+['旧版','对照','新版'].map((name,j)=>'<button aria-pressed="'+(j===1)+'">'+name+'</button>').join('')+'</div></div>'+
+   '<div class="compare">'+fields.map(f=>'<img loading="'+(i?'lazy':'eager')+'" alt="'+f.text+' '+title+'" src="'+f.url+'">').join('')+
+   '<span class="knob"></span><div class="tags">'+fields.map(f=>'<b>'+f.text+'</b>').join('')+'</div><input class="wipe" type="range" min="0" max="100" value="49" aria-label="'+title+'对照分界"></div>'+
+   '<div class="links">'+fields.map(f=>'<a href="'+f.url+'">'+f.text+'原图</a>').join('')+'</div>'
+  gallery.append(box)
+  const ctrl=box.querySelector('.wipe'),btn=[...box.querySelectorAll('button')],tags=box.querySelectorAll('.tags b')
+  function split(v){
+    ctrl.value=v
+    ctrl.parentElement.style.setProperty('--cut',v+'%')
+    box.querySelector('.knob').hidden=v==0||v==100
+    tags[0].style.opacity=v<15?0:1;tags[1].style.opacity=v>85?0:1
+    btn.forEach((b,j)=>b.setAttribute('aria-pressed',j===(v==0?2:v==100?0:1)))
+  }
+  btn.forEach((b,j)=>b.onclick=()=>split([100,50,0][j]))
+  ctrl.oninput=()=>split(+ctrl.value)
+  ctrl.ondblclick=()=>split(50)
+}
+function navState(){
+  let here=0
+  for(const [j,art] of [...gallery.children].entries())if(art.getBoundingClientRect().top<innerHeight*.38)here=j
+  for(const [j,a] of [...nav.children].entries())a.classList.toggle('on',j===here)
+}
+window.addEventListener('scroll',navState,{passive:true})
+navState()
+</script></body></html>

@@ -1,0 +1,68 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>天际余晖 · SkyArc 360°</title>
+<style>
+:root{color-scheme:dark;font:14px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;color:#eee9fb;background:#0f111b}
+*{box-sizing:border-box}body{margin:0}button,input{font:inherit}button{color:inherit;background:none;cursor:pointer;border:1px solid transparent;border-radius:8px;padding:7px 12px;white-space:nowrap;touch-action:manipulation}
+button:hover{background:#ffffff24}button:focus-visible,canvas:focus-visible{outline:2px solid #ffc59b;outline-offset:-2px}button[aria-pressed=true]{background:#f6d8ce;color:#312331;font-weight:600}
+#stage{position:relative;overflow:hidden;isolation:isolate;height:clamp(520px,49vw,810px);background:#161526;color:#fff;font-size:13px;user-select:none}
+#look{width:100%;height:100%;cursor:grab;display:block;touch-action:none}
+#look:active{cursor:grabbing}#stage:fullscreen{width:100%;height:100%}#stage.large{height:820px}
+#top,#low{position:absolute;left:0;right:0;display:flex;justify-content:space-between;align-items:center;gap:10px;pointer-events:none}
+#top{top:0;padding:18px 21px 45px;background:linear-gradient(#0d102d9e,transparent);align-items:start}
+#low{bottom:0;padding:40px 18px 15px;background:linear-gradient(transparent,#090c1c94);align-items:end}
+#top button,#low button,.tray{pointer-events:auto}
+.tray{padding:4px;display:flex;border-radius:12px;align-items:center;background:#10132799;backdrop-filter:blur(13px);border:1px solid #ffffff31}
+.tray button{padding:6px 11px}
+.brand{font-size:11px;letter-spacing:2.8px;font-weight:650;color:#fff7ec}
+h1{font-weight:520;font-size:21px;margin:1px 0;letter-spacing:1px}#phase{font-size:13px;opacity:.9;letter-spacing:1px;padding-left:7px}
+.hud{display:flex;align-items:center;gap:8px;font-size:12px;text-shadow:0 1px 4px #181526}
+#dial{height:38px;width:38px;border-radius:100%;border:1px solid #fffb;position:relative;box-shadow:0 0 0 1px #21304a44}
+#dial:before{content:"";position:absolute;left:14px;top:-4px;border-radius:50%;width:8px;height:8px;background:#ffe3a4;box-shadow:0 0 8px #ff9559}
+#dial:after{content:"";position:absolute;left:15px;bottom:-3px;border-radius:50%;width:6px;height:6px;background:#abc4ff}
+.needle{position:relative}.needle:after{position:absolute;content:"";width:0;height:0;border-left:4px solid transparent;border-right:4px solid transparent;border-bottom:9px solid white;left:15px;top:13px}
+#pitch{font-size:11px;opacity:.83}
+.clean #top,.clean #low{display:none}.clean #clean{opacity:.3}
+#clean{position:absolute;right:15px;top:79px;font-size:11px;padding:4px 9px;border:1px solid #ffffff54;color:#fff;background:#1114274f}
+#err{position:absolute;left:8%;top:32%;width:84%;padding:15px;background:#22192eea;white-space:pre-wrap;max-height:46%;overflow:auto}
+#tools{max-width:1300px;margin:0 auto;padding:18px 22px 15px;display:grid;gap:14px;color:#e1deed}
+.row,.switch{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.row{justify-content:space-between}.switch button{background:#212434}.switch button[aria-pressed=true]{background:#534455;color:#ffe3c6;border-color:#c68c844a}
+#sliders{display:grid;grid-template-columns:1.45fr 1fr 1fr;gap:24px}
+label{font-size:12px;color:#c4c3da}
+output{float:right;color:#ffdecf;font-variant-numeric:tabular-nums}
+input[type=range]{appearance:none;background:linear-gradient(to right,#f6c0ac 0 var(--pct),#414254 var(--pct) 100%);display:block;width:100%;height:5px;cursor:pointer;margin:13px 0;border-radius:4px}
+input[type=range]::-webkit-slider-thumb{appearance:none;background:#f5dccf;width:13px;height:13px;border-radius:50%;box-shadow:0 0 0 4px #f5dccf22}
+.note{color:#afaec4;font-size:12px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}#tag{color:#e7c7ce}
+#tools button{font-size:13px;padding:6px 10px}#save{border-color:#5b586b}
+#guide{background:#171926;border:1px solid #39394b;border-radius:10px;overflow:hidden}
+summary{cursor:pointer;padding:11px 14px;font-size:13px}.ins{padding:2px 14px 15px;color:#d4d4e3}p{margin:6px 0 12px}a{color:#f4ccb9}
+@media(max-width:735px){
+#top{padding:12px 12px 32px}#low{padding:35px 12px 12px}#tools{padding:14px}#stage{height:465px}
+.tray button{padding:6px 8px}#sliders{gap:18px}.brand{letter-spacing:2px}#clean{top:68px}#top h1{font-size:18px}
+}
+@media(max-width:555px){
+#top{display:block}.brand{font-size:10px}#top .tray{margin:8px auto 0;width:100%;justify-content:space-around}#low{flex-direction:column;align-items:start}#low .tray{width:100%;justify-content:space-around}#tools{gap:11px}
+#clean{top:16px}#stage{height:493px}#sliders{grid-template-columns:1fr 1fr;gap:6px 20px}#sliders label:first-child{grid-column:1/3}#tools button{font-size:12px;padding:6px 8px}.note{font-size:11px}h1{font-size:16px}.hud{margin-left:4px}#tools .switch{gap:3px}
+}
+</style></head>
+<body><main><section id="stage">
+<canvas id="look" tabindex="0" aria-label="360 度天空。按住拖动或使用方向键环顾，滚轮或双指缩放。"></canvas>
+<div id="top"><div><div class="brand">SKYARC　 /　360°</div><h1>天际余晖 <span id="phase">日落后余晖</span></h1></div>
+<div class="tray"><button data-mode="0">01　海上</button><button data-mode="1">02　极光湖</button><button data-mode="2">03　城湾</button></div></div>
+<div id="low"><div class="hud"><div class="needle"><div id="dial"></div></div><div><strong id="read">向日　0°</strong><div id="pitch">仰角 +8°</div></div></div>
+<div class="tray"><button data-angle="0">向日</button><button data-angle="90">侧向</button><button data-angle="180">背日</button><button id="zen">天顶</button><button id="turn">环视</button></div></div>
+<button id="clean">净景</button>
+<div id="err" hidden>请在支持 WebGL 2 的浏览器中打开本地 HTML 文件。</div></section>
+<section id="tools">
+<div class="row"><div class="switch"><button id="play">播放日落</button><button data-sun="4.7">游戏 +4.7°</button><button data-sun="-2.7">余晖 −2.7°</button><button data-sun="-7">蓝调 −7°</button></div>
+<div class="switch"><button id="reset">复位</button><button id="full">全屏</button><button id="save">导出全景 PNG</button></div></div>
+<div id="sliders">
+<label>太阳中心高度 <output id="sunValue"></output><input id="sun" type="range" min="-12" max="5" step=".1" value="-2.7"></label>
+<label>云量调节 <output id="cloudValue"></output><input id="cloud" type="range" min="0" max="100" step="1" value="59"></label>
+<label>近地霾雾 <output id="hazeValue"></output><input id="haze" type="range" min="0" max="100" step="1" value="13"></label></div>
+<div class="note"><span>拖动环顾 · 滚轮或双指缩放 · 角度相对太阳方位</span><span id="tag">天空与水面同步</span></div>
+<details id="guide"><summary>观测提示与模拟边界</summary><div class="ins">
+<p>把太阳调到 −2.7°，将云量拉到 20% 左右，再从向日转到背日。迎着余晖能看见橙色窄带、桃粉与紫罗兰色。转身看，蓝灰色地影从地平线升起，粉红的金星带在它上面。深暮光时两带会变淡。</p>
+<p>01 是海上碎浪，02 在天气云背后叠加独立的紫色极光，03 用多排碎云展示云底和亮缝。播放将太阳高度压缩到数十秒内变化，方位固定。云量与霾雾为相对调节量。游戏按钮只匹配太阳高度。城市、地貌、磁极方位、云层、星空和曝光均为示意。</p>
+<p>渲染使用 Three.js r170 和 GLSL。天空按方向生成，水面在同一帧采样天空。导出为 2∶1 等距柱状全景，中心朝太阳方位。独立预研，所有资源随页保存。图片来自你提供的三张参考及项目实机截图，只供本地研究。</p>
+</div></details></section></main>
+<script>window.addEventListener('error',()=>{document.getElementById('err').hidden=false})</script>
+<script>/*bundle*/</script></body></html>

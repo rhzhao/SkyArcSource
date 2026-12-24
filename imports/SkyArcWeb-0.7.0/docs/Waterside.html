@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SkyArc 0.7 · 河湾都会</title>
+<style>
+:root{color-scheme:dark;--paper:#e7f2ef;--sub:#abc2c9;--sea:#8be1d3;--line:#284049;--gold:#f6bc64}
+*{box-sizing:border-box}body{margin:0;background:#09151d;color:var(--paper);font:16px/1.7 -apple-system,BlinkMacSystemFont,system-ui,sans-serif}
+header,main,footer{margin:0 auto;width:min(1120px,91vw)}
+header,nav,.line,.controls{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}
+header{padding:20px 0;border-bottom:1px solid var(--line)}
+header b{letter-spacing:.19em;font-size:22px;font-style:italic}
+a{color:var(--sea);text-decoration:none}a:hover{text-decoration:underline}
+nav{justify-content:start;gap:8px}
+button,.btn{font:inherit;font-size:14px;cursor:pointer;color:inherit;border:1px solid #40555e;background:#132731;border-radius:8px;padding:7px 14px}
+.btn{background:var(--gold);color:#13202c;font-weight:bold;border:0}
+button:hover,button[aria-pressed=true]{color:#07171e;background:var(--sea);border-color:var(--sea)}
+h1{font-size:clamp(36px,5.8vw,72px);margin:4px 0;line-height:1.22;letter-spacing:.025em}
+h2{font-size:clamp(23px,3vw,32px);margin:4px 0 10px}
+p{color:var(--sub);max-width:50em;margin:8px 0 18px}
+small,.eyebrow,.code{font:600 13px/1.6 ui-monospace,monospace;color:var(--gold);letter-spacing:.06em}
+.eyebrow{margin-top:34px;margin-bottom:6px}.eyebrow a{letter-spacing:0;margin-left:14px}
+#pairs{margin:14px 0}
+.wipe{position:relative;background:#11242d;overflow:hidden;aspect-ratio:5/3;--split:50%;border-radius:13px}
+.wipe img,.wipe input{position:absolute;inset:0;width:100%;height:100%;margin:0;object-fit:cover}
+.wipe input{opacity:0;cursor:ew-resize;touch-action:pan-y}
+.wipe:focus-within{outline:2px solid var(--sea)}
+.wipe img:nth-child(2){clip-path:inset(0 0 0 var(--split))}
+.wipe i{position:absolute;left:var(--split);top:0;bottom:0;width:2px;background:#f5ffff;pointer-events:none}
+.wipe i:after{content:'‹  ›';position:absolute;left:1px;top:50%;transform:translate(-50%,-50%);display:grid;place-items:center;font:700 23px system-ui;color:#07222a;width:42px;height:42px;border-radius:50%;background:#f2fffc;box-shadow:0 3px 13px #0006;white-space:pre}
+.wipe em{position:absolute;top:14px;left:14px;font:600 13px ui-monospace,monospace;padding:8px 12px;border-radius:5px;background:#00101fc4}
+.wipe em.right{left:auto;right:14px}
+.line{margin:10px 0;font-size:14px}
+section{margin-top:34px;padding-top:18px;border-top:1px solid var(--line)}
+.grid{display:grid;gap:20px 16px;grid-template-columns:repeat(2,1fr)}
+.grid a{display:block;font-size:15px;min-width:0;color:var(--paper)}
+.grid img,video{display:block;width:100%;border-radius:10px;margin-top:7px;background:#132731}
+.grid img{height:auto}.code{margin-right:8px}.phones{grid-template-columns:repeat(4,1fr)}
+footer{display:flex;flex-wrap:wrap;gap:18px;padding:32px 0 55px;color:var(--sub)}
+@media(max-width:700px){.phones{grid-template-columns:repeat(2,1fr)}.grid:not(.phones){grid-template-columns:1fr}header b{font-size:18px}.eyebrow{margin-top:20px}.wipe i:after{width:28px;height:28px;font-size:17px}button{padding:5px 10px}.wipe em{font-size:10px;top:9px;left:9px}.wipe em.right{right:9px}}
+</style></head>
+<body>
+<header><b>SKYARC</b><small>WEB　0.7.0</small><a class="btn" href="../dist/index.html">进入游戏 ↗</a></header>
+<main>
+<div class="eyebrow">157–185　/　飞行图册 <a href="#reel">观看 24 秒实录 ↓</a></div>
+<h1>河湾都会</h1>
+<p>从海湾沿河入城，越过塔楼与山脊。选一个机位，左右拖动分界线，对比两版在同一视角、同一时段的画面。</p>
+<nav id="pairs" aria-label="对照机位"></nav>
+<div class="line"><a id="old"></a><a id="now"></a></div>
+<div class="wipe"><img id="a" alt=""><img id="b" alt=""><em>0.6.0</em><em class="right">0.7.0</em><i></i>
+<input aria-label="旧版画面占比" type="range" min="0" max="100" value="50"></div>
+<div class="line"><span id="caption"></span><nav id="controls"><button data-v="100">旧版</button><button data-v="50">对照</button><button data-v="0">新版</button></nav></div>
+<section><h2>从街道到山脊</h2><p>选择画面打开原图。在游戏选景页按 P，再按左方向键，可以从河湾都会开始巡览。</p><div class="grid" id="terrain"></div></section>
+<section id="reel"><div class="line"><a id="download"></a><small>1440 × 864　/　30 FPS</small></div>
+<video controls playsinline muted preload="metadata"></video>
+<p>点击片段跳转。镜头按游戏时间连续推进，水面、船只、浮标和车流由游戏实时计算。</p>
+<nav id="seeks" aria-label="实录章节"></nav></section>
+<section><h2>山泉与河口</h2><div class="grid" id="stream"></div></section>
+<section><h2>iPhone 模拟器实测</h2><div class="grid phones" id="phone"></div></section>
+</main>
+<footer><a href="Checks.md">测试数据</a><a href="Showcase.html">0.6.0 图册</a><a href="v0.7.0/screens.json">编号与文件校验</a></footer>
+<script>
+const records=[{"id": "157", "file": "v0.7.0/screens/157-city-before.png", "title": "海湾路网 · 0.6.0", "width": 1680, "height": 1008, "sha256": "e9a950650786bf4746219a7c3042f6f2c655d506e25c558f7dee37c899cf0792"}, {"id": "158", "file": "v0.7.0/screens/158-city-after.png", "title": "海湾路网 · 0.7.0", "width": 1680, "height": 1008, "sha256": "7629804599cfdb66d7eefc09372979bcc3dba6d61f07a288933b39283a552e66"}, {"id": "159", "file": "v0.7.0/screens/159-river-before.png", "title": "滨河中心区 · 0.6.0", "width": 1680, "height": 1008, "sha256": "ac5e5e410a969a065610c81a00a22885fd55704fd67f0bf5ed61824354ac951a"}, {"id": "160", "file": "v0.7.0/screens/160-river-after.png", "title": "滨河中心区 · 0.7.0", "width": 1680, "height": 1008, "sha256": "87580c1f099effea03db5b92cefc7cbf0b812056dd9d6bb9121ad00ab04dcb70"}, {"id": "161", "file": "v0.7.0/screens/161-town-before.png", "title": "南岸小镇 · 0.6.0", "width": 1680, "height": 1008, "sha256": "53db995e9a37bca1be53e2a75722fb14583548ee9e058eb67825150279ad33de"}, {"id": "162", "file": "v0.7.0/screens/162-town-after.png", "title": "南岸小镇 · 0.7.0", "width": 1680, "height": 1008, "sha256": "6a8ad5e44adb292d478de3fdd104bc61ac1b89675fbafe8d86641c08c12d75eb"}, {"id": "163", "file": "v0.7.0/screens/163-hill-before.png", "title": "山地林带 · 0.6.0", "width": 1680, "height": 1008, "sha256": "e0488a3a9eb97b678cc592d8df6234e2b0e722e8a8c24aa49f7c8c8ca7e419c2"}, {"id": "164", "file": "v0.7.0/screens/164-hill-after.png", "title": "山地林带 · 0.7.0", "width": 1680, "height": 1008, "sha256": "1044334e2b51c9e5b14a2af1840adcdcb3719e9eba1ed5d56c79a6ca2f54976e"}, {"id": "165", "file": "v0.7.0/screens/165-sea-before.png", "title": "海峡浮标 · 0.6.0", "width": 1680, "height": 1008, "sha256": "a861aae7ca75f63ffc306b13f52b4dd74225ccf8e7a023fa16cfa58911bd61f0"}, {"id": "166", "file": "v0.7.0/screens/166-sea-after.png", "title": "海峡浮标 · 0.7.0", "width": 1680, "height": 1008, "sha256": "243d9bbf5036a3da4a9bcb7a693cf1cb3b51a52f47a0a1f11de7b12a4fa70736"}, {"id": "167", "file": "v0.7.0/screens/167-lake-before.png", "title": "翡翠湖面 · 0.6.0", "width": 1680, "height": 1008, "sha256": "229cdf2543bdbc6346ed62d8e9ed947ad2fd322363ab6564781e068c187e1afb"}, {"id": "168", "file": "v0.7.0/screens/168-lake-after.png", "title": "翡翠湖面 · 0.7.0", "width": 1680, "height": 1008, "sha256": "da98008963c96087ed55e2a340038219ffda38ba63a779c76b11dce505dea3be"}, {"id": "169", "file": "v0.7.0/screens/169-avenue.png", "title": "中央大道", "width": 1680, "height": 1008, "sha256": "ab36ec75b34dbfdffecf3e9daabf6622dd3ca878e72489d82b9a034a0002628f"}, {"id": "170", "file": "v0.7.0/screens/170-quay.png", "title": "滨河步道", "width": 1680, "height": 1008, "sha256": "5890875f34a9a4a53521004cd980dd4f86d86d431f9bc826af8e4d9ff649df54"}, {"id": "171", "file": "v0.7.0/screens/171-forest.png", "title": "雪松林径", "width": 1680, "height": 1008, "sha256": "d845fa82d279b94abfd92c9121821502e302a91e912b3e01c97713a741baa3cb"}, {"id": "172", "file": "v0.7.0/screens/172-slope.png", "title": "山麓公路", "width": 1680, "height": 1008, "sha256": "e33c6770d51c1f35c929894afff8e0d66e2f005764bb4060b1e4b36b07b4731f"}, {"id": "173", "file": "v0.7.0/screens/173-shore.png", "title": "近岸浪花", "width": 1680, "height": 1008, "sha256": "195d6fb7455060062253ef9d3a0dcd27c26bb9a4da5ded7d99d884f859b26f08"}, {"id": "174", "file": "v0.7.0/screens/174-suburb.png", "title": "南郊住宅", "width": 1680, "height": 1008, "sha256": "e5772f6c97e8206ef520b2c95e1d3a438740281f93adebb445b66593f43acc3e"}, {"id": "175", "file": "v0.7.0/screens/175-ridge.png", "title": "林海山脊", "width": 1680, "height": 1008, "sha256": "bea920a62493498a5e0977fc7a4b5cf024a7006035118d81fcc7208eed30ec4d"}, {"id": "176", "file": "v0.7.0/screens/176-estuary.png", "title": "入海河谷", "width": 1680, "height": 1008, "sha256": "08673ac9c1d4f4b647fb9ad0ca8f7f17d995c07992cb78d3578b4c88e01cfbbb"}, {"id": "177", "file": "v0.7.0/177-bayside.mp4", "title": "城市与水面实录", "width": 1440, "height": 864, "sha256": "0b0ef57dc4c3bf039413616885922abade673fd033ef6ffecd3ac4e20e1b0071"}, {"id": "178", "file": "v0.7.0/screens/178-falls.png", "title": "山泉", "width": 1680, "height": 1008, "sha256": "ecfa6f931427ed732785bd314d4701b9be105ba09177280363c1509af9c21f2a"}, {"id": "179", "file": "v0.7.0/screens/179-lock.png", "title": "入海船闸", "width": 1680, "height": 1008, "sha256": "8ff0f7154951a444c2e9074a2c834f93f92a0d2b8f039f8df7e6724207b5a760"}, {"id": "180", "file": "v0.7.0/screens/180-promenade.png", "title": "滨河夜路", "width": 1680, "height": 1008, "sha256": "3cdcb1df43324239092b8339559f00b5444e10749f1ca7293ee3958ad08e660e"}, {"id": "181", "file": "v0.7.0/screens/181-centre.png", "title": "晨光城心", "width": 1680, "height": 1008, "sha256": "65e176519445a1271e06c6746d3f8aee1b36da0df118dbc18f735cb6451b1a6c"}, {"id": "182", "file": "v0.7.0/screens/182-safari-river.png", "title": "Safari · 河湾都会", "width": 1206, "height": 2622, "sha256": "94fad285f664d8e53ae91c9ba31fa7fb2f20446afc6b265c5b07e8e8e29db193"}, {"id": "183", "file": "v0.7.0/screens/183-safari-town.png", "title": "Safari · 沿岸小镇", "width": 1206, "height": 2622, "sha256": "23aee9210a7ef5d2766ec01cda96d6d3e794893159c727ecc83b40a4cb0c9bcc"}, {"id": "184", "file": "v0.7.0/screens/184-safari-waves.png", "title": "Safari · 浪尖浮标", "width": 1206, "height": 2622, "sha256": "cf6055ca2c7e54d012040b4bdeb55af8aebeb7a21a773305ed5bd84703234799"}, {"id": "185", "file": "v0.7.0/screens/185-safari-hills.png", "title": "Safari · 林海山脊", "width": 1206, "height": 2622, "sha256": "a7bf3ae4ccf43ec708783ae6f2746423cdab8aa8771f0f77d21440a7cc758ebc"}]
+const el=id=>document.getElementById(id)
+const slider=document.querySelector('input')
+function pairDisplay(){slider.parentElement.style.setProperty('--split',slider.value+'%')}
+slider.oninput=pairDisplay
+el('controls').onclick=e=>{if(e.target.dataset.v){slider.value=e.target.dataset.v;pairDisplay()}}
+function label(r){return r.id+'　'+r.title}
+function setImage(img,r){
+  img.alt=label(r);img.width=r.width;img.height=r.height;img.src=r.file
+}
+const tips=['看清干道的转向、支路的分岔和桥的落点。','沿运河两岸看高楼向低层住宅过渡。','海边的小镇有独立的沿岸公路和坡地街巷。','山坡上的疏林与密林按高度和坡度分布。','在实录第 12 秒观察浮标随浪起伏。','在实录第 16 秒观察湖面短浪与山峰倒影。']
+function choose(i){
+  for(const [n,id] of ['old','now'].entries()){
+    const r=records[i*2+n]
+    el(id).textContent=label(r);el(id).href=r.file
+    setImage(el(n?'b':'a'),r)
+  }
+  el('caption').textContent=tips[i]
+  Array.from(el('pairs').children).forEach((b,k)=>b.setAttribute('aria-pressed',k===i))
+  slider.value='50';pairDisplay()
+}
+for(const [i,t] of ['路网','滨河','小镇','山林','海浪','湖水'].entries()){
+  const b=document.createElement('button');b.textContent=t;b.onclick=()=>choose(i)
+  el('pairs').append(b)
+}
+choose(0)
+for(const r of records.slice(12)){
+  if(r.id==='177'){
+    el('download').textContent=label(r)+'　MP4 ↗';el('download').href=r.file
+    document.querySelector('video').src=r.file
+    continue
+  }
+  const node=document.createElement('a'),id=document.createElement('span'),photo=document.createElement('img')
+  node.href=r.file;id.textContent=r.id;id.className='code';photo.loading='lazy'
+  node.append(id,r.title,photo);setImage(photo,r)
+  el(r.id<177?'terrain':r.id<182?'stream':'phone').append(node)
+}
+const video=document.querySelector('video')
+for(const [n,title] of ['河湾','街道','入海口','海浪','湖面','山林'].entries()){
+  const btn=document.createElement('button')
+  btn.textContent='0:'+String(n*4).padStart(2,'0')+' '+title
+  btn.onclick=()=>{video.currentTime=n*4;video.play().catch(()=>{})}
+  el('seeks').append(btn)
+}
+</script></body></html>

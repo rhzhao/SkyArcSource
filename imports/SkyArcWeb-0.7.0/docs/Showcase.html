@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-Hans"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SkyArc · 在海湾上空 · 0.6.0</title>
+<style>
+*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:76px}
+body{margin:0;background:#0e1822;color:#f3f4f3;font:16px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}
+a{color:inherit;text-decoration:none}button{cursor:pointer;font:inherit;color:inherit;background:none;border:none}a:focus-visible,button:focus-visible{outline:2px solid #ffc24c}
+main,header,nav,footer{width:min(1160px,92vw);margin:auto}header,.bar,nav,.links,.tags,summary,.line,footer{display:flex;align-items:center;justify-content:space-between}
+header{border-bottom:1px solid #36444f;padding:23px 0 20px}header b{letter-spacing:2px;font:italic 900 20px/1.2 system-ui}header em{font-style:normal;font-weight:400;font-size:11px;letter-spacing:1px;padding-left:14px;color:#b3c2d1}
+#start{background:#ffb73d;border-radius:8px;color:#16212d;padding:7px 16px;font-size:14px;font-weight:650}
+.banner{margin-top:36px;padding-bottom:17px}h1,h2,p{margin:0}h1{font-size:clamp(33px,4.4vw,61px);letter-spacing:.045em;line-height:1.3}
+p{color:#becbd5;margin-top:9px;font-size:15px}
+nav{position:sticky;top:0;background:rgba(14,24,34,.96);z-index:2;overflow-x:auto;gap:12px;padding:12px 0;border-bottom:1px solid #3a4854;scrollbar-width:none}
+nav a{color:#bccbd6;display:block;font-size:15px;font-weight:550;white-space:nowrap}
+nav .on,nav a:hover,.links a:hover,footer a{color:#ffbb54}
+article{padding-top:26px;padding-bottom:16px}h2{font-size:clamp(22px,2vw,32px);letter-spacing:.04em}
+.line{gap:20px;margin:0 0 14px;align-items:flex-end}.line p{font-size:14px;margin:4px 0 0}
+.controls{display:flex;gap:4px;color:#c3cdd6;flex-shrink:0;background:#172633;border-radius:8px;padding:4px}button{font-size:13px;border-radius:5px;padding:4px 13px}button[aria-pressed=true]{background:#f8f8f6;color:#142333}
+.compare{--cut:49%;position:relative;aspect-ratio:5/3;isolation:isolate;overflow:hidden;border-radius:12px;background:#1b2b37}
+.compare img,.wipe,.tags{position:absolute;inset:0;width:100%;height:100%;margin:0}
+.compare img+img{clip-path:inset(0 0 0 var(--cut))}
+.tags{pointer-events:none;height:max-content;padding:18px}.tags b{font-weight:550;font-size:13px;letter-spacing:.05em;padding:5px 10px;border-radius:6px;background:#0a1c30b8;color:white}
+.knob{position:absolute;top:0;left:var(--cut);height:100%;border-left:2px solid #fff;box-shadow:0 0 8px #10182077}
+.knob:after{content:"‹  ›";white-space:pre;position:absolute;top:calc(50% - 23px);left:-24px;line-height:46px;width:46px;text-align:center;border-radius:50%;font-size:24px;font-weight:600;background:#fffdf8;color:#101a24;box-shadow:0 3px 15px #00102066}
+.wipe{opacity:0;cursor:ew-resize;touch-action:pan-y}.compare:focus-within{outline:2px solid #ffb73d;outline-offset:3px}.links{color:#becbd5;gap:12px;font-size:13px;margin:9px 0}.links a:after{content:" ↗"}
+footer{gap:12px;padding:24px 0 42px;border-top:1px solid #3a4854;font-size:13px;color:#adbfcc}
+@media(max-width:670px){header{padding:15px 0}header em{font-size:10px;padding-left:6px}header b{font-size:16px}.banner{margin-top:23px;padding-bottom:12px}p{font-size:14px}nav{gap:17px}nav a{font-size:13px}.line{flex-direction:column;align-items:flex-start;gap:8px}.controls{align-self:flex-end}article{padding-top:17px}button{font-size:12px;padding:4px 12px}.tags{padding:9px}.tags b,.links{font-size:11px}.knob:after{width:32px;line-height:32px;top:calc(50% - 16px);left:-17px;font-size:17px}.compare{border-radius:7px}footer{flex-wrap:wrap}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+
+.banner a,.album a:hover,.movie a,.rate[aria-pressed=true]{color:#ffbd58}
+.banner p{max-width:780px}
+.album,.movie{margin:34px 0 24px;padding:22px 0 0;border-top:1px solid #354756}
+.cards{display:grid;gap:18px;grid-template-columns:repeat(2,minmax(0,1fr));margin-top:19px}
+.cards.trio{grid-template-columns:repeat(3,minmax(0,1fr))}
+.cards a{min-width:0;display:block;color:#ced9e1;font-size:14px}
+.cards img{display:block;object-fit:cover;background:#182a37;width:100%;aspect-ratio:5/3;border-radius:9px;margin-top:8px}
+.cards.phone img{object-fit:contain;height:450px;max-height:66vh;background:#101d29}
+.movie video{width:100%;aspect-ratio:5/3;background:#091219;margin:14px 0;border-radius:12px}
+.movie .bar{flex-wrap:wrap;gap:12px;color:#c0d5db;font-size:14px}
+.movie output{font-variant-numeric:tabular-nums;font-size:14px;color:#fff}
+.movie button{border:1px solid #44586a}
+.movie button[aria-pressed=true]{background:#e6f1f6;color:#172331}
+.tags b{font-size:12px}.compare{--cut:50%}.overline{font-weight:600;letter-spacing:2px;font-size:13px;color:#ffbd58;margin-bottom:10px}
+.links a{max-width:48%}
+@media(max-width:680px){.cards,.cards.trio{grid-template-columns:minmax(0,1fr);gap:15px}.cards.phone{grid-template-columns:repeat(2,minmax(0,1fr))}.cards.phone img{max-height:47vh}.cards a,.tags b{font-size:12px}.bar output{font-size:12px}}
+</style></head>
+<body><header><b>SKYARC<em> 0.5.0　/　0.6.0</em></b><a id="start" href="../dist/index.html">开始飞行 ↗</a></header>
+<main class="banner"><div class="overline">13 组对照　·　42 张游戏截图　·　1 段慢放</div><h1>在海湾上空</h1>
+<p>拖动分界线看版本变化。每组左侧为 0.5.0，右侧为 0.6.0。浏览器直接渲染游戏场景，点击编号打开原图。<a href="#film">跳到云锥慢放 ↓</a></p></main>
+<nav aria-label="跳到场景"></nav><main id="gallery"></main>
+<footer><a href="Coast.html">上一版海岸对照 ↗</a><a href="Compare.html">飞行响应 ↗</a><a href="#">回到顶部 ↑</a></footer>
+<script>
+const media=[{"id": "114", "title": "港湾新城 · 0.5.0", "file": "v0.6.0/screens/114-city-before.png", "width": 1680, "height": 1008, "sha256": "41f4922bdc230c5f0169bb944606dbc6633119a2e4949cda9bf3462402233cba"}, {"id": "115", "title": "港湾新城 · 0.6.0", "file": "v0.6.0/screens/115-city-after.png", "width": 1680, "height": 1008, "sha256": "e9a950650786bf4746219a7c3042f6f2c655d506e25c558f7dee37c899cf0792"}, {"id": "116", "title": "入夜的路口 · 0.5.0", "file": "v0.6.0/screens/116-street-before.png", "width": 1680, "height": 1008, "sha256": "08731f7dad22d898f82c5cf0db979f52f648ce83ed955ad072b9f674b29ed467"}, {"id": "117", "title": "入夜的路口 · 0.6.0", "file": "v0.6.0/screens/117-street-after.png", "width": 1680, "height": 1008, "sha256": "b1d0e1a78c5aa309aaa9870b18aded13dfea2ffda06764577e25ad06dd10120f"}, {"id": "118", "title": "新建西侧机坪 · 0.5.0", "file": "v0.6.0/screens/118-apron-before.png", "width": 1680, "height": 1008, "sha256": "3251c0587ffd88a14e6b45446150fdbb3e94aecd844186b1e6a6765662316d6b"}, {"id": "119", "title": "新建西侧机坪 · 0.6.0", "file": "v0.6.0/screens/119-apron-after.png", "width": 1680, "height": 1008, "sha256": "21c7c6f1df28a127970ade7e6c288e4a293b6ddb4459ff29d0d88cc04129823e"}, {"id": "120", "title": "花穗与低枝 · 0.5.0", "file": "v0.6.0/screens/120-forest-before.png", "width": 1680, "height": 1008, "sha256": "574124da0866699ea490fcacb19531a97e2f235280c842e01e802c138af43e7a"}, {"id": "121", "title": "花穗与低枝 · 0.6.0", "file": "v0.6.0/screens/121-forest-after.png", "width": 1680, "height": 1008, "sha256": "1a40aa30472134f4214b56377c70a051574006512bfbed726c15127e466edd6e"}, {"id": "122", "title": "雪面露岩 · 0.5.0", "file": "v0.6.0/screens/122-mountain-before.png", "width": 1680, "height": 1008, "sha256": "b3a14ce57f510b11a05441f27b4e616714a483b6fef5c00bd94502c23a558acb"}, {"id": "123", "title": "雪面露岩 · 0.6.0", "file": "v0.6.0/screens/123-mountain-after.png", "width": 1680, "height": 1008, "sha256": "62c142ff032aa254d374f6b7b22bd6463200d874260765394c02d8fef03dbcd8"}, {"id": "124", "title": "灯塔下的港镇 · 0.5.0", "file": "v0.6.0/screens/124-harbour-before.png", "width": 1680, "height": 1008, "sha256": "110aa5a267071933792c5065925f6907f5ce57183e2d1d13a4215b19c6b3fcf9"}, {"id": "125", "title": "灯塔下的港镇 · 0.6.0", "file": "v0.6.0/screens/125-harbour-after.png", "width": 1680, "height": 1008, "sha256": "4d168388b80f48fa2d53e0995279abe6cb3c16b8b2fc387990ee30e0c416b93e"}, {"id": "126", "title": "海峡渡轮 · 0.5.0", "file": "v0.6.0/screens/126-ocean-before.png", "width": 1680, "height": 1008, "sha256": "605a6e9e67022f8240741ccdd46bf12f76988bb8f9de088a97a6d46151454ba1"}, {"id": "127", "title": "海峡渡轮 · 0.6.0", "file": "v0.6.0/screens/127-ocean-after.png", "width": 1680, "height": 1008, "sha256": "19402bb41fdb2c1e24510bea5cc6eb33345bf490210c11bdfc86b0d4ae13072b"}, {"id": "128", "title": "金岬海岸 · 0.5.0", "file": "v0.6.0/screens/128-shore-before.png", "width": 1680, "height": 1008, "sha256": "338971a916a9f9467a5e30085b43f4bcaed4dbeceaa247c960d0a3e3a6d214de"}, {"id": "129", "title": "金岬海岸 · 0.6.0", "file": "v0.6.0/screens/129-shore-after.png", "width": 1680, "height": 1008, "sha256": "8b2f1a4ba5854d472b6c9754851d4c17924473d06376684f04b16b561b7140d9"}, {"id": "130", "title": "座舱视野 · 0.5.0", "file": "v0.6.0/screens/130-cabin-before.png", "width": 1680, "height": 1008, "sha256": "3f213b62915a4a3d80fd695fe942bcef6223991b18ea48ffc486c23557ccf1b8"}, {"id": "131", "title": "座舱视野 · 0.6.0", "file": "v0.6.0/screens/131-cabin-after.png", "width": 1680, "height": 1008, "sha256": "739dc5ee5dfa3682c1d1fdd550e6688f3a200798b931e9133d3ffaa4c717c704"}, {"id": "132", "title": "琥珀 07 · 0.5.0", "file": "v0.6.0/screens/132-airframe-before.png", "width": 1680, "height": 1008, "sha256": "d7b25ffed9196bfae79f0ca9dc4d5278d5b287f69c48fdae91433eb162932562"}, {"id": "133", "title": "琥珀 07 · 0.6.0", "file": "v0.6.0/screens/133-airframe-after.png", "width": 1680, "height": 1008, "sha256": "cd3f6ca2aaf9ff34c998b27ceb7fefa03f13243a8bd20fc39ac7d015ab83d57c"}, {"id": "134", "title": "已越过音速的同一瞬间 · 0.5.0", "file": "v0.6.0/screens/134-hold-before.png", "width": 1680, "height": 1008, "sha256": "313feea843dc730ad9ac5ed4bae0a5aac19de31a24c361b805ff9990b0b6388a"}, {"id": "135", "title": "已越过音速的同一瞬间 · 0.6.0", "file": "v0.6.0/screens/135-hold-after.png", "width": 1680, "height": 1008, "sha256": "5f041cca75bfe1f89c484714e7d14664c0badc698bf7f8c82002f177098a7427"}, {"id": "136", "title": "初凝　4.48 秒", "file": "v0.6.0/screens/136-early.png", "width": 1680, "height": 1008, "sha256": "58f88b412d3fc2699e2c7ba65737219c8abcd7290aa918aa66b5e3adeae451c8"}, {"id": "137", "title": "展开　4.91 秒", "file": "v0.6.0/screens/137-bloom.png", "width": 1680, "height": 1008, "sha256": "e181424822bc24343b30bb6ba9dcc856377897802eb979615aac837c36335a6d"}, {"id": "138", "title": "脱落　5.30 秒", "file": "v0.6.0/screens/138-breakup.png", "width": 1680, "height": 1008, "sha256": "42fdb658016b9d5cbab9dff9d6fc7c096a4c914aa33703b32629ce7651365b7b"}, {"id": "139", "title": "消散　5.84 秒", "file": "v0.6.0/screens/139-gone.png", "width": 1680, "height": 1008, "sha256": "4263ebabdf3f1458d95127a11cf6ce0959e1f4ec6ab39c0dd530a54508869eae"}, {"id": "140", "title": "琥珀 07", "file": "v0.6.0/screens/140-amber.png", "width": 1680, "height": 1008, "sha256": "9b6fe4a41f291a42004a06c1e330d56c2fabe28602339860d9a750fef13a2ea4"}, {"id": "141", "title": "极光 21", "file": "v0.6.0/screens/141-aurora.png", "width": 1680, "height": 1008, "sha256": "d96f021b9bc742f6811eb925340a9050b3b74f52604b38d73b185e6d9cf2562e"}, {"id": "142", "title": "赤焰 86", "file": "v0.6.0/screens/142-ember.png", "width": 1680, "height": 1008, "sha256": "20679454d4f9c463da3e1181f7789609c29126470ae49ecd170909e89de9a9ee"}, {"id": "143", "title": "冰川蓝湖", "file": "v0.6.0/screens/143-fjord.png", "width": 1680, "height": 1008, "sha256": "b9dc6397ff27971f6cd0de42604bd923be4aeb7a5f9c1092c9d92ed820d889b2"}, {"id": "144", "title": "Safari 模拟器 · 跨湾", "file": "v0.6.0/screens/144-safari-city.png", "width": 1206, "height": 2622, "sha256": "2894631eda49e27ecdf8c5969a24c56b537741298efec0f1e31a0ced42059ef5"}, {"id": "145", "title": "Safari 模拟器 · 凝结", "file": "v0.6.0/screens/145-safari-mist.png", "width": 1206, "height": 2622, "sha256": "a19e4a61707d21169e372121504d9fb9329213a69dfae8ae75c772d825a546ba"}, {"id": "146", "title": "掠海凝结 · 四分之一速", "file": "v0.6.0/146-mist.mp4", "width": 1440, "height": 864, "sha256": "85f2502252257706b92e3570d39f67ce27668c0bb633953836924fd5e56e593f"}, {"id": "147", "title": "双塔跨海桥 · 0.5.0", "file": "v0.6.0/screens/147-viaduct-before.png", "width": 1680, "height": 1008, "sha256": "31f337e2b493134348dbd5348b40719cea9970677040292a0c8709e671a9f659"}, {"id": "148", "title": "双塔跨海桥 · 0.6.0", "file": "v0.6.0/screens/148-viaduct-after.png", "width": 1680, "height": 1008, "sha256": "49c17cc4f523fa0c3380ce6aaf768b32ba45bcf9350c3a797a40e11e34e1291b"}, {"id": "149", "title": "雪岭云顶 · 0.5.0", "file": "v0.6.0/screens/149-sky-before.png", "width": 1680, "height": 1008, "sha256": "9d53d18bf065c2fcd8e9250fac4986c9c0cbb70bd7fa6c41357f1eee701852d4"}, {"id": "150", "title": "雪岭云顶 · 0.6.0", "file": "v0.6.0/screens/150-sky-after.png", "width": 1680, "height": 1008, "sha256": "c53314d946e6a6de45c244549e55ed4c82516ba3d8868b32e95cec38d7fc8101"}, {"id": "151", "title": "跨湾首飞", "file": "v0.6.0/screens/151-bridge-flight.png", "width": 1440, "height": 880, "sha256": "c3e361e6265a01a379ea4ddc784713cf88baf30ea6ba5ebc39e289696ab5f6cd"}, {"id": "152", "title": "赤焰涂装切换", "file": "v0.6.0/screens/152-newlook.png", "width": 1440, "height": 880, "sha256": "df365c0adf3c5e2572185b2f528a9c8ecda9c0a177f8d2fbabdf278c62b0f4dd"}, {"id": "153", "title": "冰湖观测站", "file": "v0.6.0/screens/153-glacier.png", "width": 1392, "height": 846, "sha256": "09c76243a20af84df1bb3152e518a97a206fa8a3d84db72106bf39bd8330edc5"}, {"id": "154", "title": "林下花穗", "file": "v0.6.0/screens/154-spring.png", "width": 1392, "height": 846, "sha256": "7ae7ca6649cd603501179a99878bce44125b2b5b867c455dfc03cc53e373b454"}, {"id": "155", "title": "西岸机坪", "file": "v0.6.0/screens/155-runway.png", "width": 1392, "height": 846, "sha256": "8ab91e415429be13b67af7553ee738449315df6b0c49a8c8fb6ed1be4918c447"}, {"id": "156", "title": "航图与飞行轨迹", "file": "v0.6.0/screens/156-chart.png", "width": 1440, "height": 880, "sha256": "f06773e2050597a6deaa15974306aca1cbaf904ac53a1fd3723595597725ae52"}]
+const pairs=[[114, "路网", "港湾新城", "从上空看中央运河、街区转向、环城公路和延伸到西岸的跨湾道路。"], [116, "车流", "入夜的路口", "同一路口跟随新走向调整了相机。留意红绿灯、车道、路缘与店面之间的距离。"], [118, "机场", "新建西侧机坪", "机库门外是通航客机、直升机和地勤车辆。沿联络道能看到跑道与另一侧航站楼。"], [120, "草木", "花穗与低枝", "林下有六种开花植物。抬头看针叶的分枝、球果和宽叶树冠的交界。"], [122, "山体", "雪面露岩", "同一处山坡从简单块面变成多种层理、断口和局部积雪。"], [124, "渔港", "灯塔下的港镇", "沿木栈桥往山坡看，小屋之间有鱼市、花箱和风车。"], [126, "船舶", "海峡渡轮", "从左舷看开放式后甲板、护栏、窗框、桅杆和打散的航迹。"], [128, "浅滩", "金岬海岸", "海浪越过浅水时，在浪峰后方留下短暂的泡沫。礁岩和砾石都有六种轮廓。"], [130, "仪表", "座舱视野", "同一段飞行中的仪表状态。显示屏两侧有六只联动指针表和弧面表镜。"], [132, "机身", "琥珀 07", "近看座舱盖、尾部环件、表面接缝和机翼上的检修盖。"], [134, "凝结", "已越过音速的同一瞬间", "第 737 个物理步，两版均为 M 1.024。旧版云锥仍在，右侧白雾已经消退。"], [147, "大桥", "双塔跨海桥", "按 4，从海面上方飞过双塔，沿山腰进入港湾新城。"], [149, "天空", "雪岭云顶", "体积云增加三种密度结构，远景按每种云的两个方向预积分。"]]
+const nav=document.querySelector('nav'),gallery=document.querySelector('#gallery')
+const get=n=>media[n-114]
+function panel(tag,id,tab,title,caption){
+  const node=document.createElement(tag)
+  node.id=id
+  nav.insertAdjacentHTML('beforeend','<a href="#'+id+'">'+tab+'</a>')
+  node.innerHTML='<h2>'+title+'</h2>'+(caption?'<p>'+caption+'</p>':'')
+  gallery.append(node)
+  return node
+}
+function cards(first,last,type=''){
+  let html='<div class="cards '+type+'">'
+  for(let i=first;i<=last;i++){
+    const m=get(i),label=m.id+'　'+m.title
+    html+='<a href="'+m.file+'">'+label+'<img loading="lazy" alt="'+label+'" src="'+m.file+'"></a>'
+  }
+  return html+'</div>'
+}
+function extras(){
+  const stages=panel('section','sequence','时序','凝结的四个阶段','同一次按 5 试飞，按物理时间排列。下方可切换至实际速度。')
+  stages.className='album'
+  stages.insertAdjacentHTML('beforeend',cards(136,139))
+  const styles=panel('section','paint','涂装','机身涂装与模拟器','在设置的画面页切换三套涂装，选择会保存在当前浏览器。')
+  styles.className='album'
+  styles.insertAdjacentHTML('beforeend',cards(140,142,'trio')+cards(143,145,'phone trio'))
+  const m=get(146)
+  const movie=panel('section','film','慢放','146　从云锥到涡丝','2.5 秒的飞行共 300 个物理步。每步独立渲染，默认以四分之一速放映。')
+  movie.className='movie'
+  movie.insertAdjacentHTML('beforeend','<video playsinline muted controls loop preload="metadata" src="'+m.file+'"></video><div class="bar"><output></output><div class="controls"><button data-rate="1" aria-pressed="true">¼ 倍速</button><button data-rate="2">½ 倍速</button><button data-rate="4">原速</button></div><a href="'+m.file+'">146　MP4 ↗</a></div>')
+  const v=movie.querySelector('video'),buttons=movie.querySelectorAll('button')
+  for(const b of buttons)b.onclick=()=>{
+    v.playbackRate=Number(b.dataset.rate)
+    for(const item of buttons)item.setAttribute('aria-pressed',String(b===item))
+    v.play().catch(()=>{})
+  }
+  const marks=[0.9804, 0.9806, 0.9808, 0.9809, 0.9811, 0.9813, 0.9815, 0.9817, 0.9819, 0.9821, 0.9823, 0.9825, 0.9826, 0.9828, 0.983, 0.9832, 0.9834, 0.9836, 0.9838, 0.984, 0.9841, 0.9843, 0.9845, 0.9847, 0.9849, 0.9851, 0.9853, 0.9854, 0.9856, 0.9858, 0.986, 0.9862, 0.9864, 0.9865, 0.9867, 0.9869, 0.9871, 0.9873, 0.9875, 0.9876, 0.9878, 0.988, 0.9882, 0.9884, 0.9886, 0.9887, 0.9889, 0.9891, 0.9893, 0.9895, 0.9896, 0.9898, 0.99, 0.9902, 0.9904, 0.9906, 0.9907, 0.9909, 0.9911, 0.9913, 0.9915, 0.9916, 0.9918, 0.992, 0.9922, 0.9923, 0.9925, 0.9927, 0.9929, 0.9931, 0.9932, 0.9934, 0.9936, 0.9938, 0.9939, 0.9941, 0.9943, 0.9945, 0.9947, 0.9948, 0.995, 0.9952, 0.9954, 0.9955, 0.9957, 0.9959, 0.9961, 0.9962, 0.9964, 0.9966, 0.9968, 0.9969, 0.9971, 0.9973, 0.9975, 0.9976, 0.9978, 0.998, 0.9981, 0.9983, 0.9985, 0.9987, 0.9988, 0.999, 0.9992, 0.9994, 0.9995, 0.9997, 0.9999, 1.0, 1.0002, 1.0004, 1.0005, 1.0007, 1.0009, 1.0011, 1.0012, 1.0014, 1.0016, 1.0017, 1.0019, 1.0021, 1.0022, 1.0024, 1.0026, 1.0028, 1.0029, 1.0031, 1.0033, 1.0034, 1.0036, 1.0038, 1.0039, 1.0041, 1.0043, 1.0044, 1.0046, 1.0048, 1.0049, 1.0051, 1.0053, 1.0054, 1.0056, 1.0058, 1.0059, 1.0061, 1.0063, 1.0064, 1.0066, 1.0068, 1.0069, 1.0071, 1.0072, 1.0074, 1.0076, 1.0077, 1.0079, 1.0081, 1.0082, 1.0084, 1.0086, 1.0087, 1.0089, 1.009, 1.0092, 1.0094, 1.0095, 1.0097, 1.0099, 1.01, 1.0102, 1.0103, 1.0105, 1.0107, 1.0108, 1.011, 1.0112, 1.0113, 1.0115, 1.0116, 1.0118, 1.012, 1.0121, 1.0123, 1.0124, 1.0126, 1.0128, 1.0129, 1.0131, 1.0132, 1.0134, 1.0135, 1.0137, 1.0139, 1.014, 1.0142, 1.0143, 1.0145, 1.0147, 1.0148, 1.015, 1.0151, 1.0153, 1.0154, 1.0156, 1.0157, 1.0159, 1.0161, 1.0162, 1.0164, 1.0165, 1.0167, 1.0168, 1.017, 1.0172, 1.0173, 1.0175, 1.0176, 1.0178, 1.0179, 1.0181, 1.0182, 1.0184, 1.0185, 1.0187, 1.0189, 1.019, 1.0192, 1.0193, 1.0195, 1.0196, 1.0198, 1.0199, 1.0201, 1.0202, 1.0204, 1.0205, 1.0207, 1.0208, 1.021, 1.0211, 1.0213, 1.0214, 1.0216, 1.0217, 1.0219, 1.022, 1.0222, 1.0223, 1.0225, 1.0227, 1.0228, 1.023, 1.0231, 1.0233, 1.0234, 1.0235, 1.0237, 1.0238, 1.024, 1.0241, 1.0243, 1.0244, 1.0246, 1.0247, 1.0249, 1.025, 1.0252, 1.0253, 1.0255, 1.0256, 1.0258, 1.0259, 1.0261, 1.0262, 1.0264, 1.0265, 1.0267, 1.0268, 1.027, 1.0271, 1.0272, 1.0274, 1.0275, 1.0277, 1.0278, 1.028, 1.0281, 1.0283, 1.0284, 1.0286, 1.0287, 1.0288, 1.029, 1.0291, 1.0293, 1.0294, 1.0296, 1.0297, 1.0299]
+  function tick(){
+    const n=Math.min(299,Math.floor(v.currentTime*30)),time=(480+n)/120
+    movie.querySelector('output').textContent='飞行 '+time.toFixed(2)+' 秒　M '+marks[n].toFixed(3)
+  }
+  v.ontimeupdate=tick
+  tick()
+}
+for(const [n,tab,title,description] of pairs){
+  if(n===147)extras()
+  const key=get(n).file.split('/').at(-1).split('-')[1]
+  const fields=[get(n),get(n+1)].map(m=>({url:m.file,text:m.id+'　'+m.title.split(' · ').at(-1)}))
+  const i=n-114
+  const box=document.createElement('article')
+  nav.insertAdjacentHTML('beforeend','<a href="#'+key+'">'+tab+'</a>')
+  box.id=key
+  box.innerHTML='<div class="line"><div><h2>'+title+'</h2><p>'+description+'</p></div><div class="controls">'+['旧版','对照','新版'].map((name,j)=>'<button aria-pressed="'+(j===1)+'">'+name+'</button>').join('')+'</div></div>'+
+   '<div class="compare">'+fields.map(f=>'<img loading="'+(i?'lazy':'eager')+'" alt="'+f.text+' '+title+'" src="'+f.url+'">').join('')+
+   '<span class="knob"></span><div class="tags">'+fields.map(f=>'<b>'+f.text+'</b>').join('')+'</div><input class="wipe" type="range" min="0" max="100" value="50" aria-label="'+title+'对照分界"></div>'+
+   '<div class="links">'+fields.map(f=>'<a href="'+f.url+'">'+f.text+'原图</a>').join('')+'</div>'
+  gallery.append(box)
+  const ctrl=box.querySelector('.wipe'),btn=[...box.querySelectorAll('button')],tags=box.querySelectorAll('.tags b')
+  function split(v){
+    ctrl.value=v
+    ctrl.parentElement.style.setProperty('--cut',v+'%')
+    box.querySelector('.knob').hidden=v==0||v==100
+    tags[0].style.opacity=v<15?0:1;tags[1].style.opacity=v>85?0:1
+    btn.forEach((b,j)=>b.setAttribute('aria-pressed',j===(v==0?2:v==100?0:1)))
+  }
+  btn.forEach((b,j)=>b.onclick=()=>split([100,50,0][j]))
+  ctrl.oninput=()=>split(+ctrl.value)
+  ctrl.ondblclick=()=>split(50)
+  split(50)
+}
+const flight=panel('section','flight','试玩','飞行与巡览','按 4 看海湾大桥，按 5 看云锥。选景页按 P 用左右键切换 28 个机位。')
+flight.className='album'
+flight.insertAdjacentHTML('beforeend',cards(151,156))
+if(location.hash)document.getElementById(location.hash.slice(1))?.scrollIntoView()
+function navState(){
+  let here=0
+  for(const [j,art] of [...gallery.children].entries())if(art.getBoundingClientRect().top<innerHeight*.38)here=j
+  for(const [j,a] of [...nav.children].entries())a.classList.toggle('on',j===here)
+}
+window.addEventListener('scroll',navState,{passive:true})
+navState()
+</script></body></html>
