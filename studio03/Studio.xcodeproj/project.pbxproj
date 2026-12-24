@@ -1,0 +1,285 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+		A92000000000000000000001 = {
+			isa = PBXProject;
+			attributes = {
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					A92000000000000000000006 = {
+						TestTargetID = A92000000000000000000005;
+					};
+				};
+			};
+			developmentRegion = en;
+			knownRegions = (en, Base, );
+			buildConfigurationList = A92000000000000000000007;
+			compatibilityVersion = "Xcode 14.0";
+			mainGroup = A92000000000000000000002;
+			projectDirPath = "";
+			projectRoot = "";
+			productRefGroup = A92000000000000000000004;
+			targets = (A92000000000000000000005, );
+		};
+		A92000000000000000000002 = {
+			isa = PBXGroup;
+			children = (A92000000000000000000003, A92000000000000000000013, A92000000000000000000004, );
+			sourceTree = "<group>";
+		};
+		A92000000000000000000003 = {
+			isa = PBXGroup;
+			path = ".";
+			children = (A92000000000000000000010, A92000000000000000000011, A92000000000000000000012, A92000000000000000000016, A92000000000000000000017, );
+			sourceTree = "<group>";
+		};
+		A92000000000000000000004 = {
+			isa = PBXGroup;
+			children = (A92000000000000000000014, A92000000000000000000015, );
+			name = Products;
+			sourceTree = "<group>";
+		};
+		A92000000000000000000005 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A92000000000000000000008;
+			buildPhases = (A92000000000000000000030, A92000000000000000000031, A92000000000000000000032, );
+			buildRules = ();
+			dependencies = ();
+			name = SkyArcStudio;
+			productName = SkyArcStudio;
+			productReference = A92000000000000000000014;
+			productType = "com.apple.product-type.application";
+		};
+		A92000000000000000000006 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A92000000000000000000009;
+			buildPhases = (A92000000000000000000033, A92000000000000000000034, );
+			buildRules = ();
+			dependencies = (A92000000000000000000035, );
+			name = FlightUITests;
+			productName = FlightUITests;
+			productReference = A92000000000000000000015;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		A92000000000000000000007 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (A92000000000000000000040, A92000000000000000000041, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A92000000000000000000008 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (A92000000000000000000042, A92000000000000000000043, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A92000000000000000000009 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (A92000000000000000000044, A92000000000000000000045, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A92000000000000000000017 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TouchControls.swift"; sourceTree = "<group>"; };
+        A92000000000000000000024 = {isa = PBXBuildFile; fileRef = A92000000000000000000017; };
+        A92000000000000000000016 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Immersive.swift"; sourceTree = "<group>"; };
+        A92000000000000000000022 = {isa = PBXBuildFile; fileRef = A92000000000000000000016; };
+        A92000000000000000000010 = {
+			isa = PBXFileReference;
+			lastKnownFileType = "sourcecode.swift";
+			path = "Studio.swift";
+			sourceTree = "<group>";
+		};
+		A92000000000000000000011 = {
+			isa = PBXFileReference;
+			lastKnownFileType = "sourcecode.swift";
+			path = "Display.swift";
+			sourceTree = "<group>";
+		};
+		A92000000000000000000012 = {
+			isa = PBXFileReference;
+			lastKnownFileType = "sourcecode.c.h";
+			path = "Game.h";
+			sourceTree = "<group>";
+		};
+		A92000000000000000000013 = {
+			isa = PBXFileReference;
+			lastKnownFileType = "sourcecode.swift";
+			path = "FlightUITests.swift";
+			sourceTree = "<group>";
+		};
+		A92000000000000000000014 = {
+			isa = PBXFileReference;
+			explicitFileType = "wrapper.application";
+			includeInIndex = 0;
+			path = "SkyArcStudio.app";
+			sourceTree = "BUILT_PRODUCTS_DIR";
+		};
+		A92000000000000000000015 = {
+			isa = PBXFileReference;
+			explicitFileType = "wrapper.cfbundle";
+			includeInIndex = 0;
+			path = "FlightUITests.xctest";
+			sourceTree = "BUILT_PRODUCTS_DIR";
+		};
+		A92000000000000000000020 = {
+			isa = PBXBuildFile;
+			fileRef = A92000000000000000000010;
+		};
+		A92000000000000000000021 = {
+			isa = PBXBuildFile;
+			fileRef = A92000000000000000000011;
+		};
+		A92000000000000000000023 = {
+			isa = PBXBuildFile;
+			fileRef = A92000000000000000000013;
+		};
+		A92000000000000000000030 = {
+			isa = PBXShellScriptBuildPhase;
+			name = "Build Rust and Metal renderer";
+			buildActionMask = 2147483647;
+			alwaysOutOfDate = 1;
+			files = ();
+			inputPaths = ();
+			outputPaths = ("$(BUILT_PRODUCTS_DIR)/libsky_arc.a", );
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = "/bin/bash";
+			shellScript = "set -e\n\"./platform/Apple/compile-engine.sh\" \"$PLATFORM_NAME\" \"$BUILT_PRODUCTS_DIR/libsky_arc.a\"\n";
+		};
+		A92000000000000000000031 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (A92000000000000000000020, );
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A92000000000000000000032 = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A92000000000000000000033 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (A92000000000000000000023, );
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A92000000000000000000034 = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A92000000000000000000035 = {
+			isa = PBXTargetDependency;
+			target = A92000000000000000000005;
+			targetProxy = A92000000000000000000036;
+		};
+		A92000000000000000000036 = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A92000000000000000000001;
+			proxyType = 1;
+			remoteGlobalIDString = A92000000000000000000005;
+			remoteInfo = SkyArc;
+		};
+		A92000000000000000000040 = {
+			isa = XCBuildConfiguration;
+			name = Debug;
+			buildSettings = {
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				TARGETED_DEVICE_FAMILY = "1";
+				SWIFT_VERSION = "5.0";
+				IPHONEOS_DEPLOYMENT_TARGET = "17.0";
+				XROS_DEPLOYMENT_TARGET = "2.0";
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				CLANG_ENABLE_MODULES = YES;
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				CURRENT_PROJECT_VERSION = 94;
+				MARKETING_VERSION = "0.9.4";
+				"MARKETING_VERSION[sdk=iphone*]" = "0.3";
+				"CURRENT_PROJECT_VERSION[sdk=iphone*]" = 3;
+				GENERATE_INFOPLIST_FILE = YES;
+				CODE_SIGN_STYLE = Automatic;
+				DEAD_CODE_STRIPPING = YES;
+			};
+		};
+		A92000000000000000000041 = {
+			isa = XCBuildConfiguration;
+			name = Release;
+			buildSettings = {
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				TARGETED_DEVICE_FAMILY = "1";
+				SWIFT_VERSION = "5.0";
+				IPHONEOS_DEPLOYMENT_TARGET = "17.0";
+				XROS_DEPLOYMENT_TARGET = "2.0";
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				CLANG_ENABLE_MODULES = YES;
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				CURRENT_PROJECT_VERSION = 94;
+				MARKETING_VERSION = "0.9.4";
+				"MARKETING_VERSION[sdk=iphone*]" = "0.3";
+				"CURRENT_PROJECT_VERSION[sdk=iphone*]" = 3;
+				GENERATE_INFOPLIST_FILE = YES;
+				CODE_SIGN_STYLE = Automatic;
+				DEAD_CODE_STRIPPING = YES;
+			};
+		};
+		A92000000000000000000042 = {
+			isa = XCBuildConfiguration;
+			name = Debug;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = "org.skyarc.studio.maps";
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_CFBundleDisplayName = "SkyArc Studio"; INFOPLIST_KEY_UIFileSharingEnabled = YES; INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
+				OTHER_LDFLAGS = ("$(inherited)", "$(BUILT_PRODUCTS_DIR)/libsky_arc.a", "-framework", Metal, "-framework", QuartzCore, "-framework", MetalKit, "-framework", UIKit, "-framework", CoreGraphics, );
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", );
+			};
+		};
+		A92000000000000000000043 = {
+			isa = XCBuildConfiguration;
+			name = Release;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = "org.skyarc.studio.maps";
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_CFBundleDisplayName = "SkyArc Studio"; INFOPLIST_KEY_UIFileSharingEnabled = YES; INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
+				OTHER_LDFLAGS = ("$(inherited)", "$(BUILT_PRODUCTS_DIR)/libsky_arc.a", "-framework", Metal, "-framework", QuartzCore, "-framework", MetalKit, "-framework", UIKit, "-framework", CoreGraphics, );
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", );
+			};
+		};
+		A92000000000000000000044 = {
+			isa = XCBuildConfiguration;
+			name = Debug;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = "org.skyarc.studio.maps.uitests";
+				TEST_TARGET_NAME = SkyArc;
+			};
+		};
+		A92000000000000000000045 = {
+			isa = XCBuildConfiguration;
+			name = Release;
+			buildSettings = {
+				PRODUCT_BUNDLE_IDENTIFIER = "org.skyarc.studio.maps.uitests";
+				TEST_TARGET_NAME = SkyArc;
+			};
+		};
+	};
+	rootObject = A92000000000000000000001;
+}

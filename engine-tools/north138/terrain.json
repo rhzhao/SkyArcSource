@@ -1,0 +1,22 @@
+{
+  "map_width_km": 49.152,
+  "height_spacing_m": 16,
+  "land_km2_approx": [
+    1606.81,
+    1610.68
+  ],
+  "land_added_km2_approx": 3.87,
+  "west_land_on_frame_km_approx": 41.04,
+  "river_samples": 452,
+  "river_m_approx": 2650,
+  "river_ends_m": [
+    [
+      1360.0,
+      -2478.0
+    ],
+    [
+      3820.0,
+      -2786.0
+    ]
+  ]
+}
