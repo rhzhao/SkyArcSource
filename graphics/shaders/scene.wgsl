@@ -172,7 +172,7 @@ fn water_light(exposure:f32)->f32{
  return mix(.18,1.,smoothstep(.045,.83,exposure));
 }
 fn water_shadow(p:vec3f)->f32{
- if !sunset() || g.optics.x>=0. {return ridge_eclipse(p);}
+ if !period_has(PERIOD_SUNSET_RIDGES) || g.optics.x>=0. {return ridge_eclipse(p);}
  // Economy has no scene rays. A few height samples at water vertices
  // approximate the silhouette of the mountains.
  var shade=0.;
@@ -208,7 +208,7 @@ fn shore_wash(xz:vec2f,depth:f32,dist:f32,lake:f32,grain:f32)->f32{
      (1.-smoothstep(810.,1960.,dist))*mix(1.,.92,lake));
 }
 fn surface_swell(xz:vec2f)->vec3f{
- return swell(xz,g.eye.w)*select(1.,1.38,sunset());
+ return swell(xz,g.eye.w)*select(1.,1.38,period_has(PERIOD_STRONG_WAVES));
 }
 @vertex fn settlement_vs(input:Survey)->Surface{return place(unpack_survey(input));}
 @vertex fn land_vs(v:MeshIn)->Surface{
@@ -604,8 +604,8 @@ fn landscape(s:Surface)->vec4f{
     let micro=gradient((p.xz+vec2f(-.31,.24)*g.eye.w)/298.)*.14+
               gradient((rotate(p.xz,1.6)+vec2f(.27,-.11)*g.eye.w)/95.)*.052;
     let ripples=(micro*mix(.44,1.,flow)+current*(stream-.5)*.055)*(1.-smoothstep(95.,675.,dist));
-    let wind=select(1.,mix(1.62,1.,flow),sunset());
-    let jitter=select(1.,(.52+.64*stream)*(1.-.80*smoothstep(300.,1800.,dist)),sunset());
+    let wind=select(1.,mix(1.62,1.,flow),period_has(PERIOD_STRONG_WAVES));
+    let jitter=select(1.,(.52+.64*stream)*(1.-.80*smoothstep(300.,1800.,dist)),period_has(PERIOD_STRONG_WAVES));
     let slopes=vec3f(-a.y,0.,-a.z)*mix(.42,.85,flow)*jitter+vec3f(ripples.x,0.,ripples.y);
     let incoming=normalize(s.p-g.eye.xyz);
     // The high lake uses downward-facing vertices. Always orient the normal
@@ -623,7 +623,7 @@ fn landscape(s:Surface)->vec4f{
     let bottom=mix(vec3f(.172,.157,.118),vec3f(.113,.112,.085),sediment);
     let scatter=mix(vec3f(.009,.033,.046),vec3f(.015,.039,.038),sediment);
     let fill=mix(vec3f(1.),vec3f(.61,.48,.63),twilight());
-    let floor=mix(scatter,bottom,transmission)*select(fill,vec3f(.70,.34,.62),sunset());
+    let floor=mix(scatter,bottom,transmission)*select(fill,vec3f(.70,.34,.62),period_has(PERIOD_LIT_WATER));
     let braid=mix(noise(p.xz*.087+.08*vec2f(a.y,a.z)),stream,flow);
     let riffles=rapid*mix(noise((p.xz-advect)*vec2f(.31,.135)),noise((p.xz-next)*vec2f(.31,.135)),weight)*smoothstep(.38,.74,braid);
     let whitewater=smoothstep(.55,.81,stream)*(.48+.52*noise(p.xz*.54+vec2f(a.x)));
@@ -632,15 +632,12 @@ fn landscape(s:Surface)->vec4f{
     let grazing=1.-nv;
     let fresnel=(.046+.83*pow(grazing,4.))*(1.-.58*rapid);
     var froth_color=vec3f(.62,.75,.76);
-    if sunset(){
-
-       froth_color=vec3f(.50,.36,.51);
-       if flow<.95 && depth<4.2 && dist<1960.{
-          foam=max(foam,shore_wash(p.xz,depth,dist,1.,braid)*(1.-flow));
-       }
+    if period_has(PERIOD_LIT_WATER) {froth_color=vec3f(.50,.36,.51);}
+    if period_has(PERIOD_COAST_SPRAY) && flow<.95 && depth<4.2 && dist<1960. {
+       foam=max(foam,shore_wash(p.xz,depth,dist,1.,braid)*(1.-flow));
     }
-    let exposure=select(mix(.65,1.,sat(light*vis)),water_light(light*vis),sunset());
-    let shade_lake=mix(select(.26,.115,sunset()),1.,light*vis);
+    let exposure=select(mix(.65,1.,sat(light*vis)),water_light(light*vis),period_has(PERIOD_LIT_WATER));
+    let shade_lake=mix(select(.26,.115,period_has(PERIOD_LIT_WATER)),1.,light*vis);
     let shore=water_radiance(p,mirror_ray,dist)*exposure;
     let foot=abs(p.xz-vec2f(-7936.,4912.));
     let pier=min(max(foot.x-18.,foot.y-4.),max(foot.x-2.5,abs(p.z-4948.)-32.));
@@ -650,7 +647,7 @@ fn landscape(s:Surface)->vec4f{
     let hull_ao=.44+.56*smoothstep(.32,1.39,hull+.42*a.x);
     let contact=(.64+.36*smoothstep(-1.,2.56,pier+.53*a.x))*hull_ao;
     let lake=mix(floor*(.95+.10*braid)*shade_lake,shore,fresnel)*contact;
-    let rim=pow(sat(dot(mirror_ray,g.sun.xyz)),465.)*.93*select(1.,smoothstep(.04,.45,vis),sunset());
+    let rim=pow(sat(dot(mirror_ray,g.sun.xyz)),465.)*.93*select(1.,smoothstep(.04,.45,vis),period_has(PERIOD_LIT_WATER));
     var surface=mix(lake+rim*sunColor()*light*vis,froth_color*shade_lake,foam);
     if s.paint.w>.5 {
        // Vertical advection on falling water, outgoing breakers on the pool.
@@ -953,7 +950,7 @@ fn grid_axis(v:f32)->f32{return v*(65.+v*v*(850.+v*v*v*v*35000.));}
  let water=ocean(xy,d);
  let depth=-bed(xy);
  let k=smoothstep(-.8,7.,depth);
- let p=vec3f(xz.x,water.x*mix(select(.15,.26,sunset()),1.,k)-g.origin.y,xz.y);
+ let p=vec3f(xz.x,water.x*mix(select(.15,.26,period_has(PERIOD_STRONG_WAVES)),1.,k)-g.origin.y,xz.y);
  let norm=vec3f(-water.y,1.,-water.z);
  return Surface(g.vp*vec4f(p,1.),p,norm,vec4f(depth,0.,0.,0.),vec3f(xy,water.x),0.,vec2f(water_shadow(vec3f(xy.x,0.,xy.y)),sun_visibility(vec3f(xy.x,0.,xy.y))));
 }
@@ -989,7 +986,7 @@ fn gradient(u:vec2f)->vec2f{
  let glint=smoothstep(160.,563.,dist)*(1.-smoothstep(2100.,8400.,dist));
  let slopes=(delta+slope*(.61+.23*broad))*(1.-.83*smoothstep(55.,690.,dist));
  let fetch=noise(rotate(xz,.42)*vec2f(.004,.022)+drift*.003);
- let chop=(slopes+glint*catspaw*(.37+1.47*fetch+.45*broad))*select(1.,1.22,sunset());
+ let chop=(slopes+glint*catspaw*(.37+1.47*fetch+.45*broad))*select(1.,1.22,period_has(PERIOD_STRONG_WAVES));
  let n=normalize(vec3f(chop.x,1.,chop.y));
  let nv=sat(dot(n,v));let r=reflect(-v,n);
  let sky=skyBase(vec3f(r.x,max(.018,r.y),r.z));
@@ -1009,7 +1006,7 @@ fn gradient(u:vec2f)->vec2f{
     return vec4f(surface+mirror*vec3f(.66,.75,.82)*f,1.);
  }
  var depth=s.paint.x;
- if sunset() && depth<26. && dist<1960. {
+ if period_has(PERIOD_COAST_SPRAY) && depth<26. && dist<1960. {
     depth=mix(-bed(xz),depth,smoothstep(950.,1960.,dist));
  }
  let shallows=1.-smoothstep(2.,17.,depth);
@@ -1043,13 +1040,13 @@ fn gradient(u:vec2f)->vec2f{
  let water_world=g.origin.xyz+s.p;
  if depth<24. {vis*=detail_sun(water_world,dist)*crown_sun(water_world,dist);}
  let direct=vis*s.occlusion.y;
- let exposure=select(1.,water_light(direct),sunset());
+ let exposure=select(1.,water_light(direct),period_has(PERIOD_LIT_WATER));
  let swellTone=mix(broad,.5,.55*aerial);
  var body=(absorb*(.54+.48*swellTone)+scattering*.74)*mix(vec3f(.135,.176,.24),vec3f(1.),direct);
  var whitecap=vec3f(.784,.895,.859)*mix(.23,1.,direct);
  var specular=fres;
  var mirrorTint=vec3f(.71,.84,.91);
- if sunset(){
+ if period_has(PERIOD_LIT_WATER){
     // Distinguish light leaving the water from reflected sky. Reuse the
     // same body on scene-ray hits, even when no planar mirror is present.
     let deep=mix(vec3f(.016,.011,.031),vec3f(.037,.021,.045),shelf);
@@ -1086,7 +1083,7 @@ fn gradient(u:vec2f)->vec2f{
  }
  }
  let sunpath=glint*(.12+.88*fetch)*(.38+.62*broad);
- c+=sunColor()*direct*(1.-blocked)*select(1.,smoothstep(.04,.46,vis),sunset())*(pow(shine,41.)*.22*sunpath+pow(shine,210.)*.63+pow(shine,950.)*4.78+pow(shine,5500.)*14.);
+ c+=sunColor()*direct*(1.-blocked)*select(1.,smoothstep(.04,.46,vis),period_has(PERIOD_LIT_WATER))*(pow(shine,41.)*.22*sunpath+pow(shine,210.)*.63+pow(shine,950.)*4.78+pow(shine,5500.)*14.);
  // Irregular breakers slide up the beach and leave separate islands of
  // fading foam in the trough. World-space coordinates keep the wash fixed.
  let phase=depth*.57+g.eye.w*.315+kelp*.44+.74*broad;
@@ -1099,7 +1096,7 @@ fn gradient(u:vec2f)->vec2f{
  let swash=shallows*smoothstep(.54,.92,sand)*smoothstep(.21,.62,foamNoise)*.22;
  let breaking=smoothstep(.88,1.55,s.local.z+.136*broad)*smoothstep(.54,.85,foamNoise)*.62;
  var foam=sat(swash+(surf+breaking*(1.-smoothstep(56.,206.,dist)))*smoothstep(.26,.66,foamNoise)*1.23);
- if sunset(){
+ if period_has(PERIOD_COAST_SPRAY){
     foam=smoothstep(1.28,2.25,s.local.z+.17*broad)*smoothstep(.38,.79,foamNoise)*.55*(1.-smoothstep(150.,620.,dist));
     if depth<7.6 && dist<1960. {foam=max(foam,shore_wash(xz,depth,dist,0.,foamNoise));}
  }
@@ -1115,7 +1112,7 @@ fn gradient(u:vec2f)->vec2f{
     // Replace the sky contribution in linear radiance. Preserve the water
     // body, suppress the sun glint behind a hit and leave foam on top.
     let spec=.042+.91*pow(1.-sat(dot(v,normalize(vec3f(slopeRT.x,1.,slopeRT.y)))),3.8);
-    let bounce=mix(body,hit.rgb*exposure*select(vec3f(.77,.88,.94),mirrorTint,sunset()),select(spec,specular,sunset()));
+    let bounce=mix(body,hit.rgb*exposure*select(vec3f(.77,.88,.94),mirrorTint,period_has(PERIOD_LIT_WATER)),select(spec,specular,period_has(PERIOD_LIT_WATER)));
     c=mix(c,mix(bounce,whitecap,foam),coverage);
  }
  let value=tonemap(fog(c,s.p)).rgb;

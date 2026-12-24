@@ -432,7 +432,9 @@ fn draw(
     ][period as usize % 4];
     let preview = economy & 2 != 0;
     let economy = economy & 1 != 0;
-    let upscale = !economy && fx.is_some();
+    // Settled economy uses the light scene *and* spatial upscaling.
+    // Keep the pre-existing direct economy preview while the camera moves.
+    let upscale = !(preview && economy) && fx.is_some();
     if size != a.size || (!upscale && a.fx.is_some()) {
         a.fx = None;
         // A previous MetalFX presentation may have resized the layer to the

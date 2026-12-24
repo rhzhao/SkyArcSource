@@ -89,24 +89,14 @@ fn flight_sun(local:vec3f)->f32{
 // a conservative upper bound over the sunward corridor, including empty cells.
 fn town_sun(p:vec3f,dist:f32)->f32{
  if at_night(){return 1.;}
- // Reuse the actual map meshes for close shadows. Blend to proxy rays
- // outside the stable region of the cached light-space tile.
- var cached=1.;
- var coverage=0.;
- if g.canopy_origin.z>.5 {
-    let local=p-g.origin.xyz;
-    let uv=abs((g.district*vec4f(local,1.)).xy);
-    coverage=1.-smoothstep(.76,.91,max(uv.x,uv.y));
-    if coverage>.0 {cached=district_shadow(local);}
-    if coverage>=1. {return cached;}
- }
+ // All callers use scene rays. Economy and preview use district_shadow directly.
  if dist>3250. || any(abs(p.xz)>=vec2f(24576.)){return 1.;}
  let cell=vec2u((p.xz+24576.)/64.);
  let packed=u32(blocks[cell.x+768u*cell.y].w);
- if p.y>=f32(packed)-8. {return mix(1.,cached,coverage);}
+ if p.y>=f32(packed)-8. {return 1.;}
  let limit=1150.;
  let blocker=city_query(p+vec3f(0.,.12,0.),g.sun.xyz,limit,true);
- return mix(1.-.94*(1.-smoothstep(.84*limit,limit,blocker.d))*(1.-smoothstep(2250.,3250.,dist)),cached,coverage);
+ return 1.-.94*(1.-smoothstep(.84*limit,limit,blocker.d))*(1.-smoothstep(2250.,3250.,dist));
 }
 
 // Sky-facing visibility for water, where the terrain vertex mask is not

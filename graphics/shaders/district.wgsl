@@ -162,8 +162,8 @@ fn district_paving(a:vec4f,p:vec3f,fp:f32,n:vec3f,light:f32)->vec3f{
    let reflected=water_radiance(p,reflect(ray,ripple),length(p-g.origin.xyz-g.eye.xyz));
    let fresnel=.041+.122*pow(1.-sat(dot(-ray,ripple)),3.);
    let wall=smoothstep(.76,1.,abs(a.y));
-   let river=select(vec3f(.014,.077,.071),vec3f(.031,.017,.039),sunset());
-   return (river*(.72+.43*a0+.19*a1)*mix(.23,1.,light)+reflected*(fresnel+.107*g.atmosphere.y)*select(1.,water_light(light),sunset()))*(1.-.46*wall);
+   let river=select(vec3f(.014,.077,.071),vec3f(.031,.017,.039),period_has(PERIOD_LIT_WATER));
+   return (river*(.72+.43*a0+.19*a1)*mix(.23,1.,light)+reflected*(fresnel+select(0.,.107,period_has(PERIOD_LIT_WATER)))*select(1.,water_light(light),period_has(PERIOD_LIT_WATER)))*(1.-.46*wall);
  }
  let near=1.-smoothstep(.35,1.8,fp);
  if k>=1.&&k<=5.&&abs(n.y)<.58{

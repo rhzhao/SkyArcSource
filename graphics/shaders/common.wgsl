@@ -50,7 +50,7 @@ fn bed(xz:vec2f)->f32{
 }
 fn district_shadow(p:vec3f)->f32{
  if at_night(){return 1.;}
- if g.optics.x>.5 && g.canopy_origin.z<.5{return 1.;}
+ if g.optics.x>.5{return 1.;}
  let v=g.district*vec4f(p,1.);
  let uv=v.xy*vec2f(.5,-.5)+.5;
  let edge=max(abs(uv.x-.5),abs(uv.y-.5));
@@ -64,14 +64,15 @@ fn tonemap(c:vec3f)->vec4f{
 }
 // g.sun.w is the time channel. Keep the basis finite for projection math.
 // The last light uses the existing low-sun buffers and cloud march.
-fn sunset()->bool{return g.atmosphere.y>.5;}
 // Build157 period switches, packed by world/lighting/period.rs (Look::bits)
-// into canopy_origin.w. sunset() above stays the live gate for now.
+// into canopy_origin.w.
 const PERIOD_PURPLE_SKY=1u;
 const PERIOD_LIT_WATER=2u;
 const PERIOD_COAST_SPRAY=4u;
 const PERIOD_SUNSET_RIDGES=8u;
+const PERIOD_STRONG_WAVES=16u;
 fn period_has(bit:u32)->bool{return (u32(g.canopy_origin.w)&bit)!=0u;}
+fn sunset()->bool{return period_has(PERIOD_PURPLE_SKY);}
 fn late_fill()->vec3f{
  return mix(vec3f(1.),vec3f(.81,.66,1.08),g.atmosphere.y*(1.-.40*sat(g.climate.x)));
 }

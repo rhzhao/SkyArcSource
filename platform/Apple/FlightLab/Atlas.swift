@@ -186,7 +186,7 @@
       }
       guard let ptr else { return -2 }
       let plan =
-        !economy && output.width > input.width && output.height > input.height
+        !(preview && economy) && output.width > input.width && output.height > input.height
         ? [input, output] : []
       if fx?.failed == true { deferFX() }
       if attempted != plan || (retryAfter > 0 && CACurrentMediaTime() >= retryAfter) {
@@ -422,9 +422,9 @@
         let mode = preview ? "交互预览 · RT 关" : economy ? "省电 · RT 关" : "均衡 · RT 开"
         let pixels = "\(Int(input.width))×\(Int(input.height))"
         func quality() -> String {
-          let target = !economy && engine.fxState == "MetalFX"
+          let target = engine.fxState == "MetalFX"
             ? "→\(Int(output.width))×\(Int(output.height))" : ""
-          return "\(mode) · \(economy ? "直出" : engine.fxState) · \(periodsOfDay[choice.period])\n\(pixels)\(target)"
+          return "\(mode) · \(engine.fxState) · \(periodsOfDay[choice.period])\n\(pixels)\(target)"
         }
         MapTrace.shared.start(stage, now, eye, quality())
         var result = autoreleasepool {
@@ -1013,7 +1013,7 @@
           }
           icon(economy ? "leaf.fill" : "leaf", "省电模式", economy) {
             economy.toggle()
-            flash(economy ? "省电 · 关闭 RT 和超分" : "均衡 · 开启 RT")
+            flash(economy ? "省电 · 简易阴影 · 静止时尝试超分" : "均衡 · 开启 RT")
           }
         }.glassPlate(14)
       }
@@ -1062,7 +1062,7 @@
             if diagnostics && draft == nil && (!compact || (!panel && editing == nil)) {
               Text(host.metrics).font(.system(size: 11, design: .monospaced))
                 .padding(9).glassPlate(11).allowsHitTesting(false)
-            } else if host.fxState == "FX 回退" && !economy && draft == nil {
+            } else if host.fxState == "FX 回退" && draft == nil {
               Text("此设备未启用 MetalFX").font(.caption).padding(7).glassPlate()
             }
             if waiting || !tip.isEmpty || notes.error != nil {

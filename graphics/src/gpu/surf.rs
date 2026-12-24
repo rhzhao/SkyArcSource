@@ -11,16 +11,22 @@ type Anchor = [f32; 12];
 // frame for the moving origin. The half-diagonal covers all eyes in a cell.
 #[derive(Default)]
 pub(super) struct Coast {
-    cell: Option<Vec3>,
+    cell: Option<(Vec3, Vec3)>,
     anchors: Vec<Anchor>,
 }
 impl Coast {
-    pub(super) fn gather(&mut self, eye: Vec3, origin: Vec3, out: &mut [Anchor]) -> usize {
+    pub(super) fn gather(
+        &mut self,
+        eye: Vec3,
+        origin: Vec3,
+        sun: Vec3,
+        out: &mut [Anchor],
+    ) -> usize {
         let cell = (eye / 16.).floor();
-        if self.cell != Some(cell) {
-            self.cell = Some(cell);
+        if self.cell != Some((cell, sun)) {
+            self.cell = Some((cell, sun));
             self.anchors.clear();
-            locate(cell * 16. + Vec3::splat(8.), &mut self.anchors);
+            locate(cell * 16. + Vec3::splat(8.), sun, &mut self.anchors);
         }
         let mut count = 0;
         for anchor in &self.anchors {
@@ -38,7 +44,7 @@ impl Coast {
     }
 }
 
-fn locate(eye: Vec3, anchors: &mut Vec<Anchor>) {
+fn locate(eye: Vec3, sun: Vec3, anchors: &mut Vec<Anchor>) {
     let radius = REACH + 14.;
     // Include elevated banks even when the eye is just outside a lake.
     let level = water(eye.x.into(), eye.z.into()) as f32;
@@ -101,7 +107,7 @@ fn locate(eye: Vec3, anchors: &mut Vec<Anchor>) {
                     edge.y,
                     (h > 0.) as u8 as f32,
                     ((db - da).abs() / 10.).clamp(0.3, 1.),
-                    1. - crate::world::lighting::eclipse(center, super::TimeOfDay::Sunset.sun()),
+                    1. - crate::world::lighting::eclipse(center, sun),
                     0.,
                 ]);
             }
@@ -112,19 +118,20 @@ fn locate(eye: Vec3, anchors: &mut Vec<Anchor>) {
 #[test]
 fn coast_lake_and_high_altitude() {
     let mut coast = Coast::default();
+    let sun = super::TimeOfDay::Sunset.sun();
     let mut points = [[0.; 12]; LIMIT];
     for (p, lake) in [
         (Vec3::new(-1210., 10., 1810.), 0.),
         (Vec3::new(-6820., 748., 3294.), 1.),
     ] {
-        let n = coast.gather(p, p, &mut points);
+        let n = coast.gather(p, p, sun, &mut points);
         assert!(n > 0 && n < LIMIT);
         assert!(points[..n]
             .iter()
             .all(|v| v[8] == lake && v[3] < 0. && v[1] == -10.));
         let first = Vec3::from_slice(&points[0]);
-        assert_eq!(coast.gather(p, p + Vec3::X, &mut points), n);
+        assert_eq!(coast.gather(p, p + Vec3::X, sun, &mut points), n);
         assert_eq!(Vec3::from_slice(&points[0]), first - Vec3::X);
-        assert_eq!(coast.gather(p + Vec3::Y * 200., p, &mut points), 0);
+        assert_eq!(coast.gather(p + Vec3::Y * 200., p, sun, &mut points), 0);
     }
 }
