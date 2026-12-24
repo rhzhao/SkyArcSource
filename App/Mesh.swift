@@ -19,37 +19,6 @@ struct Mesh {
         count = i.count
     }
 
-    // Valley indices are contiguous in rows along z. Skip the entire back half
-    // of the grid only if every frustum corner ray has the same z sign.
-    static let gridWidth = 280, gridDepth = 380
-    static let gridSpacing: Float = 60, minZ: Float = -8400
-
-    static func visibleRows(eye: Float, forward: Float, spread: Float) -> Range<Int> {
-        let row = (eye-minZ)/gridSpacing
-        let first = forward > spread ? max(0,min(gridDepth,Int(floor(row))-1)) : 0
-        let last = forward < -spread ? max(0,min(gridDepth,Int(ceil(row))+1)) : gridDepth
-        return first..<last
-    }
-
-    static func valley(_ device: MTLDevice) -> Mesh {
-        var v = [Vertex](), i = [UInt32]()
-        let width = UInt32(gridWidth), depth = UInt32(gridDepth)
-        v.reserveCapacity((gridWidth+1)*(gridDepth+1))
-        i.reserveCapacity(gridDepth*gridWidth*6)
-        for row in 0...depth {
-            for col in 0...width {
-                let x = Float(col)*gridSpacing-8400, z = Float(row)*gridSpacing+minZ
-                v.append(Vertex(pos: V4(x,groundHeight(x,z),z,1), color: .zero))
-                if col < width && row < depth {
-                    let a = row*(width+1)+col, b = a+width+1
-                    i.append(a); i.append(b); i.append(a+1)
-                    i.append(b); i.append(b+1); i.append(a+1)
-                }
-            }
-        }
-        return Mesh(device,v,i)
-    }
-
     static func ring(_ device: MTLDevice) -> Mesh {
         var v = [Vertex]()
         func point(_ n: Int, _ r: Float, _ z: Float) -> V4 {

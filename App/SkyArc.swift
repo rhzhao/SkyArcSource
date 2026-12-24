@@ -26,7 +26,8 @@ struct FlightDeck: View {
         GeometryReader { proxy in
             let compact = proxy.size.height < 540
             ZStack {
-                FlightView(game:game,active:game.phase == .flying,inside:game.cockpit,mode:game.mode,phase:game.phase)
+                FlightView(game:game,active:game.phase == .flying,inside:game.cockpit,mode:game.mode,phase:game.phase,
+                           conditions:game.conditions,region:game.region)
                     .ignoresSafeArea()
                 if game.cockpit {
                     Cockpit(pose:game.hud.pose,grounded:game.hud.grounded).ignoresSafeArea()
@@ -36,13 +37,16 @@ struct FlightDeck: View {
                     #if os(iOS)
                     TouchPanel(game:game)
                     #endif
-                } else {
+                } else if !game.showAtlas {
                     LinearGradient(stops:[.init(color:ink.opacity(0.89),location:0),
                                           .init(color:ink.opacity(0.71),location:0.30),
                                           .init(color:ink.opacity(0),location:0.60)],
                                    startPoint:.leading,endPoint:.trailing)
                         .ignoresSafeArea()
                     menu(compact)
+                    WeatherPanel(game:game,small:compact)
+                        .padding(compact ? 12 : 26)
+                        .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.bottomTrailing)
                 }
                 VStack {
                     HStack(spacing:10) {
@@ -56,6 +60,15 @@ struct FlightDeck: View {
                     }
                     Spacer()
                 }.padding(compact ? 12 : 24)
+                    .opacity(game.showAtlas ? 0 : 1)
+                    .allowsHitTesting(!game.showAtlas)
+                    .accessibilityHidden(game.showAtlas)
+                if game.showAtlas {
+                    Atlas(pose:game.hud.pose,selectable:game.phase == .ready,
+                          selected:game.mode == .explore ? game.region : 0,
+                          choose:game.travel,close:game.map)
+                    .background(ink.ignoresSafeArea())
+                }
                 if let error = game.problem {
                     Text("Metal 启动失败\n" + error).padding().background(ink)
                 }
@@ -90,7 +103,7 @@ struct FlightDeck: View {
                 ForEach(0..<3,id:\.self) { _ in
                     Rectangle().frame(width:5,height:14).rotationEffect(.degrees(25))
                 }
-                Text("BAY FIELD   /   03").tracking(2).padding(.leading,5)
+                Text("BAY FIELD   /   04").tracking(2).padding(.leading,5)
             }.font(.system(size:11,weight:.bold,design:.monospaced)).foregroundStyle(lime)
             Text(ready ? "SKYARC" : end ? result : "已暂停")
                 .font(.system(size:small ? 39 : 65,weight:.black,design:.rounded)).italic()
@@ -99,7 +112,7 @@ struct FlightDeck: View {
                     HStack(spacing:6) { modeButton(.runway,small); modeButton(.landing,small) }
                     HStack(spacing:6) { modeButton(.explore,small); modeButton(.race,small) }
                 }
-                Text(game.mode.note)
+                Text(game.mode == .explore ? "起点  /  " + ["雾湾机场","雪岭","翡翠群岛","赤岩峡谷"][game.region] + "    ·    区域地图可换起点" : game.mode.note)
                     .font(.system(size:small ? 12 : 14,weight:.medium))
                     .frame(maxWidth:small ? 265 : 340,alignment:.leading)
                     .fixedSize(horizontal:false,vertical:true)
@@ -130,7 +143,7 @@ struct FlightDeck: View {
                 }
             }.padding(.vertical,small ? 2 : 6)
             #if os(macOS)
-            Text("方向键  飞行    W / S  变速    C  视角    M  静音\n空格  开始或暂停    R  主菜单    1 – 4  选择模式")
+            Text("方向键  飞行    W / S  变速    C  视角    M  静音\n空格  开始或暂停    R  主菜单    1 – 4  选择模式\nG  地图    Y  天气    T  时段    B  昼夜循环")
                 .font(.system(size:13,weight:.medium)).lineSpacing(6)
             #else
             Text("左手控制方向和俯仰   ·   右手调速")
@@ -153,6 +166,44 @@ struct FlightDeck: View {
                 .overlay(RoundedRectangle(cornerRadius:11).stroke(chosen ? lime : .white.opacity(0.21),lineWidth:1.3))
         }.accessibilityAddTraits(chosen ? .isSelected : [])
     }
+}
+
+struct WeatherPanel: View {
+    @ObservedObject var game: Session
+    let small: Bool
+
+    var body: some View {
+        VStack(alignment:.trailing,spacing:8) {
+            Button(action:game.map) {
+                HStack(spacing:9) {
+                    Image(systemName:"map.fill").foregroundStyle(lime)
+                    Text("区域地图")
+                    Image(systemName:"chevron.right").font(.caption2)
+                }.frame(height:42).padding(.horizontal,15)
+                    .background(ink.opacity(0.78),in:Capsule())
+            }
+            HStack(spacing:0) {
+                Button { game.conditions.nextWeather() } label: {
+                    Label(game.conditions.weather.title,systemImage:game.conditions.weather.icon)
+                        .frame(width:small ? 76 : 92,height:44).contentShape(Rectangle())
+                }.accessibilityHint("切换天气")
+                divider
+                Button { game.conditions.nextTime(game.hud.seconds) } label: {
+                    Text(game.conditions.formatted(game.hud.seconds)).monospacedDigit()
+                        .frame(width:small ? 59 : 72,height:44).contentShape(Rectangle())
+                }.accessibilityHint("切换时段")
+                divider
+                Button { game.conditions.toggleCycle(game.hud.seconds) } label: {
+                    HStack(spacing:4) {
+                        Image(systemName:game.conditions.cycling ? "arrow.triangle.2.circlepath" : "lock.fill")
+                        Text(game.conditions.cycling ? "循环" : "固定")
+                    }.foregroundStyle(game.conditions.cycling ? lime : .white)
+                        .frame(width:small ? 67 : 79,height:44).contentShape(Rectangle())
+                }.accessibilityHint("切换昼夜循环")
+            }.background(ink.opacity(0.78),in:Capsule())
+        }.font(.system(size:small ? 12 : 14,weight:.semibold))
+    }
+    var divider: some View { Rectangle().fill(.white.opacity(0.28)).frame(width:1,height:15) }
 }
 
 struct Briefing: View {
@@ -199,6 +250,10 @@ struct HUD: View {
             default: return "触地  ·  重新出发"
             }
         }
+        let p = s.pose
+        if game.mode != .race && min(Float(WorldHalfX)-abs(p.x),p.z-Float(WorldMinZ),Float(WorldMaxZ)-p.z)<1400 {
+            return "接近边界"
+        }
         switch Int(s.stage) {
         case Rolling: return "跑道滑行  ·  辅助起飞"
         case Climbing: return "自动爬升"
@@ -234,9 +289,13 @@ struct HUD: View {
                     .background(ink.opacity(0.74),in:Capsule())
                 HStack {
                     VStack(alignment:.leading,spacing:3) {
-                        Text(String(format:"%.1f S",s.seconds))
+                        HStack(spacing:5) {
+                            Image(systemName:game.conditions.weather == .clear && game.conditions.light(s.seconds).w < 0.4 ? "moon.stars.fill" : game.conditions.weather.icon).foregroundStyle(lime)
+                            Text(game.conditions.formatted(s.seconds))
+                        }
+                        Text(String(format:"%.1f S",s.seconds)).font(.caption2)
                         Text(game.fps == 0 ? "— FPS" : "\(game.fps) FPS").font(.caption2).opacity(0.9)
-                    }.padding(.horizontal,12).frame(height:43)
+                    }.padding(.horizontal,10).frame(height:60)
                         .background(ink.opacity(0.56),in:RoundedRectangle(cornerRadius:12))
                     Spacer()
                 }
@@ -255,7 +314,8 @@ struct HUD: View {
     func metric(_ label:String, _ value:Int, _ unit:String) -> some View {
         VStack(spacing:2) {
             Text(label).foregroundStyle(lime)
-            Text("\(value)").font(.system(size:22,weight:.bold,design:.monospaced))
+            Text(verbatim:String(value)).font(.system(size:22,weight:.bold,design:.monospaced))
+                .lineLimit(1).minimumScaleFactor(0.72)
             Text(unit).font(.caption2)
         }.frame(width:65,height:70).background(ink.opacity(0.55),in:RoundedRectangle(cornerRadius:12))
     }

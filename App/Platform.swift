@@ -14,7 +14,15 @@ final class Surface: MTKView {
     override func keyDown(with event: NSEvent) {
         if event.modifierFlags.contains(.command) { super.keyDown(with:event); return }
         if event.isARepeat { return }
+        if session?.showAtlas == true {
+            if [5,53].contains(event.keyCode) { session?.map() }
+            return
+        }
         switch event.keyCode {
+        case 5: session?.map()
+        case 17: if let g = session { g.conditions.nextTime(g.hud.seconds) }
+        case 16: session?.conditions.nextWeather()
+        case 11: if let g = session { g.conditions.toggleCycle(g.hud.seconds) }
         case 49: session?.toggle()
         case 8: session?.cockpit.toggle()
         case 46: session?.mute()
@@ -41,6 +49,8 @@ struct FlightView: PlatformView {
     var inside: Bool
     var mode: FlightMode
     var phase: Phase
+    var conditions: Conditions
+    var region: Int
 
     final class Owner { var renderer: Renderer? }
     func makeCoordinator() -> Owner { Owner() }

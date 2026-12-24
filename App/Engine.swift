@@ -51,6 +51,9 @@ final class Session: ObservableObject {
     @Published private(set) var mode = FlightMode.runway
     @Published private(set) var muted = UserDefaults.standard.bool(forKey:"audioOff")
     @Published var phase: Phase = .ready
+    @Published var conditions = Conditions()
+    @Published var showAtlas = false
+    @Published private(set) var region = 0
     @Published var cockpit = false
     @Published var hud = Snapshot()
     @Published var fps = 0
@@ -71,10 +74,22 @@ final class Session: ObservableObject {
         let args = ProcessInfo.processInfo.arguments
         if let i = args.firstIndex(of:"--mode"), i+1 < args.count,
            let choice = FlightMode(rawValue:args[i+1]) { mode = choice }
+        func arg(_ flag: String) -> String? {
+            guard let i = args.firstIndex(of:flag), i+1 < args.count else { return nil }
+            return args[i+1]
+        }
+        if let w = arg("--weather").flatMap(SkyWeather.init(rawValue:)) { conditions.weather = w }
+        if let hour = arg("--hour").flatMap(Float.init), (0..<24).contains(hour) { conditions.hour = hour }
+        conditions.cycling = !args.contains("--fixed")
+        if let r = arg("--region").flatMap(Int.init), (0..<Int(RegionCount)).contains(r) {
+            mode = .explore
+            region = r
+        }
+        showAtlas = args.contains("--atlas")
         cockpit = args.contains("--cockpit")
         if args.contains("--silent") { muted = true }
         prepare()
-        if args.contains("--fly") { toggle() }
+        if !showAtlas && args.contains("--fly") { toggle() }
     }
     deinit { flightDestroy(flight) }
 
@@ -104,6 +119,18 @@ final class Session: ObservableObject {
         }
     }
 
+    func map() {
+        if phase == .flying { toggle() }
+        showAtlas.toggle()
+    }
+
+    func travel(_ destination: Int) {
+        guard phase == .ready else { return }
+        region = destination
+        select(.explore)
+        showAtlas = false
+    }
+
     func toggle() {
         if phase == .finished { reset() }
         if phase == .flying { hud = flightUpdate(flight,Stick(),0) }
@@ -119,6 +146,8 @@ final class Session: ObservableObject {
 
     private func prepare() {
         flightBegin(flight,mode.code)
+        if mode == .explore { flightSetRegion(flight,Int32(region)) }
+        conditions.anchor = 0
         retryAt = -10
         hud = flightUpdate(flight,Stick(),0)
         throttle = 0
@@ -165,7 +194,7 @@ final class Session: ObservableObject {
 private struct Uniforms {
     var eye, right, up, forward: V4
     var position, wing, roof, nose: V4
-    var gate, optics: V4
+    var gate, optics, light, weather: V4
 }
 
 private func axes(_ heading: Float, _ pitch: Float, _ bank: Float) -> (V4,V4,V4) {
@@ -179,7 +208,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let pipeline: MTLRenderPipelineState
     private let depth: MTLDepthStencilState
     private let queue: MTLCommandQueue
-    private let valley, aircraft, ring, wheels, airport: Mesh
+    private let terrain: Terrain
+    private let aircraft, ring, wheels, airport: Mesh
     private let game: Session
 
     init(device: MTLDevice, game: Session) throws {
@@ -198,7 +228,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         test.depthCompareFunction = .greaterEqual
         test.isDepthWriteEnabled = true
         depth = device.makeDepthStencilState(descriptor:test)!
-        valley = Mesh.valley(device)
+        terrain = Terrain(device)
         airport = Mesh.airport(device)
         wheels = Mesh.wheels(device)
         aircraft = Mesh.aircraft(device)
@@ -214,7 +244,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         // Sky fills any uncovered pixel. Depth has no consumers after this pass.
         pass.colorAttachments[0].loadAction = .dontCare
         pass.depthAttachment.storeAction = .dontCare
-        guard let enc = buffer.makeRenderCommandEncoder(descriptor:pass) else { return }
+
         let state = game.frame(CACurrentMediaTime())
         let p = state.pose, inside = game.cockpit
         let pos = V4(p.x,p.y,p.z,1)
@@ -234,7 +264,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         if abs(eye.x) < 320 && eye.z > -2350 && eye.z < -55 { eye.y = max(eye.y,6.5) }
         var u = Uniforms(eye:eye,right:right,up:up,forward:forward,
                          position:pos,wing:wing,roof:roof,nose:nose,
-                         gate:V4(state.gear,p.speed,0,0),optics:V4(aspect,0.56,0,state.seconds))
+                         gate:V4(state.gear,p.speed,0,0),optics:V4(aspect,0.56,0,state.seconds),
+                         light:game.conditions.light(state.seconds),
+                         weather:V4(game.conditions.weather.value(at:state.seconds),Float(drawable.texture.height)))
+        terrain.prepare(eye:eye,buffer:buffer)
+        guard let enc = buffer.makeRenderCommandEncoder(descriptor:pass) else { return }
+        enc.setVertexBuffer(terrain.heights,offset:0,index:2)
+        var placeholder = V4.zero
+        enc.setVertexBytes(&placeholder,length:16,index:3)
+        enc.setVertexBuffer(aircraft.vertices,offset:0,index:0)
         enc.setRenderPipelineState(pipeline)
         enc.setDepthStencilState(depth)
         func uniforms(_ mode: Float) {
@@ -256,9 +294,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         if !(forward.z > spread && eye.z > -55) && !(forward.z < -spread && eye.z < -2350) {
             drawMesh(airport,4)
         }
-        let rows = Mesh.visibleRows(eye:eye.z,forward:forward.z,spread:spread)
-        let perRow = Mesh.gridWidth*6
-        if !rows.isEmpty { drawMesh(valley,1,start:rows.lowerBound*perRow,count:rows.count*perRow) }
+        uniforms(1)
+        terrain.draw(enc,camera:TerrainCamera(eye:eye,right:right,up:up,forward:forward,
+                                               aspect:aspect,tangent:u.optics.y))
         let limit = game.mode == .race ? min(state.passed+3,Int32(RouteLength)) : state.passed
         for i in state.passed..<limit {
             let g = routeGate(i)

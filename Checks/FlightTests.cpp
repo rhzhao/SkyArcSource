@@ -75,6 +75,50 @@ int main() {
         advance({0,0,-1},fps*25);
         assert(!state.retries && state.pose.y>7);
     }
+    // Navigation and terrain remain in the same coordinates at every scale.
+    static_assert(2*WorldHalfX*(WorldMaxZ-WorldMinZ) == 4*10800*15200);
+    for (int i=0;i<RegionCount;++i) {
+        const Pose home = regionPose(i);
+        flightBegin(f,ModeExplore);
+        flightSetRegion(f,i);
+        auto initial = flightUpdate(f,{},0);
+        assert(initial.pose.x==home.x && initial.pose.z==home.z);
+        for (int j=0;j<60*20;++j) state = flightUpdate(f,{},1./60);
+        assert(!state.retries && state.pose.z > home.z + 2800);
+        for (int j=0;j<60*30 && !state.retries;++j) state = flightUpdate(f,{0,-1,1},1./60);
+        assert(state.retries==1 && state.lastFault==TerrainContact);
+        assert(std::abs(state.pose.z-home.z)<5 && std::abs(state.pose.x-home.x)<5);
+    }
+    flightSetRegion(f,-1);
+    assert(flightUpdate(f,{},0).pose.x==regionPose(0).x);
+    flightBegin(f,ModeLanding);
+    flightSetRegion(f,3);
+    assert(flightUpdate(f,{},0).stage==Approach);
+    flightBegin(f,ModeExplore);
+    flightSetRegion(f,1);
+    for (int j=0;j<60*60;++j) {
+        state = flightUpdate(f,{0,j<60*14 ? 1.f : 0.f,0},1./60);
+        if (state.retries) break;
+    }
+    assert(state.retries==1 && state.lastFault==MapLimit && state.seconds>49.f);
+    for (int z=-4200;z<=6000;z+=60)
+        for (int x=-480;x<=480;x+=60) assert(groundHeight(x,z)==0);
+    int sea=0;
+    float summit=0;
+    const auto t0=std::chrono::steady_clock::now();
+    for (int j=0;j<1000;++j) {
+        const float z=WorldMinZ + (WorldMaxZ-WorldMinZ)*j/999.f;
+        for (int i=0;i<1000;++i) {
+            const float x=-WorldHalfX + 2*WorldHalfX*i/999.f;
+            const float h=groundHeight(x,z);
+            assert(std::isfinite(h) && h>=0 && h<=2200);
+            sea += h==0;
+            summit = std::fmax(summit,h);
+        }
+    }
+    assert(sea>100000 && sea<850000 && summit>1800);
+    const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+    printf("PASS: four regions, recovery, bounds, %.1f%% sea, peak %.1f m, 1M samples %.1f ms\n",sea*.0001,summit,ms);
     flightReset(f);
     auto begin=std::chrono::steady_clock::now();
     for(int i=0;i<1000000;i++) flightUpdate(f,{.13f,.02f,.1f},1./120);

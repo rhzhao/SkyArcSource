@@ -1,5 +1,6 @@
 #include "Flight.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 namespace {
@@ -10,6 +11,13 @@ constexpr Gate route[RouteLength] = {
     {-48, 350, 4940, 88}, {0, 310, 5640, 85}
 };
 constexpr Pose start{0,310,0,0,0,0,150};
+constexpr Pose regions[RegionCount] = {
+    {203,395,-3270,0,0,-0.085f,143},     // Bay Field
+    {-6500,1270,10000,0,0,0.12f,150},   // Snow Ridge
+    {6400,630,-8400,0,0,0.09f,150},    // Emerald Isles
+    {6600,700,10000,0,0,0.07f,150}       // Red Canyon
+};
+int validRegion(int32_t region) { return region >= 0 && region < RegionCount ? region : 0; }
 float axis(float v) { return std::isfinite(v) ? std::clamp(v,-1.f,1.f) : 0; }
 float mix(float a, float b, float t) { return a + (b-a)*t; }
 }
@@ -20,7 +28,7 @@ struct Flight {
     int passed = 0, retries = 0;
     uint64_t ticks = 0;
 
-    int mode = ModeRace, stage = Airborne, fault = NoFault;
+    int mode = ModeRace, region = 0, stage = Airborne, fault = NoFault;
     float gear = 0, offset = 0;
     bool reverse = false;
 
@@ -33,7 +41,7 @@ struct Flight {
             pose = {18,162,-3870,0,-0.076f,0,100};
         } else if (mode == ModeExplore) {
             stage = Airborne;
-            pose = {203,395,-3270,0,0,-0.085f,143};
+            pose = regions[region];
         } else {
             stage = Airborne;
             pose = start;
@@ -130,7 +138,7 @@ struct Flight {
             if (p.y < (island ? 7.f : groundHeight(p.x,p.z)+2.f)) {
                 recover(TerrainContact); return;
             }
-            if (p.y>3000 || std::abs(p.x)>5400 || p.z< -5500 || p.z>9700) {
+            if (p.y>3000 || std::abs(p.x)>WorldHalfX || p.z<WorldMinZ || p.z>WorldMaxZ) {
                 recover(MapLimit); return;
             }
             return;
@@ -155,6 +163,14 @@ void flightBegin(Flight *s,int32_t mode) {
     s->mode = std::clamp(int(mode),int(ModeRace),int(ModeExplore));
     s->spawn();
 }
+Pose regionPose(int32_t region) { return regions[validRegion(region)]; }
+void flightSetRegion(Flight *s,int32_t region) {
+    if (s->mode != ModeExplore) return;
+    *s = Flight{};
+    s->mode = ModeExplore;
+    s->region = validRegion(region);
+    s->spawn();
+}
 Gate routeGate(int32_t i) { return route[std::clamp(int(i),0,RouteLength-1)]; }
 Snapshot flightUpdate(Flight *s, Stick input, double elapsed) {
     // Cap catch-up to eight ticks. Background time never becomes flight time.
@@ -172,15 +188,92 @@ Snapshot flightUpdate(Flight *s, Stick input, double elapsed) {
             s->stage,s->fault,s->gear,s->offset};
 }
 
+namespace {
+// Coordinate-based, read-only noise. Mesh tiles can sample in any order and
+// share exactly the same world-space heights as collision and the map.
+constexpr auto makeLattice() {
+    std::array<float,128*128> values{};
+    uint32_t bits = 0x6d52fea1u;
+    for (auto &value : values) {
+        bits ^= bits << 13; bits ^= bits >> 17; bits ^= bits << 5;
+        value = float(bits >> 8) * (1.f/8388608.f) - 1.f;
+    }
+    return values;
+}
+constexpr auto lattice = makeLattice();
+float ease(float t) { return t*t*(3-2*t); }
+float ramp(float a, float b, float t) { return ease(std::clamp((t-a)/(b-a),0.f,1.f)); }
+float noise(float x, float z) {
+    float u = std::floor(x), v = std::floor(z);
+    int a = int(u)&127, b = (a+1)&127, c = (int(v)&127)*128, d = (c+128)&16383;
+    float t = ease(x-u);
+    return mix(mix(lattice[c+a],lattice[c+b],t),
+               mix(lattice[d+a],lattice[d+b],t),ease(z-v));
+}
+}
+
 float groundHeight(float x, float z) {
-    // The central channel is clear for the entire course.
-    float k = std::abs(x - 130*std::sin(z*.002f)) - 380;
-    if (z > -2510 && z < 100) k = std::min(k,std::abs(x)-415);
-    if (k <= 0) return 0;
-    float hills = 0.55f + 0.22f*std::sin(z*.0031f+x*.0013f)
-                 + 0.14f*std::cos(x*.005f-z*.0041f)
-                 + 0.06f*std::sin(x*.015f+z*.011f)
-                 + 0.03f*std::cos(x*.039f-z*.028f);
-    return std::max(0.f, std::min(1.f,std::max(0.f,k/2100))*hills*1620
-                    + std::min(0.f,k+160));
+    // Distances in kilometres for terrain synthesis. The flight boundary
+    // limits the player only, leaving the horizon continuous outside it.
+    x *= .001f; z *= .001f;
+    float ax = std::abs(x);
+    if (ax <= .50f && z >= -4.3f && z <= 6.f) return 0;
+    // Different rotations on each octave keep slopes off the grid axes.
+    float broad = noise(.26f*x+.18f*z, .26f*z-.18f*x);
+    float folds = noise(.77f*x-.33f*z+19, .77f*z+.33f*x-43);
+    float mid = noise(1.26f*x+1.34f*z+21, 1.26f*z-1.34f*x);
+    float fine = noise(4.45f*x-.89f*z, 4.45f*z+.89f*x);
+    float rough = .23f*mid+.09f*fine;
+    float mass = broad + .45f*folds + rough;
+
+    // A long, asymmetric inlet. The airport and every gate sit inside its
+    // flat central channel. Beyond the two headlands it opens into the sea.
+    float width = .97f + .26f*broad + .10f*folds + .10f*mid;
+    float coast = ramp(width,width+1.9f+.76f*broad,ax);
+    float coastal = (415.f+680.f*mass) * coast;
+    float offshore = 730.f*mass-220.f;
+    float basin = ramp(-8.4f,-4.4f,z)*(1-ramp(6.2f,9.f,z));
+    float height = mix(offshore,coastal,basin);
+    float side = ramp(2,4.8f,ax+.63f*mass);
+
+    if (x > 0 && z < -3 && side > 0) {
+        // A broken chain of small volcanic islands with a low central pass.
+        float swell = noise(.56f*x+.20f*z, .56f*z-.20f*x);
+        float peaks = .54f*folds + .46f*mid + .12f*fine + .35f*swell;
+        float isle = 710.f*peaks-87.f;
+        // Distinct volcanic cones around the strait by the island departure.
+        auto cone = [&](float cx,float cz,float sx,float sz,float high) {
+            float a=(x-cx)*sx, b=(z-cz)*sz;
+            float radius=a*a+b*b + .32f*folds + .37f*mid + .13f*fine;
+            return high*(1-ramp(-.22f,1.55f,radius))-53;
+        };
+        isle = std::max({isle,cone(5.37f,-7.43f,1.58f,1.12f,435),
+                        cone(7.65f,-6.76f,1.30f,1.59f,352),
+                        cone(6.23f,-5.46f,2.01f,1.47f,270)});
+        float channel = std::abs(x-6.4f-.09f*(z+8.4f)+.2f*swell);
+        isle *= .45f+.55f*ramp(.18f,.83f,channel);
+        height = mix(height,isle,side*ramp(3,5.3f,-z));
+    } else if (z > 3 && side > 0) {
+        float blend = side*ramp(3,7.5f,z);
+        if (x < 0) {
+            // Glacial trough between two serrated ridges, rising to a saddle.
+            float river = std::abs(x+6.5f-.12f*(z-10)+.33f*broad+.13f*folds);
+            float exposed = ramp(.19f,2.18f,river+.37f*rough);
+            float ridge = 1550.f+666.f*broad+230.f*mid+122.f*fine-540.f*std::abs(folds);
+            float saddle = 690.f*ramp(12.8f,15.f,z);
+            float snow = 285.f+125.f*mass+saddle+exposed*ridge;
+            height = mix(height,snow,blend);
+        } else {
+            // Stepped sandstone benches above a winding ribbon of water.
+            float river = std::abs(x-6.6f-.07f*(z-10)+.42f*broad+.12f*folds);
+            float rim = river+.22f*mid+.07f*fine;
+            float cap = 210.f*ramp(.13f,.49f,rim)+375.f*ramp(.54f,.8f,rim)
+                      + 305.f*ramp(1.02f,1.47f,rim);
+            float mesa = cap*(.92f+.22f*mass)+380.f*ramp(.18f,.84f,mass)-42;
+            height = mix(height,mesa,blend);
+        }
+    }
+    // A soft ceiling avoids planar cuts across the highest peaks.
+    if (height > 1900) return 1900 + 300*(height-1900)/(height-1600);
+    return std::max(height,0.f);
 }
