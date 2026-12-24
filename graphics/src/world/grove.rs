@@ -57,6 +57,8 @@ fn protected(x: f32, z: f32,atlas:Option<u8>) -> bool {
     #[cfg(not(feature = "survey143"))]
     if atlas.map_or_else(||super::kovik::cleared(x,z),|mask|super::kovik::zone(x,z)&mask!=0) { return true; }
     if atlas.is_some() {
+        #[cfg(not(feature = "survey143"))]
+        if super::kovik::port_clear(x,z) { return true; }
         if (-800. ..800.).contains(&x) && (-2400. ..-800.).contains(&z) {
             const CLEAR: &[u8; 20000] = include_bytes!("../../assets/atlas154/grove.bin");
             let bit = ((z + 2400.) as usize / 4).min(399)*400 + ((x+800.) as usize / 4).min(399);

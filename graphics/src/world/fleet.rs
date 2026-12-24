@@ -70,8 +70,8 @@ impl Mesh {
                 self.exhibit(RESCUE, [638., 24.10, z], -1.35);
             }
             // Open freight hall faces west. Keep the noses just inside the sill.
-            for z in [5449., 5491.] {
-                self.exhibit(WING, [1332., 24.10, z], std::f32::consts::FRAC_PI_2);
+            for z in [5451., 5489.] {
+                self.exhibit(WING, [1331., 24.10, z], std::f32::consts::FRAC_PI_2);
             }
         } else {
             self.exhibit(WING, [660., 24.10, 6190.], 0.);

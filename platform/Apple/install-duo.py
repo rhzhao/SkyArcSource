@@ -108,7 +108,7 @@ def fingerprint():
                  HERE / "SkyArc.xcodeproj/project.pbxproj",HERE / "compile-engine.sh"]:
         for p in (sorted(item.rglob("*")) if item.is_dir() else [item]):
             if p.is_file() and p.suffix in (".rs",".toml",".lock",".wgsl",".mesh",".c",".h",
-                ".z",".lights",".swift",".pbxproj",".sh",".u16",".rg8",".csv",".bin",".jpg",".png",".json",".txt",".mask",".rgba8",".metal",".dat",".wgslinc",".plist"):
+                ".f32",".z",".lights",".swift",".pbxproj",".sh",".u16",".rg8",".csv",".bin",".jpg",".png",".json",".txt",".mask",".rgba8",".metal",".dat",".wgslinc",".plist"):
                 digest.update(str(p.relative_to(ROOT)).encode())
                 digest.update(p.read_bytes())
     return digest.hexdigest()

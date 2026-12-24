@@ -37,8 +37,17 @@ impl<'a> Pack<'a> {
         self.0.fill_buf().unwrap().is_empty()
     }
 }
+pub(super) fn port_clear(x: f32, z: f32) -> bool {
+    if (560. ..1360.).contains(&x) && (-3880. ..-2680.).contains(&z) {
+        const PORT: &[u8; 30000] = include_bytes!("../../assets/atlas154/port.bin");
+        let cell = (z + 3880.) as usize / 2 * 400 + (x - 560.) as usize / 2;
+        return PORT[cell/8] & (1 << (cell%8)) != 0;
+    }
+    false
+}
 fn tree(m: &mut Mesh, mut v: Vertex, instance: bool) {
     let root = Vec3::from(v.p);
+    if m.atlas.is_some() && port_clear(root.x, root.z) { return; }
     let [h, r, tone] = v.n;
     if instance {
         let [day, dusk, _, _] = m.bake.mask(root + Vec3::Y * h * 0.64);

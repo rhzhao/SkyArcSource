@@ -14,6 +14,8 @@ points={a['id']:[(q['x'],q['z']) for q in a['points']] for a in notes['annotatio
 def zone(n):
     return Polygon(points[n]).buffer(0).simplify(2)
 m=mesh_for_test()
+# Match relief::node's reclaimed east apron, which postdates the offline survey.
+m.height[1536+6704//16:1536+7040//16,1536+1408//16:1536+1584//16]=24.0703125
 white,glass,steel,wood,stone='efece2','436575','263942','ac7247','c3bbac'
 clear=[]
 lots=[]
@@ -90,8 +92,35 @@ def lodge(f,bays,levels,style,hotel=False):
 
 def port():
     # Smooth the traced approach; keep the forecourt bypass east of the train shed.
-    street([(1281,-3798),(1253,-3680),(1265,-3490),(1238,-3344),(1155,-3171),
-            (1058,-3052),(952,-2987),F.xy(310,607),F.xy(310,666),F.xy(310,740)],9)
+    station=curve([(1286,-3807),(1266,-3775),(1253,-3680),(1265,-3490),(1238,-3344),(1155,-3171),
+            (1058,-3052),(952,-2987),F.xy(310,607),F.xy(310,666),F.xy(310,740)])
+    roads.append(station)
+    clear.append(station.buffer(12))
+    # The existing freight apron sits above the natural slope. Use a continuous
+    # profile that clears both edges, then close the retaining faces to the bed.
+    import transport as tr
+    rows=tr.frame(m,station,1.8)
+    heights=[]
+    for row in rows:
+        level=max(m.ground(*tr.pt(row,w)[::2]) for w in range(-6,7))
+        heights.append(max(level,6.13)+.36)
+    for order in (range(1,len(rows)),range(len(rows)-2,-1,-1)):
+        for i in order:
+            j=i-order.step
+            heights[i]=max(heights[i],heights[j]-.083*abs(rows[i][0]-rows[j][0]))
+    rows=[(*row[:5],h) for row,h in zip(rows,heights)]
+    tr.strip(m,rows,-4.5,4.5,'000000',25,road=True)
+    for side in (-1,1):
+        tr.strip(m,rows,4.5*side,6.1*side,stone,46,dy=.07)
+        for a,b in zip(rows,rows[1:]):
+            l,h=tr.pt(a,6.1*side,.07),tr.pt(b,6.1*side,.07)
+            def toe(pt):
+                x,y,z=pt
+                return x,m.ground(x,z)-.35,z
+            m.face([l,h,toe(h),toe(l)],'938e85',48)
+        for i in range(20,len(rows),28):
+            x,y,z=tr.pt(rows[i],5.8*side)
+            m.lamp(x,z,y)
     f=docks.Frame(m,*F.xy(344,666),F.a)
     f.box(0,0,5.4,42,42,1.15,stone)
     f.box(0,0,6.55,32,32,.33,steel)
@@ -116,6 +145,9 @@ def port():
     for i in range(2):
         f.box(0,0,y+5*i,29,95,5,glass,32,shell=True)
         f.box(0,0,y+5*i+4.6,32,97,.4,white)
+    for j in (-7,0,7):
+        f.box(14.6,j,y,1,6,4,steel,33)
+        f.box(15.2,j,y,.3,5.4,3.6,'618794',32)
     for j in range(-45,46,5):
         f.box(0,j,y,30,.3,10,white)
         m.beam(f.p(-18,j,y+9),f.p(0,j,y+14),.42,.55,white,33,0)
@@ -126,6 +158,9 @@ def port():
     for j in (-30,30):
         m.beam(f.p(-15,j,y+5),f.p(-44,j,12.4),3,1,white,33,0)
     f.box(17,0,y+4,8,34,.6,white)
+    # Resolve the overlap with the original grove in the quay garden.
+    exclude=Polygon(rect(f.x,f.z,40,105,f.a))
+    clear.append(exclude)
     drape(m,LineString([f.xy(18,0),F.xy(189,742),F.xy(205,745)]).buffer(3),stone,46,.4)
     q.box(-35,283,1,70,3,.45,wood)
     m.beam(q.p(4,283,6.2),q.p(-13,283,1.55),2.8,.34,wood,33,0)
@@ -153,20 +188,20 @@ def boat(f,sailing,i):
 def resort():
     for i,(x,z,h) in enumerate([(-472,-1690,8),(-410,-1570,15),(-311,-1417,21)]):
         lodge(docks.Frame(m,x,z,.87),8+i,h,i)
-    for x,z,t in [(-180,-2060,0),(-132,-2050,.38),(-228,-2050,-.38)]:
+    for x,z,t in [(-180,-2060,0),(-122,-2050,.32),(-238,-2050,-.32)]:
         lodge(docks.Frame(m,x,z,t+pi),10,9 if not t else 6,1,True)
-    street([(-172,-2109),(-183,-1990),(-303,-1920),(-378,-1790),(-430,-1680),(-366,-1560),(-269,-1435),(-187,-1342)],8)
+    street([(-183,-1990),(-303,-1920),(-378,-1790),(-430,-1680),(-366,-1560),(-269,-1435),(-187,-1342)],8)
     street([(-376,-1790),(-235,-1810),(-94,-1830),(140,-1850),(350,-1840),(470,-1900)])
     street([(-235,-1810),(-200,-1700),(-198,-1450),(-187,-1342)])
     street([(-300,-1920),(-190,-1929),(-40,-1935),(120,-1950),(334,-1910)])
-    street([(-183,-1990),(-250,-2014)])
-    street([(-183,-1990),(-103,-2011)])
-    street([(-94,-2110),(-77,-2052),(-103,-2011)],8)
+    street([(-183,-1990),(-248,-2004)])
+    street([(-183,-1990),(-103,-2004)])
+    street([(-94,-2110),(-66,-2052),(-103,-2004)],8)
     from shapely.ops import nearest_points
     ways=sh.union_all(roads)
     for i,g in enumerate(lots):
         x,z=g.centroid.coords[0]
-        a=[.87]*3+[pi,pi+.38,pi-.38]
+        a=[.87]*3+[pi,pi+.32,pi-.32]
         f=docks.Frame(m,x,z,a[i])
         start=f.xy(0,-(12.5 if i<3 else 23))
         end=nearest_points(Point(start),ways)[1].coords[0]
@@ -215,11 +250,17 @@ def resort():
                 m.beam(f.p(-3,-16,y+.08),f.p(-3,-22,m.ground(*f.xy(-3,-22))+.3),3,.22,stone,48,0)
     print('villas',len(lots)-6)
     assert len(lots)>22
-    for i,(x,z,h) in enumerate([(1490,6666,7),(1504,6818,10),(1480,6966,5)]):
+    # Border trees should screen the road without passing through a roof.
+    m.trees[:]=[tree for tree in m.trees if not any(
+        g.contains(Point(tree[0],tree[2])) for g in lots[6:])]
+    for i,(x,z,h) in enumerate([(1490,6710,7),(1504,6818,10),(1480,6966,5)]):
         f=docks.Frame(m,x,z,-pi/2)
         lodge(f,11+i,h,i,True)
         assert zone(58).contains(Point(x,z))
-        street([(x-23,z),(x-34,z),(x-34,z+45),(1549,z+45)],6)
+        offset=[40,40,44][i]
+        street([(x-22,z),(x-34,z),(x-36,z+31),(x-23,z+offset),(1550,z+offset)],6)
+        for k in range(6):
+            m.tree(x-25+k*8,z+32,5+k%3)
     # The island's seated bronze is built from intersecting tapered anatomical volumes.
     x,z=points[54][0]
     f=docks.Frame(m,x,z,.63)
@@ -227,8 +268,8 @@ def resort():
     for i in range(3):
         f.box(0,0,y+i*.28,12-i*1.2,12-i*1.2,.28,'85847d')
     for j in [-1,1]:
-        shape_base=f.xy(j*5,5)
-        m.lamp(*shape_base,y)
+        f.drum(j*5,5,y,.32,.48,steel)
+        f.drum(j*5,5,y+.48,.23,.08,white,lod=1)
     f.drum(0,0,y,5,1.4,'646564',4.6,0,24)
     f.box(0,-1,y+1.4,5.3,4,5.4,'79746e')
     def shape(a,b,r,s):
@@ -312,25 +353,30 @@ def cape():
     rng=random.Random(60)
     fleet=[]
     area=zone(60)
-    while len(fleet)<18:
+    for _ in range(2000):
+        if len(fleet)==18:break
         x,z=rng.uniform(2650,3700),rng.uniform(130,950)
         if area.contains(Point(x,z)) and m.ground(x,z)<-4 and all(hypot(a-x,b-z)>74 for a,b in fleet):
             boat(docks.Frame(m,x,z,rng.uniform(-1,1)),True,len(fleet))
             fleet.append((x,z))
+    assert len(fleet)==18
 
 if __name__=='__main__':
     port()
     resort()
     cape()
-    # Do not put streetlights inside existing roofs or the new platforms.
+    # Batch intersections once all roads are known.
     network150.finish(m)
     # Four metre clearing raster keeps the original forest between properties.
     x,z=np.meshgrid(np.arange(-800,800,4),np.arange(-2400,-800,4))
     mask=sh.union_all(clear)
     sh.prepare(mask)
     np.packbits(sh.contains_xy(mask,x,z),bitorder='little').tofile(dest/'grove.bin')
+    x,z=np.meshgrid(np.arange(560,1360,2),np.arange(-3880,-2680,2))
+    np.packbits(sh.contains_xy(mask,x,z),bitorder='little').tofile(dest/'port.bin')
     for i,g in enumerate(lots):
         assert all(g.intersection(h).area<.01 for h in lots[:i])
+        assert all(g.distance(path)>2.8 for path in roads), (i,g.bounds)
     (dest/'08.z').write_bytes(m.packed())
     np.asarray(m.beacons,'<f4').tofile(dest/'08.lights')
     print(m.faces,'faces',m.indices//3,'triangles')
