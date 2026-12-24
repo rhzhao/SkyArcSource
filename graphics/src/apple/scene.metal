@@ -139,7 +139,7 @@ static Light make_light(constant Globals& g) {
     L.skyAmb = mix(mix(aNight, aSet, L.set), aDay, L.day);
     L.gndAmb = L.skyAmb * float3(0.36, 0.32, 0.26) + L.sunCol * 0.035 * e;
 
-    L.exposure = mix(mix(7.0, 1.9, L.set), 1.0, L.day);
+    L.exposure = mix(mix(4.5, 1.3, L.set * L.set), 1.0, L.day);
     L.coverage = mix(mix(0.40, 0.52, L.set), 0.46, L.day) + 0.04 * sin(L.time * 0.0021);
     return L;
 }
@@ -160,9 +160,12 @@ static float3 sky_base(float3 d, thread const Light& L) {
     float3 hset = mix(float3(0.30, 0.26, 0.42), float3(1.40, 0.56, 0.19), pow(side, 3.0));
     float3 set = mix(float3(0.06, 0.09, 0.23), hset, exp(-yc * 3.2));
     set += hset * 0.45 * exp(-yc * 16.0);
+    // Below the horizon twilight cools to blue and dims.
+    float tw = smoothstep(-0.14, 0.02, L.sun.y);
+    set = mix(mix(float3(0.035, 0.05, 0.13), float3(0.16, 0.12, 0.20), exp(-yc * 3.0)) + hset * 0.25 * exp(-yc * 12.0), set, tw) * mix(0.45, 1.0, tw);
 
     float3 night = mix(float3(0.0016, 0.0030, 0.0080), float3(0.0085, 0.012, 0.023), exp(-yc * 3.5));
-    night += float3(0.030, 0.017, 0.007) * L.lamp * exp(-yc * 9.0) * 0.45;
+    night += float3(0.030, 0.017, 0.007) * L.lamp * exp(-yc * 9.0) * 0.25;
 
     float3 c = mix(mix(night, set, L.set), day, L.day);
     float mie = hg(cs, 0.78) * 0.10 + hg(cs, 0.35) * 0.06;
@@ -218,7 +221,7 @@ static float4 clouds(float3 ro, float3 d, thread const Light& L, float jitter, f
             float powder = 1.0 - exp(-den * 6.0);
             float hf = saturate((p.y - CLOUD_LO) / (CLOUD_HI - CLOUD_LO));
             float3 sunL = L.sunCol * beer * phase * mix(0.55, 1.0, powder) * 1.25;
-            float3 amb = L.skyAmb * (0.5 + 0.8 * hf) * 1.25 + L.moonCol * 0.7
+            float3 amb = L.skyAmb * (0.5 + 0.8 * hf) * mix(0.35, 1.25, L.set) + L.moonCol * 0.18
                        + float3(0.05, 0.03, 0.015) * L.lamp * (1.0 - hf) * 0.12;
             float a = 1.0 - exp(-den * dt * 0.012);
             acc += Tr * a * (sunL + amb);
@@ -343,7 +346,7 @@ static float3 shade(float3 alb, float3 N, float3 V, thread const Light& L, float
 static float3 water_normal(float2 xz, float t, float dist, float scale, int quality) {
     float2 g = float2(0.0);
     float lam = 42.0 * scale;
-    float s = 0.10;
+    float s = 0.055;
     float2 dir = normalize(float2(0.8, 0.6));
     int waves = 6 + quality * 2;
     const float2x2 rot = float2x2(float2(0.4536, 0.8912), float2(-0.8912, 0.4536));
@@ -351,10 +354,10 @@ static float3 water_normal(float2 xz, float t, float dist, float scale, int qual
         float k = 2.0 * PI / lam;
         float w = sqrt(9.81 * k);
         float ph = dot(dir, xz) * k - w * t + float(i) * 1.7;
-        float fade = saturate(1.0 - dist / (lam * 55.0));
+        float fade = saturate(1.0 - dist / (lam * 22.0));
         g += dir * (s * cos(ph)) * fade;
         lam *= 0.61;
-        s *= 0.83;
+        s *= 0.8;
         dir = rot * dir;
     }
     if (quality > 0) {
@@ -362,7 +365,7 @@ static float3 water_normal(float2 xz, float t, float dist, float scale, int qual
         float2 q = xz * 0.6 + float2(t * 0.35, -t * 0.22);
         float e = 0.15;
         float n0 = vnoise(q);
-        g += float2(vnoise(q + float2(e, 0)) - n0, vnoise(q + float2(0, e)) - n0) / e * 0.06 * fadeN;
+        g += float2(vnoise(q + float2(e, 0)) - n0, vnoise(q + float2(0, e)) - n0) / e * 0.025 * fadeN;
     }
     return normalize(float3(-g.x, 1.0, -g.y));
 }
@@ -564,17 +567,20 @@ fragment float4 world_fs(WorldOut in [[stage_in]],
         if (facade) {
             float win = smoothstep(0.10, 0.16, f.x) * smoothstep(0.90, 0.84, f.x)
                       * smoothstep(0.20, 0.27, f.y) * smoothstep(0.88, 0.82, f.y);
-            win = mix(win, 0.42, smoothstep(0.18, 0.45, max(fw.x, fw.y)));
+            float far = smoothstep(0.15, 0.45, max(fw.x, fw.y));
+            win = mix(win, 0.42, far);
             float seed = hash13(float3(cell, floor(dot(N.xz, float2(3.0, 7.0)))) + floor(p.xzx * 0.02));
             float3 R = reflect(-V, N);
             float F = 0.04 + 0.96 * pow(1.0 - saturate(dot(N, V)), 5.0);
             float3 glass = float3(0.03, 0.04, 0.05) * ambient(N, L) + sky_base(R, L) * mix(0.25, 1.0, F);
             glass += L.sunCol * min(ggx(N, V, L.sun, 0.06, 0.04), 60.0) * vis;
-            float litFrac = mix(0.12, 0.6, L.lamp);
+            float litFrac = mix(0.08, 0.38, L.lamp);
             float lit = step(seed, litFrac) * smoothstep(0.0, 0.3, L.lamp);
             float3 warm = mix(float3(1.0, 0.58, 0.26), float3(1.0, 0.80, 0.55), hash12(cell + 3.1));
             float3 lamp = mix(warm, float3(0.70, 0.82, 1.0), step(0.82, hash12(cell + 9.7)));
-            float3 emit = lamp * lit * (1.2 + 2.4 * hash12(cell + 5.3));
+            float3 emit = lamp * lit * (0.25 + 0.5 * hash12(cell + 5.3));
+            float3 emitAvg = float3(1.0, 0.68, 0.38) * litFrac * 0.16 * smoothstep(0.0, 0.3, L.lamp);
+            emit = mix(emit, emitAvg, far) * mix(0.5, 1.0, L.night);
             c = mix(wall, glass + emit, win);
         } else if (N.y > 0.65) {
             c *= 0.9 + 0.2 * vnoise(p.xz * 0.15);
