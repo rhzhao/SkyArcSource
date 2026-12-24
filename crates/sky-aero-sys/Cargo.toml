@@ -1,10 +1,14 @@
 [package]
 name = "sky-aero-sys"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-publish.workspace = true
+version = "0.8.0"
+edition = "2021"
+rust-version = "1.80"
+publish = false
 links = "skyarc_abi"
 
 [build-dependencies]
 cc="1.2"
+
+# Standalone offline reference, excluded from application builds.
+[dev-dependencies]
+sky-aero = { path = "../sky-aero" }

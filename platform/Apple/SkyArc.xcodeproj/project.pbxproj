@@ -225,8 +225,8 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				CURRENT_PROJECT_VERSION = 94;
 				MARKETING_VERSION = "0.9.4";
-				"MARKETING_VERSION[sdk=iphone*]" = "0.10.10";
-				"CURRENT_PROJECT_VERSION[sdk=iphone*]" = 159;
+				"MARKETING_VERSION[sdk=iphone*]" = "0.10.11";
+				"CURRENT_PROJECT_VERSION[sdk=iphone*]" = 160;
                 "ASSETCATALOG_COMPILER_APPICON_NAME[sdk=iphone*]" = AppIcon;
 				GENERATE_INFOPLIST_FILE = YES;
 				CODE_SIGN_STYLE = Automatic;
@@ -253,8 +253,8 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				CURRENT_PROJECT_VERSION = 94;
 				MARKETING_VERSION = "0.9.4";
-				"MARKETING_VERSION[sdk=iphone*]" = "0.10.10";
-				"CURRENT_PROJECT_VERSION[sdk=iphone*]" = 159;
+				"MARKETING_VERSION[sdk=iphone*]" = "0.10.11";
+				"CURRENT_PROJECT_VERSION[sdk=iphone*]" = 160;
                 "ASSETCATALOG_COMPILER_APPICON_NAME[sdk=iphone*]" = AppIcon;
 				GENERATE_INFOPLIST_FILE = YES;
 				CODE_SIGN_STYLE = Automatic;

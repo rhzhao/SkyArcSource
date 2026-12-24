@@ -1,10 +1,25 @@
-//! Safe owner of a single C17 simulation. All FFI calls are confined here.
-use sky_aero_sys as sys;
-use std::{
-    mem::{align_of, size_of},
-    ptr::NonNull,
-};
-pub type Snapshot = [f32; sys::CHANNELS];
+//! Deterministic, fixed-step gameplay. The state and all computation live in Rust.
+//! The archived C17 implementation is only used by the separate differential tests.
+#![forbid(unsafe_code)]
+mod airframe;
+mod atmosphere;
+mod body;
+mod controls;
+mod diagnostics;
+mod dynamics;
+mod math;
+mod propulsion;
+mod surface;
+mod telemetry;
+mod types;
+use math::{Quat, Vec3};
+use types::{Inputs, Model};
+pub use types::{Rig, Role};
+// Rounded design input from the old replays. Changing to π/4 alters the controls.
+#[allow(clippy::approx_constant)]
+const ALPHA_LIMIT_RAD: f32 = 0.7854;
+const G: f32 = 9.80665;
+pub type Snapshot = [f32; 76];
 pub const HZ: u32 = 120;
 pub const DT: f64 = 1.0 / HZ as f64;
 pub type Result<T> = std::result::Result<T, &'static str>;
@@ -19,7 +34,7 @@ pub struct Launch {
     pub fuel_fraction: f32,
     pub temperature_delta: f32,
 }
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub struct Command {
     pub pitch: f32,
     pub roll: f32,
@@ -38,19 +53,46 @@ pub enum Profile {
     Sim,
     Arcade,
 }
+#[derive(Clone, Copy, Default)]
+struct Ground {
+    query: Option<fn(f32, f32) -> f32>,
+    fallback: f32,
+    sample_normals: bool,
+    height: f32,
+}
+impl Ground {
+    fn at(self, height: f32) -> Self {
+        Self { height, ..self }
+    }
+    fn contact(self, x: f32, z: f32) -> (f32, Vec3) {
+        let Some(query) = self.query else {
+            return (self.fallback, Vec3::Y);
+        };
+        let y = query(x, z);
+        if !y.is_finite() {
+            return (self.fallback, Vec3::Y);
+        }
+        if self.sample_normals && self.height - y < 12. {
+            let dx = query(x - 0.6, z) - query(x + 0.6, z);
+            let dz = query(x, z - 0.6) - query(x, z + 0.6);
+            if dx.is_finite() && dz.is_finite() {
+                return (y, Vec3::new(dx, 1.2, dz).normalize());
+            }
+        }
+        (y, Vec3::Y)
+    }
+}
 pub struct Aircraft {
-    // The pointer is owned, never cloned or exposed. Mutation needs &mut self.
-    handle: NonNull<sys::SkyAero>,
+    model: Model,
+    ground: Ground,
+    trim_load: Option<f32>,
 }
 impl Aircraft {
     pub fn launch(params: Launch) -> Result<Self> {
         Self::with_ground(params, None)
     }
-    /// The callback is a static function. It must not panic or re-enter the caller.
-    pub fn with_ground(
-        params: Launch,
-        query: Option<extern "C" fn(f32, f32) -> f32>,
-    ) -> Result<Self> {
+    /// Optional terrain height query in world metres. Return NaN outside coverage.
+    pub fn with_ground(params: Launch, query: Option<fn(f32, f32) -> f32>) -> Result<Self> {
         let Launch {
             xyz: [x, y, z],
             heading_deg,
@@ -69,43 +111,41 @@ impl Aircraft {
         {
             return Err("invalid launch");
         }
-        let spec = sys::Launch {
-            x,
-            y,
-            z,
-            heading_deg,
-            speed,
-            fuel_fraction,
-            ground_y,
-            grounded: grounded.into(),
-            temperature_k_delta: temperature_delta,
-        };
-        // SAFETY: the handshake uses only scalar types. It precedes the first
-        // struct access. C copies launch data and retains only the optional static function address.
-        unsafe {
-            if sys::sky_check_abi(
-                sys::VERSION,
-                size_of::<sys::Launch>(),
-                size_of::<sys::Controls>(),
-                align_of::<sys::Launch>(),
-                align_of::<sys::Controls>(),
-                sys::CHANNELS,
-            ) != 1
-            {
-                return Err("mismatched sky ABI");
-            }
-            Ok(Self {
-                handle: NonNull::new(sys::sky_create(&spec, query))
-                    .ok_or("native allocation failed")?,
+        let mach = speed / atmosphere::isa(y, temperature_delta, Vec3::ZERO).speed_of_sound_mps;
+        let mut model = airframe::new(y, mach);
+        model.isa_temp_offset_k = temperature_delta;
+        airframe::set_fuel(&mut model, fuel_fraction);
+        airframe::reset(&mut model, params.xyz.into(), heading_deg, mach, grounded);
+        Ok(Self {
+            model,
+            ground: Ground {
+                query,
+                fallback: ground_y,
+                ..Default::default()
+            },
+            trim_load: None,
+        })
+    }
+    /// Per-panel role, incidence (rad), dynamic pressure (Pa), separated fraction.
+    pub fn sections(&self) -> impl Iterator<Item = (Role, f32, f32, f32)> + '_ {
+        self.model.surfaces[..self.model.surface_count]
+            .iter()
+            .map(|s| {
+                (
+                    s.role,
+                    s.last_local_alpha_rad,
+                    s.last_dynamic_pressure_pa,
+                    s.last_stall_fraction,
+                )
             })
-        }
+    }
+    pub fn rig(&self) -> Rig {
+        self.model.visual_rig
     }
     pub fn snapshot(&self) -> Result<Snapshot> {
-        let mut a = [0.0; sys::CHANNELS];
-        // SAFETY: construction checks the output size. C only writes to a.
-        unsafe { sys::sky_snapshot(self.handle.as_ptr(), a.as_mut_ptr()) }
-        if a.iter().all(|v| v.is_finite()) {
-            Ok(a)
+        let s = telemetry::snapshot(&self.model);
+        if s.iter().all(|v| v.is_finite()) {
+            Ok(s)
         } else {
             Err("non-finite native state")
         }
@@ -127,101 +167,122 @@ impl Aircraft {
         {
             return Err("invalid native command");
         }
-        let cmd = sys::Controls {
-            pitch,
-            roll,
-            yaw,
+        let controls = Inputs {
+            pitch_stick: pitch,
+            roll_stick: roll,
+            yaw_pedal: yaw,
             throttle,
-            air_brake: air_brake as u8 as f32,
-            wheel_brake: wheel_brake as u8 as f32,
-            gear: gear.into(),
-            sas: sas.into(),
-            smooth_trim: smooth_trim.into(),
+            airbrake: u8::from(air_brake) as f32,
+            wheel_brake: u8::from(wheel_brake) as f32,
+            gear_down: gear,
         };
-        // SAFETY: unique live handle and a correctly sized borrowed command.
-        unsafe { sys::sky_step(self.handle.as_ptr(), &cmd) }
+        let m = &mut self.model;
+        m.sas.enabled = sas;
+        let h = DT as f32;
+        let t = &mut m.telemetry;
+        // Only filter the previous sample used for neutral trim. The HUD
+        // receives the actual load calculated by the current step.
+        if smooth_trim && sas && pitch.abs() <= 0.02 && !t.weight_on_wheels {
+            let load = self.trim_load.get_or_insert(t.g_load_normal);
+            *load += (t.g_load_normal - *load) * (h / (0.085 + h));
+            let u = ((t.dynamic_pressure_pa - 43500.) / 11500.).clamp(0., 1.);
+            t.g_load_normal += (*load - t.g_load_normal) * u * u * (3. - 2. * u);
+        } else {
+            self.trim_load = None;
+        }
+        let ground = self.ground.at(m.body.position_world.y);
+        controls::step(m, &controls, h, ground);
         self.snapshot()
     }
-    fn check_motion(a: &Snapshot) -> Result<()> {
+    pub fn apply_motion(&mut self, a: &Snapshot) -> Result<()> {
         let norm = a[9..13].iter().map(|x| x * x).sum::<f32>();
         if !(0.999..=1.001).contains(&norm) || !a[..13].iter().all(|x| x.is_finite()) {
             return Err("invalid motion");
         }
-        Ok(())
-    }
-    pub fn apply_motion(&mut self, a: &Snapshot) -> Result<()> {
-        Self::check_motion(a)?;
-        // SAFETY: C copies only the first thirteen components of a full snapshot.
-        unsafe { sys::sky_motion(self.handle.as_ptr(), a.as_ptr()) }
+        let b = &mut self.model.body;
+        b.position_world = Vec3::new(a[0], a[1], a[2]);
+        b.velocity_world = Vec3::new(a[3], a[4], a[5]);
+        b.angular_velocity_body = Vec3::new(a[6], a[7], a[8]);
+        b.orientation = Quat::new(a[9], a[10], a[11], a[12]);
         Ok(())
     }
     pub fn set_body(&mut self, a: &Snapshot) -> Result<()> {
         if !a[13..=14].iter().all(|v| (0.0..=1.0).contains(v)) {
             return Err("invalid initial body");
         }
-        Self::check_motion(a)?;
-        // SAFETY: exclusive live handle, initialized snapshot of checked length.
-        unsafe { sys::sky_body(self.handle.as_ptr(), a.as_ptr()) }
+        self.apply_motion(a)?;
+        self.trim_load = None;
+        self.model.gear_deploy_ratio = a[13];
+        for engine in &mut self.model.thrusters[..2] {
+            engine.current_spool = a[14];
+        }
         Ok(())
     }
     pub fn handling(&mut self, profile: Profile) {
-        // SAFETY: exclusive access to the owned instance and a bounded mode.
-        unsafe { sys::sky_profile(self.handle.as_ptr(), profile as u32) }
+        let m = &mut self.model;
+        if m.sky_profile == profile as u32 {
+            return;
+        }
+        m.sky_profile = profile as u32;
+        let active = profile != Profile::Legacy;
+        self.ground.sample_normals = active;
+        for gear in &mut m.gears[..3] {
+            gear.progressive_contact = active;
+        }
+        m.gears[0].local_mount_pos.y = if active { -0.47 } else { -0.65 };
     }
     pub fn density(&self, altitude: f32) -> f32 {
-        // SAFETY: read-only live model, scalar argument, no retained pointers.
-        unsafe { sys::sky_density(self.handle.as_ptr(), altitude) }
+        atmosphere::local(&self.model, altitude).density_kg_m3
     }
     /// World-space [east, up, south] m/s. Relative humidity is a fraction.
     pub fn environment(&mut self, wind: [f32; 3], humidity: f32) -> Result<()> {
         if !wind.iter().all(|v| (-150.0..=150.0).contains(v)) || !(0.0..=1.0).contains(&humidity) {
             return Err("invalid atmosphere");
         }
-        let [x, y, z] = wind;
-        // SAFETY: all inputs are bounded scalars on an exclusively owned model.
-        unsafe { sys::sky_environment(self.handle.as_ptr(), x, y, z, humidity) }
+        self.model.ambient_wind_world = wind.into();
+        self.model.sky_humidity = humidity;
         Ok(())
     }
-    /// Only called by the parked-game scenario before the first simulation step.
     pub fn cold_start(&mut self) {
-        // SAFETY: unique ownership, no other arguments.
-        unsafe { sys::sky_cold_start(self.handle.as_ptr()) }
+        self.model.sky_starter_tick = 1;
     }
     /// Static temperature K, pressure Pa, density kg/m³, sound speed and CAS m/s.
     pub fn airdata(&self, altitude: f32, mach: f32) -> Result<[f32; 5]> {
         if !altitude.is_finite() || !(0.0..=8.0).contains(&mach) {
             return Err("invalid airdata query");
         }
-        let mut sample = [0.; 5];
-        // SAFETY: a live read-only model and exactly five writable floats.
-        unsafe { sys::sky_airdata(self.handle.as_ptr(), altitude, mach, sample.as_mut_ptr()) }
-        Ok(sample)
+        let a = atmosphere::local(&self.model, altitude);
+        Ok([
+            a.temperature_k,
+            a.pressure_pa,
+            a.density_kg_m3,
+            a.speed_of_sound_mps,
+            atmosphere::calibrated(mach, a.pressure_pa, a.sky_section_flow),
+        ])
     }
     pub fn hold(&mut self, on: bool) {
-        // SAFETY: exclusive live handle and a scalar flag.
-        unsafe { sys::sky_hold(self.handle.as_ptr(), on.into()) }
+        let m = &mut self.model;
+        m.sas.auto_throttle_enabled = on;
+        if on {
+            m.sas.target_ias_design_knots = m.telemetry.calibrated_airspeed_knots.max(145.);
+            m.sas.target_mach_number = m.telemetry.mach_number.max(0.35);
+        }
+        m.auto_throttle_integrator = 0.;
     }
     pub fn fuel(&mut self, fraction: f32) -> Result<()> {
         if !(0.0..=1.0).contains(&fraction) {
             return Err("invalid fuel preset");
         }
-        // SAFETY: exclusive live handle, checked scalar value.
-        unsafe { sys::sky_fuel(self.handle.as_ptr(), fraction) }
+        airframe::set_fuel(&mut self.model, fraction);
         Ok(())
     }
     pub fn temperature(&mut self, delta: f32) -> Result<()> {
         if !(-15.0..=20.0).contains(&delta) {
             return Err("invalid temperature");
         }
-        // SAFETY: exclusive live handle, checked scalar value.
-        unsafe { sys::sky_temperature(self.handle.as_ptr(), delta) }
+        self.model.isa_temp_offset_k = delta;
+        self.trim_load = None;
         Ok(())
-    }
-}
-impl Drop for Aircraft {
-    fn drop(&mut self) {
-        // SAFETY: sky_create succeeded. This is the sole owning reference.
-        unsafe { sys::sky_destroy(self.handle.as_ptr()) }
     }
 }
 #[cfg(test)]
@@ -258,7 +319,6 @@ mod tests {
             })
             .unwrap();
         }
-        drop(a);
         assert_eq!(reference.snapshot().unwrap(), initial);
         for _ in 0..120 {
             reference
@@ -288,11 +348,25 @@ mod tests {
         assert_eq!(initial, a.snapshot().unwrap());
     }
     #[test]
-    fn incompatible_layouts_rejected() {
-        // SAFETY: the handshake accepts any integers and touches no memory.
-        unsafe {
-            assert_eq!(sys::sky_check_abi(sys::VERSION + 1, 36, 36, 4, 4, 76), 0);
-            assert_eq!(sys::sky_check_abi(sys::VERSION, 36, 36, 4, 4, 75), 0);
-        }
+    fn diagnostics_leave_the_running_session_untouched() {
+        let a = Aircraft::launch(spec()).unwrap();
+        let before = a.snapshot().unwrap();
+        assert_eq!(a.wind_tunnel(0., 0., 0., 0.).unwrap(), [0.; 3]);
+        assert!(a.wind_tunnel(2000., 0.6, 0.08, 0.).unwrap()[0] > 0.);
+        assert!(a.engine_bench(0., 0., 0.5).unwrap()[2] > 0.);
+        assert_eq!(a.sections().count(), 8);
+        assert_eq!(a.snapshot().unwrap(), before);
+    }
+    #[test]
+    fn terrain_normal_only_on_close_approach() {
+        let g = Ground {
+            fallback: 3.,
+            sample_normals: true,
+            query: Some(|x, _| x),
+            height: 12.,
+        };
+        assert_eq!(g.contact(0., 0.), (0., Vec3::Y));
+        assert!(g.at(11.).contact(0., 0.).1.x < -0.70);
+        assert_eq!(g.contact(f32::NAN, 0.), (3., Vec3::Y));
     }
 }
