@@ -1,0 +1,50 @@
+--- F/daylight
++++ S56/daylight
+@@ -8950,8 +8950,10 @@
+     float _e856 = blocked;
+     float _e863 = vis_1;
+     bool _e866 = period_has(PERIOD_LIT_WATER, g);
+-    metal::float3 _e890 = c_2;
+-    c_2 = _e890 + ((((_e854 * direct_3) * (1.0 - _e856)) * (_e866 ? metal::smoothstep(0.04, 0.46, _e863) : 1.0)) * (((((metal::pow(shine, 41.0) * 0.22) * sunpath) + (metal::pow(shine, 210.0) * 0.63)) + (metal::pow(shine, 950.0) * 4.78)) + (metal::pow(shine, 5500.0) * 14.0)));
++    if (shine > 0.0) {
++        metal::float3 _e890 = c_2;
++        c_2 = _e890 + ((((_e854 * direct_3) * (1.0 - _e856)) * (_e866 ? metal::smoothstep(0.04, 0.46, _e863) : 1.0)) * (((((metal::pow(shine, 41.0) * 0.22) * sunpath) + (metal::pow(shine, 210.0) * 0.63)) + (metal::pow(shine, 950.0) * 4.78)) + (metal::pow(shine, 5500.0) * 14.0)));
++    }
+     float _e892 = depth;
+     float _e898 = g.eye.w;
+     float _e902 = kelp;
+@@ -8995,19 +8997,21 @@
+         metal::float4 _e1067 = g.origin;
+         Bounce _e1079 = scene_ray((_e1067.xyz + s_9.p) + metal::float3(0.0, 0.035, 0.0), rayRT, dist_17 * 0.001, dist_17, true, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+         coverage = _e1079.weight * (1.0 - metal::smoothstep(2350.0, 3900.0, dist_17));
+-        float _e1093 = sat(metal::dot(v_39, metal::normalize(metal::float3(slopeRT.x, 1.0, slopeRT.y))));
+-        float spec_2 = 0.042 + (0.91 * metal::pow(1.0 - _e1093, 3.8));
+-        metal::float3 _e1102 = body;
+-        metal::float3 _e1109 = mirrorTint;
+-        bool _e1111 = period_has(PERIOD_LIT_WATER, g);
+-        float _e1114 = specular;
+-        bool _e1116 = period_has(PERIOD_LIT_WATER, g);
+-        metal::float3 bounce_1 = metal::mix(_e1102, (_e1079.rgb * exposure_5) * (_e1111 ? _e1109 : metal::float3(0.77, 0.88, 0.94)), _e1116 ? _e1114 : spec_2);
+-        metal::float3 _e1119 = c_2;
+-        metal::float3 _e1120 = whitecap;
+-        float _e1121 = foam;
+-        float _e1123 = coverage;
+-        c_2 = metal::mix(_e1119, metal::mix(bounce_1, _e1120, _e1121), _e1123);
++        if (coverage > 0.0) {
++            float _e1093 = sat(metal::dot(v_39, metal::normalize(metal::float3(slopeRT.x, 1.0, slopeRT.y))));
++            float spec_2 = 0.042 + (0.91 * metal::pow(1.0 - _e1093, 3.8));
++            metal::float3 _e1102 = body;
++            metal::float3 _e1109 = mirrorTint;
++            bool _e1111 = period_has(PERIOD_LIT_WATER, g);
++            float _e1114 = specular;
++            bool _e1116 = period_has(PERIOD_LIT_WATER, g);
++            metal::float3 bounce_1 = metal::mix(_e1102, (_e1079.rgb * exposure_5) * (_e1111 ? _e1109 : metal::float3(0.77, 0.88, 0.94)), _e1116 ? _e1114 : spec_2);
++            metal::float3 _e1119 = c_2;
++            metal::float3 _e1120 = whitecap;
++            float _e1121 = foam;
++            float _e1123 = coverage;
++            c_2 = metal::mix(_e1119, metal::mix(bounce_1, _e1120, _e1121), _e1123);
++        }
+     }
+     metal::float3 _e1125 = c_2;
+     metal::float3 _e1127 = fog(_e1125, s_9.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);

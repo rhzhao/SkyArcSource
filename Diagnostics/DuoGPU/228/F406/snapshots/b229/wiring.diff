@@ -1,0 +1,107 @@
+--- a/graphics/Cargo.toml
++++ b/graphics/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "sky-arc"
+-version = "0.10.33"
++version = "0.10.36"
+ edition = "2021"
+ publish = false
+ 
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1476,7 +1476,7 @@
+ 
+ [[package]]
+ name = "sky-arc"
+-version = "0.10.33"
++version = "0.10.36"
+ dependencies = [
+  "block2",
+  "bytemuck",
+--- a/graphics/src/apple/host.rs
++++ b/graphics/src/apple/host.rs
+@@ -317,7 +317,7 @@
+     use winit::dpi::LogicalSize;
+     if std::env::args().any(|x|x=="--duo") && std::env::args().any(|x|x=="--experiment218") {
+         return Window::default_attributes()
+-            .with_title("SkyArc 225 · Metal check")
++            .with_title("SkyArc 229 · Metal check")
+             .with_resizable(false)
+             .with_inner_size(winit::dpi::PhysicalSize::new(2853u32,2007u32));
+     }
+--- a/platform/Apple/build-native.sh
++++ b/platform/Apple/build-native.sh
+@@ -62,7 +62,7 @@
+ contents,platform,work=sys.argv[1:]
+ version=re.search(r'^version = "(.*)"',open('graphics/Cargo.toml').read(),re.M)[1]
+ p=dict(CFBundleExecutable="SkyArcApple",CFBundleIdentifier="org.skyarc.flightlab.apple",CFBundlePackageType="APPL",
+- CFBundleDisplayName="SkyArc Apple",CFBundleName="SkyArc Apple",CFBundleVersion="225",CFBundleShortVersionString=version,CFBundleInfoDictionaryVersion="6.0", CFBundleSupportedPlatforms=[platform])
++ CFBundleDisplayName="SkyArc Apple",CFBundleName="SkyArc Apple",CFBundleVersion="229",CFBundleShortVersionString=version,CFBundleInfoDictionaryVersion="6.0", CFBundleSupportedPlatforms=[platform])
+ if platform=="MacOSX":
+  p.update(NSHighResolutionCapable=True,NSPrincipalClass="NSApplication",LSMinimumSystemVersion="13.0",CFBundleIconFile="SkyArc.icns")
+ else:
+--- a/graphics/lab219_build.rs
++++ b/graphics/lab219_build.rs
+@@ -7,7 +7,7 @@
+ use std::fs;
+ use std::path::Path;
+ 
+-pub const ARMS: [&str; 6] = ["G", "GS", "FS", "F", "F2", "GP"];
++pub const ARMS: [&str; 8] = ["G", "GS", "FS", "F", "F2", "GP", "FT", "FH"];
+ /// Library ids match lab218::Lib and 218 `Stats.library`.
+ pub const LIBS: [(&str, u8); 5] = [
+     ("hardware", 1),
+--- a/graphics/src/apple/lab218.rs
++++ b/graphics/src/apple/lab218.rs
+@@ -18,9 +18,11 @@
+     F,
+     F2,
+     GP,
+-}
+-pub(super) const ARMS: [Arm; 10] =
+-    [Arm::A, Arm::VS, Arm::VO, Arm::V, Arm::G, Arm::GS, Arm::FS, Arm::F, Arm::F2, Arm::GP];
++    FT,
++    FH,
++}
++pub(super) const ARMS: [Arm; 12] =
++    [Arm::A, Arm::VS, Arm::VO, Arm::V, Arm::G, Arm::GS, Arm::FS, Arm::F, Arm::F2, Arm::GP, Arm::FT, Arm::FH];
+ impl Arm {
+     // 218 experiments are closed. Kept so former call sites stay A.
+     pub(super) const fn terrain(self) -> bool { false }
+@@ -31,12 +33,14 @@
+             Self::A => "A", Self::VS => "VS", Self::VO => "VO", Self::V => "V",
+             Self::G => "G", Self::GS => "GS", Self::FS => "FS", Self::F => "F",
+             Self::F2 => "F2", Self::GP => "GP",
++            Self::FT => "FT",
++            Self::FH => "FH",
+         }
+     }
+     /// Arms that swap MSL libraries. VS/VO/V are Rust-side (V1) and use A libraries.
+     pub(super) const fn library_dir(self) -> Option<&'static str> {
+         match self {
+-            Self::G | Self::GS | Self::FS | Self::F | Self::F2 | Self::GP => Some(self.name()),
++            Self::G | Self::GS | Self::FS | Self::F | Self::F2 | Self::GP | Self::FT | Self::FH => Some(self.name()),
+             Self::A | Self::VS | Self::VO | Self::V => None,
+         }
+     }
+@@ -113,7 +117,7 @@
+             assert_eq!(Arm::from_args(&bad,true).0, Arm::A);
+         }
+         assert_eq!(Arm::from_args(&args("??"),true).1, "??");
+-        assert_eq!(ARMS.iter().filter(|a| a.library_dir().is_some()).count(), 6);
++        assert_eq!(ARMS.iter().filter(|a| a.library_dir().is_some()).count(), 8);
+         assert_eq!(Arm::from_args(&[],true), (Arm::A, "A".to_string()));
+         assert_eq!(Arm::from_args(&["--experiment218".to_string(),"B".to_string()],true).1, "experiment218-closed");
+     }
+--- a/platform/Apple/duo-nora.py
++++ b/platform/Apple/duo-nora.py
+@@ -83,7 +83,7 @@
+                 rejected=sum(int(r['skips']) for r in rows))
+ 
+ 
+-ARMS = ('A','VS','VO','V','G','GS','FS','F','F2','GP')
++ARMS = ('A','VS','VO','V','G','GS','FS','F','F2','GP','FT','FH')
+ SIZES = {1:(1536,1081,2853,2007), 2:(2853,2007,2853,2007)}
+ BUNDLE = 'org.skyarc.flightlab'
+ # Official 218 A1 generated Metal sources. V arms use the same shaders.

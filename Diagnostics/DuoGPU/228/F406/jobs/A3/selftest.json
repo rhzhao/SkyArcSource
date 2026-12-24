@@ -1,0 +1,113 @@
+{
+  "transform_and_compile": {
+    "pins_verified": {
+      "daylight": "d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378",
+      "clear_dusk": "01fbce1ec3ab591e1ca28dbb06c6e46411f6638687c8a4c2bae5d0ae5bff2fdc",
+      "hardware": "761ddc9430bfc54c686267ec08c2d3546d291ebd7c34c0a34a989a57ceabca78",
+      "nocturnal": "c0a675eabd0afd2493ab098552b57ca7dda7328387a92529e30f953131075ebb",
+      "night": "968d560064f89653526574a6e6bf98d425830bbf649b28a72f9b94d797d1aca4"
+    },
+    "libs": {
+      "daylight": {
+        "status": "transformed_and_compiled",
+        "input_sha256": "d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378",
+        "output_sha256": "47570548a4c9c406b9fe3d61a748f00308bebd5aa7d816346be8340c69dd7557",
+        "diff_file": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/jobs/A3/daylight.diff",
+        "diff_added_lines": 121,
+        "diff_removed_lines": 31,
+        "mslcheck": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/jobs/A3/tmp/daylight_a3.metal compile ok 53 entry points"
+      },
+      "clear_dusk": {
+        "status": "transformed_and_compiled",
+        "input_sha256": "01fbce1ec3ab591e1ca28dbb06c6e46411f6638687c8a4c2bae5d0ae5bff2fdc",
+        "output_sha256": "d9a95e32d8e5d7d4b8e88453a7732d4d4e2f36ea100ea7316d17b5de08d422b5",
+        "diff_file": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/jobs/A3/clear_dusk.diff",
+        "diff_added_lines": 121,
+        "diff_removed_lines": 31,
+        "mslcheck": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/jobs/A3/tmp/clear_dusk_a3.metal compile ok 53 entry points"
+      },
+      "hardware": {
+        "status": "unchanged",
+        "sha256": "761ddc9430bfc54c686267ec08c2d3546d291ebd7c34c0a34a989a57ceabca78"
+      },
+      "nocturnal": {
+        "status": "unchanged",
+        "sha256": "c0a675eabd0afd2493ab098552b57ca7dda7328387a92529e30f953131075ebb"
+      },
+      "night": {
+        "status": "unchanged",
+        "sha256": "968d560064f89653526574a6e6bf98d425830bbf649b28a72f9b94d797d1aca4"
+      }
+    },
+    "negative_controls": {
+      "daylight_src_as_clear_dusk": "rejected: A3 anchor mismatch for clear_dusk:sky_from: expected 1 occurrence, found 0",
+      "clear_dusk_src_as_daylight": "rejected: A3 anchor mismatch for daylight:sky_from: expected 1 occurrence, found 0",
+      "double_apply_daylight": "rejected: A3 anchor mismatch for daylight:building_light: expected 1 occurrence, found 0",
+      "double_apply_clear_dusk": "rejected: A3 anchor mismatch for clear_dusk:building_light: expected 1 occurrence, found 0",
+      "corrupted_reflectedHit_rejected": "rejected: A3 anchor mismatch for daylight:reflectedHit: expected 1 occurrence, found 0",
+      "missing_F_header_rejected": "rejected: A3 anchor mismatch for daylight:F-header: expected 1 occurrence, found 0",
+      "non_string_input_rejected": "rejected: A3 transform requires (str, str) inputs"
+    }
+  },
+  "verification": {
+    "numerical_equivalence": {
+      "samples": 11000,
+      "max_ulp": 0,
+      "neg_w_early": 735,
+      "roofs": 1836,
+      "vertical_walls": 8429,
+      "band_smoothstep_skipped": 4167,
+      "sky_calls": 6420,
+      "sky_calls_skipped": 2009,
+      "sky_exp_skipped": 3955,
+      "all_4_pows_skipped": 3209,
+      "pow162_920_skipped": 1712
+    },
+    "counterexamples": {
+      "CE1_blur1_mix_1ulp": {
+        "description": "Naive shortcut replacing mix(band_prod, 0.35f, 1.0f) with 0.35f",
+        "band_prod": 1.0,
+        "mix_result": "0.3500000238418579",
+        "literal_0_35": "0.3499999940395355",
+        "ulp_error": 1,
+        "verdict": "REJECTED in A3 (kept exact mix(band_prod, 0.35, blur_t))"
+      },
+      "CE2_material_id_collapse": {
+        "description": "Dropping or collapsing material ID hit.color.w across regimes (-1, 0, 2, 3, 39)",
+        "max_abs_diff_w3_vs_w2_terracotta_vs_stone": 0.00756072998046875,
+        "max_abs_diff_w0_vs_w39_glazing_051_vs_091": 0.0856703668832779,
+        "max_abs_diff_wneg1_vs_w39_no_haze_no_window": 0.19209584593772888,
+        "verdict": "PROVES material ID cannot be collapsed; A3 preserves all 4 regimes exactly"
+      },
+      "CE3_coplanar_hit_order": {
+        "description": "Dropping reflectedHit (distance, primitive_id) tie-breaker on coplanar pair (d_A == d_B == 45.0, id_A=102 < id_B=415)",
+        "canonical_primitive_id": 102,
+        "non_deterministic_alt_id": 415,
+        "color_delta_linear_rgb": 0.012454122304916382,
+        "verdict": "PROVES reflectedHit tie-breaker and flying->city->relief order must remain intact"
+      },
+      "CE4_pow_cutoff_bound": {
+        "description": "Aggressive pow(162)+pow(920) skip at x=0.91 (>0.892058) vs A3 conservative 0.80 threshold",
+        "bad_x_0_91_ulp_error": 13,
+        "exhaustive_f32_checked_0_70_to_0_80": 1677723,
+        "exhaustive_mismatches_at_0_80": 0,
+        "verdict": "PROVES 0.80 cutoff is 0-ULP across every float32 bit pattern with >25-bit margin"
+      },
+      "CE5_scene_ray_terrain_occlusion": {
+        "description": "scene_ray deferral: building hit at 240m occluded by terrain ridge at 180m",
+        "hit_order": "flying -> reflectedHit(limit_6) -> reliefHit(hit_3.d) [UNCHANGED]",
+        "original_shaded_calls": {
+          "surface_hit": 1,
+          "building_light": 1,
+          "terrainReturn": 1
+        },
+        "a3_shaded_calls": {
+          "surface_hit": 0,
+          "building_light": 0,
+          "terrainReturn": 1
+        },
+        "output_diff_ulp": 0
+      }
+    }
+  }
+}

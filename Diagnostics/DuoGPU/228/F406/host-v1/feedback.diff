@@ -1,0 +1,222 @@
+--- host-v0/prepare.py	2026-12-20 20:04:31
++++ prepare.py	2026-12-20 20:04:31
+@@ -1,7 +1,7 @@
+ from common import *
+ import shutil, difflib
+ P=Path(os.environ['P']); W=Path(os.environ['W']); O=Path(os.environ['O']);H=Path(os.environ['H'])
+-BASE=load(O/'R2/pins.json')['libs']
++
+ def patch(path,pairs,alt):
+     orig=(W/path).read_text()
+     doc=orig
+@@ -11,6 +11,7 @@
+     (alt/path).write_text(doc)
+     return ''.join(difflib.unified_diff(orig.splitlines(True),doc.splitlines(True),'a/'+path,'b/'+path))
+ def package(build,arms):
++    BASE=load(O/'R2/pins.json')['libs']
+     require(228<=build<=230 and not (P/'STOP').exists(),'range')
+     bb='b'+str(build)
+     out=P/'snapshots'/bb
+@@ -43,7 +44,7 @@
+     for arm,fn in arms.items():
+         file,op=fn.split(':')
+         script=P/file
+-        require(script.is_relative_to(P) and not script.is_symlink(),'path')
++        require(script.resolve(strict=True).is_relative_to(P.resolve()) and str(script.resolve())==str(script) and not any(x.is_symlink() for x in (script,*script.parents)),'path')
+         run=runpy.run_path(str(script))[op]
+         shutil.copyfile(script,out/(arm+'.py'))
+         spec['scripts'][arm]=sha(script)
+--- host-v0/collect.py	2026-12-20 20:04:30
++++ collect.py	2026-12-20 20:04:31
+@@ -18,6 +18,15 @@
+     path=folder/'data'
+     m=load(path/'nora219.json');lab=m['lab']
+     require(m['run']==spec['label'] and m['mode']==kind and str(m['build'])==str(spec['build'])==str(load(folder/'before.json')['build'])==str(load(folder/'after.json')['build']) and m['quality']==1 and m['period']==period and m['model']=='iPhone19,4' and m['gpu']=='Apple A20 Pro GPU' and m['selectors']==1 and m['interrupted'] is False and not m['recovery'],'invalid trial')
++    expected={'flight.csv','nora.csv','route218.csv'}
++    if kind=='nora-photos':expected.update(f'Nora-{i:02d}.png' for i in range(1,6))
++    require(kind in ('nora','nora-photos') and m['end_low_power']==0 and set(m['files_crc32'])==expected and {p.name for p in path.iterdir()}==expected|{'nora219.json'},'file list or low power')
++    raw=(folder/'launch.log').read_text(errors='replace')
++    require(not any(k in raw for k in ('Metal submission error','Duo219 stale','Duo save error','Duo photo error','panicked at','S07Library','S07GPU','Duo meter rejected','GP219 error')),'runtime error')
++    if kind=='nora-photos':
++        tiles=[k for k in raw.splitlines() if k.startswith('S07Tiles shot=')]
++        require(len(tiles)==5 and all('settled=true pending=false' in t for t in tiles),'incomplete streaming')
++    require(lab['libs']['apple']==dict(error='',id=0,loaded=True,note='',origin='A',sha256=sha(H/'baseline/A1/apple.metal')),'Apple source')
+     for file,crc in m['files_crc32'].items():
+         require(Path(file).name==file and f"{zlib.crc32((path/file).read_bytes()):08x}"==crc,'crc '+file)
+     lib=['daylight','clear_dusk'][period]
+@@ -43,7 +52,7 @@
+     return dict(build=spec['build'],arm=arm,sha=sig,period=period,rows=len(f),heat=heat,battery=battery,mode=kind,connection=load(folder/'before.json')['connection'])
+ def capture(name,kind,arm,period):
+     b=prov.current()
+-    require(arm in ('A','F',*certified(b)['arms']) and kind in ('nora-photos','nora-stages','nora') and period in (0,1),'scope')
++    require(arm in ('A','F',*certified(b)['arms']) and kind in ('nora-photos','nora') and period in (0,1),'scope')
+     require(not (P/'STOP').exists() and not (P/'device/CRITICAL').exists(),'stopped')
+     folder=P/'runs'/slug(name)
+     folder.mkdir()
+@@ -61,19 +70,11 @@
+     require(verify(folder/'after.json')==pair,'connection changed')
+     valid=check(folder)
+     print(now(),valid,flush=True)
+-    put(folder/'record.json',dict(**valid,hashes=tree(folder)))
+     if max(valid['heat'])>=3:(P/'device/CRITICAL').touch()
+     require(max(valid['heat'])<2,'heat stop')
+-def restore():
+-    x=P/'device'/('A-'+stamp())
+-    x.mkdir()
+-    d,_=verify(x/'before.json')
+-    info=tool('device','process','launch','--device',d,'--terminate-existing',BUNDLE)
+-    put(x/'ordinary.json',info)
+-    verify(x/'after.json')
+-    print('ordinary A launch',x.name)
++    from validate228 import extra
++    v=extra(name)
++    if kind=='nora':require(len(valid['heat'])==1 and valid['battery'] in ([1],[2],[3]),'unstable')
++    put(folder/'record.json',dict(**valid,hashes=tree(folder)))
+ if __name__=='__main__':
+-    with (SCOPE/'exclusive.lock').open('r') as lock:
+-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+-        if sys.argv[1:] == ['ordinary']:restore()
+-        else:capture(*sys.argv[1:4],int(sys.argv[4]))
++    raise SystemExit('Use fixed.py, group.py, or park.py only')
+--- host-v0/check_pair.py	2026-12-20 20:04:30
++++ check_pair.py	2026-12-20 20:04:31
+@@ -3,7 +3,7 @@
+ from PIL import Image
+ import numpy as np
+ def data(name):
+-    root=P/'runs'/name
++    root=P/'runs'/slug(name)
+     hashes=load(root/'record.json')['hashes']
+     for p,h in hashes.items():require(sha(root/p)==h,'modified '+p)
+     evidence=check(root)
+@@ -21,7 +21,7 @@
+     return m,f,n,path,v
+ def compare(a,b):
+     x,f,n,p,u=fixed(a);y,g,o,q,v=fixed(b)
+-    require(x['period']==y['period'],'period')
++    require(x['period']==y['period'] and x['build']==y['build'],'period/build')
+     for left,right,keys in [(f,g,'id period scene t x y z speed mach bank yaw pitch streaming weather'),(n,o,'serial id t cx cy cz agl gear aircraft throttle planar shot')]:
+         for i,(r,s) in enumerate(zip(left,right)):
+             for k in keys.split():require(r[k]==s[k],f'frame {i} {k}')
+@@ -39,7 +39,8 @@
+     ok=all(x[k]==y[k] for k in ('connection','battery','heat')) and len(x['heat'])==len(x['battery'])==1
+     result=dict(a=a,b=b,left=u,right=v,comparability=ok,shots=out)
+     dest=P/'results'/(a+'_'+b+'.json')
+-    dest.write_text(json.dumps(result,indent=2))
++    if dest.exists():require(load(dest)==result,'changed comparison')
++    else:put(dest,result)
+     print(a,b,u,v,ok,[o[-1] for o in out])
+     require(not any(row[-1] for row in out),'different images')
+ if __name__=='__main__':compare(*sys.argv[1:])
+--- host-v0/flight.py	2026-12-20 20:04:30
++++ flight.py	2026-12-20 20:04:31
+@@ -14,7 +14,7 @@
+     require(fs[0][1]==-2*sw.HZ and 20.8*sw.HZ<=fs[-1][1]<21*sw.HZ,'short')
+     return fs
+ def one(name):
+-    m,f,n,path=data(name)
++    m,f,n,path=data(slug(name))
+     source=source_for(m['build'])
+     require(m['mode']=='nora' and m['period'] in (0,1) and name.endswith('-'+m['arm']),'timing identity')
+     stats=extra(name)
+@@ -23,8 +23,9 @@
+     for w in win:
+         seq=[dict(serial=i,t=t,show=p)for i,t,p,*other in fs if t>=w['cut_ms']*100000]
+         alt=score.display(seq)
+-        require(all(alt[k]==w[k] for k in ('frames','fps','worst')) and abs(alt['p99_ms']-w['p99_ms'])<.000011 and alt['first']==w['first_min_serial'],'clocks')
++        require(all(alt[k]==w[k] for k in ('frames','fps','worst')) and all(abs(alt[key]-w[key])<.000011 for key in ('p95_ms','p99_ms','longest_ms')) and alt['first']==w['first_min_serial'],'clocks')
+     require(round(win[0]['fps'],3)==stats['all']['fps'] and win[0]['worst']==stats['all']['worst_second']['frames'],'validator')
++    require(not stats['exclude'] and len(m['heat'])==1 and max(m['heat'])<2 and m['battery'] in ([1],[2],[3]),'conditions')
+     samples=[dict(serial=i,t=t,show=p,gpu=(ge-gs)/1e5) for i,t,p,_,_,gs,ge in fs if t>=0]
+     parts={}
+     for k,a,b in [('town',737,960),('dome',860,960),('east',1630,1730)]:
+--- host-v0/validate228.py	2026-12-20 20:04:31
++++ validate228.py	2026-12-20 20:04:31
+@@ -7,7 +7,7 @@
+     require(sha(path)+'  platform/Apple/duo-nora.py' in (prov.snap(build)/'source.sha256').read_text().splitlines(),'validator altered')
+     return path
+ def extra(label):
+-    r=P/'runs'/label
++    r=P/'runs'/slug(label)
+     d=load(r/'spec.json')
+     nora=runpy.run_path(str(source_for(d['build'])))
+     meta=dict(arm=d['arm'],mode=d['kind'],period=d['period'],build=d['build'],ids=nora['LABELS'],model='Arc07',quality=1,weather=0,run=d['label'])
+@@ -17,6 +17,7 @@
+         shutil.copy2(r/'launch.log',dest/'launch.log')
+         shutil.copytree(r/'data',dest/'data')
+         result=nora['validate'](dest)
++    require(not result.get('exclude',[]) and not result.get('missing_callbacks',0),'excluded run '+str(result.get('exclude')))
+     return result
+ if __name__=='__main__':
+     for name in sys.argv[1:]:
+--- host-v0/provenance.py	2026-12-20 20:04:31
++++ provenance.py	2026-12-20 20:04:31
+@@ -34,6 +34,24 @@
+     require((app['bundleIdentifier'],app['version'],str(app['bundleVersion']))==(BUNDLE,version(n),str(n)),'wrong build')
+     put(out,dict(at=now(),version=version(n),build=n,matched=True,connection=link,bundle=BUNDLE,pin=sha(BEFORE)))
+     return d,link
++def controls(n,sp):
++    import shutil
++    logs=P/'logs'
++    files=[logs/f'{k}-b{n}.log' for k in ('ios','mac','cpu')]+[logs/f'link-{n}-{k}.log' for k in ('F',*sp['arms'])]
++    for name,arch in [('ios','aarch64-apple-ios/'),('mac','')]:
++        dest=logs/f'manifest-{name}-b{n}.txt'
++        if not dest.is_file():
++            src,=(P/'target').glob('native-*/'+arch+'release/build/sky-arc/*/out/lab219_manifest.txt')
++            shutil.copyfile(src,dest)
++        lines=dest.read_text().splitlines()
++        require(lines[0]=='state on' and all(z.startswith(('A ','accept ')) and 'warn:' not in z and 'reject' not in z for z in lines[1:]),'manifest error')
++        for lib,arms in sp['libs'].items():
++            for arm,h in arms.items():
++                require(lines.count(('' if arm=='A' else 'accept ')+f'{arm} {lib} {h}')==1,'manifest hash')
++        for lib in ('apple','post'):
++            require(lines.count('A '+lib+' '+sha(H/'baseline/A1'/(lib+'.metal')))==1,'A extra')
++        files.append(dest)
++    return {p.name:sha(p) for p in files}
+ def audit(n):
+     cert=snap(n); root=P/'packages'/f'b{n}'
+     sp=spec(n)
+@@ -58,6 +76,7 @@
+     cpu=(P/'logs'/f'cpu-b{n}.log').read_text()
+     require('test result: ok. 2 passed; 0 failed;' in cpu and 'normal_launch_cannot_override ... ok' in cpu,'normal boot tests')
+     data=dict(build=n,version=version(n),spec=sha(cert/'spec.json'),source=sha(cert/'source.sha256'),installer=sha(AP/'install-duo.py'),authority=sha(AUTH),at=now(),scripts=sp['scripts'])
++    data['logs']=controls(n,sp)
+     for key,plat in [('ios','iPhoneOS'),('mac','MacOSX')]:
+         log=(P/'logs'/f'{key}-b{n}.log').read_text()
+         require('Finished ' in log and 'Duo219 reject' not in log and not re.search('^error',log,re.M),'unsuccessful build')
+@@ -73,7 +92,7 @@
+         with exe.open('rb')as f,mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ)as mm:
+             for k,v in paths.items():
+                 found=mm.find(v.read_bytes())>=0
+-                require(found or (mac and v.stem in ('clear_dusk','daylight','night','nocturnal')),'exe lacks '+k)
++                require(found or (mac and k in ('A/night','A/nocturnal')),'exe lacks '+k)
+                 libs[k]=dict(sha=sha(v),found=found)
+         data[key]=dict(app=str(app),tree=tree(app),exe=sha(exe),libs=libs,size=exe.stat().st_size)
+         print(n,key,sha(exe)[:12],sum(v['found'] for v in libs.values()),len(paths))
+@@ -86,6 +105,8 @@
+         require(n in (228,229,230) and old<n and len(list(root.glob('installed-*.json')))<3,'count/old')
+         require(c['spec']==sha(cert/'spec.json') and (cert/'source.sha256').read_text()==manifest(source(n)) and c['source']==sha(cert/'source.sha256'),'mutated source')
+         require(c['authority']==sha(AUTH) and c['installer']==sha(AP/'install-duo.py'),'authorization')
++        require(controls(n,spec(n))==c['logs'],'build log changed')
++        require(len(list(root.glob('submitted-*.json')))<3,'install limit')
+         path=Path(c['ios']['app'])
+         require(tree(path)==c['ios']['tree'],'app changes')
+         gatefile=load(cert/'allow.json')
+@@ -97,13 +118,15 @@
+         validate_signing(u)
+         log=dest/'installer.log'
+         print('Installing',old,'->',n,now(),flush=True)
++        put(root/f'submitted-{n}.json',dict(at=now(),prior=old,attempt=dest.name,build=n,exe=c['ios']['exe']))
+         with log.open('xb')as f:
+             res=subprocess.run([sys.executable,'-Bu',AP/'install-duo.py','--install-only','--native-app',path,'--native-sha256',c['ios']['exe']],cwd=S,env=dict(os.environ,SKYARC_SIGNED_DIGEST='1'),stdout=f,stderr=subprocess.STDOUT,timeout=245)
+         raw=log.read_text(errors='replace')
+         signed=re.search(r'^Signed executable SHA256 ([a-f0-9]{64})$',raw,re.M)
+-        after=root/('readback-'+str(n)+'.json')
+-        require(verify_build(n,after)==pair,'device changed')
+         require(res.returncode==0 and signed and f'开发签名，准备更新到 {n}' in raw and f'{old} → {n}' in raw,'installer receipt')
++        after=dest/'after.json'
++        require(verify_build(n,after)==pair,'device changed')
++        put(root/('readback-'+str(n)+'.json'),load(after))
+         put(root/('installed-'+str(n)+'.json'),dict(build=n,old=old,version=version(n),bundle=BUNDLE,verified=True,request=sha(AUTH),review=sha(cert/'allow.json'),before=sha(dest/'before.json'),after=sha(after),log=sha(log),input_exe=c['ios']['exe'],signed_exe=signed.group(1),audit=sha(cert/'audit.json'),at=now()))
+         print('verified',current(),pair[1],version(n),signed.group(1)[:14])
+ if __name__=='__main__':

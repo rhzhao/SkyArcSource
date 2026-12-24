@@ -1,0 +1,95 @@
+--- a/clear_dusk.metal
++++ b/clear_dusk.metal
+@@ -5062,6 +5062,68 @@
+     return F1Surface { metal::float4(c_23, 0.0), false };
+ }
+ 
++inline metal::float3 a1_nora_zero(
++    metal::float3 c_19, metal::float3 p_42, float fp_6, metal::float3 n_12,
++    metal::texture2d<float, metal::access::sample> noise_tex, metal::sampler repeat_samp
++) {
++    float _e1137 = curb_line(metal::fract(p_42.y * 0.193) - 0.5, 0.036, fp_6 * 0.193);
++    float _e1141 = noise(p_42.xz * 0.23, noise_tex, repeat_samp);
++    metal::float3 _e1154 = c_19;
++    c_19 = _e1154 * ((0.85 + (0.16 * _e1141)) - ((0.21 * _e1137) * (1.0 - metal::abs(n_12.y))));
++    return c_19;
++}
++
++inline metal::float3 a1_nora_street(
++    float k_6, metal::float3 c_19, metal::float3 p_42, float fp_6,
++    metal::texture2d<float, metal::access::sample> noise_tex, metal::sampler repeat_samp
++) {
++    if (k_6 == 48.0) {
++        float _e116 = noise(p_42.xz * 13.0, noise_tex, repeat_samp);
++        float grain_2 = metal::mix(_e116, 0.5, metal::smoothstep(0.026, 0.15, fp_6));
++        metal::float3 _e122 = c_19;
++        float _e126 = noise(p_42.xz * 0.36, noise_tex, repeat_samp);
++        return _e122 * ((0.79 + (0.24 * _e126)) + (0.19 * grain_2));
++    } else {
++        metal::float2 _e139 = rotate(p_42.xz, 0.25);
++        metal::float2 uv_18 = _e139 * metal::float2(0.74, 1.57);
++        metal::float2 joint_1 = metal::abs(metal::fract(uv_18) - metal::float2(0.5));
++        float _e152 = noise(p_42.xz * 1.46, noise_tex, repeat_samp);
++        float _e157 = curb_line(metal::min(joint_1.x, joint_1.y), 0.036, fp_6);
++        float _e161 = noise(metal::floor(uv_18) * 0.28, noise_tex, repeat_samp);
++        metal::float3 _e162 = c_19;
++        return _e162 * (((0.84 + (0.28 * _e161)) + (0.19 * (_e152 - 0.5))) - ((0.28 * _e157) * (1.0 - metal::smoothstep(0.25, 1.0, fp_6))));
++    }
++}
++
++inline metal::float3 a1_nora_brick(
++    metal::float3 colour, metal::float3 p_43, metal::float3 n_13, float fp_7,
++    metal::texture2d<float, metal::access::sample> noise_tex, metal::sampler repeat_samp
++) {
++    const float k_2 = 40.0;
++    float horizontal = (metal::abs(n_13.x) > metal::abs(n_13.z)) ? p_43.z : p_43.x;
++    metal::float2 q_18 = (metal::abs(n_13.y) > 0.71) ? p_43.xz : metal::float2(horizontal, p_43.y);
++    metal::float2 span_1 = metal::float2(0.356, 0.132);
++    float _e215 = span_1.y;
++    float y_5 = q_18.y / _e215;
++    float stagger = ((k_2 == 38.0) || (k_2 == 40.0)) ? ((0.5 * metal::fract(metal::floor(y_5) * 0.5)) * 2.0) : 0.0;
++    float _e234 = span_1.x;
++    metal::float2 cell_3 = metal::float2((q_18.x / _e234) + stagger, y_5);
++    metal::float2 local_4 = metal::abs(metal::fract(cell_3) - metal::float2(0.5));
++    float _e247 = span_1.x;
++    float _e253 = span_1.y;
++    float seam_1 = metal::min((0.5 - local_4.x) * _e247, (0.5 - local_4.y) * _e253);
++    float _e259 = span_1.y;
++    float clarity = 1.0 - metal::smoothstep(0.23, 0.98, fp_7 / _e259);
++    float _e269 = curb_line(seam_1, (k_2 == 40.0) ? 0.008 : 0.019, fp_7);
++    float joint_2 = _e269 * clarity;
++    float _e275 = noise(metal::floor(cell_3) + metal::float2(0.23), noise_tex, repeat_samp);
++    float lime = (k_2 == 40.0) ? 0.44 : -0.39;
++    float _e287 = noise(metal::float2(horizontal * 1.31, q_18.y * 0.078), noise_tex, repeat_samp);
++    float _e290 = noise(q_18 * 11.0, noise_tex, repeat_samp);
++    float variation_2 = (1.0 + (((0.31 * (_e275 - 0.5)) + (0.084 * (_e290 - 0.5))) * clarity)) + (0.12 * (_e287 - 0.5));
++    return colour * (variation_2 + (lime * joint_2));
++}
++
+ inline metal::float4 f1_landscape(
+     Surface s_22,
+     constant Globals& g,
+@@ -5172,9 +5234,20 @@
+     float _e226 = fbm(p_72.xz * 0.00073, noise_tex, repeat_samp);
+     float _e231 = sun_visibility(p_72, g, noise_tex, repeat_samp);
+     float light_5 = _e90 ? 1.0 : ((0.9 + (0.1 * _e226)) * _e231);
+-    const F1Surface valueF1 = f1_forward(s_22, p_72, n_27, dist_16, footprint_1, light_5, vis_3, c_23, g, noise_tex, repeat_samp, height_tex, twilight_map, sky_volume, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, _buffer_sizes);
+-    if (valueF1.complete) { return valueF1.color; }
+-    c_23 = valueF1.color.xyz;
++    if (s_22.paint.w == 0.0) {
++        c_23 = a1_nora_zero(c_23, p_72, footprint_1, n_27, noise_tex, repeat_samp);
++    } else if (s_22.paint.w == 40.0) {
++        c_23 = a1_nora_brick(c_23, p_72, n_27, footprint_1, noise_tex, repeat_samp);
++    } else if ((s_22.paint.w == 48.0) || (s_22.paint.w == 46.0)) {
++        c_23 = a1_nora_street(s_22.paint.w, c_23, p_72, footprint_1, noise_tex, repeat_samp);
++        metal::float3 _e2549 = street_contact(p_72, dist_16, blocks, _buffer_sizes);
++        metal::float3 _e2551 = c_23;
++        c_23 = _e2551 * _e2549.x;
++    } else {
++        const F1Surface valueF1 = f1_forward(s_22, p_72, n_27, dist_16, footprint_1, light_5, vis_3, c_23, g, noise_tex, repeat_samp, height_tex, twilight_map, sky_volume, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, _buffer_sizes);
++        if (valueF1.complete) { return valueF1.color; }
++        c_23 = valueF1.color.xyz;
++    }
+     if (landing_1) {
+         float _e3030 = gear_contact(s_22.p, g);
+         contact_1 = _e3030;

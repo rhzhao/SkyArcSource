@@ -1,0 +1,43 @@
+{
+ "daylight/main": {
+  "sha": "8dbd0fa4d1b853bf26035e58449aa05c37fa9f4c704baad916d0bc6143cdf3f9",
+  "changed": 29,
+  "perspective": 8,
+  "flat": 5,
+  "mslcheck": 0,
+  "log": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/jobs/C2/out/daylight.metal compile ok 53 entry points\n"
+ },
+ "daylight/exact": {
+  "sha": "fc0d593eb8ea10acdccbf3dacc1800ead31a33522d1c4c3a90ab3fad6399302f",
+  "changed": 27,
+  "perspective": 13,
+  "flat": 0,
+  "mslcheck": 0,
+  "log": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/jobs/C2/out_exact/daylight.metal compile ok 53 entry points\n"
+ },
+ "clear_dusk/main": {
+  "sha": "3805f8bd9e579718ce9d7ca3808be314388a081809cba63f5171418f53f20998",
+  "changed": 29,
+  "perspective": 8,
+  "flat": 5,
+  "mslcheck": 0,
+  "log": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/jobs/C2/out/clear_dusk.metal compile ok 53 entry points\n"
+ },
+ "clear_dusk/exact": {
+  "sha": "34a28d47b114ee453f75059413cbd632a7de01c3c6410649429a71903af9cdd2",
+  "changed": 27,
+  "perspective": 13,
+  "flat": 0,
+  "mslcheck": 0,
+  "log": "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/jobs/C2/out_exact/clear_dusk.metal compile ok 53 entry points\n"
+ },
+ "model": {
+  "constant 32 inexact": 0.0,
+  "constant 37 inexact": 0.314725,
+  "constant 49 inexact": 0.4554,
+  "constant 51 inexact": 0.469525,
+  "constant 54 inexact": 0.492325,
+  "p rebuilt from local+eye differs": 0.630755,
+  "worst metres": 0.00146484375
+ }
+}

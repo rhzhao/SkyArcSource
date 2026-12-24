@@ -1,0 +1,264 @@
+--- jobs/A4/candidate.py
++++ jobs/A4/reply/candidate.py
+@@ -1,15 +1,26 @@
+-"""A4 candidate: aggressive exact load reduction for OldTown background terrain
+-(terrain_fs, ridge_fs) and reflected terrain surfaces (mirror_ridge_fs, terrainReturn).
+-
+-Pure, side-effect-free transform(src: str, lib: str) -> str operating strictly on
+-F inputs for `daylight` and `clear_dusk`. All other libraries are returned verbatim.
++"""A4 revised candidate (reply): exact, binary32-order-preserving load reduction for
++OldTown background terrain (terrain_fs, ridge_fs) and reflected terrain surfaces
++(mirror_ridge_fs, terrainReturn).
++
++Pure, side-effect-free transform(src: str, lib: str) -> str:
++- Enforces strict per-library full SHA-256 lock against frozen 227 R2 F inputs for
++  `daylight` and `clear_dusk` (plus defense-in-depth structural anchor checks).
++- Rejects wrong lib, R3 inputs, truncated inputs, single-expression mutations,
++  and re-applied/chained inputs with ValueError.
++- Returns all non-target libraries (`hardware`, `night`, `nocturnal`, etc.) verbatim.
++- Preserves exact binary32 rounding order: preserves second normalize on sloped
++  city_floor pixels (y <= 540, n.y < 0.97) and never replaces mix(a, b, 1.0) with b.
+ """
+ 
+ from __future__ import annotations
+ 
++import hashlib
+ import re
+ 
+-_ALLOWED_LIBS = ("daylight", "clear_dusk")
++_PINNED_F_SHA256: dict[str, str] = {
++    "daylight": "d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378",
++    "clear_dusk": "01fbce1ec3ab591e1ca28dbb06c6e46411f6638687c8a4c2bae5d0ae5bff2fdc",
++}
+ 
+ 
+ def _demand(cond: bool, msg: str) -> None:
+@@ -70,6 +81,8 @@
+         "float _e7 = bed(h_4.xz, height_tex);",
+         "metal::float2 step = metal::float2(16.0, 0.0);",
+         "metal::float3 n_30 = metal::normalize(metal::float3(-(dx), 32.0, -(dz)));",
++        "float _e41 = noise(h_4.xz * 0.0059, noise_tex, repeat_samp);",
++        "float _e45 = noise(h_4.xz * 0.023, noise_tex, repeat_samp);",
+         "float _e50 = snow_coverage(h_4.xz, _e7, noise_tex, repeat_samp);",
+         "metal::float3 _e54 = slope_albedo(h_4.xz, metal::min(970.0, _e7), noise_tex, repeat_samp);",
+         "metal::float3 albedo_3 = metal::mix(metal::mix(_e54, metal::float3(0.173, 0.162, 0.161), rock_1), metal::float3(0.73, 0.81, 0.87), _e50);",
+@@ -85,6 +98,13 @@
+ 
+ 
+ def _validate_source_anchors(src: str, lib: str) -> tuple[str, str, str]:
++    actual_sha = hashlib.sha256(src.encode("utf-8")).hexdigest()
++    expected_sha = _PINNED_F_SHA256[lib]
++    _demand(
++        actual_sha == expected_sha,
++        f"input SHA-256 mismatch for {lib}: expected {expected_sha}, got {actual_sha}",
++    )
++
+     _demand("a4_terrain" not in src and "a4_hills" not in src and "a4_city_floor_hit" not in src, "already transformed")
+     _demand("// duo219 F1 on" in src, "input is not F baseline (missing // duo219 F1 on)")
+     _check_const_false_helper(src, "no_direct_sun", r"constant Globals& g")
+@@ -97,7 +117,6 @@
+     else:
+         _demand(day_expr == "0.24f" and clim_expr == "0.0f", "clear_dusk constants drift")
+ 
+-    # Verify architectural_surface(0.0) == false
+     _, _, arch_fn = _extract_function(src, "bool architectural_surface")
+     _demand(
+         "return (((((part == 1.0) || (part == 3.0)) || (part == 3.5)) || (part == 8.0)) || (part == 9.0)) || (part == 85.0);"
+@@ -105,13 +124,11 @@
+         "architectural_surface anchor mismatch",
+     )
+ 
+-    # Verify snow_coverage constants and threshold
+     _demand("constant float SNOW_START = 1340.0;" in src, "SNOW_START constant mismatch")
+     _, _, snow_fn = _extract_function(src, "float snow_coverage")
+     _demand("if (height_1 <= SNOW_START) {\n        return 0.0;\n    }" in snow_fn, "snow_coverage low threshold")
+     _demand("if (height_1 >= 1860.0) {\n        return 1.0;\n    }" in snow_fn, "snow_coverage high threshold")
+ 
+-    # Verify slope_albedo anchor
+     _, _, slope_fn = _extract_function(src, "metal::float3 slope_albedo")
+     _demand(
+         "metal::float3 inland = metal::mix(metal::float3(0.49, 0.355, 0.196), metal::float3(0.086, 0.158, 0.077), metal::smoothstep(1.0, 19.0, height_2));"
+@@ -121,7 +138,6 @@
+         "slope_albedo anchor mismatch",
+     )
+ 
+-    # Verify city_floor exact addressing & bounding box
+     _, _, cf_fn = _extract_function(src, "metal::float3 city_floor")
+     cf_required = [
+         "if (((((p_58.x < 512.0) || (p_58.x > 4550.0)) || (p_58.z < -5600.0)) || (p_58.z > -510.0)) || (p_58.y < 1.0)) {",
+@@ -137,7 +153,6 @@
+     for tok in cf_required:
+         _demand(tok in cf_fn, f"city_floor anchor mismatch: {tok}")
+ 
+-    # Verify rock_face alpine threshold
+     _, _, rf_fn = _extract_function(src, "metal::float3 rock_face")
+     _demand(
+         "float alpine = metal::smoothstep(540.0, 1600.0, p_55.y) * metal::smoothstep(0.018, 0.31, 1.0 - n_23.y);"
+@@ -146,7 +161,6 @@
+         "rock_face anchor mismatch",
+     )
+ 
+-    # Verify resort_sand bounding box is disjoint from city_floor (429.0 < 512.0)
+     _, _, rs_fn = _extract_function(src, "metal::float3 resort_sand")
+     _demand(
+         "if (((((p_53.x < -805.0) || (p_53.x > 429.0)) || (p_53.z < -2410.0)) || (p_53.z > -1210.0)) || (p_53.y > 6.8)) {"
+@@ -154,7 +168,6 @@
+         "resort_sand anchor mismatch",
+     )
+ 
+-    # Verify runway early exit box
+     _, _, rw_fn = _extract_function(src, "metal::float3 runway")
+     _demand(
+         "metal::float2 p_69 = metal::float2(metal::min(metal::abs(q_7.x), metal::abs(q_7.x + cs.x)), metal::abs(q_7.y));"
+@@ -163,7 +176,6 @@
+         "runway early exit anchor mismatch",
+     )
+ 
+-    # Verify crags, ridge_color, hills, street_contact, neighbourhood anchors
+     _, _, crags_fn = _extract_function(src, "metal::float3 crags")
+     _demand(
+         "float fine = 1.0 + ((1.0 - metal::smoothstep(0.7, 6.0, foot)) * ((0.59 * (_e110 - 0.5)) + (0.34 * (_e82 - 0.5))));"
+@@ -198,7 +210,6 @@
+         "neighbourhood anchor mismatch",
+     )
+ 
+-    # Verify landscape terrain branch anchors
+     _, _, ls_fn = _extract_function(src, "metal::float4 landscape")
+     ls_required = [
+         "if ((base_5 && (dist_16 >= 5180.0)) && !(airport_2)) {",
+@@ -211,7 +222,6 @@
+     for tok in ls_required:
+         _demand(tok in ls_fn, f"landscape terrain anchor mismatch: {tok}")
+ 
+-    # Verify entry points
+     _, _, ridge_fs = _extract_function(src, "fragment ridge_fsOutput ridge_fs")
+     _demand(
+         "metal::float4 _e1 = hills(s_5, g, noise_tex, repeat_samp, twilight_map, sky_volume, nativeScene, surfaceColors, blocks, _buffer_sizes);"
+@@ -266,34 +276,21 @@
+         float _e25 = bed(h_4.xz - step.yx, height_tex);
+         float dz = _e21 - _e25;
+         metal::float3 n_30 = metal::normalize(metal::float3(-(dx), 32.0, -(dz)));
++        float rock_1 = metal::smoothstep(0.1, 0.58, 1.0 - n_30.y);
++        float _e41 = noise(h_4.xz * 0.0059, noise_tex, repeat_samp);
++        float _e45 = noise(h_4.xz * 0.023, noise_tex, repeat_samp);
++        float variation_1 = _e41 + (0.46 * _e45);
++        float _e50 = snow_coverage(h_4.xz, _e7, noise_tex, repeat_samp);
++        float _h2 = metal::min(970.0, _e7);
++        metal::float3 inland = metal::mix(metal::float3(0.49, 0.355, 0.196), metal::float3(0.086, 0.158, 0.077), metal::smoothstep(1.0, 19.0, _h2));
++        metal::float3 _e54 = metal::mix(inland, metal::float3(0.185, 0.168, 0.156), metal::smoothstep(720.0, 1090.0, _h2));
++        metal::float3 albedo_3 = metal::mix(metal::mix(_e54, metal::float3(0.173, 0.162, 0.161), rock_1), metal::float3(0.73, 0.81, 0.87), _e50);
+         metal::float4 _e67 = g.sun;
+         float sun_2 = sat(metal::dot(n_30, _e67.xyz));
+-        float urban = ((_e7 > 0.2) && (_e7 < 90.0)) ? (1.0 - metal::smoothstep(0.71, 1.22, metal::length((h_4.xz - metal::float2(2160.0, -2430.0)) / metal::float2(1730.0, 3370.0)))) : 0.0;
+-        if (urban >= 1.0) {{
+-            float _e174 = noise(h_4.xz * 0.013, noise_tex, repeat_samp);
+-            float _e178 = noise(h_4.xz * 0.09, noise_tex, repeat_samp);
+-            float block = _e174 + (0.38 * _e178);
+-            metal::float3 paving = metal::mix(metal::float3(0.071, 0.117, 0.104), metal::float3(0.262, 0.269, 0.271), metal::smoothstep(0.24, 0.66, block));
+-            shade = paving * (0.31 + (0.61 * sun_2));
+-        }} else {{
+-            float _e41 = noise(h_4.xz * 0.0059, noise_tex, repeat_samp);
+-            float _e45 = noise(h_4.xz * 0.023, noise_tex, repeat_samp);
+-            float variation_1 = _e41 + (0.46 * _e45);
+-            float _e50 = snow_coverage(h_4.xz, _e7, noise_tex, repeat_samp);
+-            metal::float3 albedo_3 = metal::float3(0.73, 0.81, 0.87);
+-            if (_e50 < 1.0) {{
+-                float rock_1 = metal::smoothstep(0.1, 0.58, 1.0 - n_30.y);
+-                metal::float3 base_albedo = metal::float3(0.173, 0.162, 0.161);
+-                if (rock_1 < 1.0) {{
+-                    float _h2 = metal::min(970.0, _e7);
+-                    metal::float3 inland = metal::mix(metal::float3(0.49, 0.355, 0.196), metal::float3(0.086, 0.158, 0.077), metal::smoothstep(1.0, 19.0, _h2));
+-                    metal::float3 _e54 = metal::mix(inland, metal::float3(0.185, 0.168, 0.156), metal::smoothstep(720.0, 1090.0, _h2));
+-                    base_albedo = metal::mix(_e54, metal::float3(0.173, 0.162, 0.161), rock_1);
+-                }}
+-                albedo_3 = metal::mix(base_albedo, metal::float3(0.73, 0.81, 0.87), _e50);
+-            }}
+-            metal::float3 _e120 = sunColor(g);
+-            shade = (albedo_3 * (metal::float3(0.145, 0.194, 0.25) + (_e120 * sun_2))) * (0.73 + (0.39 * variation_1));
++        metal::float3 _e120 = sunColor(g);
++        shade = (albedo_3 * (metal::float3(0.145, 0.194, 0.25) + (_e120 * sun_2))) * (0.73 + (0.39 * variation_1));
++        if ((_e7 > 0.2) && (_e7 < 90.0)) {{
++            float urban = 1.0 - metal::smoothstep(0.71, 1.22, metal::length((h_4.xz - metal::float2(2160.0, -2430.0)) / metal::float2(1730.0, 3370.0)));
+             if (urban > 0.0) {{
+                 float _e174 = noise(h_4.xz * 0.013, noise_tex, repeat_samp);
+                 float _e178 = noise(h_4.xz * 0.09, noise_tex, repeat_samp);
+@@ -456,37 +453,28 @@
+ ) {{
+     metal::float3 stone = {{}};
+     float _e13 = noise((p_54.xz + metal::float2(p_54.y * 0.16, p_54.y * 0.1)) * 0.015, noise_tex, repeat_samp);
+-    metal::float4 snow = metal::float4(0.0);
+-    bool has_snow = p_54.y > SNOW_START;
+-    if (has_snow) {{
+-        snow = snowpack(p_54, n_22, _e13, noise_tex, repeat_samp);
+-    }}
+-    if (has_snow && (snow.w >= 1.0)) {{
+-        return snow.xyz;
+-    }}
+     float _e17 = noise(p_54.xz * 0.0024, noise_tex, repeat_samp);
+     float rock_2 = metal::smoothstep(0.166, 0.51, (1.0 - n_22.y) + (0.163 * _e13));
+-    metal::float3 grass_lit = metal::float3(0.0);
+-    if (rock_2 < 1.0) {{
+-        metal::float3 grass = metal::mix(metal::float3(0.082, 0.123, 0.051), metal::float3(0.011, 0.056, 0.033), metal::smoothstep(0.39, 0.66, (0.4 * _e13) + (0.6 * _e17)));
+-        float tree_w = metal::smoothstep(0.09, 0.38, _e13) * (1.0 - metal::smoothstep(700.0, 1120.0, p_54.y));
+-        float trees = 0.87 + (0.29 * _e17);
+-        if (tree_w > 0.0) {{
+-            float _e65 = noise((p_54.xz * 0.049) + metal::float2(_e17, 0.08 * p_54.y), noise_tex, repeat_samp);
+-            trees = metal::mix(trees, 0.49 + (0.92 * _e65), tree_w);
+-        }}
+-        grass_lit = grass * trees;
+-    }}
+-    metal::float3 ridge_3 = grass_lit;
++    metal::float3 grass = metal::mix(metal::float3(0.082, 0.123, 0.051), metal::float3(0.011, 0.056, 0.033), metal::smoothstep(0.39, 0.66, (0.4 * _e13) + (0.6 * _e17)));
++    float tree_w = metal::smoothstep(0.09, 0.38, _e13) * (1.0 - metal::smoothstep(700.0, 1120.0, p_54.y));
++    float trees = 0.87 + (0.29 * _e17);
++    if (tree_w > 0.0) {{
++        float _e65 = noise((p_54.xz * 0.049) + metal::float2(_e17, 0.08 * p_54.y), noise_tex, repeat_samp);
++        trees = metal::mix(trees, 0.49 + (0.92 * _e65), tree_w);
++    }}
++    metal::float3 ridge_3 = grass * trees;
+     if (rock_2 > 0.0) {{
+         metal::float4 _e46 = g.origin;
+         metal::float4 _e51 = g.eye;
+         float scale_1 = metal::length((p_54 - _e46.xyz) - _e51.xyz) * 0.0013;
+         metal::float3 _e86 = a4_crags(p_54, scale_1, noise_tex, repeat_samp);
+-        metal::float3 crag_lit = _e86 * ((0.65 + (0.48 * _e13)) + (0.31 * _e17));
+-        ridge_3 = (rock_2 >= 1.0) ? crag_lit : metal::mix(grass_lit, crag_lit, rock_2);
+-    }}
+-    stone = has_snow ? metal::mix(ridge_3, snow.xyz, snow.w) : ridge_3;
++        ridge_3 = metal::mix(ridge_3, _e86 * ((0.65 + (0.48 * _e13)) + (0.31 * _e17)), rock_2);
++    }}
++    stone = ridge_3;
++    if (p_54.y > SNOW_START) {{
++        metal::float4 _e100 = snowpack(p_54, n_22, _e13, noise_tex, repeat_samp);
++        stone = metal::mix(ridge_3, _e100.xyz, _e100.w);
++    }}
+     metal::float3 _e117 = resort_sand(metal::mix(metal::float3(0.5, 0.376, 0.198), stone, metal::smoothstep(0.55, 5.8, p_54.y + (2.0 * _e17))), p_54, n_22, noise_tex, repeat_samp);
+     return _e117;
+ }}
+@@ -676,6 +664,13 @@
+     }}
+     bool city_hit = a4_city_floor_hit(p_72, g, blocks);
+     if (city_hit && (p_72.y <= 540.0)) {{
++        if (n_27.y < 0.97) {{
++            float _e1088 = fbm((p_72.xz + metal::float2(p_72.y * 0.21, p_72.y * 0.14)) * 0.026, noise_tex, repeat_samp);
++            float rock_3 = metal::smoothstep(0.196, 0.517, (1.0 - n_27.y) + (0.16 * _e1088));
++            if ((rock_3 * 1.0) > 0.001) {{
++                n_27 = metal::normalize(metal::mix(n_27, n_27, rock_3 * 1.0));
++            }}
++        }}
+         vis_3 = vis_3 * (1.0 - (0.97 * s_22.paint.w));
+         float contact_vis = a4_street_vis(p_72, dist_16, blocks);
+         float _e75 = slab_finish(p_72.xz, footprint_1, noise_tex, repeat_samp);
+@@ -854,10 +849,10 @@
+ 
+ 
+ def transform(src: str, lib: str) -> str:
+-    """Apply A4 terrain & reflected-terrain fast-path to F `daylight`/`clear_dusk` MSL."""
++    """Apply revised A4 terrain & reflected-terrain fast-path to frozen R2 F MSL."""
+     if not isinstance(src, str) or not isinstance(lib, str):
+         raise TypeError("src and lib must be str")
+-    if lib not in _ALLOWED_LIBS:
++    if lib not in _PINNED_F_SHA256:
+         return src
+ 
+     day_expr, clim_expr, tr_clim = _validate_source_anchors(src, lib)

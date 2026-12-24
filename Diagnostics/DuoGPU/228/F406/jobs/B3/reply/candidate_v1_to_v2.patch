@@ -1,0 +1,641 @@
+--- jobs/B3/candidate.py
++++ jobs/B3/reply/candidate.py
+@@ -1,19 +1,32 @@
+-"""DuoGPU 228 F4-6 B3: Main-view (facade_fs) SIMD homogeneous fast paths & thread collaboration.
+-
+-Pure, side-effect-free transformation `transform(src: str, lib: str) -> str` on frozen F sources.
+-Only transforms `daylight` and `clear_dusk`; returns all other libraries unchanged.
++"""DuoGPU 228 F4-6 B3 (Rework v2): Main-view (facade_fs) 6-class SIMD homogeneous fast paths only.
++
++Pure, side-effect-free transformation `transform(src: str, lib: str) -> str` on frozen 227 R2 F sources.
++- Strictly binds target library name (`daylight` / `clear_dusk`) to exact full-file R2 F SHA-256.
++- Rejects wrong library, R3, truncated files, any mutation, re-applied / chained inputs.
++- Returns all other bare library names unchanged (passthrough).
++- Modifies ONLY `f1_forward` (plus 3 dedicated RT-free helpers) with 1 `simd_broadcast_first` + 1 `simd_all`.
++- Leaves F's `blocks[]` indexing, `bed`, `town_sun`, `ridge_eclipse`, `building_eclipse`,
++  `street_contact`, `ground_radiance`, `land_radiance`, `f1_landscape`, and all 52 other entry points untouched.
+ """
+ 
+ from __future__ import annotations
+ 
++import hashlib
+ import re
+ 
+-_TARGET_LIBS = frozenset({"daylight", "clear_dusk"})
++_FROZEN_F_SHA256 = {
++    "daylight": "d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378",
++    "clear_dusk": "01fbce1ec3ab591e1ca28dbb06c6e46411f6638687c8a4c2bae5d0ae5bff2fdc",
++}
++_EXPECTED_SUN_W = {
++    "daylight": "g.sun.w",
++    "clear_dusk": "0.24f",
++}
+ 
+ 
+ def _demand(cond: bool, msg: str) -> None:
+     if not cond:
+-        raise ValueError(f"B3 anchor check failed: {msg}")
++        raise ValueError(f"B3 v2 gate failed: {msg}")
+ 
+ 
+ def _extract_function(src: str, sig: str) -> str:
+@@ -30,378 +43,13 @@
+             depth -= 1
+             if depth == 0:
+                 return src[start : idx + 1]
+-    raise ValueError(f"B3 anchor check failed: unclosed function '{sig}'")
++    raise ValueError(f"B3 v2 gate failed: unclosed function '{sig}'")
+ 
+ 
+ def _replace_once(text: str, old: str, new: str, label: str) -> str:
+     count = text.count(old)
+     _demand(count == 1, f"{label}: expected 1 match, found {count}")
+     return text.replace(old, new, 1)
+-
+-
+-def _build_f1_b3_bed(bed_fn: str) -> str:
+-    old = """    metal::int2 m = static_cast<metal::int2>(uv_5);
+-    metal::float2 d_6 = metal::fract(uv_5);
+-    metal::float4 _e25 = height_tex.read(metal::uint2(m), 0);
+-    float a_11 = _e25.x;
+-    metal::float4 _e33 = height_tex.read(metal::uint2(m + metal::int2(1, 0)), 0);
+-    float b_3 = _e33.x;
+-    metal::float4 _e41 = height_tex.read(metal::uint2(m + metal::int2(0, 1)), 0);
+-    float c_25 = _e41.x;
+-    metal::float4 _e48 = height_tex.read(metal::uint2(m + metal::int2(1)), 0);
+-    float e = _e48.x;"""
+-    new = """    metal::int2 m = static_cast<metal::int2>(uv_5);
+-    metal::float2 d_6 = metal::fract(uv_5);
+-    bool _b3_ok = metal::isfinite(uv_5.x) && metal::isfinite(uv_5.y) && (m.x >= 0) && (m.y >= 0);
+-    uint _b3_mx = static_cast<uint>(m.x);
+-    uint _b3_my = static_cast<uint>(m.y);
+-    uint _b3_mx0 = metal::simd_broadcast_first(_b3_mx);
+-    uint _b3_my0 = metal::simd_broadcast_first(_b3_my);
+-    float a_11 = 0.0;
+-    float b_3 = 0.0;
+-    float c_25 = 0.0;
+-    float e = 0.0;
+-    if (metal::simd_all(_b3_ok && (_b3_mx == _b3_mx0) && (_b3_my == _b3_my0))) {
+-        metal::uint2 _b3_um = metal::uint2(_b3_mx0, _b3_my0);
+-        if (metal::simd_is_first()) {
+-            a_11 = height_tex.read(_b3_um, 0).x;
+-            b_3 = height_tex.read(_b3_um + metal::uint2(1u, 0u), 0).x;
+-            c_25 = height_tex.read(_b3_um + metal::uint2(0u, 1u), 0).x;
+-            e = height_tex.read(_b3_um + metal::uint2(1u, 1u), 0).x;
+-        }
+-        a_11 = metal::simd_broadcast_first(a_11);
+-        b_3 = metal::simd_broadcast_first(b_3);
+-        c_25 = metal::simd_broadcast_first(c_25);
+-        e = metal::simd_broadcast_first(e);
+-    } else {
+-        metal::float4 _e25 = height_tex.read(metal::uint2(m), 0);
+-        a_11 = _e25.x;
+-        metal::float4 _e33 = height_tex.read(metal::uint2(m + metal::int2(1, 0)), 0);
+-        b_3 = _e33.x;
+-        metal::float4 _e41 = height_tex.read(metal::uint2(m + metal::int2(0, 1)), 0);
+-        c_25 = _e41.x;
+-        metal::float4 _e48 = height_tex.read(metal::uint2(m + metal::int2(1)), 0);
+-        e = _e48.x;
+-    }"""
+-    fn = _replace_once(bed_fn, "float bed(", "inline float f1_b3_bed(", "bed sig")
+-    fn = _replace_once(fn, old, new, "bed body")
+-    return fn
+-
+-
+-def _build_f1_b3_ground_radiance(gr_fn: str) -> str:
+-    fn = _replace_once(
+-        gr_fn,
+-        "metal::float3 ground_radiance(",
+-        "inline metal::float3 f1_b3_ground_radiance(",
+-        "ground_radiance sig",
+-    )
+-    fn = _replace_once(
+-        fn,
+-        "float _e70 = bed(p_14.xz, height_tex);",
+-        "float _e70 = f1_b3_bed(p_14.xz, height_tex);",
+-        "ground_radiance bed call",
+-    )
+-    return fn
+-
+-
+-def _build_f1_b3_land_radiance(lr_fn: str) -> str:
+-    fn = _replace_once(
+-        lr_fn,
+-        "metal::float3 land_radiance(",
+-        "inline metal::float3 f1_b3_land_radiance(",
+-        "land_radiance sig",
+-    )
+-    fn = _replace_once(
+-        fn,
+-        "metal::float3 _e9 = ground_radiance(albedo_1, p_15, n_4, dist_1, sunlit_1, part_2, transfer_1, 1.0, 1.0, g, height_tex);",
+-        "metal::float3 _e9 = f1_b3_ground_radiance(albedo_1, p_15, n_4, dist_1, sunlit_1, part_2, transfer_1, 1.0, 1.0, g, height_tex);",
+-        "land_radiance ground_radiance call",
+-    )
+-    return fn
+-
+-
+-def _build_f1_b3_town_sun(ts_fn: str) -> str:
+-    m = re.search(
+-        r"    metal::uint2 cell_1 = static_cast<metal::uint2>\(\(p_24\.xz \+ metal::float2\(24576\.0\)\) / metal::float2\(64\.0\)\);\n"
+-        r"    float _e30 = blocks\[cell_1\.x \+ \(768u \* cell_1\.y\)\]\.z;\n"
+-        r"    uint limits = static_cast<uint>\(_e30\);\n"
+-        r"    float _e39 = (g\.sun\.w|0\.24f);\n"
+-        r"    uint packed_1 = \(_e39 > 0\.5\) \? \(limits & 4095u\) : \(limits >> 12u\);\n"
+-        r"    if \(p_24\.y >= \(static_cast<float>\(packed_1\) - 8\.0\)\) \{\n"
+-        r"        return 1\.0;\n"
+-        r"    \}",
+-        ts_fn,
+-    )
+-    _demand(m is not None, "town_sun cell/limit block")
+-    sun_w_expr = m.group(1)
+-    new_block = (
+-        "    metal::uint2 cell_1 = static_cast<metal::uint2>((p_24.xz + metal::float2(24576.0)) / metal::float2(64.0));\n"
+-        "    uint _b3_cell = cell_1.x + (768u * cell_1.y);\n"
+-        "    bool _b3_in = (metal::abs(p_24.x) < 24576.0) && (metal::abs(p_24.z) < 24576.0) && (_b3_cell < 589824u);\n"
+-        "    uint _b3_cell0 = metal::simd_broadcast_first(_b3_cell);\n"
+-        "    float _e30 = 0.0;\n"
+-        "    if (metal::simd_all(_b3_in && (_b3_cell == _b3_cell0))) {\n"
+-        "        if (metal::simd_is_first()) {\n"
+-        "            _e30 = blocks[_b3_cell0].z;\n"
+-        "        }\n"
+-        "        _e30 = metal::simd_broadcast_first(_e30);\n"
+-        "    } else {\n"
+-        "        _e30 = blocks[_b3_cell].z;\n"
+-        "    }\n"
+-        "    uint limits = static_cast<uint>(_e30);\n"
+-        f"    float _e39 = {sun_w_expr};\n"
+-        "    uint packed_1 = (_e39 > 0.5) ? (limits & 4095u) : (limits >> 12u);\n"
+-        "    float _b3_roof = static_cast<float>(packed_1) - 8.0;\n"
+-        "    if (metal::simd_all(p_24.y >= _b3_roof)) {\n"
+-        "        return 1.0;\n"
+-        "    }\n"
+-        "    if (p_24.y >= _b3_roof) {\n"
+-        "        return 1.0;\n"
+-        "    }"
+-    )
+-    fn = _replace_once(ts_fn, "float town_sun(", "inline float f1_b3_town_sun(", "town_sun sig")
+-    fn = _replace_once(fn, m.group(0), new_block, "town_sun body")
+-    return fn
+-
+-
+-def _build_f1_b3_ridge_eclipse(re_fn: str) -> str:
+-    m = re.search(
+-        r"            float _e38 = g\.canopy_origin\.x;\n"
+-        r"            metal::float4 h_7 = blocks\[\(static_cast<uint>\(_e38\) - 16384u\) \+ static_cast<uint>\(cell_2\.x \+ \(128 \* cell_2\.y\)\)\];\n"
+-        r"            float _e57 = (g\.sun\.w|0\.24f);\n"
+-        r"            if \(p_32\.y >= \(\(_e57 > 0\.5\) \? h_7\.x : h_7\.y\)\) \{\n"
+-        r"                return 0\.0;\n"
+-        r"            \}",
+-        re_fn,
+-    )
+-    _demand(m is not None, "ridge_eclipse cell block")
+-    sun_w_expr = m.group(1)
+-    new_block = (
+-        "            float _e38 = g.canopy_origin.x;\n"
+-        "            uint _b3_rcell = static_cast<uint>(cell_2.x + (128 * cell_2.y));\n"
+-        "            bool _b3_rok = metal::isfinite(p_32.x) && metal::isfinite(p_32.z) && (_b3_rcell < 16384u);\n"
+-        "            uint _b3_rcell0 = metal::simd_broadcast_first(_b3_rcell);\n"
+-        "            metal::float4 h_7 = metal::float4(0.0);\n"
+-        "            if (metal::simd_all(_b3_rok && (_b3_rcell == _b3_rcell0))) {\n"
+-        "                if (metal::simd_is_first()) {\n"
+-        "                    h_7 = blocks[(static_cast<uint>(_e38) - 16384u) + _b3_rcell0];\n"
+-        "                }\n"
+-        "                h_7 = metal::simd_broadcast_first(h_7);\n"
+-        "            } else {\n"
+-        "                h_7 = blocks[(static_cast<uint>(_e38) - 16384u) + _b3_rcell];\n"
+-        "            }\n"
+-        f"            float _e57 = {sun_w_expr};\n"
+-        "            float _b3_rceil = (_e57 > 0.5) ? h_7.x : h_7.y;\n"
+-        "            if (metal::simd_all(p_32.y >= _b3_rceil)) {\n"
+-        "                return 0.0;\n"
+-        "            }\n"
+-        "            if (p_32.y >= _b3_rceil) {\n"
+-        "                return 0.0;\n"
+-        "            }"
+-    )
+-    fn = _replace_once(
+-        re_fn, "float ridge_eclipse(", "inline float f1_b3_ridge_eclipse(", "ridge_eclipse sig"
+-    )
+-    fn = _replace_once(fn, m.group(0), new_block, "ridge_eclipse body")
+-    return fn
+-
+-
+-def _build_f1_b3_building_eclipse(be_fn: str) -> str:
+-    old = """    float _e1 = ridge_eclipse(p_33, g, repeat_samp, ridge_mask, blocks, _buffer_sizes);
+-    float _e7 = g.optics.x;
+-    if ((_e1 <= 0.0) || (_e7 < 0.5)) {
+-        return _e1;
+-    }
+-    float _e14 = bed(p_33.xz, height_tex);
+-    float rise_1 = p_33.y - metal::max(0.0, _e14);
+-    if (rise_1 <= 1.5) {
+-        return _e1;
+-    }"""
+-    new = """    float _e1 = f1_b3_ridge_eclipse(p_33, g, repeat_samp, ridge_mask, blocks, _buffer_sizes);
+-    float _e7 = g.optics.x;
+-    if (metal::simd_all((_e1 <= 0.0) || (_e7 < 0.5))) {
+-        return _e1;
+-    }
+-    if ((_e1 <= 0.0) || (_e7 < 0.5)) {
+-        return _e1;
+-    }
+-    float _e14 = f1_b3_bed(p_33.xz, height_tex);
+-    float rise_1 = p_33.y - metal::max(0.0, _e14);
+-    if (metal::simd_all(rise_1 <= 1.5)) {
+-        return _e1;
+-    }
+-    if (rise_1 <= 1.5) {
+-        return _e1;
+-    }"""
+-    fn = _replace_once(
+-        be_fn,
+-        "float building_eclipse(",
+-        "inline float f1_b3_building_eclipse(",
+-        "building_eclipse sig",
+-    )
+-    fn = _replace_once(fn, old, new, "building_eclipse body")
+-    return fn
+-
+-
+-def _build_f1_b3_street_contact(sc_fn: str) -> str:
+-    old = """    metal::uint2 tile_2 = static_cast<metal::uint2>((p_29.xz + metal::float2(24576.0)) / metal::float2(64.0));
+-    metal::float4 h_6 = blocks[tile_2.x + (768u * tile_2.y)];
+-    bool loop_init_6 = true;
+-    while(true) {
+-        if (!loop_init_6) {
+-            uint _e183 = j_1;
+-            j_1 = _e183 + 1u;
+-        }
+-        loop_init_6 = false;
+-        uint _e43 = j_1;
+-        if (_e43 < static_cast<uint>(h_6.y)) {
+-        } else {
+-            break;
+-        }
+-        {
+-            uint _e50 = j_1;
+-            uint index_3 = static_cast<uint>(h_6.x) + (3u * _e50);
+-            metal::float4 b_7 = blocks[index_3];
+-            float _e61 = blocks[index_3 + 2u].w;
+-            if (_e61 < 0.0) {
+-                continue;
+-            }
+-            metal::float4 halfSize = blocks[index_3 + 1u];
+-            metal::float2 u_6 = metal::float2(b_7.w, halfSize.w);
+-            metal::float2 q_16 = p_29.xz - b_7.xz;
+-            metal::float2 along = metal::float2(metal::dot(q_16, u_6), metal::dot(q_16, metal::float2(-(u_6.y), u_6.x)));
+-            metal::float2 gap = metal::max(metal::abs(along) - halfSize.xz, metal::float2(0.0));
+-            float above_1 = (p_29.y - b_7.y) - halfSize.y;
+-            float below = (b_7.y - halfSize.y) - p_29.y;
+-            float weight = (1.0 - metal::smoothstep(0.0, 1.2, above_1)) * (1.0 - metal::smoothstep(1.0, 4.0, below));
+-            float edge_3 = metal::max(gap.x, gap.y);
+-            float key = metal::fract(metal::dot(b_7.xz, metal::float2(0.1721, 0.2941)));
+-            float apron = ((halfSize.y > 6.0) || (metal::min(halfSize.x, halfSize.z) > 10.0)) ? (3.85 + (key * 0.78)) : (1.22 + (key * 0.94));
+-            float path_1 = (1.0 - metal::smoothstep(apron - 0.25, apron + 0.31, edge_3)) * weight;
+-            float _e144 = paved;
+-            paved = metal::max(_e144, path_1);
+-            float width_1 = 2.46 + (key * 0.97);
+-            float garden = (1.0 - metal::smoothstep(width_1 - 0.38, width_1, edge_3)) * weight;
+-            float _e156 = planted;
+-            planted = metal::max(_e156, garden * (0.52 + (0.48 * key)));
+-            float reach_8 = metal::clamp(halfSize.y * 0.49, 1.65, 4.99);
+-            float _e169 = visibility;
+-            float _e174 = sat(metal::length(gap) / reach_8);
+-            float _e177 = sq(1.0 - _e174);
+-            visibility = metal::min(_e169, 1.0 - ((0.61 * weight) * _e177));
+-        }
+-        LOOP_IS_BOUNDED
+-    }"""
+-    new = """    metal::uint2 tile_2 = static_cast<metal::uint2>((p_29.xz + metal::float2(24576.0)) / metal::float2(64.0));
+-    uint _b3_tile = tile_2.x + (768u * tile_2.y);
+-    bool _b3_tok = (metal::abs(p_29.x) < 24576.0) && (metal::abs(p_29.z) < 24576.0) && (_b3_tile < 589824u);
+-    uint _b3_tile0 = metal::simd_broadcast_first(_b3_tile);
+-    if (metal::simd_all(_b3_tok && (_b3_tile == _b3_tile0))) {
+-        metal::float4 h_6 = metal::float4(0.0);
+-        if (metal::simd_is_first()) {
+-            h_6 = blocks[_b3_tile0];
+-        }
+-        h_6 = metal::simd_broadcast_first(h_6);
+-        uint _b3_base = static_cast<uint>(h_6.x);
+-        uint _b3_cnt = static_cast<uint>(h_6.y);
+-        for (uint _b3_j = 0u; _b3_j < _b3_cnt; ++_b3_j) {
+-            uint index_3 = _b3_base + (3u * _b3_j);
+-            metal::float4 b_7 = metal::float4(0.0);
+-            float _e61 = 0.0;
+-            if (metal::simd_is_first()) {
+-                b_7 = blocks[index_3];
+-                _e61 = blocks[index_3 + 2u].w;
+-            }
+-            _e61 = metal::simd_broadcast_first(_e61);
+-            if (_e61 < 0.0) {
+-                continue;
+-            }
+-            b_7 = metal::simd_broadcast_first(b_7);
+-            metal::float4 halfSize = metal::float4(0.0);
+-            if (metal::simd_is_first()) {
+-                halfSize = blocks[index_3 + 1u];
+-            }
+-            halfSize = metal::simd_broadcast_first(halfSize);
+-            metal::float2 u_6 = metal::float2(b_7.w, halfSize.w);
+-            metal::float2 q_16 = p_29.xz - b_7.xz;
+-            metal::float2 along = metal::float2(metal::dot(q_16, u_6), metal::dot(q_16, metal::float2(-(u_6.y), u_6.x)));
+-            metal::float2 gap = metal::max(metal::abs(along) - halfSize.xz, metal::float2(0.0));
+-            float above_1 = (p_29.y - b_7.y) - halfSize.y;
+-            float below = (b_7.y - halfSize.y) - p_29.y;
+-            float weight = (1.0 - metal::smoothstep(0.0, 1.2, above_1)) * (1.0 - metal::smoothstep(1.0, 4.0, below));
+-            float edge_3 = metal::max(gap.x, gap.y);
+-            float key = metal::fract(metal::dot(b_7.xz, metal::float2(0.1721, 0.2941)));
+-            float apron = ((halfSize.y > 6.0) || (metal::min(halfSize.x, halfSize.z) > 10.0)) ? (3.85 + (key * 0.78)) : (1.22 + (key * 0.94));
+-            float path_1 = (1.0 - metal::smoothstep(apron - 0.25, apron + 0.31, edge_3)) * weight;
+-            float _e144 = paved;
+-            paved = metal::max(_e144, path_1);
+-            float width_1 = 2.46 + (key * 0.97);
+-            float garden = (1.0 - metal::smoothstep(width_1 - 0.38, width_1, edge_3)) * weight;
+-            float _e156 = planted;
+-            planted = metal::max(_e156, garden * (0.52 + (0.48 * key)));
+-            float reach_8 = metal::clamp(halfSize.y * 0.49, 1.65, 4.99);
+-            float _e169 = visibility;
+-            float _e174 = sat(metal::length(gap) / reach_8);
+-            float _e177 = sq(1.0 - _e174);
+-            visibility = metal::min(_e169, 1.0 - ((0.61 * weight) * _e177));
+-        }
+-    } else {
+-        metal::float4 h_6 = blocks[_b3_tile];
+-        bool loop_init_6 = true;
+-        while(true) {
+-            if (!loop_init_6) {
+-                uint _e183 = j_1;
+-                j_1 = _e183 + 1u;
+-            }
+-            loop_init_6 = false;
+-            uint _e43 = j_1;
+-            if (_e43 < static_cast<uint>(h_6.y)) {
+-            } else {
+-                break;
+-            }
+-            {
+-                uint _e50 = j_1;
+-                uint index_3 = static_cast<uint>(h_6.x) + (3u * _e50);
+-                metal::float4 b_7 = blocks[index_3];
+-                float _e61 = blocks[index_3 + 2u].w;
+-                if (_e61 < 0.0) {
+-                    continue;
+-                }
+-                metal::float4 halfSize = blocks[index_3 + 1u];
+-                metal::float2 u_6 = metal::float2(b_7.w, halfSize.w);
+-                metal::float2 q_16 = p_29.xz - b_7.xz;
+-                metal::float2 along = metal::float2(metal::dot(q_16, u_6), metal::dot(q_16, metal::float2(-(u_6.y), u_6.x)));
+-                metal::float2 gap = metal::max(metal::abs(along) - halfSize.xz, metal::float2(0.0));
+-                float above_1 = (p_29.y - b_7.y) - halfSize.y;
+-                float below = (b_7.y - halfSize.y) - p_29.y;
+-                float weight = (1.0 - metal::smoothstep(0.0, 1.2, above_1)) * (1.0 - metal::smoothstep(1.0, 4.0, below));
+-                float edge_3 = metal::max(gap.x, gap.y);
+-                float key = metal::fract(metal::dot(b_7.xz, metal::float2(0.1721, 0.2941)));
+-                float apron = ((halfSize.y > 6.0) || (metal::min(halfSize.x, halfSize.z) > 10.0)) ? (3.85 + (key * 0.78)) : (1.22 + (key * 0.94));
+-                float path_1 = (1.0 - metal::smoothstep(apron - 0.25, apron + 0.31, edge_3)) * weight;
+-                float _e144 = paved;
+-                paved = metal::max(_e144, path_1);
+-                float width_1 = 2.46 + (key * 0.97);
+-                float garden = (1.0 - metal::smoothstep(width_1 - 0.38, width_1, edge_3)) * weight;
+-                float _e156 = planted;
+-                planted = metal::max(_e156, garden * (0.52 + (0.48 * key)));
+-                float reach_8 = metal::clamp(halfSize.y * 0.49, 1.65, 4.99);
+-                float _e169 = visibility;
+-                float _e174 = sat(metal::length(gap) / reach_8);
+-                float _e177 = sq(1.0 - _e174);
+-                visibility = metal::min(_e169, 1.0 - ((0.61 * weight) * _e177));
+-            }
+-            LOOP_IS_BOUNDED
+-        }
+-    }"""
+-    fn = _replace_once(
+-        sc_fn,
+-        "metal::float3 street_contact(",
+-        "inline metal::float3 f1_b3_street_contact(",
+-        "street_contact sig",
+-    )
+-    fn = _replace_once(fn, old, new, "street_contact body")
+-    return fn
+ 
+ 
+ def _build_f1_b3_kovik_helpers(kv_fn: str) -> str:
+@@ -446,12 +94,6 @@
+     return metal::mix(_e250, metal::mix(aperture, sash, wood_1), mask_3);"""
+     _demand(kv_fn.count(tile_anchor) == 1, "kovik_surface tile block")
+     _demand(kv_fn.count(masonry_anchor) == 1, "kovik_surface masonry block")
+-    masonry_body = _replace_once(
+-        masonry_anchor,
+-        "metal::float3 _e250 = land_radiance(",
+-        "metal::float3 _e250 = f1_b3_land_radiance(",
+-        "kovik masonry land_radiance",
+-    )
+     tile_fn = """inline metal::float3 f1_b3_kovik_tile(
+     metal::float3 albedo_2,
+     metal::float3 p_45,
+@@ -471,7 +113,7 @@
+     float detail_1 = 1.0 - metal::smoothstep(0.07, 0.38, fp_9);
+     float _e45 = noise(metal::floor(metal::float2(u_9 * 2.9, p_45.y * 4.6)), noise_tex, repeat_samp);
+     float tile_3 = metal::mix(1.0, ((0.88 + (0.23 * _e45)) - (0.16 * (1.0 - metal::smoothstep(0.02, 0.13, seam_2)))) + (0.1 * metal::smoothstep(0.3, 0.5, rib_1)), detail_1);
+-    metal::float3 _e67 = f1_b3_land_radiance(albedo_2 * tile_3, p_45, n_15, d_3, sun_3, 3.5, albedo_2, g, height_tex);
++    metal::float3 _e67 = land_radiance(albedo_2 * tile_3, p_45, n_15, d_3, sun_3, 3.5, albedo_2, g, height_tex);
+     return _e67;
+ }"""
+     masonry_fn = f"""inline metal::float3 f1_b3_kovik_masonry(
+@@ -489,7 +131,7 @@
+ ) {{
+     metal::float2 tangent_1 = metal::normalize(metal::float2(n_15.z, -(n_15.x)) + metal::float2(0.00001));
+     float u_9 = metal::dot(p_45.xz, tangent_1);
+-{masonry_body}
++{masonry_anchor}
+ }}"""
+     return tile_fn + "\n\n" + masonry_fn
+ 
+@@ -551,11 +193,16 @@
+ }"""
+ 
+ 
+-def _transform_f1_forward(fwd_fn: str) -> str:
+-    m = re.search(r"                float _e2486 = (g\.sun\.w|0\.24f);\n", fwd_fn)
+-    _demand(m is not None, "f1_forward metal sun.w anchor")
+-    sun_w_expr = m.group(1)
+-
++def _transform_f1_forward(fwd_fn: str, lib: str) -> str:
++    sun_w_expr = _EXPECTED_SUN_W[lib]
++    _demand(
++        fwd_fn.count(f"                float _e2486 = {sun_w_expr};\n") == 1,
++        f"f1_forward sun.w mismatch for {lib}",
++    )
++    _demand(
++        fwd_fn.count("                    finish = _e2519 * 0.78;\n") == 1,
++        "f1_forward roof 34 constant anchor",
++    )
+     entry_anchor = "    metal::float3 finish = {};\n    if ((s_22.paint.w >= 47.0) && (s_22.paint.w <= 53.0)) {"
+     fast_block = f"""    metal::float3 finish = {{}};
+     uint _b3_wbits = as_type<uint>(s_22.paint.w);
+@@ -567,7 +214,7 @@
+         bool _b3_done = false;
+         if (((_b3_w0 >= 38.0) && (_b3_w0 <= 45.0)) || (_b3_m0 == 64.0)) {{
+             metal::float3 _b3_wf = wall_finish((_b3_m0 == 64.0) ? 39.0 : _b3_w0, c_23, p_72, n_27, footprint_1, noise_tex, repeat_samp);
+-            metal::float3 _b3_rad = f1_b3_land_radiance(_b3_wf, p_72, n_27, dist_16, light_5 * vis_3, s_22.part, c_23, g, height_tex);
++            metal::float3 _b3_rad = land_radiance(_b3_wf, p_72, n_27, dist_16, light_5 * vis_3, s_22.part, c_23, g, height_tex);
+             _b3_lit = _b3_rad * (1.0 - (0.18 * s_22.occlusion.y));
+             _b3_done = true;
+         }} else if ((_b3_m0 >= 54.0) && (_b3_m0 <= 58.0)) {{
+@@ -577,7 +224,7 @@
+             _b3_lit = f1_b3_kovik_tile(c_23, p_72, n_27, dist_16, footprint_1, light_5 * vis_3, g, noise_tex, repeat_samp, height_tex);
+             _b3_done = true;
+         }} else if (((_b3_w0 == 33.0) || (_b3_w0 == 34.0)) || (_b3_w0 == 35.0)) {{
+-            metal::float3 _b3_fin = f1_b3_land_radiance(c_23, p_72, n_27, dist_16, light_5 * vis_3, s_22.part, c_23, g, height_tex);
++            metal::float3 _b3_fin = land_radiance(c_23, p_72, n_27, dist_16, light_5 * vis_3, s_22.part, c_23, g, height_tex);
+             if (_b3_w0 == 33.0) {{
+                 metal::float4 _e2427 = g.eye;
+                 metal::float3 view_1 = metal::normalize(s_22.p - _e2427.xyz);
+@@ -603,7 +250,7 @@
+             _b3_done = true;
+         }} else if ((_b3_w0 >= 24.0) && (_b3_w0 <= 28.0)) {{
+             metal::float3 _b3_rd = district_road(_b3_m0, c_23, p_72, footprint_1, noise_tex, repeat_samp);
+-            metal::float3 _b3_sc = f1_b3_street_contact(p_72, dist_16, blocks, _buffer_sizes);
++            metal::float3 _b3_sc = street_contact(p_72, dist_16, blocks, _buffer_sizes);
+             return F1Surface {{ metal::float4(_b3_rd * _b3_sc.x, 0.0), false }};
+         }} else if (_b3_w0 == 6.0) {{
+             metal::float3 _b3_rf = f1_b3_roof6(c_23, p_72, footprint_1, n_27, noise_tex, repeat_samp);
+@@ -616,78 +263,33 @@
+         }}
+     }}
+     if ((s_22.paint.w >= 47.0) && (s_22.paint.w <= 53.0)) {{"""
+-
+-    out = _replace_once(fwd_fn, entry_anchor, fast_block, "f1_forward entry")
+-    out = _replace_once(
+-        out,
+-        "metal::float3 _e2467 = land_radiance(_e2461, p_72, _e2462, dist_16, light_5 * _e2463, s_22.part, _e2466, g, height_tex);",
+-        "metal::float3 _e2467 = f1_b3_land_radiance(_e2461, p_72, _e2462, dist_16, light_5 * _e2463, s_22.part, _e2466, g, height_tex);",
+-        "f1_forward fallback metal land_radiance",
+-    )
+-    out = _replace_once(
+-        out,
+-        "metal::float3 _e2395 = land_radiance(_e2389, p_72, _e2390, dist_16, light_5 * _e2391, s_22.part, _e2394, g, height_tex);",
+-        "metal::float3 _e2395 = f1_b3_land_radiance(_e2389, p_72, _e2390, dist_16, light_5 * _e2391, s_22.part, _e2394, g, height_tex);",
+-        "f1_forward fallback wall land_radiance",
+-    )
+-    out = _replace_once(
+-        out,
+-        "metal::float3 _e2549 = street_contact(p_72, dist_16, blocks, _buffer_sizes);",
+-        "metal::float3 _e2549 = f1_b3_street_contact(p_72, dist_16, blocks, _buffer_sizes);",
+-        "f1_forward fallback street_contact",
+-    )
+-    return out
+-
+-
+-def _transform_f1_landscape(ls_fn: str) -> str:
+-    # Ensure derivatives occur strictly before the shadow/eclipse/forward call sites.
+-    deriv_pos = ls_fn.index("metal::float3 _e54 = metal::fwidth(s_22.local);")
+-    town_pos = ls_fn.index("float _e176 = town_sun(p_72, dist_16, g, nativeScene, surfaceColors, blocks, _buffer_sizes);")
+-    eclipse_pos = ls_fn.index("float _e213 = building_eclipse(p_72, g, repeat_samp, height_tex, nativeRelief, ridge_mask, blocks, _buffer_sizes);")
+-    fwd_pos = ls_fn.index("const F1Surface valueF1 = f1_forward(")
+-    gr_pos = ls_fn.index("metal::float3 _e3040 = ground_radiance(_e3031, p_72, _e3032, dist_16, light_5 * _e3033, s_22.part, s_22.paint.xyz, _e3038, _e3039, g, height_tex);")
+-    _demand(
+-        deriv_pos < town_pos < eclipse_pos < fwd_pos < gr_pos,
+-        "f1_landscape derivative ordering invariant",
+-    )
+-    out = _replace_once(
+-        ls_fn,
+-        "float _e176 = town_sun(p_72, dist_16, g, nativeScene, surfaceColors, blocks, _buffer_sizes);",
+-        "float _e176 = f1_b3_town_sun(p_72, dist_16, g, nativeScene, surfaceColors, blocks, _buffer_sizes);",
+-        "f1_landscape town_sun",
+-    )
+-    out = _replace_once(
+-        out,
+-        "float _e213 = building_eclipse(p_72, g, repeat_samp, height_tex, nativeRelief, ridge_mask, blocks, _buffer_sizes);",
+-        "float _e213 = f1_b3_building_eclipse(p_72, g, repeat_samp, height_tex, nativeRelief, ridge_mask, blocks, _buffer_sizes);",
+-        "f1_landscape building_eclipse",
+-    )
+-    out = _replace_once(
+-        out,
+-        "metal::float3 _e3040 = ground_radiance(_e3031, p_72, _e3032, dist_16, light_5 * _e3033, s_22.part, s_22.paint.xyz, _e3038, _e3039, g, height_tex);",
+-        "metal::float3 _e3040 = f1_b3_ground_radiance(_e3031, p_72, _e3032, dist_16, light_5 * _e3033, s_22.part, s_22.paint.xyz, _e3038, _e3039, g, height_tex);",
+-        "f1_landscape ground_radiance",
+-    )
+-    return out
++    return _replace_once(fwd_fn, entry_anchor, fast_block, "f1_forward entry")
+ 
+ 
+ def transform(src: str, lib: str) -> str:
+-    """Apply B3 SIMD homogeneous fast paths & thread collaboration to F daylight/clear_dusk MSL."""
++    """Apply B3 v2 6-class SIMD homogeneous fast paths to frozen 227 R2 F daylight/clear_dusk MSL."""
+     _demand(isinstance(src, str) and len(src) > 0, "src must be non-empty str")
+     _demand(
+         isinstance(lib, str) and len(lib) > 0 and "." not in lib and "/" not in lib,
+         "lib must be bare name without extension",
+     )
+-    if lib not in _TARGET_LIBS:
++    if lib not in _FROZEN_F_SHA256:
+         return src
+ 
+-    # Reject non-F / already-patched inputs.
++    # Hard cryptographic lock: bind target lib name to exact frozen 227 R2 F bytes.
++    actual_sha = hashlib.sha256(src.encode("utf-8")).hexdigest()
++    expected_sha = _FROZEN_F_SHA256[lib]
++    _demand(
++        actual_sha == expected_sha,
++        f"input SHA-256 mismatch for {lib}: got {actual_sha}, expected frozen R2 F {expected_sha}",
++    )
++
++    # Defense-in-depth structural & derivative-ordering verification.
+     _demand("// language: metal2.4\n" in src, "missing metal2.4 header")
+     _demand(src.count("// duo219 F1 on\n") == 1, "expected frozen F marker '// duo219 F1 on'")
+     _demand("f1_b3_" not in src, "input already contains f1_b3_ symbols")
+     _demand("struct F1Surface {" in src, "missing struct F1Surface")
+ 
+-    # Verify exclusive main-view call graph: facade_fs -> f1_landscape -> f1_forward.
+     facade_fn = _extract_function(src, "fragment facade_fsOutput facade_fs(")
+     _demand(
+         "    f_2.part = 3.5;\n    Surface _e4 = f_2;\n    metal::float4 _e5 = f1_landscape(_e4, g," in facade_fn,
+@@ -696,38 +298,26 @@
+     _demand(len(re.findall(r"\bf1_landscape\b", src)) == 2, "f1_landscape must have sole caller facade_fs")
+     _demand(len(re.findall(r"\bf1_forward\b", src)) == 2, "f1_forward must have sole caller f1_landscape")
+ 
+-    # Extract frozen F reference helpers and build dedicated main-view f1_b3_* clones.
+-    bed_fn = _extract_function(src, "float bed(")
+-    gr_fn = _extract_function(src, "metal::float3 ground_radiance(")
+-    lr_fn = _extract_function(src, "metal::float3 land_radiance(")
+-    ts_fn = _extract_function(src, "float town_sun(")
+-    re_fn = _extract_function(src, "float ridge_eclipse(")
+-    be_fn = _extract_function(src, "float building_eclipse(")
+-    sc_fn = _extract_function(src, "metal::float3 street_contact(")
++    # Verify derivative ordering in untouched f1_landscape: district_normal & fwidth strictly precede f1_forward.
++    ls_fn = _extract_function(src, "inline metal::float4 f1_landscape(")
++    dn_pos = ls_fn.index("metal::float3 _e22 = district_normal(s_22.n, s_22.local, s_22.part == 3.5, g);")
++    fw_pos = ls_fn.index("metal::float3 _e54 = metal::fwidth(s_22.local);")
++    fwd_pos = ls_fn.index("const F1Surface valueF1 = f1_forward(")
++    _demand(dn_pos < fw_pos < fwd_pos, "f1_landscape derivative ordering invariant")
++
+     kv_fn = _extract_function(src, "metal::float3 kovik_surface(")
+     dp_fn = _extract_function(src, "metal::float3 district_paving(")
+     fwd_fn = _extract_function(src, "inline F1Surface f1_forward(")
+-    ls_fn = _extract_function(src, "inline metal::float4 f1_landscape(")
+ 
+     helpers_block = "\n\n".join(
+         [
+-            _build_f1_b3_bed(bed_fn),
+-            _build_f1_b3_ground_radiance(gr_fn),
+-            _build_f1_b3_land_radiance(lr_fn),
+-            _build_f1_b3_town_sun(ts_fn),
+-            _build_f1_b3_ridge_eclipse(re_fn),
+-            _build_f1_b3_building_eclipse(be_fn),
+-            _build_f1_b3_street_contact(sc_fn),
+             _build_f1_b3_kovik_helpers(kv_fn),
+             _build_f1_b3_roof6(dp_fn),
+         ]
+     )
+-
+-    new_fwd = _transform_f1_forward(fwd_fn)
+-    new_ls = _transform_f1_landscape(ls_fn)
+-
+-    out = _replace_once(src, "// duo219 F1 on\n", "// duo219 F1 on\n// duo228 B3 simd\n", "header marker")
++    new_fwd = _transform_f1_forward(fwd_fn, lib)
++
++    out = _replace_once(src, "// duo219 F1 on\n", "// duo219 F1 on\n// duo228 B3 fast6\n", "header marker")
+     out = _replace_once(out, "struct F1Surface {", helpers_block + "\n\nstruct F1Surface {", "insert helpers")
+     out = _replace_once(out, fwd_fn, new_fwd, "replace f1_forward")
+-    out = _replace_once(out, ls_fn, new_ls, "replace f1_landscape")
+     return out

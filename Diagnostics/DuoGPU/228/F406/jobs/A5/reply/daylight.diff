@@ -1,0 +1,21 @@
+--- F/daylight
++++ S3/daylight
+@@ -8796,7 +8796,6 @@
+     metal::float3 _e267 = sky_from(_e257.xyz + s_9.p, metal::float3(r_18.x, metal::max(0.018, r_18.y), r_18.z), g, noise_tex, repeat_samp, twilight_map);
+     metal::float4 _e270 = g.sun;
+     metal::float3 light_10 = _e270.xyz;
+-    float _e274 = fbm(w_4 * 0.52, noise_tex, repeat_samp);
+     bool _e275 = at_night(g);
+     if (_e275) {
+         metal::float4 _e280 = g.size;
+@@ -8968,6 +8967,10 @@
+     float _e946 = depth;
+     float _e956 = lace;
+     float surf = (1.0 - metal::smoothstep(0.88, 4.33, _e946)) * ((0.065 + (foamline * 0.89)) + ((sheet * 0.54) * _e956));
++    float _e274 = 0.0;
++    if ((((period_has(PERIOD_COAST_SPRAY, g) || (surf > 0.0)) || ((shallows * metal::smoothstep(0.54, 0.92, sand)) > 0.0)) || ((metal::smoothstep(0.88, 1.55, s_9.local[2] + (0.136 * _e62)) > 0.0) && ((1.0 - metal::smoothstep(56.0, 206.0, dist_17)) > 0.0)))) {
++        _e274 = fbm(((xz_9 + drift_2) + (metal::float2(0.31, 0.51) * _e62)) * 0.52, noise_tex, repeat_samp);
++    }
+     float _e962 = sand;
+     float swash = ((shallows * metal::smoothstep(0.54, 0.92, _e962)) * metal::smoothstep(0.21, 0.62, _e274)) * 0.22;
+     float breaking_1 = (metal::smoothstep(0.88, 1.55, s_9.local[2] + (0.136 * _e62)) * metal::smoothstep(0.54, 0.85, _e274)) * 0.62;

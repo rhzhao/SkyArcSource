@@ -1,0 +1,57 @@
+--- F/clear_dusk
++++ A2/clear_dusk
+@@ -2752,8 +2752,11 @@
+     metal::float4 _e21 = g.sun;
+     float _e24 = sat(metal::dot(n_11, _e21.xyz));
+     float exposure_2 = _e18 ? 0.0 : (light * _e24);
+-    metal::float3 _e28 = window_sky(p_41, ray_9, exposure_2, g, noise_tex, repeat_samp, twilight_map);
+-    environment = _e28;
++    float blend_1 = metal::smoothstep(-0.04, 0.06, ray_9.y);
++    bool a2_ridge = (g.optics.x >= 0.0) && ((g.optics.x < 0.5) || (g.origin.w > 0.5));
++    if (a2_ridge || !(ray_9.y < 0.0) || (blend_1 != 0.0)) {
++        environment = window_sky(p_41, ray_9, exposure_2, g, noise_tex, repeat_samp, twilight_map);
++    }
+     float _e33 = g.optics.x;
+     bool _e40 = afterglow(g);
+     if (((_e33 > 0.5) && (ray_9.y > 0.025)) && !(_e40)) {
+@@ -2764,7 +2767,6 @@
+         float _e73 = 0.0f;
+         environment = metal::mix(_e54, metal::float3(0.69, 0.74, 0.79) * (0.44 + (0.56 * _e62)), 0.64 * metal::smoothstep(0.43, 0.68, _e53 + (0.035 * _e73)));
+     }
+-    float blend_1 = metal::smoothstep(-0.04, 0.06, ray_9.y);
+     float _e88 = g.optics.x;
+     float _e94 = g.optics.x;
+     float _e100 = g.origin.w;
+@@ -5129,6 +5131,8 @@
+     float _e115 = g.controls.w;
+     float _e122 = g.power.w;
+     bool landing_1 = (((airport_2 && (base_5 || ((s_22.part == 1.0) && (_e99 > 0.9)))) && (_e108 < 0.5)) && (_e115 > 0.9)) && (_e122 < 12.0);
++    float a2_tag = metal::rint(s_22.paint.w);
++    bool a2_unlit = (s_22.part == 3.5) && ((a2_tag == 32.0) || (a2_tag == 37.0) || (a2_tag == 59.0) || (a2_tag == 63.0)) && (metal::dot(n_27, g.sun.xyz) <= 0.0);
+     if (!(_e90)) {
+         float _e128 = flight_sun(s_22.p, g, shadow_tex, shadow_sampler);
+         if (landing_1) {
+@@ -5148,7 +5152,7 @@
+             vis_3 = _e168 * _e167;
+         } else {
+             float _e173 = g.origin.w;
+-            if (_e173 < 0.5) {
++            if ((_e173 < 0.5) && !(a2_unlit)) {
+                 float _e176 = town_sun(p_72, dist_16, g, nativeScene, surfaceColors, blocks, _buffer_sizes);
+                 float _e177 = vis_3;
+                 vis_3 = _e177 * _e176;
+@@ -5169,8 +5173,12 @@
+         }
+     }
+     c_23 = s_22.paint.xyz;
+-    float _e226 = fbm(p_72.xz * 0.00073, noise_tex, repeat_samp);
+-    float _e231 = sun_visibility(p_72, g, noise_tex, repeat_samp);
++    float _e226 = 0.0;
++    float _e231 = 0.0;
++    if (!(a2_unlit)) {
++        _e226 = fbm(p_72.xz * 0.00073, noise_tex, repeat_samp);
++        _e231 = sun_visibility(p_72, g, noise_tex, repeat_samp);
++    }
+     float light_5 = _e90 ? 1.0 : ((0.9 + (0.1 * _e226)) * _e231);
+     if (s_22.part == 7.0) {
+         float _e242 = g.eye.w;

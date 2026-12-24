@@ -1,0 +1,54 @@
+{
+  "libs": {
+    "daylight": {
+      "in_sha256": "d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378",
+      "out_sha256": "23be3a1b98de936a03aa4850d47e8fbb40fe980de6e73996c849b285e858c0e5",
+      "in_lines": 10789,
+      "out_lines": 10917,
+      "diff_added": 299,
+      "diff_removed": 171
+    },
+    "clear_dusk": {
+      "in_sha256": "01fbce1ec3ab591e1ca28dbb06c6e46411f6638687c8a4c2bae5d0ae5bff2fdc",
+      "out_sha256": "7ad24ca0be08953dfce7a1ea0c282807fb88b9fb8a411f233d3189b7af713c41",
+      "in_lines": 10789,
+      "out_lines": 10917,
+      "diff_added": 299,
+      "diff_removed": 171
+    }
+  },
+  "mslcheck": [
+    "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/jobs/C1/tmp/daylight.metal compile ok 53 entry points",
+    "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/jobs/C1/tmp/clear_dusk.metal compile ok 53 entry points"
+  ],
+  "numeric": {
+    "bed_cases": 2008,
+    "max_mix_ulp_at_1": 0,
+    "sea_grid_cases": 160
+  },
+  "negatives_passed": 17,
+  "negative_names": [
+    "empty_src",
+    "empty_lib",
+    "non_str_src",
+    "missing_F_tag",
+    "double_apply_C1",
+    "p72_mutated_f1",
+    "p72_mutated_landscape",
+    "ground_rad_rain_thresh_drift",
+    "ground_rad_nonlinear_albedo",
+    "facade_glass_sky_drift",
+    "runway_bbox_drift",
+    "bed_formula_drift",
+    "wall_finish_drift",
+    "kovik_drift",
+    "sea_fs_foam_drift",
+    "reefHit_drift",
+    "clear_dusk_double_apply"
+  ],
+  "passthrough_verified": [
+    "hardware",
+    "nocturnal",
+    "night"
+  ]
+}

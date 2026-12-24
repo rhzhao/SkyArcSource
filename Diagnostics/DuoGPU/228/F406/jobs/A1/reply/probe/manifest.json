@@ -1,0 +1,188 @@
+{
+  "cases": [
+    {
+      "sampleID": 0,
+      "raw": 0.0,
+      "bits": "00000000"
+    },
+    {
+      "sampleID": 1,
+      "raw": -0.0,
+      "bits": "80000000"
+    },
+    {
+      "sampleID": 2,
+      "raw": 40.0,
+      "bits": "42200000"
+    },
+    {
+      "sampleID": 3,
+      "raw": 46.0,
+      "bits": "42380000"
+    },
+    {
+      "sampleID": 4,
+      "raw": 48.0,
+      "bits": "42400000"
+    },
+    {
+      "sampleID": 5,
+      "raw": 37.0,
+      "bits": "42140000"
+    },
+    {
+      "sampleID": 6,
+      "raw": 32.0,
+      "bits": "42000000"
+    },
+    {
+      "sampleID": 7,
+      "raw": 33.0,
+      "bits": "42040000"
+    },
+    {
+      "sampleID": 8,
+      "raw": 43.0,
+      "bits": "422c0000"
+    },
+    {
+      "sampleID": 9,
+      "raw": 40.25,
+      "bits": "42210000"
+    },
+    {
+      "sampleID": 10,
+      "raw": 46.25,
+      "bits": "42390000"
+    },
+    {
+      "sampleID": 11,
+      "raw": 47.75,
+      "bits": "423f0000"
+    },
+    {
+      "sampleID": 12,
+      "raw": 0.25,
+      "bits": "3e800000"
+    },
+    {
+      "sampleID": 13,
+      "raw": 61.0,
+      "bits": "42740000"
+    },
+    {
+      "sampleID": 14,
+      "raw": 65.0,
+      "bits": "42820000"
+    },
+    {
+      "sampleID": 15,
+      "raw": 39.0,
+      "bits": "421c0000"
+    },
+    {
+      "sampleID": 16,
+      "raw": 45.0,
+      "bits": "42340000"
+    },
+    {
+      "sampleID": 17,
+      "raw": 25.0,
+      "bits": "41c80000"
+    },
+    {
+      "sampleID": 18,
+      "raw": 47.0,
+      "bits": "423c0000"
+    },
+    {
+      "sampleID": 19,
+      "raw": 44.0,
+      "bits": "42300000"
+    },
+    {
+      "sampleID": 20,
+      "raw": 67.0,
+      "bits": "42860000"
+    },
+    {
+      "sampleID": 21,
+      "raw": 26.0,
+      "bits": "41d00000"
+    },
+    {
+      "sampleID": 22,
+      "raw": 50.0,
+      "bits": "42480000"
+    },
+    {
+      "sampleID": 23,
+      "raw": 38.0,
+      "bits": "42180000"
+    },
+    {
+      "sampleID": 24,
+      "raw": 42.0,
+      "bits": "42280000"
+    },
+    {
+      "sampleID": 25,
+      "raw": 1.0,
+      "bits": "3f800000"
+    },
+    {
+      "sampleID": 26,
+      "raw": 5.0,
+      "bits": "40a00000"
+    },
+    {
+      "sampleID": 27,
+      "raw": 24.0,
+      "bits": "41c00000"
+    },
+    {
+      "sampleID": 28,
+      "raw": 28.0,
+      "bits": "41e00000"
+    },
+    {
+      "sampleID": 29,
+      "raw": 31.0,
+      "bits": "41f80000"
+    },
+    {
+      "sampleID": 30,
+      "raw": 64.0,
+      "bits": "42800000"
+    }
+  ],
+  "sampleID_31": "actual fragment input",
+  "execution": "compile only",
+  "files": {
+    "probe/F/daylight.msl": {
+      "input": "d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378",
+      "probe": "998dfed0593997efd81a61cabe18a72f9733f86c1a830bf71b26f234d16e590d"
+    },
+    "probe/F/clear_dusk.msl": {
+      "input": "01fbce1ec3ab591e1ca28dbb06c6e46411f6638687c8a4c2bae5d0ae5bff2fdc",
+      "probe": "3ba7bb8a23a30a793cdbd559e7bbeb70191e99fc6e6e4e009830130659cd045f"
+    },
+    "probe/R3/daylight.msl": {
+      "input": "8c89653b8608a036537ba0f4b25298fb936850c71a87e798c2e59ec72fbd5ddc",
+      "probe": "e0347f729a09f20d5e14544032b7c447d51b116313013f0dc30f62d336f8b12f"
+    },
+    "probe/R3/clear_dusk.msl": {
+      "input": "5c2ffed9fe83fcedf4e496f9884f6c20c4452142c4b997462e1577540592aa52",
+      "probe": "c26c5bce74de7bd2bd0e6e4ab5142868357e5cb2b2d002ec01f91fd808a84196"
+    },
+    "probe/A1/daylight.msl": {
+      "input": "f09e6bddd713cf29107f358b13bbec1100a2ebeb36b39fba2cdf61bac860a23f",
+      "probe": "fcaec0ac8e43d5b3f12db9652afd7514da3acd8b609b418379e1b666579306ed"
+    },
+    "probe/A1/clear_dusk.msl": {
+      "input": "7a6a80f83d94b8ea6377bc41086dd34b47d5a7d6c42f160135d9fac4afeffcbe",
+      "probe": "eb143581845506a9a442055c1a8059e54bbf2b512032591117549bed0ee4ed4a"
+    }
+  },
+  "delta_sha": "11d903e5a55fcf83f4702cbbee08daedb63f3effe691510ebfc29018392dcb3a"
+}

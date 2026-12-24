@@ -1,0 +1,50 @@
+--- F/clear_dusk
++++ L/clear_dusk
+@@ -5835,13 +5835,20 @@
+         metal::float2 next = (current * (metal::fract(phase_3 + 0.5) - 0.5)) * 4.16667;
+         float weight_1 = metal::abs((phase_3 * 2.0) - 1.0);
+         float _e315 = noise((p_72.xz - advect) * 0.115, noise_tex, repeat_samp);
+-        float _e320 = noise((p_72.xz - next) * 0.115, noise_tex, repeat_samp);
++        float _e320 = _e315;
++        if (_e266 > 0.0) {
++            _e320 = noise((p_72.xz - next) * 0.115, noise_tex, repeat_samp);
++        }
+         float stream = metal::mix(_e315, _e320, weight_1);
+-        float _e329 = g.eye.w;
+-        metal::float2 _e335 = gradient((p_72.xz + (metal::float2(-0.31, 0.24) * _e329)) / metal::float2(298.0), noise_tex, repeat_samp);
+-        metal::float2 _e340 = rotate(p_72.xz, 1.6);
+-        float _e347 = g.eye.w;
+-        metal::float2 _e353 = gradient((_e340 + (metal::float2(0.27, -0.11) * _e347)) / metal::float2(95.0), noise_tex, repeat_samp);
++        metal::float2 _e335 = metal::float2(0.0);
++        metal::float2 _e353 = metal::float2(0.0);
++        if ((1.0 - metal::smoothstep(95.0, 675.0, dist_16)) > 0.0) {
++            float _e329 = g.eye.w;
++            _e335 = gradient((p_72.xz + (metal::float2(-0.31, 0.24) * _e329)) / metal::float2(298.0), noise_tex, repeat_samp);
++            metal::float2 _e340 = rotate(p_72.xz, 1.6);
++            float _e347 = g.eye.w;
++            _e353 = gradient((_e340 + (metal::float2(0.27, -0.11) * _e347)) / metal::float2(95.0), noise_tex, repeat_samp);
++        }
+         metal::float2 micro = (_e335 * 0.14) + (_e353 * 0.052);
+         metal::float2 ripples = ((micro * metal::mix(0.44, 1.0, _e266)) + ((current * (stream - 0.5)) * 0.055)) * (1.0 - metal::smoothstep(95.0, 675.0, dist_16));
+         bool _e378 = period_has(PERIOD_STRONG_WAVES, g);
+@@ -5867,10 +5874,17 @@
+         metal::float3 floor = metal::mix(scatter_1, bottom_1, transmission) * (_e504 ? metal::float3(0.7, 0.34, 0.62) : fill_2);
+         float _e516 = noise((p_72.xz * 0.087) + (0.08 * metal::float2(_e263.y, _e263.z)), noise_tex, repeat_samp);
+         float braid = metal::mix(_e516, stream, _e266);
+-        float _e524 = noise((p_72.xz - advect) * metal::float2(0.31, 0.135), noise_tex, repeat_samp);
+-        float _e531 = noise((p_72.xz - next) * metal::float2(0.31, 0.135), noise_tex, repeat_samp);
++        float _e524 = float(0.0);
++        float _e531 = float(0.0);
++        if (rapid > 0.0) {
++            _e524 = noise((p_72.xz - advect) * metal::float2(0.31, 0.135), noise_tex, repeat_samp);
++            _e531 = noise((p_72.xz - next) * metal::float2(0.31, 0.135), noise_tex, repeat_samp);
++        }
+         float riffles = (rapid * metal::mix(_e524, _e531, weight_1)) * metal::smoothstep(0.38, 0.74, braid);
+-        float _e547 = noise((p_72.xz * 0.54) + metal::float2(_e263.x), noise_tex, repeat_samp);
++        float _e547 = float(0.0);
++        if (rapid > 0.0) {
++            _e547 = noise((p_72.xz * 0.54) + metal::float2(_e263.x), noise_tex, repeat_samp);
++        }
+         float whitewater = metal::smoothstep(0.55, 0.81, stream) * (0.48 + (0.52 * _e547));
+         float _e568 = g.eye.w;
+         foam_1 = metal::max(((1.0 - metal::smoothstep(0.16, 0.91, depth_4)) * metal::smoothstep(0.46, 0.81, braid)) * (0.34 + (0.23 * metal::sin((_e263.x * 4.0) + _e568))), (riffles * whitewater) * (0.2 + (0.56 * (1.0 - metal::smoothstep(1.0, 7.0, depth_4)))));

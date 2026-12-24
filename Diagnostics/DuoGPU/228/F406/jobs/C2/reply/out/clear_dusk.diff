@@ -1,0 +1,32 @@
+--- F
++++ C2-R
+@@ -10150 +10150 @@
+-    metal::float4 paint [[user(loc2), center_perspective]];
++    metal::float2 paint_xy [[user(loc2), center_perspective]];
+@@ -10152,2 +10152 @@
+-    float part [[user(loc4), flat]];
+-    metal::float2 occlusion [[user(loc5), center_perspective]];
++    metal::float2 paint_zw [[user(loc4), center_perspective]];
+@@ -10168 +10167 @@
+-    return facade_vsOutput { _tmp.clip, _tmp.p, _tmp.n, _tmp.paint, _tmp.local, _tmp.part, _tmp.occlusion };
++    return facade_vsOutput { _tmp.clip, _tmp.p, _tmp.n, _tmp.paint.xy, _tmp.local, _tmp.paint.zw };
+@@ -10662 +10661 @@
+-    metal::float4 paint [[user(loc2), center_perspective]];
++    metal::float2 paint_xy [[user(loc2), center_perspective]];
+@@ -10664,2 +10663 @@
+-    float part [[user(loc4), flat]];
+-    metal::float2 occlusion [[user(loc5), center_perspective]];
++    metal::float2 paint_zw [[user(loc4), center_perspective]];
+@@ -10692 +10690 @@
+-    const Surface s_16 = { clip_26, varyings_50.p, varyings_50.n, varyings_50.paint, varyings_50.local, varyings_50.part, varyings_50.occlusion };
++    const Surface s_16 = { clip_26, varyings_50.p, varyings_50.n, metal::float4(varyings_50.paint_xy, varyings_50.paint_zw), varyings_50.local, 3.5, metal::float2(0.0) };
+@@ -10705 +10703 @@
+-    metal::float4 paint [[user(loc2), center_perspective]];
++    metal::float2 paint_xy [[user(loc2), center_perspective]];
+@@ -10707,2 +10705 @@
+-    float part [[user(loc4), flat]];
+-    metal::float2 occlusion [[user(loc5), center_perspective]];
++    metal::float2 paint_zw [[user(loc4), center_perspective]];
+@@ -10735 +10732 @@
+-    const Surface s_17 = { clip_27, varyings_51.p, varyings_51.n, varyings_51.paint, varyings_51.local, varyings_51.part, varyings_51.occlusion };
++    const Surface s_17 = { clip_27, varyings_51.p, varyings_51.n, metal::float4(varyings_51.paint_xy, varyings_51.paint_zw), varyings_51.local, 3.5, metal::float2(0.0) };

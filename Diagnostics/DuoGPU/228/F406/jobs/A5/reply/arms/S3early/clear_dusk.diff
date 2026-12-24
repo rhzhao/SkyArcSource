@@ -1,0 +1,21 @@
+--- F/clear_dusk
++++ S3early/clear_dusk
+@@ -8796,7 +8796,6 @@
+     metal::float3 _e267 = sky_from(_e257.xyz + s_9.p, metal::float3(r_18.x, metal::max(0.018, r_18.y), r_18.z), g, noise_tex, repeat_samp, twilight_map);
+     metal::float4 _e270 = g.sun;
+     metal::float3 light_10 = _e270.xyz;
+-    float _e274 = fbm(w_4 * 0.52, noise_tex, repeat_samp);
+     bool _e275 = at_night(g);
+     if (_e275) {
+         metal::float4 _e280 = g.size;
+@@ -8836,6 +8835,10 @@
+         metal::float2 _e398 = rotate(xz_9, 0.48);
+         float _e408 = noise((_e398 * metal::float2(0.45, 1.6)) + metal::float2(0.1 * drift_2.y), noise_tex, repeat_samp);
+         sand = _e408;
++    }
++    float _e274 = 0.0;
++    if ((((period_has(PERIOD_COAST_SPRAY, g) || ((1.0 - metal::smoothstep(0.88, 4.33, depth)) > 0.0)) || ((shallows * metal::smoothstep(0.54, 0.92, sand)) > 0.0)) || ((metal::smoothstep(0.88, 1.55, s_9.local[2] + (0.136 * _e62)) > 0.0) && ((1.0 - metal::smoothstep(56.0, 206.0, dist_17)) > 0.0)))) {
++        _e274 = fbm(w_4 * 0.52, noise_tex, repeat_samp);
+     }
+     float _e419 = kelp;
+     float _e420 = sand;

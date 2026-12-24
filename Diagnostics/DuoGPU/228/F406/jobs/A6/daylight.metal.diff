@@ -1,0 +1,86 @@
+--- R2/daylight.metal
++++ A6/daylight.metal
+@@ -7950,16 +7950,22 @@
+     metal::float2 _e385 = metal::fwidth(uv_30);
+     metal::float2 aa_7 = metal::max(metal::float2(0.001), _e385);
+     float detail_3 = 1.0 - metal::smoothstep(0.042, 0.178, metal::max(aa_7.x, aa_7.y));
+-    float _e398 = band(uv_30.x, 0.0027, aa_7.x);
+-    float _e402 = band(uv_30.y, 0.0033, aa_7.y);
+-    float seam_4 = metal::max(_e398, _e402);
+-    float _e409 = band(uv_30.x - 0.005, 0.0025, aa_7.x);
+-    float _e415 = band(uv_30.y - 0.006, 0.0035, aa_7.y);
+-    float bevel_1 = metal::max(_e409, _e415);
+-    float pitch_7 = uv_30.y * 10.0;
+-    float _e425 = band(uv_30.x - 0.024, 0.007, aa_7.x);
+-    float _e430 = band(pitch_7, 0.064, aa_7.y * 10.0);
+-    float rivets = _e425 * _e430;
++    const bool a6Exterior = (_e235 == -3.51f) && (g.flap.w == 0.0)
++        && (g.seat.w == 0.0) && (g.origin.w == 0.0);
++    float a6Relief = 0.0;
++    if (!a6Exterior || (panel && (detail_3 != 0.0))) {
++        float _e398 = band(uv_30.x, 0.0027, aa_7.x);
++        float _e402 = band(uv_30.y, 0.0033, aa_7.y);
++        float seam_4 = metal::max(_e398, _e402);
++        float _e409 = band(uv_30.x - 0.005, 0.0025, aa_7.x);
++        float _e415 = band(uv_30.y - 0.006, 0.0035, aa_7.y);
++        float bevel_1 = metal::max(_e409, _e415);
++        float pitch_7 = uv_30.y * 10.0;
++        float _e425 = band(uv_30.x - 0.024, 0.007, aa_7.x);
++        float _e430 = band(pitch_7, 0.064, aa_7.y * 10.0);
++        float rivets = _e425 * _e430;
++        a6Relief = (((0.156 * bevel_1) - (0.474 * seam_4)) - (0.504 * rivets));
++    }
+     float _e435 = noise(metal::floor(uv_30) * 0.41, noise_tex, repeat_samp);
+     float _e443 = noise(metal::float2(uv_30.x * 96.0, uv_30.y * 13.0), noise_tex, repeat_samp);
+     if (panel) {
+@@ -8005,7 +8011,7 @@
+         float _e597 = chrome;
+         c_1 = metal::mix(_e592, metal::float3(0.31, 0.36, 0.408), _e597);
+         metal::float3 _e615 = c_1;
+-        c_1 = _e615 * ((1.0 + (0.105 * (_e435 - 0.5))) + ((((0.156 * bevel_1) - (0.474 * seam_4)) - (0.504 * rivets)) * detail_3));
++        c_1 = _e615 * ((1.0 + (0.105 * (_e435 - 0.5))) + (a6Relief * detail_3));
+     }
+     bool silver_1 = (alloy && (s_2.part == 1.0)) && (z_3 < 6.51);
+     if (silver_1) {
+@@ -10351,16 +10357,22 @@
+     metal::float2 _e385 = metal::fwidth(uv_39);
+     metal::float2 aa_8 = metal::max(metal::float2(0.001), _e385);
+     float detail_4 = 1.0 - metal::smoothstep(0.042, 0.178, metal::max(aa_8.x, aa_8.y));
+-    float _e398 = band(uv_39.x, 0.0027, aa_8.x);
+-    float _e402 = band(uv_39.y, 0.0033, aa_8.y);
+-    float seam_5 = metal::max(_e398, _e402);
+-    float _e409 = band(uv_39.x - 0.005, 0.0025, aa_8.x);
+-    float _e415 = band(uv_39.y - 0.006, 0.0035, aa_8.y);
+-    float bevel_2 = metal::max(_e409, _e415);
+-    float pitch_8 = uv_39.y * 10.0;
+-    float _e425 = band(uv_39.x - 0.024, 0.007, aa_8.x);
+-    float _e430 = band(pitch_8, 0.064, aa_8.y * 10.0);
+-    float rivets_1 = _e425 * _e430;
++    const bool a6Exterior = (_e235 == -3.51f) && (g.flap.w == 0.0)
++        && (g.seat.w == 0.0) && (g.origin.w == 0.0);
++    float a6Relief = 0.0;
++    if (!a6Exterior || (panel_1 && (detail_4 != 0.0))) {
++        float _e398 = band(uv_39.x, 0.0027, aa_8.x);
++        float _e402 = band(uv_39.y, 0.0033, aa_8.y);
++        float seam_5 = metal::max(_e398, _e402);
++        float _e409 = band(uv_39.x - 0.005, 0.0025, aa_8.x);
++        float _e415 = band(uv_39.y - 0.006, 0.0035, aa_8.y);
++        float bevel_2 = metal::max(_e409, _e415);
++        float pitch_8 = uv_39.y * 10.0;
++        float _e425 = band(uv_39.x - 0.024, 0.007, aa_8.x);
++        float _e430 = band(pitch_8, 0.064, aa_8.y * 10.0);
++        float rivets_1 = _e425 * _e430;
++        a6Relief = (((0.156 * bevel_2) - (0.474 * seam_5)) - (0.504 * rivets_1));
++    }
+     float _e435 = noise(metal::floor(uv_39) * 0.41, noise_tex, repeat_samp);
+     float _e443 = noise(metal::float2(uv_39.x * 96.0, uv_39.y * 13.0), noise_tex, repeat_samp);
+     if (panel_1) {
+@@ -10406,7 +10418,7 @@
+         float _e597 = chrome_1;
+         c_7 = metal::mix(_e592, metal::float3(0.31, 0.36, 0.408), _e597);
+         metal::float3 _e615 = c_7;
+-        c_7 = _e615 * ((1.0 + (0.105 * (_e435 - 0.5))) + ((((0.156 * bevel_2) - (0.474 * seam_5)) - (0.504 * rivets_1)) * detail_4));
++        c_7 = _e615 * ((1.0 + (0.105 * (_e435 - 0.5))) + (a6Relief * detail_4));
+     }
+     bool silver_2 = (alloy_1 && (s_15.part == 1.0)) && (z_4 < 6.51);
+     if (silver_2) {

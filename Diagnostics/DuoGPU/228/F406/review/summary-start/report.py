@@ -1,0 +1,86 @@
+"""Write reviewable small tables and link the original, sealed supporting data."""
+from render import *
+from statistics import mean
+def link(text,path):return f'[{text}]({path})'
+def table(header,rows):
+    line=lambda r:'| '+' | '.join(map(str,r))+' |'
+    return '\n'.join([line(header),line(['---']*len(header))]+[line(x)for x in rows])
+def f(x,n=3):return '—' if x is None else f'{x:.{n}f}'
+def delta(x,n=3):return '—' if x is None else f'{x:+.{n}f}'
+def write_report(folder,final=False):
+    d=load(folder/'data.json')
+    d.update(extra(d,final))
+    out=[]
+    add=out.append
+    add('# Arc07 · F 方案复测')
+    add(d['lead'])
+    total=sum(r['rows']-r['preroll']for b in d['blocks'] for r in b['records'])
+    pages=len(d['photos'])
+    add(f"本表收录 {len(d['blocks'])} 组、{4*len(d['blocks'])} 趟有效的无截图实飞，合计 {total:,} 个正式帧。另有 {len(d['rounds'])*10} 组固定机位、{pages} 张原图。每个候选独立改动，同一画面的重复对比不能当成多次独立验证。")
+    add(' · '.join(link(n,folder/t) for t,n in [('index.html','交互对照'),('comparisons.csv','实飞明细'),('photos.csv','编号与原图'),('brief.txt','字段说明')]))
+    add('## 当轮结果')
+    add(table(['轮次 / 构建','主要尝试','结果'],[(f"R{r['k']} / {224+r['k']}",r['title'],r['note'])for r in d['rounds']]))
+    def short(b):return b['ref']+' → '+b['new'] if b['ref']!=b['new'] else '同码首尾 → 中间'
+    def ab(t,n=3):return f(t['ref'],n)+' → '+f(t['new'],n)
+    add('## 真机实飞')
+    add('计时只看无截图真实飞行。两端写作“对照 → 被比较方案”，每个数是同组两趟各自算完后的均值。A 是原版，F 是旧的老城材质优化。A → F 属于校准。上屏间隔取实际回调，排除单独预滚的两秒。主窗从正式第 1.0 秒起，最慢秒为一秒内的最少呈现数，越高越好。')
+    rows=[]
+    for b in d['blocks']:
+        m=b['metrics']
+        rows.append([str(b['build'])+' / '+b['tag'],short(b),ab(m['1000.fps']),delta(m['1000.fps']['relative'],2)+'%',ab(m['zones.town_fps']),ab(m['zones.town_gpu']),ab(m['1000.p99_ms']),ab(m['1000.worst'],1)])
+    add(table(['包 / 组','对照 → 比较','持续 FPS','FPS 变化','老城 FPS','老城 GPU ms','P99 ms','最慢秒 帧'],rows))
+    add('固定回放按既定时钟推进。无截图实飞按实际速度变化采样，不把两类 GPU 时间合在一起。老城固定为 [7.37, 9.60) 秒。穹顶 [8.60, 9.60) 秒，东岸 [16.30, 17.30) 秒。实飞的两个 1 秒地标各取十个 100 ms 分箱的 GPU 中位数，再对十箱等权取中位数。没有用快测修正帧率。')
+    add('### 换截点会怎样')
+    add('同一批航程，每行均写对照与比较方案的两趟均值。截点是正式航程时间，间隔两端均需在窗内。没有按结果挑删慢帧，去首秒不代表资产已经全驻留。')
+    add(table(['组','窗口','FPS','P95 ms','P99 ms','最慢秒 帧','最长间隔 ms'],[[b['tag'],['全程','≥ 0.5 s','≥ 1 s','≥ 2 s'][i],*[ab(b['metrics'][f'{cut}.{k}'],1 if k=='worst' else 3) for k in ('fps','p95_ms','p99_ms','worst','longest_ms')]]for b in d['blocks']for i,cut in enumerate([0,500,1000,2000])]))
+    add('### 逐趟记录')
+    for b in d['blocks']:
+        add('#### '+str(b['build'])+' · '+' → '.join(b['order']))
+        add(f"同一台 iPhone Duo / Arc07 / 均衡 / 白天。系统热状态 {b['heat']}，供电状态 {b['battery']}，连接 {b['link']}。组内最短空闲 {min(b['gaps']):.1f} 秒。")
+        records=[]
+        for j,r in enumerate(b['records']):
+            v=r['cuts'][2]
+            assert v['cut_ms']==1000
+            records.append([str(j+1)+' '+r['arm'],r['preroll'],v['frames'],f(v['fps']),f(v['p99_ms']),f(v['first_min_t'],2),v['worst'],f(r['town_fps']),f(r['town_gpu']),f(r['dome_equal']),f(r['east_equal'])])
+        add(table(['序号','预滚帧','在窗帧','FPS','P99 ms','最慢秒始于 s','帧','老城 FPS','老城 ms','穹顶 ms','东岸 ms'],records))
+        t=[v for v in b['detail'] if v['zone']=='town']
+        assert len(t)==4
+        add('老城上传次数依次为 '+' / '.join(str(x['uploads'])for x in t)+'，计费字节为 '+' / '.join(str(x['bytes']) for x in t)+f"。{sum(v['overlap'] for v in t)} / {sum(v['pairs'] for v in t)} 对相邻 GPU 命令的执行时间区间有重叠。")
+        add('。'.join(b['alerts'] or ['未触发额外标尺告警'])+'。'+ ' · '.join(link(txt,P/'results'/(b['tag']+suffix)) for txt,suffix in [('预定顺序','-intent.json'),('组内回执','-summary.json')]))
+    add('## 固定机位与画质')
+    add('以 F 为基准。表中省时是 F 减该行方案的整帧 GPU 中位数，正值表示该行更快。每趟 690 帧，含预滚 60 帧，正式航程 630 帧，剔除五个拍图帧后按窗统计。变图或条件有误时只保留诊断。')
+    labels=[]
+    for t in d['fixed']:
+        cause='、'.join(x for x,y in [('变图',t['different']),('条件未齐',t['status'])]if y)
+        labels.append([t['build'],'黄昏' if t['period'] else '白天',t['arm'],t['equal_bytes'],t['different'],f(t['F_town_ms']),f(t['new_town_ms']),*[delta(t['saved_'+s+'_ms']) for s in ('town','dome','east','route')],cause or '可配对'])
+    add(table(['包','时段','方案','同文件 / 5','差点','F 老城','对方老城','老城省时','穹顶省时','东岸省时','全程省时','状态'],labels))
+    add('### 原图定位')
+    add('每一行对应固定的一个机位与一个正式时刻。先按轮次，后按日昏，再按 Nora 01 至 05 编号。未通过白天的方案停止，不补采黄昏。差异按右侧方案与 F 的全分辨率 RGBA 任一通道不同计数。同一幅画面多份改稿重合时分别列出。')
+    groups=[]
+    for no in dict.fromkeys(x['number'] for x in d['photos']):
+        xs=[v for v in d['photos'] if v['number']==no]; one=xs[0]
+        groups.append([no,('昏'if one['period']else'日')+' '+one['scene'],one['time'],' · '.join(link(v['file'],OUT/'originals'/v['file'])for v in xs),'、'.join(v['arm']+' '+str(v['changed'])+' / '+str(v['peak']) for v in xs if v['changed'])or '同图'])
+    add(table(['编号','时段与位置','秒','全尺寸原图','差点数 / 最大通道差'],groups))
+    add('## 逐轮判断与反例')
+    for r in d['rounds']:
+        k=r['k'];base=P/f'R{k}'
+        if (base/'notes.md').exists():add('### 第 '+str(k)+' 轮\n\n'+(base/'notes.md').read_text().split('\n',1)[1].strip())
+        add(' · '.join([link('同包比较',base/'screen.json'),link('匿名键',base/'key.csv')]+[link(g+' 独立盲审',P/'review'/g/f'R{k}'/'report.md') for g in ['G1','G2','G3']]))
+    add((P/'scope.md').read_text().strip())
+    add('### 十二个开发岗位')
+    for x in d['team']:
+        i,role,author,arm,pr,lim,file,a,c=x
+        add('**'+i+'　'+role+' · '+author+' · '+arm+'**　'+pr+lim+'　'+' · '.join(link(t,P/p) for t,p in [('原稿',f'jobs/{i}/report.md'),('初审',f'review/{a}/report.md'),('作者回复',f'jobs/{i}/reply/{file}')]+([('复审',f'review/{c}/report.md')] if c else [])))
+    add('## 数据边界与收尾')
+    for m in method[2:4]:add(m)
+    add(table(['本机升级','版本','回读时间 PST','签名后可执行摘要','独立审查和原文'],[[f"{x['old']} → {x['build']}",x['ver'],x['at'][:19].replace('T',' '),x['signed'][:16],link('审核回执',P/'snapshots'/('b'+str(x['build']))/'allow.json')+' · '+link('库清单',P/'snapshots'/('b'+str(x['build']))/'spec.json')]for x in d['installs']]))
+    if final:
+        add((P/'closing.md').read_text().strip())
+    add(' · '.join(link(l,folder/t) for t,l in files if t!='report.md'))
+    doc='\n\n'.join(out)+'\n'
+    (folder/'report.md').write_text(doc)
+    print('report',len(doc))
+    return doc
+if __name__=='__main__':
+    arg=sys.argv[1]
+    write_report(OUT if arg=='final' else P/'tmp'/('preview-'+arg),arg=='final')

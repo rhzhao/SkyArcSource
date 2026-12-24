@@ -1,0 +1,37 @@
+--- ../candidate.py	2026-12-20 19:51:04
++++ candidate_r1.py	2026-12-20 20:03:06
+@@ -1,7 +1,8 @@
+ """B2, coarse-to-fine facade dispatch. Default off: only transform() applies it.
+ 
+ transform(src, lib) is pure. src must be the frozen 227 F text. Only daylight
+-and clear_dusk change; the other known libraries are returned untouched.
++and clear_dusk change; any other library name is returned untouched. A frozen F
++target passed under any other name is refused, so a misspelt name cannot pass as B2.
+ """
+ import hashlib
+ 
+@@ -9,7 +10,6 @@
+     'daylight': 'd9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378',
+     'clear_dusk': '01fbce1ec3ab591e1ca28dbb06c6e46411f6638687c8a4c2bae5d0ae5bff2fdc',
+ }
+-_SAME = ('hardware', 'nocturnal', 'night', 'apple', 'post')
+ _SUN = {'daylight': 'g.sun.w', 'clear_dusk': '0.24f'}
+ _OPEN = 'inline F1Surface f1_forward(\n'
+ _BODY = '    metal::float3 finish = {};\n'
+@@ -174,11 +174,12 @@
+ 
+ 
+ def transform(src: str, lib: str) -> str:
+-    if lib in _SAME:
++    _need(isinstance(src, str) and isinstance(lib, str), 'src and lib must be text')
++    digest = hashlib.sha256(src.encode()).hexdigest()
++    if lib not in _PIN:
++        _need(digest not in _PIN.values(), 'frozen F target under wrong name ' + repr(lib))
+         return src
+-    _need(lib in _PIN, 'unknown library')
+-    _need(isinstance(src, str) and hashlib.sha256(src.encode()).hexdigest() == _PIN[lib],
+-          'input is not frozen F ' + lib)
++    _need(digest == _PIN[lib], 'input is not frozen F ' + lib)
+     # Structural anchors restate the assumptions, should the pin ever be renewed.
+     _need(src.count(_OPEN) == src.count(_EXIT) == src.count(_CLOSE) == 1, 'anchor')
+     _need(src.count('f1_forward(') == 2, 'other callers')

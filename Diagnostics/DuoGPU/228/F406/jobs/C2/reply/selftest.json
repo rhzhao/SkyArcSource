@@ -1,0 +1,74 @@
+{
+ "daylight": {
+  "sha256": "6c1a5494871fd46a8cf25fdc883787c66b4248226dd4fcb59b9fafa3b4689c77",
+  "changed_lines": 21,
+  "lines_changed_vs_submitted_exact": 10,
+  "bad_inputs_refused": 4,
+  "mslcheck": "daylight.metal compile ok 53 entry points",
+  "control1_mismatch_rate": {
+   "current": {
+    "candidate": 0.0,
+    "flat_mutant": 0.9
+   },
+   "smooth_normal": {
+    "candidate": 0.0,
+    "flat_mutant": 1.0
+   },
+   "gradient": {
+    "candidate": 0.0,
+    "flat_mutant": 1.0
+   },
+   "shared_material": {
+    "candidate": 0.0,
+    "flat_mutant": 1.0
+   }
+  },
+  "control2": {
+   "edits_refused": [
+    "tag_86",
+    "tag_from_vertex",
+    "unpack_changed",
+    "occlusion_for_3.5",
+    "new_occlusion_y",
+    "new_default"
+   ],
+   "mismatch_if_guard_absent": 1.0
+  }
+ },
+ "clear_dusk": {
+  "sha256": "764ddac8f85119189749ae2c76f8d0439ac674a278cf32e77d1b7fab23d6ef20",
+  "changed_lines": 21,
+  "lines_changed_vs_submitted_exact": 10,
+  "bad_inputs_refused": 4,
+  "mslcheck": "clear_dusk.metal compile ok 53 entry points",
+  "control1_mismatch_rate": {
+   "current": {
+    "candidate": 0.0,
+    "flat_mutant": 0.9045
+   },
+   "smooth_normal": {
+    "candidate": 0.0,
+    "flat_mutant": 1.0
+   },
+   "gradient": {
+    "candidate": 0.0,
+    "flat_mutant": 1.0
+   },
+   "shared_material": {
+    "candidate": 0.0,
+    "flat_mutant": 1.0
+   }
+  },
+  "control2": {
+   "edits_refused": [
+    "tag_86",
+    "tag_from_vertex",
+    "unpack_changed",
+    "occlusion_for_3.5",
+    "new_occlusion_y",
+    "new_default"
+   ],
+   "mismatch_if_guard_absent": 1.0
+  }
+ }
+}

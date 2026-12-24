@@ -1,0 +1,40 @@
+--- F/daylight.metal
++++ FC/daylight.metal
+@@ -1,6 +1,7 @@
+ #include <metal_raytracing>
+ // language: metal2.4
+ // duo219 F1 on
++// duo228 C1-r2 on
+ #include <metal_stdlib>
+ #include <simd/simd.h>
+ 
+@@ -296,15 +297,14 @@
+     metal::float2 uv_5 = metal::clamp((xz_1 * (edge / 49152.0)) + metal::float2(0.5 * edge), metal::float2(0.0), metal::float2(edge - 0.001));
+     metal::int2 m = static_cast<metal::int2>(uv_5);
+     metal::float2 d_6 = metal::fract(uv_5);
+-    metal::float4 _e25 = height_tex.read(metal::uint2(m), 0);
+-    float a_11 = _e25.x;
++    bool _c1_upper = (d_6.x + d_6.y) > 1.0;
+     metal::float4 _e33 = height_tex.read(metal::uint2(m + metal::int2(1, 0)), 0);
+     float b_3 = _e33.x;
+     metal::float4 _e41 = height_tex.read(metal::uint2(m + metal::int2(0, 1)), 0);
+     float c_25 = _e41.x;
+-    metal::float4 _e48 = height_tex.read(metal::uint2(m + metal::int2(1)), 0);
+-    float e = _e48.x;
+-    return ((d_6.x + d_6.y) > 1.0) ? ((e + ((c_25 - e) * (1.0 - d_6.x))) + ((b_3 - e) * (1.0 - d_6.y))) : ((a_11 + ((b_3 - a_11) * d_6.x)) + ((c_25 - a_11) * d_6.y));
++    metal::float4 _c1_corner4 = height_tex.read(metal::uint2(_c1_upper ? (m + metal::int2(1)) : m), 0);
++    float _c1_corner = _c1_corner4.x;
++    return _c1_upper ? ((_c1_corner + ((c_25 - _c1_corner) * (1.0 - d_6.x))) + ((b_3 - _c1_corner) * (1.0 - d_6.y))) : ((_c1_corner + ((b_3 - _c1_corner) * d_6.x)) + ((c_25 - _c1_corner) * d_6.y));
+ }
+ 
+ bool no_direct_sun(
+@@ -2446,8 +2446,7 @@
+         metal::float2 _e10 = nativeHit(o_2, r_5, limit_4, 0.035, nativeScene);
+         metal::float4 _e15 = material(_e10.y, surfaceColors, _buffer_sizes);
+         if ((_e10.y >= 0.0) && (_e15.w < 0.0)) {
+-            metal::float4 _e22 = material(_e10.y, surfaceColors, _buffer_sizes);
+-            return Bounce {_e10.x, {}, _e22.xyz, 1.0};
++            return Bounce {_e10.x, {}, _e15.xyz, 1.0};
+         }
+     }
+     return Bounce {limit_4, {}, metal::float3(0.0), 0.0};

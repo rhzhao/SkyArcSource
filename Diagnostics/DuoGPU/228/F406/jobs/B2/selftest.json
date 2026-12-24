@@ -1,0 +1,54 @@
+{
+ "daylight": {
+  "base": "d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378",
+  "output": "9edd7c7c78e0c52658c0f7388ca72210ef221c12751e10476f34bb298b3ac021",
+  "symbolic": 2367,
+  "negatives": 16,
+  "inert_control": 1,
+  "rejected": 7,
+  "call_sites": {
+   "facade_glass": {
+    "F": 2,
+    "B2": 1
+   },
+   "land_radiance": {
+    "F": 5,
+    "B2": 1
+   },
+   "fog": {
+    "F": 10,
+    "B2": 1
+   },
+   "tonemap": {
+    "F": 10,
+    "B2": 1
+   }
+  }
+ },
+ "clear_dusk": {
+  "base": "01fbce1ec3ab591e1ca28dbb06c6e46411f6638687c8a4c2bae5d0ae5bff2fdc",
+  "output": "63b57bff7701cc32c91e5f03b68bb4c1ad8deda8a4e4c33282bb493dee4fd24b",
+  "symbolic": 2158,
+  "negatives": 16,
+  "inert_control": 1,
+  "rejected": 7,
+  "call_sites": {
+   "facade_glass": {
+    "F": 2,
+    "B2": 1
+   },
+   "land_radiance": {
+    "F": 5,
+    "B2": 1
+   },
+   "fog": {
+    "F": 10,
+    "B2": 1
+   },
+   "tonemap": {
+    "F": 10,
+    "B2": 1
+   }
+  }
+ }
+}

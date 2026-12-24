@@ -1,0 +1,46 @@
+--- F/clear_dusk
++++ S124/clear_dusk
+@@ -8773,7 +8773,10 @@
+         distant = _e133;
+     }
+     metal::float3 _e136 = distant;
+-    metal::float2 _e160 = gradient((xz_9 / metal::float2(3300.0)) + (drift_2 * 0.00023), noise_tex, repeat_samp);
++    metal::float2 _e160 = metal::float2(0.0);
++    if (metal::smoothstep(150.0, 1200.0, dist_17) > 0.0) {
++        _e160 = gradient((xz_9 / metal::float2(3300.0)) + (drift_2 * 0.00023), noise_tex, repeat_samp);
++    }
+     metal::float2 delta_5 = ((metal::mix(s_9.n.xz, -(_e136.yz), metal::smoothstep(90.0, 190.0, dist_17)) * (1.0 - metal::smoothstep(370.0, 2300.0, dist_17))) * (1.0 - (0.85 * aerial))) + ((_e160 * metal::smoothstep(150.0, 1200.0, dist_17)) * 0.055);
+     metal::float2 _e169 = rotate(xz_9, 0.63);
+     metal::float2 wind_2 = (_e169 * metal::float2(1.0, 3.1)) + drift_2;
+@@ -8785,7 +8788,10 @@
+     float glint_3 = metal::smoothstep(160.0, 563.0, dist_17) * (1.0 - metal::smoothstep(2100.0, 8400.0, dist_17));
+     metal::float2 slopes_1 = (delta_5 + (slope_5 * (0.61 + (0.23 * _e62)))) * (1.0 - (0.83 * metal::smoothstep(55.0, 690.0, dist_17)));
+     metal::float2 _e220 = rotate(xz_9, 0.42);
+-    float _e228 = noise((_e220 * metal::float2(0.004, 0.022)) + (drift_2 * 0.003), noise_tex, repeat_samp);
++    float _e228 = float(0.0);
++    if (at_night(g) || (glint_3 > 0.0)) {
++        _e228 = noise((_e220 * metal::float2(0.004, 0.022)) + (drift_2 * 0.003), noise_tex, repeat_samp);
++    }
+     metal::float2 _e229 = catspaw;
+     bool _e243 = period_has(PERIOD_STRONG_WAVES, g);
+     metal::float2 chop = (slopes_1 + ((glint_3 * _e229) * ((0.37 + (1.47 * _e228)) + (0.45 * _e62)))) * (_e243 ? 1.22 : 1.0);
+@@ -8935,11 +8941,14 @@
+     float _e807 = g.atmosphere.w;
+     if (_e807 > 0.0) {
+         metal::float4 mirror_1 = reflected.sample(repeat_samp, lookup, metal::level(0.0));
+-        metal::float2 smudge = metal::float2(0.0005, 0.0018 + (0.0017 * _e62));
+-        metal::float4 _e824 = reflected.sample(repeat_samp, lookup + smudge, metal::level(0.0));
+-        metal::float4 _e829 = reflected.sample(repeat_samp, lookup - smudge, metal::level(0.0));
+-        metal::float4 blur_3 = 0.5 * (_e824 + _e829);
+-        metal::float4 mixed = metal::mix(mirror_1, blur_3, 0.61 * glint_3);
++        metal::float4 mixed = mirror_1;
++        if (glint_3 > 0.0) {
++            metal::float2 smudge = metal::float2(0.0005, 0.0018 + (0.0017 * _e62));
++            metal::float4 _e824 = reflected.sample(repeat_samp, lookup + smudge, metal::level(0.0));
++            metal::float4 _e829 = reflected.sample(repeat_samp, lookup - smudge, metal::level(0.0));
++            metal::float4 blur_3 = 0.5 * (_e824 + _e829);
++            mixed = metal::mix(mirror_1, blur_3, 0.61 * glint_3);
++        }
+         reflection = mixed.xyz;
+         float _e840 = g.atmosphere.w;
+         float _e842 = sat(mixed.w);

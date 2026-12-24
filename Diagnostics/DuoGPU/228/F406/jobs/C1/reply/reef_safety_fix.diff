@@ -1,0 +1,18 @@
+--- F/daylight.metal
++++ reef-safety-fix/daylight.metal
+@@ -2444,10 +2444,11 @@
+     float _e6 = g.optics.x;
+     if (_e6 > 0.5) {
+         metal::float2 _e10 = nativeHit(o_2, r_5, limit_4, 0.035, nativeScene);
+-        metal::float4 _e15 = material(_e10.y, surfaceColors, _buffer_sizes);
+-        if ((_e10.y >= 0.0) && (_e15.w < 0.0)) {
+-            metal::float4 _e22 = material(_e10.y, surfaceColors, _buffer_sizes);
+-            return Bounce {_e10.x, {}, _e22.xyz, 1.0};
++        if (_e10.y >= 0.0) {
++            metal::float4 _e15 = material(_e10.y, surfaceColors, _buffer_sizes);
++            if (_e15.w < 0.0) {
++                return Bounce {_e10.x, {}, _e15.xyz, 1.0};
++            }
+         }
+     }
+     return Bounce {limit_4, {}, metal::float3(0.0), 0.0};

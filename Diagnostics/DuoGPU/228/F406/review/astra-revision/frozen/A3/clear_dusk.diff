@@ -1,0 +1,105 @@
+--- F/clear_dusk.metal
++++ A3v2/clear_dusk.metal
+@@ -1770,7 +1770,6 @@
+     metal::texture2d<float, metal::access::sample> twilight_map
+ ) {
+     metal::float3 result = {};
+-    metal::float3 q_14 = o_1 + (ray_5 * hit_2.d);
+     metal::float4 _e11 = g.sun;
+     float _e14 = sat(metal::dot(hit_2.face, _e11.xyz));
+     bool _e16 = sunset(g);
+@@ -1782,19 +1781,25 @@
+     }
+     result = wall_1;
+     if (metal::abs(hit_2.face.y) < 0.5) {
++        if ((hit_2.color.w >= 1.0) && (hit_2.color.w <= 5.0)) {
++            metal::float3 finish_1 = (hit_2.color.w == 3.0) ? metal::float3(0.293, 0.124, 0.073) : metal::float3(0.35, 0.323, 0.275);
++            result = metal::mix(wall_1, finish_1 * (metal::float3(0.15, 0.167, 0.215) + ((0.95 * sun_4) * _e26)), 0.64);
++        }
++        metal::float3 q_14 = o_1 + (ray_5 * hit_2.d);
+         metal::float2 uv_10 = metal::float2(metal::dot(q_14.xz, metal::float2(hit_2.face.z, -(hit_2.face.x))), q_14.y) / metal::float2(3.4, 3.65);
+         metal::float2 window = metal::abs(metal::fract(uv_10) - metal::float2(0.5));
+-        metal::float2 band_1 = metal::float2(1.0) - metal::smoothstep(metal::float2(0.245, 0.232), metal::float2(0.351, 0.37), window);
+-        if ((hit_2.color.w >= 1.0) && (hit_2.color.w <= 5.0)) {
+-            metal::float3 finish_1 = (hit_2.color.w == 3.0) ? metal::float3(0.293, 0.124, 0.073) : metal::float3(0.35, 0.323, 0.275);
+-            metal::float3 _e97 = sunColor(g);
+-            result = metal::mix(wall_1, finish_1 * (metal::float3(0.15, 0.167, 0.215) + ((0.95 * sun_4) * _e97)), 0.64);
+-        }
+-        float filtered = metal::mix(band_1.x * band_1.y, 0.35, metal::smoothstep(0.48, 2.7, fp * (1.0 + (hit_2.d / metal::max(12.0, dist_2)))));
+-        metal::float3 _e124 = sky_from(q_14, metal::reflect(ray_5, hit_2.face), g, noise_tex, repeat_samp, twilight_map);
+-        metal::float3 glazing = metal::float3(0.022, 0.048, 0.072) + (_e124 * 0.19);
+-        metal::float3 _e128 = result;
+-        result = metal::mix(_e128, glazing, filtered * ((hit_2.color.w > 0.0) ? 0.91 : 0.51));
++        float band_prod = 0.0;
++        if ((window.x < 0.351) && (window.y < 0.37)) {
++            metal::float2 band_1 = metal::float2(1.0) - metal::smoothstep(metal::float2(0.245, 0.232), metal::float2(0.351, 0.37), window);
++            band_prod = band_1.x * band_1.y;
++        }
++        float filtered = metal::mix(band_prod, 0.35, metal::smoothstep(0.48, 2.7, fp * (1.0 + (hit_2.d / metal::max(12.0, dist_2)))));
++        if (filtered > 0.0) {
++            metal::float3 _e124 = sky_from(q_14, metal::reflect(ray_5, hit_2.face), g, noise_tex, repeat_samp, twilight_map);
++            metal::float3 glazing = metal::float3(0.022, 0.048, 0.072) + (_e124 * 0.19);
++            metal::float3 _e128 = result;
++            result = metal::mix(_e128, glazing, filtered * ((hit_2.color.w > 0.0) ? 0.91 : 0.51));
++        }
+     } else {
+         result = metal::mix(wall_1, metal::float3(0.21, 0.236, 0.247) * (0.29 + (0.69 * sun_4)), 0.51);
+     }
+@@ -1922,14 +1927,22 @@
+         Bounce _e25 = flying(p_20, r_3, _e24, g, vehicleColors, nativeVehicle, _buffer_sizes);
+         hit_3 = _e25;
+     }
++    bool city_pending = false;
++    float city_d = 0.0;
++    metal::float4 city_tint = metal::float4(0.0);
+     float reach_5 = metal::mix(500.0, 1100.0, 1.0 - metal::smoothstep(650.0, 2450.0, dist_3));
+     if (!(water_1) || (metal::abs(p_20.z) < 7750.0)) {
+         float _e41 = hit_3.d;
+         float limit_6 = metal::min(reach_5, _e41);
+-        CityHit _e43 = city_ray(p_20, r_3, limit_6, g, nativeScene, surfaceColors, _buffer_sizes);
+-        if (_e43.d < limit_6) {
+-            metal::float3 _e47 = building_light(p_20, r_3, _e43, fp_1, dist_3, g, noise_tex, repeat_samp, twilight_map);
+-            hit_3 = Bounce {_e43.d, {}, _e47, 1.0 - metal::smoothstep(0.8 * reach_5, reach_5, _e43.d)};
++        metal::float2 _e39 = reflectedHit(p_20, r_3, limit_6, 0.11, nativeScene);
++        if ((_e39.y >= 0.0) && (_e39.x < limit_6)) {
++            metal::float4 _e44 = material(_e39.y, surfaceColors, _buffer_sizes);
++            if (!(_e44.w < 0.5)) {
++                city_pending = true;
++                city_d = _e39.x;
++                city_tint = _e44;
++                hit_3.d = _e39.x;
++            }
+         }
+     }
+     float _e65 = hit_3.d;
+@@ -1939,14 +1952,22 @@
+         if ((_e72.y >= 0.0) && (!(water_1) || ((p_20.y + (_e72.x * r_3.y)) > (p_20.y + 0.26)))) {
+             Bounce _e89 = terrainReturn(p_20, r_3, _e72.x, water_1, g, noise_tex, repeat_samp, height_tex, ridge_mask);
+             hit_3 = _e89;
+-        }
+-    }
+-    float _e95 = 0.0f;
+-    float _e102 = 0.0f;
+-    float extinction_1 = (_e102 > 0.0) ? (3.912 / metal::max(1.0, _e95)) : 0.000035;
+-    float _e108 = hit_3.d;
+-    float _e112 = hit_3.weight;
+-    hit_3.weight = _e112 * metal::exp(-(_e108) * extinction_1);
++            city_pending = false;
++        }
++    }
++    if (city_pending) {
++        CityHit _e43 = surface_hit(city_d, r_3, city_tint);
++        metal::float3 _e47 = building_light(p_20, r_3, _e43, fp_1, dist_3, g, noise_tex, repeat_samp, twilight_map);
++        hit_3 = Bounce {city_d, {}, _e47, 1.0 - metal::smoothstep(0.8 * reach_5, reach_5, city_d)};
++    }
++    if (hit_3.weight > 0.0) {
++        float _e95 = 0.0f;
++        float _e102 = 0.0f;
++        float extinction_1 = (_e102 > 0.0) ? (3.912 / metal::max(1.0, _e95)) : 0.000035;
++        float _e108 = hit_3.d;
++        float _e112 = hit_3.weight;
++        hit_3.weight = _e112 * metal::exp(-(_e108) * extinction_1);
++    }
+     Bounce _e114 = hit_3;
+     return _e114;
+ }
