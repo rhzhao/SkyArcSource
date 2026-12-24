@@ -21,11 +21,13 @@ with (HERE/"checks/repeats.csv").open("w") as dest:
                 old=HERE.parent/"apple164/frames"/name
                 runs=["native-old-*"]
             else:
-                new=work/(mode+"final")/name
-                old=work/(mode+"ref")/name
+                new=work/(mode+"deliver")/name
+                old=work/(mode+"reference")/name
                 runs=[mode+"-old-*"]
                 if mode=="pics":
-                    runs += ["add-old-*","full-old-*"]
+                    runs += ["add-old-*"]
+                    if int(row["id"]) < 45:
+                        runs += ["full-old-*"]
             candidate=read(new)
             sources=[old]+sorted({folder/name for pat in runs for folder in work.glob(pat) if (folder/name).is_file()})
             diffs=[np.abs(candidate-read(file)).max(axis=2) for file in sources]

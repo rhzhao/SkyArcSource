@@ -34,7 +34,7 @@ def analyze():
                     times.writerow([mode,view,version,len(samples),*data])
     old,new=read("geometry-ref"),read("geometry-final")
     keys=["view","pages","indices","index_bytes","land_vertex_bytes"]
-    assert len(old)==len(new)==45
+    assert len(old)==len(new)==46
     for a,b in zip(old,new):
         assert all(a[k]==b[k] for k in keys)
         assert int(a['vertex_bytes'])-int(b['vertex_bytes'])==67_633_848

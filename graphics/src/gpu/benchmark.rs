@@ -10,6 +10,10 @@ fn pose(id: u8) -> (Vec3, f32, f32) {
         let (p, orbit, _) = pose(3);
         return (p, orbit, 65f32.to_radians());
     }
+    // 50 is a low sunset waterline, looking along the skimming run.
+    if id == 50 {
+        return (Vec3::new(137., 4., 9380.), 0., 0.);
+    }
     let text = if id >= 45 {
         include_str!("../../../reports/apple163/extra.txt")
     } else {
@@ -95,7 +99,7 @@ fn dev_render_review() {
     assert!(!moving || frames > 0);
     assert!(matches!(msaa, 1 | 4));
     if let Some(ids) = &selected {
-        assert!(!ids.is_empty() && ids.iter().all(|v| matches!(v, 1..=40 | 45..=49)));
+        assert!(!ids.is_empty() && ids.iter().all(|v| matches!(v, 1..=40 | 45..=50)));
     }
     let mut times = fs::File::create(dir.join("frames.csv")).unwrap();
     writeln!(times, "view,frame,encode_ms,total_ms").unwrap();
@@ -112,21 +116,17 @@ fn dev_render_review() {
     let view = target.create_view(&Default::default());
     let mut last = None;
     let mut renderer = None;
-    for id in (1..=40u8).chain(45..=49) {
+    for id in (1..=40u8).chain(45..=50) {
         if selected.as_ref().is_some_and(|s| !s.contains(&id)) {
             continue;
         }
         let map = !(33..=40).contains(&id);
-        assert!(if map {
-            profile != "raster"
-        } else {
-            profile != "preview"
-        });
+        assert!(map || profile != "preview");
         let slot = match id {
             1..=32 => (id - 1) / 8,
             33..=40 => (id - 33) / 2,
             45 | 47 => 1,
-            46 | 48 => 2,
+            46 | 48 | 50 => 2,
             49 => 0,
             _ => unreachable!(),
         };
@@ -139,8 +139,10 @@ fn dev_render_review() {
         if last != Some((period, map)) {
             drop(renderer.take());
             gpu.device.poll(w::Maintain::Wait);
-            renderer = Some(if map && msaa == 1 {
-                Renderer::atlas(&gpu, size, period)
+            renderer = Some(if map {
+                let mut atlas = Renderer::build(&gpu, size, msaa, period.bake(), false, Some(127));
+                atlas.test_map_raster = profile == "raster";
+                atlas
             } else {
                 Renderer::for_period(&gpu, size, msaa, period)
             });

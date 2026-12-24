@@ -516,6 +516,8 @@ pub struct Renderer {
     depth: w::TextureView,
     street: Vec<[f32; 4]>,
     avenues: Option<w::Buffer>,
+    #[cfg(test)]
+    test_map_raster: bool,
     crown_cache: crowns::Cache,
     crowns: w::Buffer,
     shadow: w::TextureView,
@@ -1134,6 +1136,8 @@ impl Renderer {
             crowns,
             street,
             avenues,
+            #[cfg(test)]
+            test_map_raster: false,
             crown_cache: Default::default(),
             weather,
             compare,
@@ -1358,7 +1362,10 @@ impl Renderer {
         };
         let map = session.is_none();
         let preview = map && !settings.fx;
-        let quality = SceneQuality::resolve(settings.economy, preview, session.is_none_or(|v| v.rays));
+        let rays_requested = session.is_none_or(|v| v.rays);
+        #[cfg(test)]
+        let rays_requested = rays_requested && !(map && self.test_map_raster);
+        let quality = SceneQuality::resolve(settings.economy, preview, rays_requested);
         let rays = quality == SceneQuality::Rays;
         // Build157: the settled map lights the ground exactly like balanced
         // flight (scene rays, no raster district cache). Economy and drag
@@ -1667,19 +1674,19 @@ impl Renderer {
                 if proxy_end>0{self.proxy.draw(&mut p, 0..proxy_end);}
             }
         }
-        let reflect = Mat4::from_translation(Vec3::Y * (-2. * s.p.y))
-            * Mat4::from_scale(Vec3::new(1., -1., 1.));
-        let mut rev = u;
-        rev.vp = (vp * reflect).to_cols_array();
-        rev.inv = (vp * reflect).inverse().to_cols_array();
-        rev.eye[1] = -2. * s.p.y - eye.y;
-        rev.origin[3] = 1.;
-        gpu.queue
-            .write_buffer(&self.mirror_buf, 0, bytemuck::bytes_of(&rev));
         let mut sea = world::water::visible(
             &self.water, Vec3::new(eye.x, -s.p.y, eye.z), &main_planes, cutoff,
         ).peekable();
         if mirror_mix > 0. && sea.peek().is_some() {
+            let reflect = Mat4::from_translation(Vec3::Y * (-2. * s.p.y))
+                * Mat4::from_scale(Vec3::new(1., -1., 1.));
+            let mut rev = u;
+            rev.vp = (vp * reflect).to_cols_array();
+            rev.inv = (vp * reflect).inverse().to_cols_array();
+            rev.eye[1] = -2. * s.p.y - eye.y;
+            rev.origin[3] = 1.;
+            gpu.queue
+                .write_buffer(&self.mirror_buf, 0, bytemuck::bytes_of(&rev));
             let mut r = encoder.begin_render_pass(&w::RenderPassDescriptor {
                 label: Some("planar reflection"),
                 color_attachments: &[Some(w::RenderPassColorAttachment {

@@ -74,7 +74,9 @@ impl Cache {
         let key = Some((cell, time, resident));
         if self.key.get() != key {
             let mut bins = self.bins.borrow_mut();
-            bins.resize_with(HEADERS, Vec::new);
+            // Previous staging can have been interrupted before its write.
+            // Rebuild from empty cells even after a caught device panic.
+            reset(&mut bins);
             let mut insert = |stem| scatter(&mut bins, stem, center, axis, up, sun, origin);
             for &tree in street {
                 insert(tree);
@@ -102,6 +104,17 @@ impl Cache {
             self.key.set(key);
         }
         origin
+    }
+}
+
+fn reset(bins: &mut Vec<Vec<Stem>>) {
+    bins.resize_with(HEADERS, Vec::new);
+    for bin in bins {
+        if bin.capacity() > 16 {
+            *bin = Vec::new();
+        } else {
+            bin.clear();
+        }
     }
 }
 
@@ -166,8 +179,6 @@ fn write_bins(bins: &mut [Vec<Stem>], dest: &mut [u8]) {
         offset = end;
         if bin.capacity() > 16 {
             *bin = Vec::new();
-        } else {
-            bin.clear();
         }
     }
     debug_assert_eq!(offset, body.len());
@@ -214,7 +225,11 @@ mod parity {
     #[test]
     fn exact_offsets_selection_ties_and_empty_rebuild() {
         let mut bins = vec![Vec::new(); HEADERS];
+        bins[1].push([5.; 4]);
+        bins[3].resize(500, [9.; 4]);
         for n in [0, 1, 28, 29, 30, 64, 513] {
+            reset(&mut bins);
+            assert!(bins.iter().all(|b| b.is_empty() && b.capacity() <= 16));
             for (i, index) in [0, 1, HEADERS - 1].into_iter().enumerate() {
                 for j in 0..n {
                     bins[index].push([i as f32, j as f32, -1., (j % 8) as f32]);
@@ -227,7 +242,7 @@ mod parity {
             write_bins(&mut bins, &mut out[1..]);
             assert_eq!(out[0], 255);
             assert!(out[1..] == expected);
-            assert!(bins.iter().all(|b| b.is_empty() && b.capacity() <= 16));
+            assert!(bins.iter().all(|b| b.capacity() <= 16));
         }
     }
 
@@ -270,6 +285,7 @@ mod parity {
                     fill(&mut bins);
                     legacy(&mut bins, &mut old);
                 } else {
+                    reset(&mut reuse);
                     fill(&mut reuse);
                     new.resize(truncate(&mut reuse), 0);
                     write_bins(&mut reuse, &mut new);

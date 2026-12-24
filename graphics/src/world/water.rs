@@ -24,11 +24,11 @@ pub fn grid() -> (Vec<u32>, Vec<Patch>) {
         for i in (0..N).step_by(BLOCK as usize) {
             let lo = Vec3::new(offset(i), 0., offset(j));
             let hi = Vec3::new(offset(i + BLOCK), 0., offset(j + BLOCK));
-            // Bound all eight carriers (sum A = 0.97 m, peak factor 2.49),
-            // the shore fade and rounding in shader-side position arithmetic.
+            // waves.wgsl bounds eight carriers by 0.97 * 2.49 m. The
+            // sunset gain raises this to 3.334 m. Include rounding margin.
             patches.push(Patch {
                 center: (hi + lo) * 0.5,
-                extent: (hi - lo) * 0.5 + Vec3::new(0.5, 3., 0.5),
+                extent: (hi - lo) * 0.5 + Vec3::new(0.5, 3.5, 0.5),
             });
             for z in j..j + BLOCK {
                 for x in i..i + BLOCK {
@@ -99,6 +99,7 @@ mod tests {
     #[test]
     fn same_grid_and_all_view_edges_are_conservative() {
         let (indices, patches) = grid();
+        assert!(patches.iter().all(|p| p.extent.y > 0.97 * 2.49 * 1.38));
         let mut cells = vec![false; (N * N) as usize];
         let all = visible(&patches, Vec3::ZERO, &[Vec4::W; 4], f32::INFINITY).collect::<Vec<_>>();
         let limited = visible(&patches, Vec3::ZERO, &[Vec4::W; 4], 4725.)
@@ -127,7 +128,7 @@ mod tests {
             assert!(!cells[k]);
             cells[k] = true;
             for v in [a, b, a + 1, b + 1] {
-                for h in [-2.5, 2.5] {
+                for h in [-3.34, -2.5, 2.5, 3.34] {
                     let p = (Vec3::new(offset(v % (N + 1)), h, offset(v / (N + 1))) + center)
                         .extend(1.);
                     if planes.iter().all(|s| s.dot(p) >= 0.) {
