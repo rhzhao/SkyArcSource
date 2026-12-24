@@ -1,7 +1,7 @@
 //! Conservative sea-tap visibility for Dev's wgpu planar reflection pass
-//! (Round 3: production logic unchanged from Round 2; tests fixed for 07-bay
-//! 137.625 m cliff fallback + ~220 m positive control, 3-point tap+smudge
-//! verification, and H/base + terrain04-arm3 dual compatibility).
+//! (Round 4: production logic unchanged from Round 2/3; test-only fix replacing
+//! the invalid real-eye box check with a geometrically verified y >= 0 box
+//! crossing the mirrored camera's near plane).
 //!
 //! `sea_fs` is the only consumer of the planar reflection texture (`reflected`,
 //! 4 `textureSampleLevel(..., repeat_samp, ..., 0.)` calls). Rather than
@@ -1486,18 +1486,38 @@ mod tests {
                 )
                 .unwrap_or_else(|| panic!("{name} unexpectedly fell back (eye={eye})"));
 
-            // Per-view boundary invariants: unknown/near-eye always kept, submerged always rejected.
+            // Per-view boundary invariants: unknown and legal (`y >= 0`) boxes
+            // intersecting the mirrored camera's near plane (`w <= 0` or
+            // `w <= z + 1`) are always kept; fully submerged boxes are rejected.
             assert!(!taps.unread(&UNKNOWN), "{name}: UNKNOWN must be kept");
+            let fwd = (-local).normalize();
+            let fwd_h = Vec2::new(fwd.x, fwd.z);
+            let t0 = (eye.y * fwd.y) / fwd_h.length_squared();
+            let ax = eye.x + fwd_h.x * t0;
+            let az = eye.z + fwd_h.y * t0;
+            let near_clip_box = [ax - 10., 0., az - 10., ax + 10., 20., az + 10.];
+            let (mut min_w, mut max_w, mut hits_near) = (f32::INFINITY, f32::NEG_INFINITY, false);
+            for i in 0..8u32 {
+                let cx = if i & 1 == 0 { near_clip_box[0] } else { near_clip_box[3] };
+                let cy = if i & 2 == 0 { near_clip_box[1] } else { near_clip_box[4] };
+                let cz = if i & 4 == 0 { near_clip_box[2] } else { near_clip_box[5] };
+                let h = mirror * (Vec3::new(cx, cy, cz) - p).extend(1.);
+                assert!(h.is_finite(), "{name}: near-clip sample corner not finite");
+                min_w = min_w.min(h.w);
+                max_w = max_w.max(h.w);
+                hits_near |= h.w <= 0. || h.w <= h.z + 1.;
+            }
             assert!(
-                !taps.unread(&[
-                    eye.x - 5.,
-                    eye.y - 5.,
-                    eye.z - 5.,
-                    eye.x + 5.,
-                    eye.y + 5.,
-                    eye.z + 5.,
-                ]),
-                "{name}: near-eye box must be kept"
+                near_clip_box[1] >= 0.
+                    && near_clip_box[4] > near_clip_box[1]
+                    && min_w <= 0.
+                    && max_w > 0.
+                    && hits_near,
+                "{name}: near-clip sample must have y>=0 and cross mirror near plane (w=[{min_w},{max_w}])"
+            );
+            assert!(
+                !taps.unread(&near_clip_box),
+                "{name}: mirror near-plane-crossing box must be kept"
             );
             assert!(
                 taps.unread(&[p.x - 10., -40., p.z - 10., p.x + 10., -10., p.z + 10.]),
@@ -1553,7 +1573,6 @@ mod tests {
             total_sea_reads += view_reads;
 
             // Probe both Kovik footprint boxes and view-aligned forward boxes.
-            let fwd = (-local).normalize();
             let right = fwd.cross(Vec3::Y).normalize_or_zero();
             let mut probe_boxes = Vec::with_capacity(64 + 12);
             for gx in 0..8 {
