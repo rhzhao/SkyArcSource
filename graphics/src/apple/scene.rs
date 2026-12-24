@@ -195,6 +195,7 @@ pub(super) struct Scene {
     shade: DepthStencilState,
     linear: SamplerState,
     shadow: Texture,
+    landing_depth: Option<Texture>,
     foliage: Texture,
     district: Texture,
     cell: Option<([f32; 2], TimeOfDay)>,
@@ -654,6 +655,9 @@ impl Scene {
             linear: d.new_sampler(&sampler),
             foliage: texture(d, [1536; 2], DEPTH, false).ok_or("foliage depth")?,
             shadow: texture(d, [512; 2], DEPTH, false).ok_or("jet depth")?,
+            // Low sun stretches only the vertical texel axis on the runway.
+            // Allocation failure retains the normal flight target.
+            landing_depth: texture(d, [512, 1536], DEPTH, false),
             district: texture(d, [2048; 2], DEPTH, false).ok_or("district depth")?,
             cell: None,
             leaves: None,
@@ -688,11 +692,22 @@ impl Scene {
         self.settle_at = None;
         true
     }
+    fn jet_depth(&self, u: &Uniforms) -> &Texture {
+        // The same predicate selects the caster and both receiver passes.
+        // No sampling from a previous frame or from the other resolution.
+        if u.sun[3] > 0. && u.sun[1] < 0.25 && u.controls[3] > 0.9
+            && u.power[3] < 16. && u.flap[3] < 0.5 && u.canopy_origin[2] < 0.5
+            && u.optics[0] >= 0.
+        {
+            return self.landing_depth.as_ref().unwrap_or(&self.shadow);
+        }
+        &self.shadow
+    }
     fn bind(&self, e: &Encoder, u: &Uniforms, targets: &Targets) {
         send(e, u);
         self.inputs.bind(e);
         for (slot, t) in [
-            (5, &self.shadow),
+            (5, self.jet_depth(u)),
             (6, &targets.cloud),
             (7, &self.district),
             (9, &self.foliage),
@@ -862,7 +877,7 @@ impl Scene {
         u.canopy_origin[0] = self.block_count as f32;
         let specialized = self.daylight.is_some() && use_daylight(time, v, !map, hardware.is_some(), &u);
         let arm = lab_arm();
-        let eligible = specialized && time==TimeOfDay::Dusk;
+        let eligible = specialized && time==TimeOfDay::Dusk && u.climate[0]==0. && u.atmosphere[0]==0.;
         let pipes = if eligible && (arm&2)!=0 { self.test_d.as_ref().unwrap() }
             else { self.daylight.as_ref().filter(|_| specialized).unwrap_or(pipes) };
         if eligible && (arm&1)!=0 {
@@ -939,7 +954,7 @@ impl Scene {
             let e = pass(
                 "Articulated aircraft sunlight",
                 None,
-                Some(&self.shadow),
+                Some(self.jet_depth(&u)),
             );
             e.set_depth_stencil_state(&self.shade);
             send(e, &u);

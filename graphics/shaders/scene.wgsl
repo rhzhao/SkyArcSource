@@ -460,6 +460,30 @@ fn field_light(q:vec2f,fp:f32)->vec3f {
  let apron=smoothstep(162.,238.,x)*(1.-smoothstep(380.,540.,x));
  return (c+vec3f(.007,.004,.0018)*apron)*(1.-smoothstep(1620.,1650.,z));
 }
+// Airport ground only. The solar shadow can fall metres away at dusk.
+// Sky occlusion stays at the actual wheels and fades with strut clearance.
+// Coordinates are aircraft-relative in both the main view and its mirror.
+fn gear_contact(local:vec3f)->f32{
+ if g.canopy_origin.z>.5 || g.flap.w>.5 || g.controls.w<.9 || g.power.w>=9.
+    || dot(local,local)>196. {return 1.;}
+ let body=transpose(mat3x3f(g.body[0].xyz,g.body[1].xyz,g.body[2].xyz))*local;
+ let d=body.xz/vec2f(2.65,7.5);
+ let belly=.24*sq(1.-sat(dot(d,d)))*(1.-smoothstep(1.8,5.8,-body.y));
+ var tire=0.;
+ for(var i=0u;i<3u;i++){
+    // Same pivots, stroke, wheel radii and nose extension as articulate().
+    let nose=i==0u;
+    let hub=vec3f(select(select(2.17,-2.17,i==1u),0.,nose),
+        select(-1.60,-1.80,nose)+g.gear[i],select(1.02,-5.13,nose));
+    let dz=local-(g.body*vec4f(hub,0.)).xyz;
+    let gap=-dz.y-select(.40,.30,nose);
+    let offset=body.xz-hub.xz;
+    let falloff=1.-smoothstep(.015,.46,gap);
+    let q=offset/vec2f(.56,.76);
+    tire=max(tire,.68*sq(1.-sat(dot(q,q)))*falloff);
+ }
+ return 1.-smoothstep(.90,.995,g.controls.w)*(belly+(1.-belly)*tire);
+}
 fn night_scene(s:Surface,p:vec3f,n:vec3f,fp:f32)->vec3f{
  let k=round(s.paint.w);
  let up=sat(n.y);
@@ -472,7 +496,7 @@ fn night_scene(s:Surface,p:vec3f,n:vec3f,fp:f32)->vec3f{
  if s.part<.5{
    if p.y>SNOW_START {return night_rock(p,n,normalize(g.eye.xyz-s.p));}
    let ground=ridge_color(p,n);
-   if airport && p.y>20. {return runway(ground,q,.5,0.,fp)*ambient*.60+field_light(q,fp);}
+   if airport && p.y>20. {return runway(ground,q,.5,0.,fp)*ambient*.60*gear_contact(s.p)+field_light(q,fp);}
    return city_floor(ground,p,fp)*(ambient+warm*.25);
  }
  if s.part==3.5 && k==51. {return vec3f(.004,.103,.139)*(.88+.44*noise(p.xz*.53+g.eye.w*.28));}
@@ -593,8 +617,12 @@ fn landscape(s:Surface)->vec4f{
  // reflections remain while the direct and cast-shadow terms vanish.
  let nosun=no_direct_sun();
  var vis=0.;
+ var jet=1.;
+ let landing=airport && (base || (s.part==1. && n.y>.9)) && g.controls.w>.90 && g.power.w<12.;
  if !nosun {
-    vis=flight_sun(s.p)*crown_sun(p,dist);
+    let plane=flight_sun(s.p);
+    if landing {jet=plane;}
+    vis=select(plane,1.,landing)*crown_sun(p,dist);
     if base || s.part==1. || s.part==7. || s.part==86. || s.part==89. || s.part==90. || s.part==3. {vis*=detail_sun(p,dist);}
     if g.optics.x<.5 {
        vis*=district_shadow(s.p);
@@ -702,7 +730,7 @@ fn landscape(s:Surface)->vec4f{
       c=runway(vec3f(0.),runway_q,noise(p.xz*.84),dist,footprint);
       if dist<380.{c*=.92+noise(p.xz*3.31)*.16;}
       vis*=1.-.97*s.paint.w;
-      return tonemap(fog(land_radiance(c,p,n,dist,light*vis,s.part,s.paint.rgb),s.p));
+      return tonemap(fog(ground_radiance(c,p,n,dist,light*vis,s.part,s.paint.rgb,jet,gear_contact(s.p)),s.p));
    }
    var exposed=1.;
    let v=fbm((p.xz+vec2f(p.y*.21,p.y*.14))*.026);let rock=smoothstep(.196,.517,1.-n.y+.16*v);
@@ -954,7 +982,9 @@ fn landscape(s:Surface)->vec4f{
  }else if s.part==4.{
    return tonemap(fog((1.71+.99*(1.-g.sun.w))*s.paint.rgb,s.p));
  }
- let lit=land_radiance(c,p,n,dist,light*vis,s.part,s.paint.rgb)*(1.-.18*select(s.occlusion.y,0.,base));
+ var contact=1.;
+ if landing {contact=gear_contact(s.p);}
+ let lit=ground_radiance(c,p,n,dist,light*vis,s.part,s.paint.rgb,jet,contact)*(1.-.18*select(s.occlusion.y,0.,base));
  return tonemap(fog(lit,s.p));
 }
 

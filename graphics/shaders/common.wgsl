@@ -37,8 +37,17 @@ fn noise3(p:vec3f)->f32{
 fn hash(n:f32)->f32{return fract(sin(n*87.229+0.387)*18436.67);}
 fn fbm(p:vec2f)->f32{
  let r=mat2x2f(1.58,1.29,-1.29,1.58);
- var u=p;var s=0.;var k=0.53;
- for(var i=0;i<5;i++){s+=k*noise(u);u=r*u+1.43;k*=0.5;}
+ // Five octaves with fixed coordinates and weights. Keep the original
+ // multiply/add order, avoiding a per-octave loop barrier in Metal.
+ let u1=r*p+1.43;
+ let u2=r*u1+1.43;
+ let u3=r*u2+1.43;
+ let u4=r*u3+1.43;
+ var s=.53*noise(p);
+ s+=.265*noise(u1);
+ s+=.1325*noise(u2);
+ s+=.06625*noise(u3);
+ s+=.033125*noise(u4);
  return s;
 }
 fn bed(xz:vec2f)->f32{

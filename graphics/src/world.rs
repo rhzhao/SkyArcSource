@@ -133,7 +133,7 @@ pub(crate) fn outfit() -> Mesh {
 /// passes. Keep the landing gear optional, regardless of the outfit order.
 pub(crate) fn aircraft_proxy(details: &Mesh) -> Mesh {
     let mut m = decode(include_bytes!("../assets/arc09-lod2.mesh"));
-    let gear = m.indices.split_off(m.cut as usize);
+    m.indices.truncate(m.cut as usize);
     let mut remap = vec![u32::MAX; details.vertices.len()];
     for tri in details.indices.chunks_exact(3) {
         let part = details.vertices[tri[0] as usize].part;
@@ -150,10 +150,20 @@ pub(crate) fn aircraft_proxy(details: &Mesh) -> Mesh {
         }
     }
     m.cut = m.indices.len() as u32;
-    m.indices.extend(gear);
+    // The coarse tire outline is eccentric by up to 10 cm. At low sun
+    // its moving shadow can miss the wheel by half a metre. Decode only
+    // the articulated groups of the medium mesh. Raster, the software
+    // tree and the hardware vehicle AS consume this same ordered range.
+    let gear = decode_from(include_bytes!("../assets/arc09-lod1.mesh"), 3);
+    let first = m.vertices.len() as u32;
+    m.vertices.extend(gear.vertices);
+    m.indices.extend(gear.indices.into_iter().map(|v| first + v));
     m
 }
 pub fn decode(data: &[u8]) -> Mesh {
+    decode_from(data, 0)
+}
+fn decode_from(data: &[u8], first: u32) -> Mesh {
     assert_eq!(&data[..8], b"ARC09M01");
     let u = |i| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
     let mut m = Mesh::default();
@@ -169,6 +179,10 @@ pub fn decode(data: &[u8]) -> Mesh {
         let nv = u(cursor + 4) as usize;
         let ni = u(cursor + 8) as usize;
         cursor += 12;
+        if part < first {
+            cursor += nv * 44 + ni * 4;
+            continue;
+        }
         let base = m.vertices.len() as u32;
         for _ in 0..nv {
             m.vertices
@@ -1007,7 +1021,22 @@ mod tests {
         let proxy = aircraft_proxy(&details);
         let base = decode(include_bytes!("../assets/arc09-lod2.mesh"));
         let added = &proxy.indices[base.cut as usize..proxy.cut as usize];
-        assert_eq!(&proxy.indices[proxy.cut as usize..], &base.indices[base.cut as usize..]);
+        let mid = decode(include_bytes!("../assets/arc09-lod1.mesh"));
+        let gear = |m: &Mesh| m.indices[m.cut as usize..].iter().map(|&i| {
+            let v = m.vertices[i as usize];
+            (v.part as u8, v.p)
+        }).collect::<Vec<_>>();
+        let wheels = gear(&proxy);
+        assert_eq!(wheels, gear(&mid));
+        // Support distance over a full roll, independent of outlet order.
+        for (id, y, z, r) in [(4,-1.70,-5.13,0.30),(6,-1.60,1.02,0.40),(8,-1.60,1.02,0.40)] {
+            for step in 0..120 {
+                let (a,b) = (step as f32 * std::f32::consts::TAU / 120.).sin_cos();
+                let support = wheels.iter().filter(|v| v.0==id)
+                    .map(|(_,p)| (p[1]-y)*a+(p[2]-z)*b).fold(f32::NEG_INFINITY, f32::max);
+                assert!((support-r).abs() < 0.009, "gear {id} at {step}: {support}");
+            }
+        }
         let mut expected = Vec::new();
         for tri in details.indices.chunks_exact(3) {
             let [a, b, c] = [0, 1, 2].map(|i| details.vertices[tri[i] as usize]);

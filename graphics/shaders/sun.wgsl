@@ -66,14 +66,22 @@ fn flight_sun(local:vec3f)->f32{
  if depth< -12. || depth>2200. || dot(radial,radial)>sq(12.+depth*.00465) {return 1.;}
  let v=g.light*vec4f(local,1.);
  let uv=v.xy*vec2f(.5,-.5)+.5;
- let radius=clamp(depth*.00465/24.,.00093,.135);
- let z=v.z-.000037;
+ // Close to touchdown the shadow is stretched along the sun. Preserve
+ // strut detail at the wheels and broaden the filter over the long umbra.
+ let landing=smoothstep(.90,.995,g.controls.w)*(1.-smoothstep(4.,12.,g.power.w));
+ let spread=landing*(1.-smoothstep(35.,65.,depth));
+ let texel=1./vec2f(textureDimensions(shadow_tex));
+ let baseRadius=clamp(depth*.00465/24.,.00093,.135);
+ let foot=texel*mix(.73,1.42,smoothstep(1.,9.,depth));
+ let discRadius=vec2f(clamp(depth*.00465/24.,0.,.135));
+ let radius=mix(vec2f(baseRadius),max(foot,discRadius),spread);
+ let z=v.z-mix(.000037,.000008,spread);
  var blocked=0.;
  if g.optics.x<0. {
     if any(abs(uv-.5)>=vec2f(.499)){return 1.;}
     return mix(textureSampleCompareLevel(shadow_tex,shadow_sampler,uv,z),1.,smoothstep(300.,640.,depth));
  }
- let count=select(5u,9u,depth>65.);
+ let count=select(5u,9u,depth>65. || spread>0.);
  for(var i=0u;i<count;i++){
     let disc=array<vec2f,9>(vec2f(0.),vec2f(.66,.22),vec2f(-.66,-.22),vec2f(-.22,.66),vec2f(.22,-.66),
           vec2f(.44,.77),vec2f(-.44,-.77),vec2f(-.77,.44),vec2f(.77,-.44));

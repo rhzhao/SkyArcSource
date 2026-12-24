@@ -56,6 +56,7 @@ pub(super) struct Trial {
     checked: Option<Instant>,
 }
 impl Trial {
+    pub fn landing_index(&self) -> usize { self.id-14 }
     pub fn new(args: &[String]) -> Option<Self> {
         let arg = |flag: &str| {
             args.windows(2)
@@ -95,6 +96,7 @@ impl Trial {
         {
             order.retain(|i| i + 1 == n);
         }
+        if args.iter().any(|a|a=="--landing"){ assert!(photos); order.retain(|i| (14..22).contains(i)); }
         if order.is_empty() {
             return None;
         }

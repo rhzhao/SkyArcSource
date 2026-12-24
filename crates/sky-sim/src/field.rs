@@ -40,6 +40,27 @@ pub fn rollable(x: f64, z: f64, q: Quat) -> bool {
         })
 }
 
+/// Ground speed (m/s) where pedal authority halves.
+const PEDAL_SPEED: f64 = 20.;
+const G: f64 = 9.80665;
+/// Pedal authority on the ground in the live profiles. Nosewheel and rudder
+/// yaw moments both grow with speed squared, so at rollout speed full pedal
+/// would lift the outer main gear and drag the opposite wingtip. Fade the
+/// pedal with speed and back it off when the measured turn already pulls
+/// more than about 0.3 g sideways. Counter-steer uses only the speed fade.
+pub fn steer(yaw: f64, s: &[f32; 76]) -> f64 {
+    let v = f64::from(s[3]).hypot(f64::from(s[5]));
+    let fade = 1. / (1. + (v / PEDAL_SPEED).powi(2));
+    // Positive pedal yaws right, which is a negative body y rate.
+    let rate = f64::from(s[7]);
+    let load = if yaw * rate < 0. {
+        1. - crate::assist::smooth(0.3 * G, 0.6 * G, v * rate.abs())
+    } else {
+        1.
+    };
+    yaw * fade.max(0.06) * load
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

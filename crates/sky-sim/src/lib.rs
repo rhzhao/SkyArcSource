@@ -2,6 +2,9 @@
 #![forbid(unsafe_code)]
 mod assist;
 pub mod clock;
+mod field;
+#[cfg(test)]
+mod landing_tests;
 mod input;
 pub mod sea;
 mod weather;
@@ -82,6 +85,7 @@ pub struct Flight {
     air_time: f64,
     took_off: bool,
     weather: weather::Weather,
+    aero: Aerodynamics,
 }
 impl Flight {
     pub fn new(start: Start) -> Result<Self> {
@@ -93,8 +97,16 @@ impl Flight {
         let mut state = plane.snapshot()?;
         if start.approach {
             state[4] = -2.6;
-            state[9] = 0.019_f64.sin() as f32;
-            state[12] = 0.019_f64.cos() as f32;
+            // Pitch the launch heading up by 2.2°. Heading 0 keeps the
+            // original replay values bit for bit, including signed zeros.
+            let (y, w) = (f64::from(state[10]), f64::from(state[12]));
+            if y == 0. {
+                state[9] = 0.019_f64.sin() as f32;
+                state[12] = 0.019_f64.cos() as f32;
+            } else {
+                let (s, c) = 0.019_f64.sin_cos();
+                state[9..13].copy_from_slice(&[w * s, y * c, -y * s, w * c].map(|v| v as f32));
+            }
             state[13] = 1.;
             state[14] = 0.155;
             plane.set_body(&state)?;
@@ -124,6 +136,7 @@ impl Flight {
             air_time: 0.,
             took_off: !l.grounded,
             weather: Default::default(),
+            aero: Aerodynamics::default(),
         })
     }
     /// 0 calm, 1 sea breeze, 2 gusts. Applies gradually at 120 Hz.
@@ -150,7 +163,23 @@ impl Flight {
     }
     /// Use Reference160 before the first tick when replaying pre-161 Sim/Arcade inputs.
     pub fn set_aerodynamics(&mut self, version: Aerodynamics) {
+        self.aero = version;
         self.plane.set_aerodynamics(version);
+    }
+    /// Test and scenario hook: replace the initial velocity and attitude
+    /// before the first tick. Gear and spool keep their launch values.
+    #[cfg(test)]
+    fn set_motion(&mut self, velocity: [f32; 3], q: [f32; 4]) -> Result<()> {
+        if self.tick != 0 {
+            return Err("motion can only be set before the first tick");
+        }
+        let mut s = self.state;
+        s[3..6].copy_from_slice(&velocity);
+        s[6..9].fill(0.);
+        s[9..13].copy_from_slice(&q);
+        self.plane.apply_motion(&s)?;
+        self.state = s;
+        Ok(())
     }
     pub fn set_profile(&mut self, mode: Profile) {
         if self.mode != mode {
@@ -265,10 +294,15 @@ impl Flight {
             let ease = (1. - smooth(3., 13., above)) * (1. - smooth(0.01, 0.15, pitch.abs()));
             cmd += 0.102 * ease * smooth(1.5, 5.5, -f64::from(self.state[4]));
         }
+        let pedal = if was_ground && self.live_contact() {
+            field::steer(yaw, &self.state)
+        } else {
+            yaw
+        };
         let mut state = self.plane.step(Command {
             pitch: cmd as f32,
             roll: roll_in as f32,
-            yaw: yaw as f32,
+            yaw: pedal as f32,
             throttle: self.lever.command(),
             gear: self.gear,
             sas: self.sas,
@@ -369,9 +403,18 @@ impl Flight {
             end: self.end,
         })
     }
+    /// Live Sim/Arcade flights. Legacy and Reference160 replays keep the
+    /// recorded ground rules and pedal response.
+    fn live_contact(&self) -> bool {
+        self.mode != Profile::Legacy && self.aero != Aerodynamics::Reference160
+    }
     fn check_contact(&mut self, q: Quat, agl: f64, was_ground: bool, vy: f32, speed: f64) {
         let s = &self.state;
-        let on_strip = if self.mode == Profile::Legacy {
+        // Legacy and pre-161 replays keep their recorded outcome. Live
+        // profiles may roll on any paved or level airfield ground.
+        let on_strip = if self.live_contact() {
+            !self.grounded || field::rollable(s[0].into(), s[2].into(), q)
+        } else if self.mode == Profile::Legacy {
             runway(s)
         } else {
             sky_world::pavement(s[0], s[2]) != sky_world::Pavement::Outside

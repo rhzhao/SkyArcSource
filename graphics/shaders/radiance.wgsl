@@ -45,6 +45,9 @@ fn architectural_surface(part:f32)->bool{
  return part==1. || part==3. || part==3.5 || part==8. || part==9. || part==85.;
 }
 fn land_radiance(albedo:vec3f,p:vec3f,n:vec3f,dist:f32,sunlit:f32,part:f32,transfer:vec3f)->vec3f{
+ return ground_radiance(albedo,p,n,dist,sunlit,part,transfer,1.,1.);
+}
+fn ground_radiance(albedo:vec3f,p:vec3f,n:vec3f,dist:f32,sunlit:f32,part:f32,transfer:vec3f,jet:f32,contact:f32)->vec3f{
  // Twilight: every receiver is in the uniform solar umbra. No incidence,
  // beam or shadow pattern; sky fill and contact darkening are kept.
  let nosun=no_direct_sun();
@@ -75,7 +78,7 @@ fn land_radiance(albedo:vec3f,p:vec3f,n:vec3f,dist:f32,sunlit:f32,part:f32,trans
  let incidence=select(sat(dot(n,g.sun.xyz)),0.,nosun);
  if architectural_surface(part) {
     let side=(1.-up)*sat(1.-g.climate.x*.39);
-    ambient*=mix(vec3f(1.),vec3f(.84,.94,1.06),side*(1.-smoothstep(0.,.42,incidence*visibility)));
+    ambient*=mix(vec3f(1.),vec3f(.84,.94,1.06),side*(1.-smoothstep(0.,.42,incidence*visibility*jet)));
  }
  // Warm directional light on facades and roof planes at low elevation.
  let lowSun=(1.-smoothstep(.13,.59,g.sun.y))*(1.-sat(g.climate.x));
@@ -85,10 +88,15 @@ fn land_radiance(albedo:vec3f,p:vec3f,n:vec3f,dist:f32,sunlit:f32,part:f32,trans
  ambient*=late_fill();
  // Without a direct beam the old dusk curve treats even skylit
  // horizontal surfaces as deep solar shadow. Keep contact and AO below.
- let dusk_loss=select(.51-.42*smoothstep(0.,.37,beam),.10,nosun);
+ // The plane only masks a small part of the sky. Fade back to the
+ // unmodified sky coupling above the airport as the gear retracts.
+ let penumbra=(1.-jet)*smoothstep(.90,.995,g.controls.w)*(1.-smoothstep(4.,12.,g.power.w));
+ let skyVis=visibility*(jet+penumbra);
+ let dusk_loss=select(.51-.42*smoothstep(0.,.37,incidence*skyVis),.10,nosun);
  ambient*=1.-dusk*dusk_loss;
- ambient*=1.-.26*(1.-sat(visibility))*(.46+.54*up);
- var lit=albedo*(max(ambient,vec3f(.036))+diffuse);
+ ambient*=1.-.26*(1.-sat(skyVis))*(.46+.54*up);
+ let fill=ambient+sky*(.18*dusk*penumbra*visibility);
+ var lit=albedo*(max(fill,vec3f(.036))*contact+diffuse*jet);
  if wet>0. && up>.58 && dist<850. {
     let v=normalize(g.origin.xyz+g.eye.xyz-p);
     let sheen=.045+.215*pow(1.-sat(dot(v,n)),4.);
