@@ -1,7 +1,6 @@
 //! Apple client. The host only forwards events and lends its Metal layer.
 #![allow(unexpected_cfgs)]
 mod camera;
-mod cover;
 mod effects;
 mod frame;
 mod fx;
@@ -1210,7 +1209,7 @@ impl Client {
         if let Some(bitmap) = self.painter.take() {
             let before = Instant::now();
             self.hits = bitmap.hits;
-            self.gpu.overlay(bitmap.size, &bitmap.data, &bitmap.cover);
+            self.gpu.overlay(bitmap.size, &bitmap.data);
             if let Some(t) = self.trial.as_mut() {
                 t.hud = before.elapsed().as_secs_f64() * 1e3;
             }
@@ -1247,10 +1246,9 @@ impl Client {
             let dim = [w, h].map(|x| (x * sc).round().max(1.) as u32);
             if self.dirty || !fly || self.verify || !self.painter.request(&self.ui, dim, sc) {
                 let before = Instant::now();
-                let (data, hits, cover) =
-                    ui::paint_covered(&self.ui, dim[0] as usize, dim[1] as usize, sc);
+                let (data, hits) = ui::paint(&self.ui, dim[0] as usize, dim[1] as usize, sc);
                 self.hits = hits;
-                self.gpu.overlay(dim, &data, &cover);
+                self.gpu.overlay(dim, &data);
                 if let Some(t) = self.trial.as_mut() {
                     t.hud = before.elapsed().as_secs_f64() * 1e3;
                 }
