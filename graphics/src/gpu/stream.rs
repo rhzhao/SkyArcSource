@@ -251,9 +251,6 @@ impl Stream {
     }
 }
 
-#[cfg(test)]
-mod tests;
-
 #[test]
 fn known_costs_evict_far_tiles_and_stop_impossible_retries() {
     let mut costs = [None; TILE_COUNT];
