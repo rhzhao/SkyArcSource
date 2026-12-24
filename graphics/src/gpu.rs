@@ -5,7 +5,6 @@ mod cloud_bench;
 mod crowns;
 mod flight_rays;
 mod mixsets;
-mod near;
 mod pages;
 mod stream;
 mod surf;
@@ -438,8 +437,6 @@ fn mist_crop(clip: Mat4, dim: [u32; 2], wing_only: bool) -> Option<[u32; 4]> {
 
 struct Geometry {
     facade: bool,
-    /// Every drawn ground vertex is part 0. False unless the 4x experiment is on.
-    near: bool,
     pure35: Box<[bool]>,
     above_water: MirrorFlags,
     stems: crowns::Stems,
@@ -479,7 +476,6 @@ impl Geometry {
         } else {
             array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX)
         };
-        let near = !facade && near::wanted() && near::ground(&m);
         let stems = crowns::stems(&m);
         let small = Self::small_indices(&m);
         drop(m.vertices);
@@ -500,7 +496,6 @@ impl Geometry {
             index_format,
             above_water,
             facade,
-            near,
             pure35,
             stems,
             len: m.indices.len() as u32,
@@ -685,7 +680,6 @@ pub struct Renderer {
     sky_pipe: w::RenderPipeline,
     air_pipe: w::RenderPipeline,
     land_pipe: w::RenderPipeline,
-    near_pipes: Option<[w::RenderPipeline; 2]>,
     city: [CityPipelines; 2],
     city_pure35: Option<MixedPure35Pipelines>,
     ridge_pipe: w::RenderPipeline,
@@ -971,12 +965,6 @@ impl Renderer {
             d.create_shader_module(w::ShaderModuleDescriptor {
                 label: Some("City pages"),
                 source: w::ShaderSource::Wgsl(pages::source(&scene_source()).into()),
-            })
-        });
-        let near_module = near::module(samples, &scene_source()).map(|text| {
-            d.create_shader_module(w::ShaderModuleDescriptor {
-                label: Some("Near terrain"),
-                source: w::ShaderSource::Wgsl(text.into()),
             })
         });
         let (msaa, depth) = targets(gpu, size, samples);
@@ -1282,9 +1270,8 @@ impl Renderer {
                         compilation_options: Default::default(),
                     },
                     fragment: (!fs.is_empty()).then_some(w::FragmentState {
-                        module: match (&city_pages, &near_module) {
-                            (Some(module), _) if pages::ENTRIES.contains(&fs) => module,
-                            (_, Some(module)) if near::ENTRIES.contains(&fs) => module,
+                        module: match &city_pages {
+                            Some(module) if pages::ENTRIES.contains(&fs) => module,
                             _ => &shader,
                         },
                         entry_point: Some(fs),
@@ -1399,9 +1386,6 @@ impl Renderer {
                 pipe("sky_vs", "sky_fs", &[], false),
             )
         };
-        let near_pipes = near_module
-            .is_some()
-            .then(|| near::ENTRIES.map(|fs| pipe("land_vs", fs, &packed, false)));
         let ridge_pipe = pipe("ridge_vs", "ridge_fs", &survey, false);
         let mirror_ridge = mirrors("ridge_vs", "ridge_fs", "mirror_ridge_fs", &survey, &ridge_pipe);
         let shade_pipe = pipe("shadow_vs", "", &packed, false);
@@ -1459,7 +1443,6 @@ impl Renderer {
             sky_pipe,
             air_pipe,
             land_pipe,
-            near_pipes,
             city: city_pipelines,
             city_pure35,
             ridge_pipe,
@@ -2204,22 +2187,9 @@ impl Renderer {
             },
         );
         p.set_pipeline(&self.land_pipe);
-        // Same tiles, order and ranges either way. Only the fragment entry changes.
-        let entry = self.near_pipes.as_ref().map(|e| &e[near::index(settings.time_of_day)]);
-        let (mut fitted, mut on) = (0, false);
         for (_, m) in near[..active_count].iter().flatten() {
             submitted += m.cut as u64;
-            if let Some(entry) = entry {
-                if m.near != on {
-                    on = m.near;
-                    p.set_pipeline(if on { entry } else { &self.land_pipe });
-                }
-                fitted += usize::from(on);
-            }
             m.draw(&mut p, 0..m.cut);
-        }
-        if entry.is_some() {
-            near::report(fitted, active_count);
         }
         p.set_pipeline(&self.sea_pipe);
         p.set_bind_group(2, &self.mirror_group, &[]);
