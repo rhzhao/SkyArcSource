@@ -1,0 +1,115 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>06 与 40 · 建筑投影复算 · SkyArc</title>
+<style>
+:root{color-scheme:dark;--ink:#edf1f2;--muted:#adc1cb;--sea:#89e0d1;--line:#30434e;--amber:#f6c579}
+*{box-sizing:border-box}
+body{max-width:1260px;margin:0 auto;padding:0 clamp(16px,3.6vw,50px);font:15px/1.7 -apple-system,BlinkMacSystemFont,'PingFang SC','Helvetica Neue',sans-serif;font-variant-numeric:tabular-nums;color:var(--ink);background:#0e171e}
+header,nav,.row,footer,.pick{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,nav,.row,footer{justify-content:space-between}header,footer{padding:20px 0;border-bottom:1px solid var(--line);color:var(--muted);font-size:14px}
+a{color:var(--sea);text-underline-offset:4px}
+h1{font-size:clamp(25px,3.1vw,38px);margin:24px 0 0;font-weight:650;letter-spacing:-.02em}
+h2{font-weight:600;font-size:18px;margin:20px 0 10px}
+p{margin:.48em 0;color:var(--muted)}
+nav{margin-top:22px}
+button{padding:8px 14px;background:#182832;color:var(--ink);font:inherit;border:1px solid #44606e;border-radius:8px;cursor:pointer}
+button[aria-pressed=true]{background:var(--sea);color:#09201f;border-color:var(--sea);font-weight:600}
+button:focus-visible,canvas:focus-visible{outline:3px solid #f6c579;outline-offset:2px}
+figure{min-width:0;margin:0}figcaption{padding:0 0 7px;font-weight:550}
+canvas{display:block;width:100%;cursor:crosshair;border:1px solid var(--line);border-radius:6px;touch-action:pan-y}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:18px 0 10px}.pair:has(:only-child){grid-template-columns:1fr}
+#details{padding:10px 0;border-bottom:1px solid var(--line);margin:8px 0 18px}
+#point{color:var(--amber);font-size:17px;font-weight:600}
+b{color:var(--ink)}
+#value{font:600 17px/1.6 ui-monospace,'SF Mono',monospace}
+#layers{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-top:16px}
+#layers figure>div{font-size:14px;color:var(--muted);margin-top:7px}
+#layers canvas{image-rendering:pixelated}
+article{margin:20px 0 26px;padding:13px 20px 16px;border-left:3px solid var(--sea);background:#172830}article h2{margin-top:0}article p{color:var(--ink)}
+footer{border-top:1px solid var(--line);border-bottom:0;margin:28px 0}
+@media(max-width:800px){#layers{grid-template-columns:1fr 1fr}.pair{gap:8px}figcaption{font-size:14px}button{padding:6px 9px;font-size:14px}#value{font-size:15px}article{padding:10px 14px}body{font-size:14px}}
+</style></head><body>
+<header><span>SKYARC　/　iPHONE DUO　 ·　阴影复算</span><div class="pick"><a id="gallery" href="index.html?id=06">回到六图对照</a><a href="Report.html">测试报告</a></div></header>
+<nav><div class="pick"><button data-id="06">06　住宅日照</button><button data-id="40">40　落日水面</button></div>
+<div class="pick"><button data-mode="native">同尺寸直出</button><button data-mode="balanced">均衡</button></div></nav>
+<h1 id="title"></h1><p id="lead"></p>
+<section class="pair">
+<figure><div class="row"><figcaption id="label188"></figcaption><a id="png188" target="_blank">原图 ↗</a></div><canvas id="view188" tabindex="0" aria-label="188 局部原图，根据方向键选点"></canvas></figure>
+<figure><div class="row"><figcaption id="label159"></figcaption><a id="png159" target="_blank">原图 ↗</a></div><canvas id="view159" tabindex="0" aria-label="159 局部原图，根据方向键选点"></canvas></figure>
+</section>
+<p>在图上移动、点按或按方向键，六幅图共用同一采样点。实图按原像素放大。读数为像素 R、G、B 三个通道的平均码值，范围 0–255。</p>
+<div id="details"><div class="row"><span id="point"></span><span id="value"></span></div><p id="location"></p></div>
+<h2>同一接收点，向太阳发射光线</h2>
+<p>亮青表示命中建筑，深蓝表示未命中，灰色表示未采样。下方为离线几何复算。后两项只在电脑上补回三角形，没有改动手机渲染。</p>
+<div id="layers"></div>
+<article><h2 id="ep"></h2><div id="note"></div></article>
+<h2>怎样复核</h2>
+<p id="info"></p>
+<p>159 的软件查询使用城市遮挡盒。188 与 192 的 iPhone 路径使用筛选过的三角形。复算固定相机和接收点，沿同一日期时段的太阳方向检测 1,150 米以内的遮挡。每一组都重新计算接收面所在网格的高度上界，并检查 966–1,150 米的遮挡距离渐隐与 2,250–3,250 米的相机距离渐隐。图示亮青仅表示相交。这里未录制手机逐像素的实际求交结果，未模拟全部树冠、通道混合、纹理透明度、抗锯齿与着色运算，结论只适用于所选区域。</p>
+<footer><a href="data/shadow-points.csv">22,171 个采样点</a><a href="data/shadow-receivers.csv">按接收面统计</a><a href="data/shadow-edges-both.csv">40 号双向检边</a><a href="data/shadow-extended.csv">扩区与衰减</a><a href="index.html#catalog">原图目录</a></footer>
+<script>
+const rows=/*probes*/{};
+const $=id=>document.getElementById(id);
+const labels=['159 遮挡盒','188 手机三角形','补入第 2 类细节','补入全部候选层'];
+$('layers').innerHTML=labels.map((label,i)=>'<figure><figcaption id="h'+i+'"></figcaption><canvas id="m'+i+'" tabindex="0" aria-label="'+label+'"></canvas><div id="v'+i+'"></div></figure>').join('');
+const cases={
+ '06':{x:401,y:1602,w:109,h:137,step:2,start:[439,1650],title:'住宅旁，手机筛掉的细节会影响投影',lead:'白天 · 低密度住宅 · 草坪、台阶与相邻墙面。188 与 192 的手机遮挡几何相同。',ep:'2,205 个点在补回细节后重新命中',note:'在 3,795 个接收点中，159 的遮挡盒挡住了 2,205 条光线，其中 1,798 个点在草地，407 个点在建筑和庭院铺装。按 188 手机保留的三角形复算，这 2,205 条全部穿过。补回第 2 类后全部命中。相同位置的 188 实图更亮，直出与均衡的差值中位数分别为 +51.00 和 +50.67，两种方法都未命中的 1,590 个点中位数均为 0。',info:'取横坐标 401–509、纵坐标 1602–1738 的局部，每隔 2 像素取一点。用静态地形和场景网格求最近可见接收点。第 2 类是源数据中从 0 开始编号的细节层。并非每个亮点都应补影，仍需核对真实接收面。补回这一层还会在旧盒外新增 83 个遮挡点。扩大到 12,744 个样本时，新增 1,305 个。全部加回会超过移动端三角形上限约 38.36 万。'},
+ '40':{x:2240,y:750,w:200,h:92,step:1,start:[2350,819],title:'港湾水面，旧版直边与遮挡盒吻合',lead:'落日 · 海城全景 · 水面的矩形暗边。192 这一槽改为暮光，没有直射太阳，故仅比较 188 和 159。',ep:'159 实图的 131 列暗边都落在盒投影边界的 1 像素内',note:'在同样的 131 列，分别沿各自的预测边界检查实图。以跳升超过 1.5 级且偏差不超过一像素为准，159 两档均有 131 列与盒边吻合，188 直出有 125 列、均衡 110 列与三角形边界吻合。盒命中而手机三角形未命中的 1,256 个点里，补齐所有候选层后仍有 1,062 个点未命中。另有 5 点由第 2 类补回、189 点由第 3 类补回。该矩形暗边更符合遮挡盒过宽的解释。另有 9,622 个点两者都命中，水面整体亮度还受材质和反射影响。',info:'在横坐标 2240–2439、纵坐标 750–841 的区域逐像素取样，保留水面接收点 18,376 个。对横坐标 2275–2405 的每一列，在预测边界上方 6 至下方 7 像素内寻找向下最强正向跳变。若将跳升阈值提高至 3 级，159 两档仍有 131 列吻合，188 直出、均衡为 42、66 列。188 本身也改写了湖水受阴影时的底色，边缘对比较弱。'}
+};
+let id=new URL(location.href).searchParams.get('id')==='40'?'40':'06',mode='native',version=0,index,cur,c,base,ready=false;
+const key=(x,y)=>y*4096+x;
+const f=x=>x.toFixed(2);
+const canvases=[...document.querySelectorAll('canvas')];
+function pick(x,y){
+ if(!ready)return;
+ let u=c.x+Math.max(0,Math.min(c.w-1,Math.round((x-c.x)/c.step)*c.step)),v=c.y+Math.max(0,Math.min(c.h-1,Math.round((y-c.y)/c.step)*c.step));
+ const r=index.get(key(u,v));if(!r)return;
+ cur=r;const m=mode==='native'?7:9;
+ $('point').textContent=id+'　像素 ('+u+', '+v+')';
+ $('value').textContent='188　'+f(r[m])+'　　159　'+f(r[m+1])+'　　差 '+(r[m]>=r[m+1]?'+':'')+f(r[m]-r[m+1]);
+ $('location').textContent='距相机 '+f(r[2])+' m　·　世界坐标 ('+r.slice(11).map(f).join(', ')+') m';
+ canvases.forEach((canvas,i)=>{
+   if(i>=2){let h=r[i+1];$('v'+(i-2)).textContent=h>=1150?'未命中':'命中　'+h.toFixed(3)+' m'}
+   const ctx=canvas.getContext('2d');ctx.imageSmoothingEnabled=false;
+   ctx.drawImage(base[i],0,0,canvas.width,canvas.height);
+   const a=(u-c.x+.5)*canvas.width/c.w,b=(v-c.y+.5)*canvas.height/c.h;
+   ctx.save();ctx.translate(a,b);
+   for(const w of [5,2]){
+      ctx.beginPath();ctx.lineWidth=w;ctx.strokeStyle=w===5?'#10151c':'#ffbd63';
+      for(let j=0;j<4;j++){ctx.moveTo(6,0);ctx.lineTo(38,0);ctx.rotate(Math.PI/2)}ctx.stroke();
+   }
+   ctx.restore();
+ });
+}
+canvases.forEach(el=>{
+ function move(e){const b=el.getBoundingClientRect();pick(c.x+(e.clientX-b.left)/b.width*c.w-.5,c.y+(e.clientY-b.top)/b.height*c.h-.5)}
+ el.onpointerdown=move;el.onpointermove=move;el.onkeydown=e=>{if(!ready)return;let d={ArrowUp:[0,-1],ArrowDown:[0,1],ArrowLeft:[-1,0],ArrowRight:[1,0]}[e.key];if(!d)return;e.preventDefault();pick(cur[0]+d[0]*c.step,cur[1]+d[1]*c.step)}
+});
+function pad(v,n){return Math.min(n,Math.max(0,v))}
+async function load(){
+ const request=++version;
+ ready=false;c=cases[id];
+ $('gallery').href='index.html?id='+id+'#region';
+ $('point').textContent='正在读取 '+id+' 号原图…';
+ $('value').textContent='';$('location').textContent='';
+ for(const k of ['title','lead','ep','note','info'])$(k).textContent=c[k];
+ document.querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.id===id||b.dataset.mode===mode)));
+ const paths=[188,159].map(v=>{let match=(v===159&&mode==='native');let url=(match?'matched':'originals')+'/'+v+'/'+mode+'/'+id+'.png';
+ $('png'+v).href=url;$('label'+v).textContent=id+'　'+v+' · '+(mode==='balanced'?'均衡':match?'等尺寸补测':'原生');return url});
+ const images=paths.map(src=>{const i=new Image();i.src=src;return i});
+ for(let i=0;i<4;i++)$('h'+i).textContent=id+'　'+labels[i];
+ canvases.forEach((el,i)=>{el.width=c.w*(id==='06'?8:6);el.height=c.h*(id==='06'?8:6)});
+ try{await Promise.all(images.map(i=>i.decode()))}catch(e){if(request===version)$('point').textContent='原图读取失败，请保留此页与原图的相对路径。';return}
+ if(request!==version)return;
+ index=new Map(rows[id].map(r=>[key(r[0],r[1]),r]));
+ base=canvases.map((_,i)=>{
+    const el=document.createElement('canvas');el.width=c.w;el.height=c.h;const ctx=el.getContext('2d');
+    if(i<2)ctx.drawImage(images[i],c.x,c.y,c.w,c.h,0,0,c.w,c.h);
+    else{
+      ctx.fillStyle='#50606b';ctx.fillRect(0,0,c.w,c.h);
+      for(const r of rows[id]){ctx.fillStyle=r[i+1]<1150?'#66cbb7':'#182b42';ctx.fillRect(r[0]-c.x,r[1]-c.y,c.step,c.step)}
+    }return el;
+ });
+ ready=true;pick(...c.start);
+}
+for(const b of document.querySelectorAll('button'))b.onclick=()=>{id=b.dataset.id||id;mode=b.dataset.mode||mode;load()};
+load();
+</script></body></html>

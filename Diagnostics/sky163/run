@@ -1,0 +1,6 @@
+set -e
+name=$1;shift
+export SKYARC_REVIEW=/tmp/sky163/$name
+if [ -n "$1" ];then export SKYARC_VIEWS="$1"; fi
+MTL_DEBUG_LAYER=1 cargo test --release --offline --no-default-features --features apple-native --lib -p sky-arc review_a1 -- --ignored --nocapture >/tmp/sky163/log-$name 2>&1 || { tail -30 /tmp/sky163/log-$name|cut -c1-210; exit 1; }
+tail -8 /tmp/sky163/log-$name

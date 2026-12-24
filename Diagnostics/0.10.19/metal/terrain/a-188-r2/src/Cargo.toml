@@ -1,0 +1,9 @@
+# Isolated audit workspace; mirrors [workspace.package] of the frozen root Cargo.toml.
+[workspace]
+resolver = "2"
+members = ["crates/sky-world", "audit"]
+[workspace.package]
+edition = "2021"
+version = "0.8.0"
+rust-version = "1.80"
+publish = false

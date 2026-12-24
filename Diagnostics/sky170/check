@@ -1,0 +1,7 @@
+from pathlib import Path
+import sys
+from PIL import Image
+p=Path('/tmp/sky170')
+for name in sys.argv[1:]:
+ a=Image.frombytes('RGBA',(1536,1081),(p/name/'42-8330.bgra').read_bytes(),'raw','BGRA').convert('RGB')
+ a.crop((368,256,1168,856)).save(p/(name+'-zoom.png'))

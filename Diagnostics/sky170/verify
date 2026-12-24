@@ -1,0 +1,17 @@
+from pathlib import Path
+import subprocess as sp,os
+p=Path('/tmp/sky170')
+os.environ['MTL_DEBUG_LAYER']='1'
+q=Path('graphics/src/apple/trace.rs')
+a=q.read_text()
+b=a.replace('block[2] = (cap(day[i]) | (cap(dusk[i]) << 12)) as f32;', 'block[2] = (original | (original << 12)) as f32;')
+assert b!=a
+for name,text in [('rerun1',a),('oldcap1',b),('oldcap2',b),('rerun2',a)]:
+    assert q.read_text()==a
+    try:
+        if text!=a:q.write_text(text)
+        sp.run(['bash',p/'review',name,'1,3,47,48'],check=True)
+    finally:
+        if q.read_text()==text and text!=a:q.write_text(a)
+    for ref in ('/tmp/sky166/b169',str(p/'review172')):
+        with (p/(name+'-vs-'+Path(ref).name+'.csv')).open('w') as f: sp.run(['python3','/tmp/sky166/diffs.py',ref,p/name],stdout=f,check=True)

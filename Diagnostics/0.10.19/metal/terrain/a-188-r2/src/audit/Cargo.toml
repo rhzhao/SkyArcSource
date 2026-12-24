@@ -1,0 +1,10 @@
+[package]
+name = "shore-audit"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Built only inside the isolated copy that audit.sh assembles under
+# /Volumes/SkyArcStorage/Diagnostics/0.10.19/metal/terrain/. No external crates.
+[dependencies]
+sky-world = { path = "../crates/sky-world" }

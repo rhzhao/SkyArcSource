@@ -1,0 +1,5 @@
+set -e; p=/tmp/sky165
+cargo test -p sky-arc --release --locked --offline --lib --no-run >$p/build-$1.log 2>&1 || { tail -35 $p/build-$1.log;exit 1; }
+a=$(sed -n 's/.*unittests.* (\(.*\))$/\1/p' "$p/build-$1.log"|tail -1)
+cp -c "$a" "$p/dev-$1" || cp "$a" "$p/dev-$1"
+shasum -a 256 "$p/dev-$1"

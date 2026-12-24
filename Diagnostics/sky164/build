@@ -1,0 +1,6 @@
+set -e
+p=/tmp/sky164
+cargo test --locked --offline --release --no-default-features --features apple-native --lib -p sky-arc --no-run > "$p/build-$1.log" 2>&1 || { tail -40 "$p/build-$1.log"; exit 1; }
+f=$(sed -n 's/.*unittests.* (\(.*\))$/\1/p' "$p/build-$1.log"|tail -1)
+echo "$f"
+cp -c "$f" "$p/test-$1" || cp "$f" "$p/test-$1"

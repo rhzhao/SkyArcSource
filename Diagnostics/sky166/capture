@@ -1,0 +1,9 @@
+set -eu
+p=/tmp/sky166
+for i in $(seq 1 120); do
+ if grep -q '^Duo done' "$p/photos166.log"; then
+    bash "$p/copy" photos166 >$p/copyphoto.log 2>&1
+    ls -lh $p/photos166|tail -4; du -sh $p/photos166; break
+ fi
+ sleep 1
+done

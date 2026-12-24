@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SkyArc · 北境一千五百年</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:var(--foreground,#1a2d39);font:15px/1.75 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+main{max-width:1460px;margin:auto;--line:var(--border,#c3d3d8);--blue:#116261;--light:#e6f6ef}
+button,select{font:inherit;border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;min-height:38px;cursor:pointer;padding:3px 11px;line-height:1.3}
+button:hover,select:hover{border-color:#69b5aa}button:disabled{opacity:.32;cursor:default}
+button[aria-pressed=true]{background:var(--blue);color:white;border-color:var(--blue)}
+.head,.row,nav,.toolbar,.timeline,.views,.zoom{display:flex;align-items:center;gap:6px}
+.head{justify-content:space-between;flex-wrap:wrap}
+h1{font-size:clamp(22px,2.7vw,36px);font-weight:680;letter-spacing:.035em;margin:0;line-height:1.3}
+small,footer{font-size:12px;line-height:1.65;opacity:.76}h2{margin:0;font-size:20px;line-height:1.47}
+.timeline{margin:10px 0 5px;gap:4px;flex-wrap:wrap}.period{font-variant-numeric:tabular-nums;flex:1;padding:5px 0;line-height:1.25;min-width:39px}
+.period b{font-size:11px;display:block;font-weight:450;opacity:.76}.period span{font-size:14px;font-weight:640}
+.row,.toolbar,nav{justify-content:space-between;flex-wrap:wrap}
+.row{margin:5px 0 9px} .views button,.toolbar button{font-size:14px}
+nav select{max-width:260px;font-size:14px;flex:1}option{color:#173749;background:white}
+nav button{font-size:20px;width:39px;padding:0}
+figure{margin:0;display:flex;align-items:center;justify-content:center;position:relative;overflow:hidden;cursor:zoom-in;touch-action:pan-y;isolation:isolate;border-radius:10px;background:#0d2232}
+img{width:100%;display:block;transform-origin:0 0;user-select:none;-webkit-user-drag:none}
+.compare{margin:8px 0;display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:13px}
+.compare input{flex:1;min-width:70px;width:90px;accent-color:#168978}
+.compare button{font-size:13px}
+#mask{position:absolute;inset:0;pointer-events:none}
+#divisor{position:absolute;top:0;bottom:0;width:2px;background:#f3cb64;box-shadow:0 0 5px #001d38;pointer-events:none}
+#old{position:absolute;left:6px;top:7px;color:white;background:#0a213edb;padding:2px 7px;border-radius:4px;font-size:12px}
+[hidden]{display:none!important}
+.toolbar{margin:7px 0}.zoom button{min-width:39px}.zoom output{font:12px ui-monospace,monospace;opacity:.8;width:42px;text-align:center}
+article{border-top:1px solid var(--line);padding-top:10px}article p{margin:6px 0 10px}article h3{font-size:15px;letter-spacing:.025em;color:#178d80;margin:18px 0 3px}article h3:first-of-type{margin-top:10px}
+footer{border-top:1px solid var(--line);padding:10px 0}
+.num, .kicker{font:600 12px/1.5 ui-monospace,monospace;letter-spacing:.07em}
+.kicker{color:#148b7d;margin-bottom:6px}
+.subtitle{font-size:13px;opacity:.8}
+@media(min-width:1000px){
+ .stage{display:grid;grid-template-columns:minmax(0,1.85fr) minmax(310px,1fr);gap:26px;align-items:start}
+ .panel{position:sticky;top:12px}
+ article{border-top:0;padding-top:0}
+ .row{margin:12px 0 14px}.period{min-height:54px}
+}
+@media(max-width:640px){
+ .timeline{gap:3px}.period{min-width:12.5%;min-height:39px;padding:3px 0}
+ .head{display:block}nav{margin-top:8px;flex-wrap:nowrap}nav select{max-width:none;min-width:0}
+ .zoom{gap:3px}.zoom button{padding:0 8px;min-width:34px}
+ .toolbar small{font-size:11px}
+ .views button{font-size:13px;padding:5px 8px}
+ .num{font-size:11px} h2{font-size:19px}
+}
+</style>
+<main>
+<div class="head"><div><div class="kicker">SKYARC　 /　 01 — 28</div><h1>北境一千五百年</h1></div><nav><button id="prev" aria-label="上一期">‹</button><select id="year" aria-label="选择年代"></select><button id="next" aria-label="下一期">›</button></nav></div>
+<div class="timeline" aria-label="每期终年"></div>
+<div class="row"><div class="views"><button id="region">全境</button><button id="estuary">市中心与河口</button></div><span class="num" id="folio"></span></div>
+<div class="stage">
+<div class="panel">
+<figure><img alt="" draggable="false"><div id="mask" hidden><img id="reference" alt="" draggable="false"><span id="old"></span></div><div id="divisor" hidden></div></figure>
+<div class="compare"><button id="compare" aria-pressed="false">与前一期对照</button><span id="left" hidden></span><input type="range" id="slider" aria-label="左右对比两期" min="0" max="100" value="50" hidden><span id="right" hidden></span></div>
+<div class="toolbar"><small>点图放大，拖动查看。换期保留视野。</small><div class="zoom"><button id="minus" aria-label="缩小">−</button><output>100%</output><button id="plus" aria-label="放大">＋</button><button id="reset">全图</button></div></div>
+</div>
+<article aria-live="polite"></article>
+</div>
+<footer>依据 SkyArc 地形创作的架空历史。西部陆地跨出图框，机场用地在第 1491—1500 年间填海形成。时间轴按叙事分期等距排列。键盘左右键换期，上下键切换比例尺。</footer>
+</main>
+<script>
+const atlas=__ATLAS__;
+const $=s=>document.querySelector(s), frame=$('figure'),img=$('img'),select=$('#year'), tabs=[], records=atlas.years, pad=n=>String(n).padStart(2,'0')
+let i=0,mode=0,poses=[{x:0,y:0,z:1},{x:0,y:0,z:1}],start=null;
+const period=t=>t.from+'–'+t.to+' 年'
+let comparing=false
+function split(){
+ const value=+$('#slider').value
+ $('#mask').style.clipPath='inset(0 '+(100-value)+'% 0 0)'
+ $('#divisor').style.left=value+'%'
+}
+function compare(){
+ const active=comparing&&i>0;
+ $('#compare').disabled=!i;$('#compare').setAttribute('aria-pressed',active)
+ $('#compare').textContent=active?'退出对照':'与前一期对照'
+ for(const id of ['#mask','#divisor','#slider','#left','#right'])$(id).hidden=!active
+ if(!active)return;
+ $('#reference').alt=pad(i*2+mode-1)+'　'+period(records[i-1])
+ $('#old').textContent='图 '+pad(i*2+mode-1)+'　'+period(records[i-1])
+ $('#left').textContent=records[i-1].to+' 年';$('#right').textContent=records[i].to+' 年'
+ $('#reference').src=atlas.images[i*2+mode-2]
+ split()
+}
+$('#compare').onclick=()=>{comparing=!comparing;compare()}
+$('#slider').oninput=split
+function paint(){
+ const p=poses[mode];p.x=Math.max(1-p.z,Math.min(0,p.x));p.y=Math.max(1-p.z,Math.min(0,p.y));
+ img.style.transform='translate('+p.x*100+'%,'+p.y*100+'%) scale('+p.z+')';
+ $('#reference').style.transform=img.style.transform;frame.style.cursor=p.z===1?'zoom-in':'grab';frame.style.touchAction=p.z===1?'pan-y':'none';
+ $('output').textContent=Math.round(p.z*100)+'%';$('#minus').disabled=p.z===1;$('#plus').disabled=p.z===10
+}
+function focusAt(w,u=.5,v=.5){
+ const p=poses[mode],z=Math.max(1,Math.min(10,w));
+ p.x=u-(u-p.x)*z/p.z;p.y=v-(v-p.y)*z/p.z;p.z=z;paint()
+}
+function show(index,m=mode){
+ i=Math.max(0,Math.min(index,records.length-1));mode=m;const a=records[i],n=2*i+mode;
+ tabs.forEach((b,k)=>b.setAttribute('aria-pressed',k===i));select.value=i;
+ $('#prev').disabled=i===0;$('#next').disabled=i===records.length-1
+ const label=mode?'市中心与河口':'全境';
+ $('#region').textContent=pad(2*i+1)+' 全境';$('#estuary').textContent=pad(2*i+2)+' 市中心与河口';
+ $('#region').setAttribute('aria-pressed',mode===0);$('#estuary').setAttribute('aria-pressed',mode===1)
+ $('#folio').textContent='图 '+pad(n+1)+' / 28'
+ img.alt=pad(n+1)+'　'+period(a)+'　'+label;img.src=atlas.images[n];compare();paint()
+ const order=[mode,1-mode]
+ $('article').innerHTML='<div class="kicker">'+period(a)+'</div><h2>'+a.title+'</h2>'+order.map(k=>'<h3>'+pad(i*2+k+1)+'　'+(k?'河口城区':'全境')+'</h3>'+a.story[k]).join('')
+}
+records.forEach((a,j)=>{
+ const b=document.createElement('button');b.className='period';b.innerHTML='<b>'+pad(2*j+1)+'·'+pad(2*j+2)+'</b><span>'+a.to+'</span>';b.title=period(a)+'　'+a.title;
+ b.setAttribute('aria-label',b.title);b.onclick=()=>show(j);$('.timeline').append(b);tabs.push(b)
+ select.add(new Option(b.title,j))
+})
+select.onchange=()=>show(+select.value)
+$('#prev').onclick=()=>show(i-1);$('#next').onclick=()=>show(i+1);
+$('#region').onclick=()=>show(i,0);$('#estuary').onclick=()=>show(i,1);
+$('#minus').onclick=()=>focusAt(poses[mode].z/1.65);$('#plus').onclick=()=>focusAt(poses[mode].z*1.65);$('#reset').onclick=()=>focusAt(1)
+document.onkeydown=e=>{if(e.target===select||e.target===$('#slider')||e.altKey||e.metaKey||e.ctrlKey)return;
+ if(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)){e.preventDefault();if(e.key==='ArrowLeft')show(i-1);else if(e.key==='ArrowRight')show(i+1);else show(i,e.key==='ArrowDown'?1:0)}
+}
+frame.onpointerdown=e=>{if(!e.isPrimary)return;frame.setPointerCapture(e.pointerId);start=[e.clientX,e.clientY,poses[mode].x,poses[mode].y]}
+frame.onpointermove=e=>{const p=poses[mode];if(start&&e.isPrimary&&p.z>1){p.x=start[2]+(e.clientX-start[0])/frame.clientWidth;p.y=start[3]+(e.clientY-start[1])/frame.clientHeight;paint()}}
+frame.onpointerup=e=>{if(!start||!e.isPrimary)return;const r=frame.getBoundingClientRect(),z=poses[mode].z;if(Math.hypot(e.clientX-start[0],e.clientY-start[1])<5)focusAt(z>=6?1:z*2.5,(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height);start=null}
+frame.onpointercancel=()=>start=null
+show(0)
+</script>
+</html>

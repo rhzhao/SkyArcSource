@@ -1,0 +1,530 @@
+--- a/platform/Apple/build-native.sh
++++ b/platform/Apple/build-native.sh
+@@ -43,7 +43,7 @@
+ contents,platform,work=sys.argv[1:]
+ version=re.search(r'^version = "(.*)"',open('graphics/Cargo.toml').read(),re.M)[1]
+ p=dict(CFBundleExecutable="SkyArcApple",CFBundleIdentifier="org.skyarc.flightlab.apple",CFBundlePackageType="APPL",
+- CFBundleDisplayName="SkyArc Apple",CFBundleName="SkyArc Apple",CFBundleVersion="172",CFBundleShortVersionString=version,CFBundleInfoDictionaryVersion="6.0", CFBundleSupportedPlatforms=[platform])
++ CFBundleDisplayName="SkyArc Apple",CFBundleName="SkyArc Apple",CFBundleVersion="173",CFBundleShortVersionString=version,CFBundleInfoDictionaryVersion="6.0", CFBundleSupportedPlatforms=[platform])
+ if platform=="MacOSX":
+  p.update(NSHighResolutionCapable=True,NSPrincipalClass="NSApplication",LSMinimumSystemVersion="13.0",CFBundleIconFile="SkyArc.icns")
+ else:
+--- a/graphics/src/world/reflection.rs
++++ b/graphics/src/world/reflection.rs
+@@ -60,6 +60,14 @@
+             axis,
+             tint,
+         });
++    }
++    pub(crate) fn isolation_boxes(
++        &self,
++    ) -> impl Iterator<Item = (Vec3, Vec3, Vec2, [f32; 4])> + '_ {
++        self.shells
++            .iter()
++            .chain(&self.screens)
++            .map(|s| (s.center, s.extent, s.axis, s.tint))
+     }
+     pub fn reflection_grid(&self) -> Vec<[f32; 4]> {
+         assert_eq!(super::SPAN * 2., STEP * SIDE as f32);
+--- a/graphics/src/apple/mod.rs
++++ b/graphics/src/apple/mod.rs
+@@ -599,6 +599,12 @@
+             self.ui.period = t.period;
+         }
+         let input = self.controls();
++        #[cfg(target_os = "macos")]
++        let (w, h) = if self.trial.as_ref().is_some_and(|a| a.fixed) {
++            (2853.0 / scale, 2007.0 / scale)
++        } else {
++            (w, h)
++        };
+         let out = [w, h].map(|x| (x * scale).round().clamp(1., 8192.) as u32);
+         let elapsed = self.start.elapsed().as_secs_f32();
+         let mut v = View {
+@@ -736,6 +742,10 @@
+ /// Exercise the iOS scene budget and cloud sample count in host GPU tests.
+ /// Production builds always use their compiled target.
+ fn mobile_profile() -> bool {
++    #[cfg(target_os = "macos")]
++    if std::env::var_os("ISO_MOBILE").is_some() {
++        return true;
++    }
+     #[cfg(test)]
+     if std::env::var_os("SKYARC_MOBILE_BUDGET").is_some() {
+         return true;
+--- a/graphics/src/apple/pipeline.rs
++++ b/graphics/src/apple/pipeline.rs
+@@ -162,6 +162,31 @@
+         } else {
+             include_str!(concat!(env!("OUT_DIR"), "/apple.metal"))
+         };
++        Self::compile(d, rt, src)
++    }
++    pub(super) fn isolation(d: &DeviceRef, arm: u8, period: u8) -> Result<Self, String> {
++        let src = match (arm, period) {
++            (b'B', _) => include_str!("isoB.metal"),
++            (b'C', _) => include_str!("isoC.metal"),
++            (b'D', _) => include_str!("isoD.metal"),
++            (b'E', _) => include_str!("isoE.metal"),
++            (b'F', _) => include_str!("isoF.metal"),
++            (b'H', _) => include_str!("isoH.metal"),
++            (b'K', _) => include_str!("isoK.metal"),
++            (b'L', _) => include_str!("isoL.metal"),
++            (b'M', _) => include_str!("isoM.metal"),
++            (b'N', 0) => include_str!("isoN0.metal"),
++            (b'N', 1) => include_str!("isoN1.metal"),
++            (b'N', 2) => include_str!("isoN2.metal"),
++            (b'N', 3) => include_str!("isoN3.metal"),
++            (b'O', _) => include_str!("isoO.metal"),
++            (b'P', _) => include_str!("isoP.metal"),
++
++            _ => return Err("unknown diagnostic pipeline".into()),
++        };
++        Self::compile(d, true, src)
++    }
++    fn compile(d: &DeviceRef, rt: bool, src: &str) -> Result<Self, String> {
+         let opt = CompileOptions::new();
+         let shader = d.new_library_with_source(src, &opt)?;
+         let post =
+--- a/graphics/src/apple/render.rs
++++ b/graphics/src/apple/render.rs
+@@ -525,6 +525,7 @@
+         if let Some(scene) = &mut self.scene {
+             v.rays &= !self.disable_rt;
+             let before = std::time::Instant::now();
++            scene.iso = trial.as_ref().map_or(b'A', |t| t.iso);
+             scene.mist_test = trial.as_ref().map(|t| t.mist_test).unwrap_or_default();
+             scene.full_mirror = trial.as_ref().is_some_and(|t| t.full_mirror);
+             scene.encode(
+@@ -533,7 +534,9 @@
+                 &s.targets,
+                 &v,
+                 session,
+-                trial.as_ref().is_some_and(|t| t.photos || t.diagnostic),
++                trial
++                    .as_ref()
++                    .is_some_and(|t| t.photos || t.diagnostic || t.fixed),
+             );
+             if let Some(t) = trial.as_mut() {
+                 t.enc = before.elapsed().as_secs_f64() * 1e3;
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -44,6 +44,9 @@
+     }
+ }
+ pub(super) struct Scene {
++    pub(super) iso: u8,
++    boxes: Option<super::trace::Proxy>,
++    diagnostic: Vec<(u8, u8, Programs)>,
+     pub(super) mist_test: MistTest,
+     pub(super) full_mirror: bool,
+     cover: super::mirror_crop::Cover,
+@@ -256,10 +259,29 @@
+         let avenues = buffer(d, bytemuck::cast_slice(&city.street_trees));
+         let mut blocks = city.reflection_grid();
+         let block_count = blocks.len();
++        let flags = std::env::args().collect::<Vec<_>>();
++        let option = |name: &str| {
++            flags
++                .windows(2)
++                .find(|w| w[0] == name)
++                .map_or("", |w| w[1].as_str())
++        };
++        let arms = option("--isolate");
++        let mut proxy_grid = Vec::new();
++        let mut proxy = arms.contains('G').then(|| {
++            let mut b = TraceBuilder::new(d);
++            b.boxes(&city);
++            b
++        });
+         pages.insert(0, Geometry::upload(d, city)?);
+         let (terrain, heights) = world::terrain_for(bake);
+         if let Some(b) = builder.as_mut() {
+             b.add(&terrain, true);
++            if let Some(alt) = proxy.as_mut() {
++                alt.keep_rocks(b);
++                proxy_grid = blocks.clone();
++                alt.sun_bounds(&mut proxy_grid);
++            }
+             b.sun_bounds(&mut blocks);
+         }
+         let land = Geometry::upload(d, terrain)?;
+@@ -279,6 +301,10 @@
+         })()
+         .map_err(|reason| eprintln!("SkyArc A1 RT OFF • {reason}"))
+         .ok();
++        let boxes = proxy
++            .map(|v| v.proxy(d, q, &gate, &proxy_grid))
++            .transpose()?;
++        drop(proxy_grid);
+         // Each channel uses the same horizon integral as the Dev survey. At
+         // sea bake at the waterline, never at the height of the submerged bed.
+         let side = world::lighting::RIDGE_SIDE;
+@@ -337,6 +363,31 @@
+             .map_err(|reason| eprintln!("SkyArc A1 RT OFF • {reason}"))
+             .ok()
+             .flatten();
++        let mut diagnostic = Vec::new();
++        for x in arms.bytes() {
++            if x == b'A' || x == b'G' {
++                continue;
++            }
++            for period in 0..4u8 {
++                if x != b'N' && period > 0 {
++                    continue;
++                }
++                if x == b'N'
++                    && !option("--shots")
++                        .split(',')
++                        .filter_map(|n| n.parse::<u8>().ok())
++                        .any(|n| n > 0 && (n - 1) / 14 == period)
++                {
++                    continue;
++                }
++                if diagnostic.iter().any(|&(a, p, _)| a == x && p == period) {
++                    continue;
++                }
++                let pipes = objc::rc::autoreleasepool(|| Programs::isolation(d, x, period))?;
++                diagnostic.push((x, period, pipes));
++                eprintln!("ISO ready {} period={}", x as char, period);
++            }
++        }
+         let sampler = SamplerDescriptor::new();
+         sampler.set_min_filter(MTLSamplerMinMagFilter::Linear);
+         sampler.set_mag_filter(MTLSamplerMinMagFilter::Linear);
+@@ -348,6 +399,9 @@
+             start.elapsed()
+         );
+         Ok(Self {
++            iso: b'A',
++            boxes,
++            diagnostic,
+             mist_test: MistTest::Normal,
+             full_mirror: false,
+             cover: super::mirror_crop::Cover::new(heights),
+@@ -436,6 +490,9 @@
+             let quad = u.flap[3] > 0.5;
+             accel.bind(e, quad);
+             sizes = accel.sizes(self.block_count, quad);
++            if self.iso == b'G' {
++                sizes[1] = self.boxes.as_ref().unwrap().bind(e);
++            }
+         }
+         // Naga's buffer size table follows the original runtime array declarations.
+         e.set_fragment_bytes(20, 12, sizes.as_ptr().cast());
+@@ -524,7 +581,17 @@
+             .rt
+             .as_ref()
+             .filter(|_| v.rays && v.quality != 0 && !v.preview);
+-        let pipes = hardware.map_or(&self.raster, |(p, _)| p);
++        let pipes = if self.iso == b'A' || self.iso == b'G' {
++            hardware.map_or(&self.raster, |(p, _)| p)
++        } else {
++            assert!(hardware.is_some());
++            &self
++                .diagnostic
++                .iter()
++                .find(|(x, p, _)| *x == self.iso && (*x != b'N' || *p == v.period))
++                .unwrap()
++                .2
++        };
+         let quality = if v.preview || v.quality == 0 {
+             -1
+         } else {
+@@ -635,7 +702,7 @@
+             e.end_encoding();
+             self.cell = Some(cell);
+         }
+-        if !night && quality >= 0 {
++        if self.iso != b'F' && !night && quality >= 0 {
+             let mut key = LeafKey {
+                 center: u.leaf_center,
+                 time,
+--- a/graphics/src/apple/trace.rs
++++ b/graphics/src/apple/trace.rs
+@@ -504,6 +504,88 @@
+     }
+ }
+ 
++pub(super) struct Proxy {
++    rays: Rays,
++    tint: Buffer,
++    grid: Buffer,
++}
++impl Proxy {
++    pub fn bind(&self, e: &RenderCommandEncoderRef) -> u32 {
++        self.rays.bind(e, 2);
++        e.set_fragment_buffer(3, Some(&self.tint), 0);
++        e.set_vertex_buffer(4, Some(&self.grid), 0);
++        e.set_fragment_buffer(4, Some(&self.grid), 0);
++        self.rays.triangles() as u32 * 16
++    }
++}
++impl TraceBuilder {
++    pub fn boxes(&mut self, city: &Mesh) {
++        for (p, e, axis, c) in city.isolation_boxes() {
++            let u = Vec3::new(axis.x, 0., axis.y) * e.x;
++            let v = Vec3::Y * e.y;
++            let w = Vec3::new(-axis.y, 0., axis.x) * e.z;
++            let points = [
++                p - u - v - w,
++                p + u - v - w,
++                p + u + v - w,
++                p - u + v - w,
++                p - u - v + w,
++                p + u - v + w,
++                p + u + v + w,
++                p - u + v + w,
++            ];
++            for [i, j, k, l] in [
++                [0, 3, 2, 1],
++                [4, 5, 6, 7],
++                [0, 1, 5, 4],
++                [3, 7, 6, 2],
++                [0, 4, 7, 3],
++                [1, 2, 6, 5],
++            ] {
++                let [a, b, d, f] = [i, j, k, l].map(|j: usize| points[j]);
++                let norm = (b - a).cross(d - a);
++                if !norm.is_finite() || norm.length_squared() < 1e-12 {
++                    continue;
++                }
++                let material = [c[0], c[1], c[2], encode_face(norm, c[3])];
++                self.classes[0].push([a, b, d], material);
++                self.classes[0].push([a, d, f], material);
++            }
++        }
++    }
++    pub fn keep_rocks(&mut self, orig: &mut TraceBuilder) {
++        orig.fit(orig.cap);
++        let count = self.buildings();
++        assert!(count > 0);
++        for store in &orig.classes {
++            for (p, &c) in store.points.chunks_exact(3).zip(&store.surfaces) {
++                if c[3] <= 0. {
++                    self.classes[0].push([p[0], p[1], p[2]].map(Vec3::from), c);
++                }
++            }
++        }
++        eprintln!(
++            "ISO geometry full={} proxy={} common_rock={}",
++            orig.buildings(),
++            self.buildings(),
++            self.buildings() - count
++        );
++    }
++    pub fn proxy(
++        &self,
++        d: &DeviceRef,
++        q: &metal::CommandQueueRef,
++        gate: &super::render::Gate,
++        grid: &[[f32; 4]],
++    ) -> Result<Proxy, String> {
++        let s = &self.classes[0];
++        let rays = Rays::build(d, q, gate, &s.points)?;
++        let tint =
++            super::render::buffer(d, bytemuck::cast_slice(&s.surfaces)).ok_or("proxy materials")?;
++        let grid = super::render::buffer(d, bytemuck::cast_slice(grid)).ok_or("proxy grid")?;
++        Ok(Proxy { rays, tint, grid })
++    }
++}
+ fn concatenate<T: bytemuck::Pod>(
+     d: &DeviceRef,
+     count: usize,
+--- a/graphics/src/apple/trial.rs
++++ b/graphics/src/apple/trial.rs
+@@ -28,6 +28,13 @@
+ }
+ pub(super) struct Trial {
+     pub photos: bool,
++    pub iso: u8,
++    pub fixed: bool,
++    segment: f32,
++    seconds: f32,
++    samples: usize,
++    plan: Vec<(u8, u8, u8, usize)>, // pipeline, block, slot, sample pose
++
+     pub diagnostic: bool,
+     pub full_mirror: bool,
+     pub mist_test: super::scene::MistTest,
+@@ -88,6 +95,55 @@
+         {
+             order.retain(|i| i + 1 == n);
+         }
++        let mut plan = Vec::new();
++        let mut seconds = 2.15;
++        let mut samples = 11;
++        if let Some(arms) = arg("--isolate") {
++            let ids = arg("--shots")?
++                .split(',')
++                .map(|x| x.parse::<usize>().ok())
++                .collect::<Option<Vec<_>>>()?;
++            seconds = arg("--seconds")
++                .and_then(|s| s.parse::<f32>().ok())
++                .unwrap_or(seconds)
++                .clamp(1.8, 10.);
++            samples = arg("--samples")
++                .and_then(|s| s.parse::<usize>().ok())
++                .unwrap_or(samples)
++                .clamp(6, 60);
++            let series = arg("--series")
++                .and_then(|s| s.parse::<usize>().ok())
++                .unwrap_or(1)
++                .clamp(1, 61);
++            if !matches!(mode, "stages" | "photos" | "timing")
++                || !arms.bytes().all(|v| b"ABCDEFGHKLMNOP".contains(&v))
++                || arms.len() > 24
++                || (!photos && series != 1)
++            {
++                return None;
++            }
++            order.clear();
++            for id in ids {
++                if !(1..=LEGS.len() * 4).contains(&id) {
++                    return None;
++                }
++                if photos {
++                    for (slot, x) in arms.bytes().enumerate() {
++                        for k in 0..series {
++                            order.push(id - 1);
++                            plan.push((x, x, slot as u8, k));
++                        }
++                    }
++                } else {
++                    for x in arms.bytes() {
++                        for (slot, v) in [b'A', x, x, b'A'].into_iter().enumerate() {
++                            order.push(id - 1);
++                            plan.push((v, x, slot as u8, 0));
++                        }
++                    }
++                }
++            }
++        }
+         if order.is_empty() {
+             return None;
+         }
+@@ -108,6 +164,12 @@
+         eprintln!("Duo start mode={mode} run={label} legs={}", order.len());
+         Some(Self {
+             photos,
++            fixed: !plan.is_empty(),
++            plan,
++            iso: b'A',
++            seconds,
++            samples,
++            segment: 0.,
+             diagnostic: mode == "stages",
+             full_mirror: args.iter().any(|a| a == "--full-mirror"),
+             mist_test: match arg("--mist-test") {
+@@ -159,7 +221,29 @@
+             let elapsed = now
+                 .duration_since(*self.epoch.get_or_insert(now))
+                 .as_secs_f32();
+-            let t = if self.photos || self.diagnostic {
++            self.segment = elapsed;
++            if self.fixed && !self.photos && !self.diagnostic && elapsed >= self.seconds {
++                self.cursor += 1;
++                self.epoch = None;
++                continue;
++            }
++            let t = if self.fixed {
++                let (v, arm, slot, index) = self.plan[self.cursor];
++                self.iso = v;
++                if self.repeat == 0
++                    && (self.photos || self.diagnostic || elapsed == 0.)
++                    && slot == 0
++                    && index == 0
++                {
++                    eprintln!(
++                        "ISO {:02} {} thermal={}",
++                        n + 1,
++                        arm as char,
++                        self.thermal.0
++                    );
++                }
++                l.photo + (index as f32) / 45.
++            } else if self.photos || self.diagnostic {
+                 l.photo
+             } else {
+                 elapsed - warm
+@@ -170,9 +254,9 @@
+                 continue;
+             }
+             let id = route::number(self.period as usize, i);
+-            if self.id != id {
++            if self.id != id || (self.fixed && self.photos && self.plan[self.cursor].3 == 0) {
+                 let cut = self.id + 1 != id || warm > 0. || self.id == 0;
+-                if cut || self.photos || self.diagnostic {
++                if cut || self.photos || self.diagnostic || self.fixed {
+                     *s = Session::new(10, true);
+                 }
+                 self.id = id;
+@@ -184,10 +268,9 @@
+             route::fly(s, i, t);
+             self.pose = route::at(i, t);
+             self.local = t;
+-            if self
+-                .checked
+-                .is_none_or(|prev| now.duration_since(prev).as_secs_f32() >= 0.5)
+-            {
++            if self.checked.is_none_or(|prev| {
++                now.duration_since(prev).as_secs_f32() >= if self.fixed { 0.1 } else { 0.5 }
++            }) {
+                 unsafe {
+                     let info: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
+                     self.thermal = (
+@@ -277,6 +360,18 @@
+         self.cpu.elapsed().as_secs_f64()*1e3,self.hud,self.enc,self.wait,
+         self.thermal.0,self.thermal.1,d.current_allocated_size(),stream as u8,std::mem::take(&mut self.rejected),
+         v.quality,v.rays as u8,fx as u8,input[0],input[1],out[0],out[1]);
++        if self.fixed && !self.diagnostic && !self.photos && self.segment == 0. {
++            self.epoch = Some(Instant::now());
++        }
++        let (arm, block, slot, k) = self
++            .plan
++            .get(self.cursor)
++            .copied()
++            .unwrap_or((b'A', b'A', 0, 0));
++        let prefix = format!(
++            "{prefix},{},{},{},{},{},{},{:.6}",
++            self.cursor, arm as char, block as char, slot, self.repeat, k, self.segment
++        );
+         self.frames.push(Row { prefix, stamp });
+     }
+     pub fn start_diagnostic(&mut self, d: &DeviceRef) {
+@@ -291,10 +386,10 @@
+     pub fn diagnostic_finished(&mut self, cmd: &CommandBufferRef) {
+         cmd.wait_until_completed();
+         if cmd.status() == MTLCommandBufferStatus::Completed {
+-            super::stages::finish(self.id, self.repeat);
++            super::stages::finish(if self.fixed { self.cursor } else { self.id }, self.repeat);
+         }
+         self.repeat += 1;
+-        if self.repeat >= 9 {
++        if self.repeat >= if self.fixed { self.samples } else { 9 } {
+             self.repeat = 0;
+             self.cursor += 1;
+         }
+@@ -318,7 +413,12 @@
+         for c in bytes.chunks_exact_mut(4) {
+             c.swap(0, 2)
+         }
+-        let dest = self.path.join(format!("{:02}.png", self.id));
++        let dest = self.path.join(if self.fixed {
++            let (arm, _, slot, k) = self.plan[self.cursor];
++            format!("{:02}-{:02}-{}-{:02}.png", self.id, slot, arm as char, k)
++        } else {
++            format!("{:02}.png", self.id)
++        });
+         let mut png = png::Encoder::new(
+             io::BufWriter::new(fs::File::create(&dest)?),
+             w as u32,
+@@ -348,7 +448,7 @@
+     }
+     fn flush(&self) -> io::Result<()> {
+         let mut out = io::BufWriter::new(fs::File::create(self.path.join("flight.csv"))?);
+-        writeln!(out,"id,period,scene,city,t,x,y,z,speed,mach,bank,yaw,pitch,cpu_ms,hud_ms,encode_ms,drawable_ms,thermal,low_power,allocated_bytes,streaming,skips,quality,rt,fx,w,h,out_w,out_h,present_s,gpu_start_s,gpu_end_s,status,interrupted,mist_test,full_mirror")?;
++        writeln!(out,"id,period,scene,city,t,x,y,z,speed,mach,bank,yaw,pitch,cpu_ms,hud_ms,encode_ms,drawable_ms,thermal,low_power,allocated_bytes,streaming,skips,quality,rt,fx,w,h,out_w,out_h,step,variant,block,slot,rep,pose,segment_s,present_s,gpu_start_s,gpu_end_s,status,interrupted,mist_test,full_mirror")?;
+         for r in &self.frames {
+             let s = *r.stamp.lock().unwrap();
+             let (a, b, code) = s.gpu.unwrap_or_default();

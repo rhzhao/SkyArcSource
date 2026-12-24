@@ -1,0 +1,346 @@
+--- a/graphics/src/apple/mod.rs
++++ b/graphics/src/apple/mod.rs
+@@ -21,6 +21,7 @@
+ mod trace;
+ mod trial;
+ mod ui;
++mod urban;
+ use crate::session::Session;
+ use camera::Camera;
+ use glam::{Mat4, Vec2, Vec3};
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -44,6 +44,7 @@
+     }
+ }
+ pub(super) struct Scene {
++    reflected_city: super::urban::Cache,
+     pub(super) mist_test: MistTest,
+     pub(super) full_mirror: bool,
+     cover: super::mirror_crop::Cover,
+@@ -353,6 +354,7 @@
+             start.elapsed()
+         );
+         Ok(Self {
++            reflected_city: super::urban::Cache::start(d, rt.is_some()),
+             mist_test: MistTest::Normal,
+             full_mirror: false,
+             cover: super::mirror_crop::Cover::new(heights),
+@@ -711,11 +713,20 @@
+                 proxy.draw(e, 0..end);
+             }
+ 
++            let mirror = self.reflected_city.select(
++                time,
++                &rev,
++                !map && v.quality == 1 && hardware.is_some(),
++            );
+             for m in &self.city {
+                 let (opaque, clipped) = if m.facade {
+-                    (&pipes.facade, &pipes.facade_mirror)
++                    mirror.map_or((&pipes.facade, &pipes.facade_mirror), |p| {
++                        (&p.facade, &p.clipped_facade)
++                    })
+                 } else {
+-                    (&pipes.town, &pipes.mirror_land)
++                    mirror.map_or((&pipes.town, &pipes.mirror_land), |p| {
++                        (&p.town, &p.clipped_town)
++                    })
+                 };
+                 reflected_runs(
+                     m,
+--- a/graphics/src/apple/pipeline.rs
++++ b/graphics/src/apple/pipeline.rs
+@@ -76,6 +76,27 @@
+     Some(desc)
+ }
+ fn make(d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool) -> Result<Pipe, String> {
++    make_pair(d, lib, vs, fs, alpha, lib, None)
++}
++pub(super) fn specialized(
++    d: &DeviceRef,
++    base: &LibraryRef,
++    fragment: &LibraryRef,
++    vs: &str,
++    fs: &str,
++    values: FunctionConstantValues,
++) -> Result<Pipe, String> {
++    make_pair(d, base, vs, fs, false, fragment, Some(values))
++}
++fn make_pair(
++    d: &DeviceRef,
++    lib: &LibraryRef,
++    vs: &str,
++    fs: &str,
++    alpha: bool,
++    fragment: &LibraryRef,
++    values: Option<FunctionConstantValues>,
++) -> Result<Pipe, String> {
+     let p = RenderPipelineDescriptor::new();
+     p.set_label(&format!("{vs} + {fs}"));
+     p.set_vertex_function(Some(&*lib.get_function(vs, None)?));
+@@ -84,7 +105,7 @@
+         p.set_depth_attachment_pixel_format(DEPTH);
+     }
+     if !fs.is_empty() {
+-        p.set_fragment_function(Some(&*lib.get_function(fs, None)?));
++        p.set_fragment_function(Some(&*fragment.get_function(fs, values)?));
+     }
+     if !fs.is_empty() && !matches!(fs, "leaf_fs" | "solar_depth") {
+         let a = p.color_attachments().object_at(0).unwrap();
+--- a/graphics/native_shaders.rs
++++ b/graphics/native_shaders.rs
+@@ -339,7 +339,32 @@
+     println!("cargo:rerun-if-changed=src/apple/intersection.metal");
+     let dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+     for (name, rt) in [("apple", false), ("hardware", true)] {
+-        fs::write(dir.join(format!("{name}.metal")), compile(&scene(rt), rt)).unwrap();
++        let original = compile(&scene(rt), rt);
++        fs::write(dir.join(format!("{name}.metal")), &original).unwrap();
++        if rt {
++            // Same Naga body and RT calls. Only whole-component reads are fixed.
++            // Keep the original library (including its vertex functions) intact.
++            let mut city = original.replacen(
++                "using metal::uint;",
++                r#"using metal::uint;
++constant float skySunGain [[function_constant(0)]];
++constant float skyLookBits [[function_constant(1)]];
++constant float skyReflected [[function_constant(2)]];"#,
++                1,
++            );
++            for (uniform, value) in [
++                ("sun.w", "skySunGain"),
++                ("canopy_origin.w", "skyLookBits"),
++                ("origin.w", "skyReflected"),
++                ("optics.x", "1.0f"),
++                ("optics.y", "1.0f"),
++            ] {
++                let from = format!(" = g.{uniform};");
++                assert!(city.contains(&from), "missing {from}");
++                city = city.replace(&from, &format!(" = {value};"));
++            }
++            fs::write(dir.join("city.metal"), city).unwrap();
++        }
+     }
+     fs::write(dir.join("post.metal"), compile(&shader("post"), false)).unwrap();
+ }
+--- /dev/null
++++ b/graphics/src/apple/urban.rs
+@@ -0,0 +1,217 @@
++//! Flight only. Specialize the city's four planar reflection fragments.
++//! Geometry, vertex programs, and the main view use the original RT library.
++//! The cache belongs to this Scene/device. A late worker cannot publish into
++//! a replacement Scene, and no render command or drawable is held by it.
++use super::{frame::Uniforms, pipeline::specialized};
++use crate::period::TimeOfDay;
++use metal::*;
++use std::sync::mpsc;
++
++const TIMES: [TimeOfDay; 4] = [
++    TimeOfDay::Day,
++    TimeOfDay::Dusk,
++    TimeOfDay::Sunset,
++    TimeOfDay::Night,
++];
++const SOURCE: &str = include_str!(concat!(env!("OUT_DIR"), "/city.metal"));
++
++#[derive(PartialEq, Debug, Clone, Copy)]
++struct Key {
++    time: TimeOfDay,
++    gain: f32,
++    bits: f32,
++}
++
++impl Key {
++    fn new(time: TimeOfDay) -> Self {
++        let look = time.look();
++        Self {
++            time,
++            gain: look.intensity,
++            bits: look.bits() as f32,
++        }
++    }
++
++    fn matches(self, u: &Uniforms) -> bool {
++        // Compare the exact inputs that were folded. Changing the sun
++        // direction, camera, level of detail or wind needs no new library.
++        u.sun[3] == self.gain
++            && u.canopy_origin[3] == self.bits
++            && u.origin[3] == 1.
++            && u.optics[..2] == [1., 1.]
++    }
++}
++
++pub(super) struct City {
++    key: Key,
++    pub facade: RenderPipelineState,
++    pub town: RenderPipelineState,
++    pub clipped_facade: RenderPipelineState,
++    pub clipped_town: RenderPipelineState,
++}
++
++impl City {
++    fn build(
++        d: &DeviceRef,
++        base: &LibraryRef,
++        fragment: &LibraryRef,
++        key: Key,
++    ) -> Result<Self, String> {
++        let pipe = |vs, fs| {
++            let values = FunctionConstantValues::new();
++            for (i, value) in [key.gain, key.bits, 1.0].iter().enumerate() {
++                values.set_constant_value_at_index(
++                    (value as *const f32).cast(),
++                    MTLDataType::Float,
++                    i as _,
++                );
++            }
++            specialized(d, base, fragment, vs, fs, values)
++        };
++        Ok(Self {
++            key,
++            facade: pipe("facade_vs", "facade_fs")?,
++            town: pipe("settlement_vs", "land_fs")?,
++            clipped_facade: pipe("facade_vs", "facade_clip_fs")?,
++            clipped_town: pipe("settlement_vs", "mirror_land_fs")?,
++        })
++    }
++}
++
++#[derive(Default)]
++pub(super) struct Cache {
++    ready: [Option<City>; 4],
++    pending: Option<mpsc::Receiver<City>>,
++}
++
++fn prepare(d: &DeviceRef, tx: mpsc::Sender<City>) -> Result<(), String> {
++    let options = CompileOptions::new();
++    let base = d.new_library_with_source(
++        include_str!(concat!(env!("OUT_DIR"), "/hardware.metal")),
++        &options,
++    )?;
++    let fragment = d.new_library_with_source(SOURCE, &options)?;
++    for time in TIMES {
++        // Publish a complete set together. A missing variant always falls
++        // through to the same general hardware-RT pipeline used before.
++        let result = objc::rc::autoreleasepool(|| City::build(d, &base, &fragment, Key::new(time)));
++        match result {
++            Ok(pipes) => {
++                if tx.send(pipes).is_err() {
++                    break;
++                }
++            }
++            Err(err) => eprintln!("A1 reflection {time:?} using general RT: {err}"),
++        }
++    }
++    Ok(())
++}
++
++impl Cache {
++    pub fn start(d: &DeviceRef, rt: bool) -> Self {
++        if !rt || !super::mobile_profile() {
++            return Self::default();
++        }
++        let (tx, rx) = mpsc::channel();
++        let device = d.to_owned();
++        let job = move || {
++            objc::rc::autoreleasepool(|| {
++                if let Err(err) = prepare(&device, tx) {
++                    eprintln!("A1 reflections using general RT: {err}");
++                }
++            })
++        };
++        // Reference captures must not depend on worker scheduling. The
++        // ordinary Mac and the frozen shader-cycle controls stay unchanged.
++        #[cfg(test)]
++        {
++            if std::env::var_os("SKYARC_TEST_REFLECTIONS").is_none() {
++                return Self::default();
++            }
++            job();
++        }
++        #[cfg(not(test))]
++        if let Err(err) = std::thread::Builder::new()
++            .name("skyarc-reflections".into())
++            .spawn(job)
++        {
++            eprintln!("A1 reflections using general RT: {err}");
++            return Self::default();
++        }
++        Self {
++            ready: Default::default(),
++            pending: Some(rx),
++        }
++    }
++
++    pub fn select(&mut self, time: TimeOfDay, u: &Uniforms, eligible: bool) -> Option<&City> {
++        if !eligible {
++            return None;
++        }
++        while let Some(rx) = &self.pending {
++            match rx.try_recv() {
++                Ok(city) => {
++                    let i = city.key.time as usize;
++                    eprintln!("A1 reflection ready {:?}", city.key.time);
++                    self.ready[i] = Some(city);
++                }
++                Err(mpsc::TryRecvError::Empty) => break,
++                Err(mpsc::TryRecvError::Disconnected) => self.pending = None,
++            }
++        }
++        self.ready[time as usize]
++            .as_ref()
++            .filter(|p| p.key.matches(u))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use bytemuck::Zeroable;
++
++    #[test]
++    fn accepts_only_matching_reflection_inputs() {
++        for (index, time) in TIMES.into_iter().enumerate() {
++            let key = Key::new(time);
++            assert_eq!(index, time as usize);
++            let mut u = Uniforms::zeroed();
++            u.sun[3] = key.gain;
++            u.canopy_origin[3] = key.bits;
++            u.optics = [1., 1., 0.4, 1.8];
++            u.origin[3] = 1.;
++            assert!(key.matches(&u));
++            for other in TIMES {
++                assert_eq!(Key::new(other).matches(&u), time == other)
++            }
++            for field in 0..5 {
++                let mut changed = u;
++                match field {
++                    0 => changed.sun[3] += 0.01,
++                    1 => changed.canopy_origin[3] += 1.,
++                    2 => changed.optics[0] = 0.,
++                    3 => changed.optics[1] = 0.,
++                    _ => changed.origin[3] = 0.,
++                }
++                assert!(!key.matches(&changed));
++            }
++        }
++    }
++    #[test]
++    fn retains_hardware_intersections_and_dynamic_components() {
++        assert_eq!(SOURCE.matches("tracer.intersect(").count(), 5);
++        assert_eq!(SOURCE.matches("accept_any_intersection(true)").count(), 2);
++        assert_eq!(SOURCE.matches("[[function_constant(").count(), 3);
++        for expr in [
++            "sun.w",
++            "canopy_origin.w",
++            "optics.x",
++            "optics.y",
++            "origin.w",
++        ] {
++            assert!(!SOURCE.contains(&format!(" = g.{expr};")));
++        }
++        assert!(SOURCE.contains(" = g.sun;") && SOURCE.contains(" = g.origin;"));
++        assert!(!SOURCE.contains("flight_hit(") && !SOURCE.contains("relief_hit("));
++    }
++}

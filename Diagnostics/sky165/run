@@ -1,0 +1,7 @@
+set -eu; p=/tmp/sky165
+export SKYARC_DEV_OUT="$p/$2"; export SKYARC_DEV_FRAMES="${3:-0}"
+if [ -n "${4:-}" ];then export SKYARC_VIEWS="$4";fi
+/usr/bin/time -l "$p/dev-$1" dev_render_review --ignored --nocapture >"$p/$2.log" 2>&1 || { tail -19 "$p/$2.log"; exit 1; }
+grep -E 'test result:|maximum resident|peak memory' "$p/$2.log"
+head -2 "$p/$2/geometry.csv"|tail -1
+if [ "$SKYARC_DEV_FRAMES" -gt 0 ];then python3 "$p/stats" "$p/$2/frames.csv";fi

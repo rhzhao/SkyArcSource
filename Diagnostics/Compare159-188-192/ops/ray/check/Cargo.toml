@@ -1,0 +1,17 @@
+[package]
+name="shadow-check"
+version="0.1.0"
+edition="2021"
+[dependencies]
+sky-world={path="/Volumes/SkyArcStorage/Diagnostics/Compare159-188-192/src/159/crates/sky-world"}
+bytemuck={version="1",features=["derive"]}
+glam="0.29"
+flate2="1"
+
+[[bin]]
+name = "falls"
+path = "src/falls.rs"
+
+[[bin]]
+name = "cap"
+path = "src/cap.rs"

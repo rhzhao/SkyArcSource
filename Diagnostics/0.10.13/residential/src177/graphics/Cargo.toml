@@ -1,0 +1,62 @@
+[package]
+name = "sky-arc"
+version = "0.10.13"
+edition = "2021"
+publish = false
+
+[dependencies]
+serde_json={version="1", optional=true}
+serde={version="1",features=["derive"],optional=true}
+sky-view={ path="../crates/sky-view" }
+sky-replay = { path = "../apps/sky-replay" }
+sky-sim = { path = "../crates/sky-sim" }
+sky-world = { path = "../crates/sky-world" }
+wgpu = { optional=true, version = "24.0", default-features = false, features = ["metal","wgsl"] }
+glam = "0.29"
+bytemuck = {version = "1", features = ["derive"]}
+pollster = {version="0.4",optional=true}
+png = "0.17"
+flate2 = "1"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[target.'cfg(not(any(target_os = "visionos", target_os = "android")))'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["rwh_06","x11","wayland","wayland-dlopen"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["rwh_06","android-native-activity"] }
+
+[target.'cfg(any(target_os = "macos",target_os = "ios"))'.dependencies]
+objc = "0.2.7"
+block2 = {version="0.5.1",optional=true}
+
+[target.'cfg(any(target_os = "visionos", target_os = "ios", target_os = "macos"))'.dependencies]
+metal = "0.31"
+core-graphics-types = "0.1"
+foreign-types = "0.5"
+
+[dev-dependencies]
+naga={version="24",features=["wgsl-in","spv-out"]}
+
+[features]
+default=["dev"]
+dev=["dep:wgpu","dep:pollster"]
+apple-native=["dep:naga","dep:block2","dep:serde_json","dep:serde"]
+# Tooling only. Rebuild the airport and outlying geometry against the
+# ungraded regional survey, without linking either city into the other.
+survey143 = ["sky-world/survey143","dev"]
+
+[[bin]]
+name="sky-apple"
+path="src/apple_main.rs"
+required-features=["apple-native"]
+
+[[bin]]
+name="sky-arc"
+path="src/main.rs"
+required-features=["dev"]
+
+[build-dependencies]
+# Host-only shader compiler. No WebGPU library is linked into Apple builds.
+naga = {version="24",features=["wgsl-in","msl-out"],optional=true}

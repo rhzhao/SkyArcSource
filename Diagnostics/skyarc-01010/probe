@@ -1,0 +1,26 @@
+set -eu
+d=/tmp/skyarc-01010
+D=${IOS_SIM:?set IOS_SIM}
+probe() { bash "$d/sim" 158 "$@"; }
+probe init
+probe launch --studio-editor --atlas-dusk --atlas-eco
+sleep 14
+probe trace eco|tail -1
+probe snap 23
+probe launch --studio-editor --atlas-dusk
+sleep 11
+probe trace balanced|tail -1
+probe snap 24
+xcrun simctl launch "$D" com.apple.Preferences
+sleep 3
+xcrun simctl launch "$D" org.skyarc.flightlab
+sleep 7
+probe trace resume|tail -1
+probe snap 25
+probe launch --preset 1 --fault-draw 20 --auto-retry
+sleep 14
+probe snap 26
+probe launch --preset 1 --fault-stall 1
+sleep 17
+probe snap 27
+probe stop

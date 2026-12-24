@@ -1,0 +1,14 @@
+set -eu
+p=/tmp/sky165
+cargo build -p sky-arc --release --locked --offline --bin sky-arc >"$p/desktop-dev.log" 2>&1
+cargo test -p sky-arc --release --locked --offline --lib --bin sky-arc >"$p/last-tests.log" 2>&1 
+cargo test -p sky-arc --release --locked --offline --no-default-features --features apple-native --lib >"$p/apple-lib.log" 2>&1
+bash "$p/cross" final
+for target in aarch64-apple-ios aarch64-apple-ios-sim; do
+  cargo check --offline -p sky-arc --release --locked --no-default-features --features apple-native --bin sky-apple --target "$target" > "$p/$target-check.log" 2>&1
+done
+cargo check -p sky-arc --lib --release --offline --locked --target aarch64-linux-android >"$p/android-final.log" 2>&1
+for target in x86_64-unknown-linux-gnu x86_64-pc-windows-gnu aarch64-linux-android; do
+    cargo tree --offline --locked -p sky-arc --target "$target" -e features > "$p/$target-tree"
+    grep -m1 'wgpu-core feature "vulkan"' "$p/$target-tree"
+done

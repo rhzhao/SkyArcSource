@@ -1,0 +1,299 @@
+--- a/graphics/native_shaders.rs
++++ b/graphics/native_shaders.rs
+@@ -339,7 +339,20 @@
+     println!("cargo:rerun-if-changed=src/apple/intersection.metal");
+     let dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+     for (name, rt) in [("apple", false), ("hardware", true)] {
+-        fs::write(dir.join(format!("{name}.metal")), compile(&scene(rt), rt)).unwrap();
++        let source = scene(rt);
++        fs::write(dir.join(format!("{name}.metal")), compile(&source, rt)).unwrap();
++        if rt {
++            // Build from the same hardware source. The runtime guard mirrors this
++            // exact predicate, so a change to the WGSL must be reviewed here.
++            let predicate = "fn at_night()->bool {return g.sun.w==0.;}";
++            assert_eq!(
++                source.matches(predicate).count(),
++                1,
++                "night predicate changed"
++            );
++            let night = source.replace(predicate, "fn at_night()->bool {return true;}");
++            fs::write(dir.join("night.metal"), compile(&night, true)).unwrap();
++        }
+     }
+     fs::write(dir.join("post.metal"), compile(&shader("post"), false)).unwrap();
+ }
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -22,6 +22,53 @@
+ type Encoder = RenderCommandEncoderRef;
+ const TRI: MTLPrimitiveType = MTLPrimitiveType::Triangle;
+ 
++// The caller has already excluded preview, disabled RT and missing hardware.
++// Check the actual frame too, in case future weather uses continuous sunlight.
++#[cfg(any(target_os = "ios", test))]
++fn use_night_town(
++    time: TimeOfDay,
++    quality: u8,
++    flight: bool,
++    hardware: bool,
++    frame: &Uniforms,
++) -> bool {
++    time == TimeOfDay::Night
++        && quality == 1
++        && flight
++        && hardware
++        && frame.sun[3] == 0.
++        && frame.optics[..2] == [1., 1.]
++        && frame.origin[3] == 0.
++}
++
++#[test]
++fn night_town_requires_a_matching_main_flight_frame() {
++    use bytemuck::Zeroable;
++    let mut frame = Uniforms::zeroed();
++    frame.optics[..2].fill(1.);
++    let night = TimeOfDay::Night;
++    assert!(use_night_town(night, 1, true, true, &frame));
++    for period in [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset] {
++        assert!(!use_night_town(period, 1, true, true, &frame));
++    }
++    for (quality, flight, rt) in [
++        (0, true, true),
++        (2, true, true),
++        (1, false, true),
++        (1, true, false),
++    ] {
++        assert!(!use_night_town(night, quality, flight, rt, &frame));
++    }
++    for i in 0..2 {
++        frame.optics[i] = 0.;
++        assert!(!use_night_town(night, 1, true, true, &frame));
++        frame.optics[i] = 1.;
++    }
++    assert!(!use_night_town(night, 1, true, true, &frame.mirror()));
++    frame.sun[3] = f32::EPSILON;
++    assert!(!use_night_town(night, 1, true, true, &frame));
++}
++
+ struct Cars {
+     v: Buffer,
+     i: Buffer,
+@@ -51,6 +98,8 @@
+     leaves: Option<LeafKey>,
+     raster: Programs,
+     rt: Option<(Programs, Trace)>,
++    #[cfg(target_os = "ios")]
++    night_town: Option<RenderPipelineState>,
+     inputs: Inputs,
+     block_count: usize,
+     city: Vec<Geometry>,
+@@ -342,6 +391,21 @@
+             .map_err(|reason| eprintln!("SkyArc A1 RT OFF • {reason}"))
+             .ok()
+             .flatten();
++        // This runs on the scene loader. Never compile during a period switch.
++        #[cfg(target_os = "ios")]
++        let night_town = rt.as_ref().and_then(|_| {
++            let started = Instant::now();
++            match Programs::night_town(d) {
++                Ok(pipe) => {
++                    eprintln!("SkyArc night town ready in {:?}", started.elapsed());
++                    Some(pipe)
++                }
++                Err(error) => {
++                    eprintln!("SkyArc night town using regular RT pipeline: {error}");
++                    None
++                }
++            }
++        });
+         let sampler = SamplerDescriptor::new();
+         sampler.set_min_filter(MTLSamplerMinMagFilter::Linear);
+         sampler.set_mag_filter(MTLSamplerMinMagFilter::Linear);
+@@ -359,6 +423,8 @@
+             rects: Vec::new(),
+             raster,
+             rt,
++            #[cfg(target_os = "ios")]
++            night_town,
+             inputs,
+             block_count,
+             city: pages,
+@@ -792,8 +858,15 @@
+         } else {
+             1.
+         };
++        let town = &pipes.town;
++        #[cfg(target_os = "ios")]
++        let town = if use_night_town(time, v.quality, !map && !v.map, hardware.is_some(), &u) {
++            self.night_town.as_ref().unwrap_or(town)
++        } else {
++            town
++        };
+         for m in &self.city {
+-            e.set_render_pipeline_state(if m.facade { &pipes.facade } else { &pipes.town });
++            e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
+             subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
+         }
+         let traffic = if map {
+--- a/graphics/src/apple/pipeline.rs
++++ b/graphics/src/apple/pipeline.rs
+@@ -171,6 +171,15 @@
+         Self::compile(d, true, src)
+     }
+ 
++    // Only the mixed town draw in the main pass passed the mobile image
++    // and presentation checks. Do not specialize the facade or mirror here.
++    #[cfg(any(target_os = "ios", test))]
++    pub(super) fn night_town(d: &DeviceRef) -> Result<Pipe, String> {
++        let source = include_str!(concat!(env!("OUT_DIR"), "/night.metal"));
++        let shader = d.new_library_with_source(source, &CompileOptions::new())?;
++        make(d, &shader, "settlement_vs", "land_fs", false)
++    }
++
+     fn compile(d: &DeviceRef, rt: bool, src: &str) -> Result<Self, String> {
+         let opt = CompileOptions::new();
+         let shader = d.new_library_with_source(src, &opt)?;
+@@ -224,6 +233,7 @@
+         Programs::new(&d, false).unwrap();
+         if super::ray::supported(&d) {
+             Programs::new(&d, true).unwrap();
++            Programs::night_town(&d).unwrap();
+         }
+     });
+ }
+@@ -232,14 +242,18 @@
+ fn native_programs_never_trace_in_software() {
+     let hardware = include_str!(concat!(env!("OUT_DIR"), "/hardware.metal"));
+     let raster = include_str!(concat!(env!("OUT_DIR"), "/apple.metal"));
+-    assert_eq!(hardware.matches("tracer.intersect(").count(), 5);
+-    assert_eq!(hardware.matches("accept_any_intersection(true)").count(), 2);
+-    for name in ["nativeScene", "nativeRelief", "nativeVehicle"] {
+-        assert!(hardware.contains(&format!("primitive_acceleration_structure {name}")));
+-        assert!(!raster.contains(name));
++    let night = include_str!(concat!(env!("OUT_DIR"), "/night.metal"));
++    assert_ne!(hardware, night);
++    for source in [hardware, night] {
++        assert_eq!(source.matches("tracer.intersect(").count(), 5);
++        assert_eq!(source.matches("accept_any_intersection(true)").count(), 2);
++        for name in ["nativeScene", "nativeRelief", "nativeVehicle"] {
++            assert!(source.contains(&format!("primitive_acceleration_structure {name}")));
++            assert!(!raster.contains(name));
++        }
+     }
+     assert!(!raster.contains("metal_raytracing"));
+-    for source in [hardware, raster] {
++    for source in [hardware, night, raster] {
+         assert!(!source.contains("flight_hit(") && !source.contains("relief_hit("));
+     }
+ }
+--- a/graphics/src/apple/trial.rs
++++ b/graphics/src/apple/trial.rs
+@@ -41,6 +41,7 @@
+     pub period: u8,
+     pub pose: route::Pose,
+     frames: Vec<Row>,
++    cold_photo: Option<Row>,
+     id: usize,
+     local: f32,
+     pub cpu: Instant,
+@@ -125,6 +126,7 @@
+             pose: route::at(0, 0.),
+             path,
+             frames: Vec::with_capacity(28000),
++            cold_photo: None,
+             id: 0,
+             local: 0.,
+             cpu: Instant::now(),
+@@ -318,7 +320,17 @@
+         for c in bytes.chunks_exact_mut(4) {
+             c.swap(0, 2)
+         }
+-        let dest = self.path.join(format!("{:02}.png", self.id));
++        // The first render may differ from an identical, settled replay. Keep
++        // the cold sample (including its callback) outside the numbered set.
++        let cold = self.cursor == 0 && self.cold_photo.is_none();
++        let dir = if cold {
++            let dir = self.path.join("warmup");
++            fs::create_dir_all(&dir)?;
++            dir
++        } else {
++            self.path.clone()
++        };
++        let dest = dir.join(format!("{:02}.png", self.id));
+         let mut png = png::Encoder::new(
+             io::BufWriter::new(fs::File::create(&dest)?),
+             w as u32,
+@@ -327,8 +339,18 @@
+         png.set_color(png::ColorType::Rgba);
+         png.set_depth(png::BitDepth::Eight);
+         png.set_compression(png::Compression::Fast);
+-        png.write_header()?.write_image_data(&bytes)?;
+-        self.cursor += 1;
++        let mut writer = png.write_header()?;
++        writer.write_image_data(&bytes)?;
++        writer.finish()?;
++        if cold {
++            self.cold_photo = Some(
++                self.frames
++                    .pop()
++                    .ok_or_else(|| io::Error::other("missing photo stamp"))?,
++            );
++        } else {
++            self.cursor += 1;
++        }
+         Ok(())
+     }
+     pub fn finished(&mut self, now: Instant) -> bool {
+@@ -347,9 +369,18 @@
+         true
+     }
+     fn flush(&self) -> io::Result<()> {
+-        let mut out = io::BufWriter::new(fs::File::create(self.path.join("flight.csv"))?);
++        if let Some(row) = &self.cold_photo {
++            self.write_rows(
++                self.path.join("warmup/flight.csv"),
++                std::slice::from_ref(row),
++            )?;
++        }
++        self.write_rows(self.path.join("flight.csv"), &self.frames)
++    }
++    fn write_rows(&self, file: PathBuf, rows: &[Row]) -> io::Result<()> {
++        let mut out = io::BufWriter::new(fs::File::create(file)?);
+         writeln!(out,"id,period,scene,city,t,x,y,z,speed,mach,bank,yaw,pitch,cpu_ms,hud_ms,encode_ms,drawable_ms,thermal,low_power,allocated_bytes,streaming,skips,quality,rt,fx,w,h,out_w,out_h,present_s,gpu_start_s,gpu_end_s,status,interrupted,mist_test,full_mirror")?;
+-        for r in &self.frames {
++        for r in rows {
+             let s = *r.stamp.lock().unwrap();
+             let (a, b, code) = s.gpu.unwrap_or_default();
+             writeln!(
+--- a/graphics/Cargo.toml
++++ b/graphics/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "sky-arc"
+-version = "0.10.16"
++version = "0.10.18"
+ edition = "2021"
+ publish = false
+ 
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1476,7 +1476,7 @@
+ 
+ [[package]]
+ name = "sky-arc"
+-version = "0.10.16"
++version = "0.10.18"
+ dependencies = [
+  "block2",
+  "bytemuck",
+--- a/platform/Apple/build-native.sh
++++ b/platform/Apple/build-native.sh
+@@ -48,7 +48,7 @@
+ contents,platform,work=sys.argv[1:]
+ version=re.search(r'^version = "(.*)"',open('graphics/Cargo.toml').read(),re.M)[1]
+ p=dict(CFBundleExecutable="SkyArcApple",CFBundleIdentifier="org.skyarc.flightlab.apple",CFBundlePackageType="APPL",
+- CFBundleDisplayName="SkyArc Apple",CFBundleName="SkyArc Apple",CFBundleVersion="185",CFBundleShortVersionString=version,CFBundleInfoDictionaryVersion="6.0", CFBundleSupportedPlatforms=[platform])
++ CFBundleDisplayName="SkyArc Apple",CFBundleName="SkyArc Apple",CFBundleVersion="188",CFBundleShortVersionString=version,CFBundleInfoDictionaryVersion="6.0", CFBundleSupportedPlatforms=[platform])
+ if platform=="MacOSX":
+  p.update(NSHighResolutionCapable=True,NSPrincipalClass="NSApplication",LSMinimumSystemVersion="13.0",CFBundleIconFile="SkyArc.icns")
+ else:

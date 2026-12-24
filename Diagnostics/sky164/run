@@ -1,0 +1,9 @@
+set -e
+p=/tmp/sky164
+cd "$p"
+bin="$1"; name="$2"; export SKYARC_REVIEW="$p/$name"
+if [ -n "$3" ]; then export SKYARC_VIEWS="$3"; fi
+if [ "$4" = pic ];then export MTL_DEBUG_LAYER=1;else export SKYARC_FRAME_TIMES="$p/$name.csv"; :>"$SKYARC_FRAME_TIMES"; fi
+/usr/bin/time -l "$p/test-$bin" review_a1 --ignored --nocapture >"$name.log" 2>&1 || { tail -30 "$name.log";exit 1; }
+grep -E 'A1 RT |test result:|maximum resident|peak memory|GPU .*ms|allocation\[' "$name.log" |tail -12
+if [ -n "$SKYARC_FRAME_TIMES" ]; then python3 sum.py "$name.csv";fi

@@ -1,0 +1,51 @@
+{
+  "files": {
+    "29.exr": "34c79f0d4e751f9d51ad1d9bf99187e8b10b31a9f0ee9815c0f38f3fbd04a976",
+    "29.png": "81e5107d760d26e90be2537f4920a43ce2edb89d22828abf1a7a41aa28547f2e",
+    "35.exr": "88428d08cbef2c6acb47cc61b5f1927eebf18040b91a57dd9360af08e5291d3b",
+    "35.png": "ac3cb526fdfce641628b6ccfd0b3c14dd057e2d075353f06b261b776fbd8bb68",
+    "38.exr": "62d7ad125e9f44cc9fdae27304b2d3cb6babe5fab9a042e4d3b4c4ba45570fed",
+    "38.png": "1d9d840d642b3fa4f0dd0c3a27dfa5a8ba37b1dbdf271842cc1e2783004d1781",
+    "ENV01.exr": "e1ef7423290ca6a6b1421fcf874656cbff2f15dd4c6465b83784eab08cdda495",
+    "ENV01.png": "b2754042c714ed41de4e730fbed61e2a2ff93cab8732eba319d4ef71545c4d3f",
+    "TW01.exr": "02f212a7b8bd0ce5d60b583a08e5e116bcb1ada6d10ecba69f14fc22192932d0",
+    "TW01.png": "95866b1885f591b2aabbd4474e5be13c66f7749bb72e35c27436b53f6bbdb57e",
+    "TW02.exr": "c527992ba5aea9e5fbc9da15d40905eb6bda926d12d1098da66b8776ae4d1579",
+    "TW02.png": "7e945c4ade57da10050f1d396a9806841724a0e509ec872164b299c4d3553a02",
+    "TW03.exr": "6c6a6ac800e88a6c3034741a4b4a53310574b43a219e11f646a7423078550807",
+    "TW03.png": "ffd090e32b565adde6e90a1ffe55fc306f59bf5e4199b94627aa4a4815fe37c9",
+    "TW04.exr": "702ca01c9d884a29f612324fc93e27904544631473d883da14e322f87adc5d1b",
+    "TW04.png": "8806a2badee8044e3b377215a45f5b9b7d494fae68a4dcb6db9c38291587bf8a",
+    "TW05.exr": "726eff779e71a5ed9305ba3baf824915b5c1fa378fb5cc376bafecb240d57921",
+    "TW05.png": "8fbada5fd15baf56de5421c1a8c66be8013d20e3359e0975317ec2e506eab052",
+    "TW06.exr": "a9e32c8caca3a133cadb62f8a26f4253fb0e66b1219a6d5a1ac4f2484c27f6e7",
+    "TW06.png": "23c4689c59d2895716729c53fd03a9dc80d88d3fffd7899bf16414c234aa88df",
+    "TW07.exr": "a8ada6b9e505da065c99bf801106dd2d4a22b28787ba3c351223b508694c9775",
+    "TW07.png": "0937926d65cd3c9f79147491a1b3e5cc3c428985af01aa59af7ff7508e534d86",
+    "Twilight.blend": "fca01301be5c01cec3e89fa3b16a0c41c230168f5a0980edb4985d0b160d9f5c",
+    "cameras.json": "fb085da8affb2f8a405bedb158ceef468b0b788673de86cbe4992c1d485da93c",
+    "clouds.json": "33bf70e98ac764254e92f642f40074c8d7da91a792c11de1cade2cbdf75216ae",
+    "prefilter.csv": "37f1e0bcb5b946a2ecc66990da7389bb25bb44a4f178350b6ad895e7cadb54a9",
+    "sky.csv": "28b3b4679b469ba1bd14b4b00149012b79c33d3ca01b3ffae20ec39c872041fe",
+    "sky.json": "6ad25218e33a68903e95ea54d53218957db3dcd75a04a6f17d4772a98873b42c"
+  },
+  "script_sha256": "f9bb37dc96271aec3e39ed8500561feb24f51ded55a0e8f42133427654988723",
+  "order": [
+    "TW01",
+    "TW02",
+    "TW03",
+    "TW04",
+    "TW05",
+    "TW06",
+    "TW07",
+    "29",
+    "35",
+    "38"
+  ],
+  "samples": 8,
+  "size": [
+    455,
+    320
+  ],
+  "device": "CPU"
+}

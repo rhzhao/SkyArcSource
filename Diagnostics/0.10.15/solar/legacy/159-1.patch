@@ -1,0 +1,908 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1468,6 +1468,7 @@
+ name = "sky-arc"
+ version = "0.10.10"
+ dependencies = [
++ "block2",
+  "bytemuck",
+  "flate2",
+  "foreign-types",
+--- a/graphics/Cargo.toml
++++ b/graphics/Cargo.toml
+@@ -36,3 +36,7 @@
+ # Tooling only. Rebuild the airport and outlying geometry against the
+ # ungraded regional survey, without linking either city into the other.
+ survey143 = ["sky-world/survey143"]
++
++[target.'cfg(target_os = "ios")'.dependencies]
++objc = "0.2.7"
++block2 = "=0.5.1"
+--- a/graphics/src/gpu.rs
++++ b/graphics/src/gpu.rs
+@@ -1256,6 +1256,7 @@
+         (self.msaa, self.depth) = targets(gpu, size, self.samples);
+     }
+     fn camera_frame(s: &Sample, settings: Settings, aspect: f32) -> (Vec3, Mat4) {
++        if let Some(frame)=crate::mobile::survey::camera(){return frame;}
+         if settings.camera == 7 {
+             let base = sky_view::Eye::desktop(aspect);
+             let manual = settings.head();
+@@ -1357,7 +1358,7 @@
+         // Freeze tile residency across a stereo pair and any companion display.
+         let (focus, drift) = s.streaming_focus(settings.camera, eye);
+         if advance_terrain {
+-            self.terrain.borrow_mut().advance(&gpu.device, &self.land.tiles, focus, drift, false);
++            self.terrain.borrow_mut().advance(&gpu.device, &self.land.tiles, focus, drift, crate::mobile::survey::photos());
+         }
+         let terrain = self.terrain.borrow();
+         let night = settings.time_of_day == TimeOfDay::Night;
+--- a/graphics/src/mobile/fx.rs
++++ b/graphics/src/mobile/fx.rs
+@@ -22,7 +22,12 @@
+             self.renderer.resize(&self.gpu, dim);
+             self.size = dim;
+         }
+-        self.advance(i, false);
++        if super::survey::active(){
++            if !super::survey::begin(&mut self.session,self.opt.time_of_day){
++                return ArcInfo{status:3,..Default::default()};
++            }
++            self.opt.camera=0; self.opt.fx=true; self.opt.economy=false; self.first=false;
++        } else { self.advance(i, false); }
+         let gpu = &self.gpu;
+         let targets = self.fx.get_or_insert_with(|| Targets {
+             color: attachment(
+@@ -46,7 +51,10 @@
+             f.queue = enc.as_hal_mut::<Metal, _, _>(|v| v.unwrap().skyarc_queue());
+         }
+         self.timer.start(i.flags & (1 << 28) != 0);
+-        gpu.queue.submit(Some(enc.finish()));
++        if super::survey::active(){
++            let tracked=wgpu::hal::metal::flight_time::track_submission(||{gpu.queue.submit(Some(enc.finish()));});
++            super::survey::submitted(tracked,self.session.sample(),self.session.rays,self.renderer.map_pending(),dim);
++        } else {gpu.queue.submit(Some(enc.finish()));}
+         self.timer.finish();
+         self.info()
+     }
+--- /dev/null
++++ b/graphics/src/mobile/route.rs
+@@ -0,0 +1,222 @@
++//! Repeatable camera and aircraft path for the opt-in Metal flight test.
++//! Metres, +X east, -Z north. Leg numbers never depend on capture/completion order.
++use glam::{Quat, Vec3};
++use std::f32::consts::TAU;
++
++pub struct Leg {
++    pub name: &'static str,
++    pub seconds: f32,
++    pub photo: f32,
++    pub city: bool,
++}
++const fn leg(name: &'static str, seconds: f32, photo: f32, city: bool) -> Leg {
++    Leg {
++        name,
++        seconds,
++        photo,
++        city,
++    }
++}
++pub const LEGS: [Leg; 14] = [
++    leg("掠海进场", 9., 5., false),
++    leg("南部半岛", 8., 7., true),
++    leg("城区拉升", 6., 3.5, true),
++    leg("湖畔滚转", 5., 2., true),
++    leg("北城回航", 8., 4.5, true),
++    leg("低密度住宅", 5., 2., true),
++    leg("高楼商业区", 7., 3.6, true),
++    leg("林地低飞", 5., 2.2, false),
++    leg("高海拔山脊", 5., 2.5, false),
++    leg("高山湖面", 5., 2., false),
++    leg("千米海岛远景", 5., 2.4, false),
++    leg("海城全景", 5., 2.3, true),
++    leg("高楼与住宅远景", 5., 2.5, true),
++    leg("跨音速加速", 12., 7.85, false),
++];
++pub fn number(period: usize, leg: usize) -> usize {
++    period * LEGS.len() + leg + 1
++}
++pub fn start(leg: usize) -> f32 {
++    if leg < 5 {
++        LEGS[..leg].iter().map(|l| l.seconds).sum()
++    } else {
++        0.
++    }
++}
++pub fn warm(leg: usize) -> f32 {
++    if (1..5).contains(&leg) {
++        0.
++    } else {
++        2.
++    }
++}
++#[derive(Clone, Copy)]
++pub struct Pose {
++    pub p: Vec3,
++    pub v: Vec3,
++    pub q: Quat,
++    pub bank: f32,
++    pub pitch: f32,
++    pub yaw: f32,
++}
++fn smooth(t: f32) -> (f32, f32) {
++    let u = t.clamp(0., 1.);
++    (u * u * (3. - 2. * u), 6. * u * (1. - u))
++}
++pub fn at(leg: usize, t: f32) -> Pose {
++    let mut bank = 0.;
++    let (p, v, yaw_offset, pitch) = match leg {
++        0..=4 => {
++            // One uninterrupted sweep, curving east during the pull-up and returning north.
++            let u = t + start(leg);
++            let (rise, dr) = smooth((u - 9.) / 6.);
++            let (pull, dp) = smooth((u - 17.) / 7.);
++            let (east, de) = smooth((u - 16.) / 13.);
++            let (down, dd) = smooth((u - 26.) / 10.);
++            bank = TAU * smooth((u - 23.) / 5.).0;
++            (
++                Vec3::new(
++                    1700. + 1000. * east,
++                    15. + 165. * rise + 435. * pull - 275. * down,
++                    3300. - 214. * u,
++                ),
++                Vec3::new(
++                    1000. * de / 13.,
++                    165. * dr / 6. + 435. * dp / 7. - 275. * dd / 10.,
++                    -214.,
++                ),
++                -10. * east,
++                10. + 9. * pull,
++            )
++        }
++        5 => (
++            Vec3::new(2930., 195., -340. - 183. * t),
++            Vec3::NEG_Z * 183.,
++            3.,
++            19.,
++        ),
++        6 => (
++            Vec3::new(2670., 263., -2530. - 185. * t),
++            Vec3::NEG_Z * 185.,
++            -19.,
++            15.,
++        ),
++        7 => (
++            Vec3::new(2310., 212., 6730. - 175. * t),
++            Vec3::NEG_Z * 175.,
++            3.,
++            27.,
++        ),
++        8 => (
++            Vec3::new(6620., 2620., -5040. - 246. * t),
++            Vec3::NEG_Z * 246.,
++            -10.,
++            22.,
++        ),
++        9 => (
++            Vec3::new(-8110. + 165. * t, 816., 4410.),
++            Vec3::X * 165.,
++            -6.,
++            12.,
++        ),
++        10 => (
++            Vec3::new(460. - 205. * t, 1270., -5250.),
++            Vec3::NEG_X * 205.,
++            36.,
++            23.,
++        ),
++        11 => (
++            Vec3::new(3300. - 168. * t, 910., -680.),
++            Vec3::NEG_X * 168.,
++            49.,
++            24.,
++        ),
++        12 => (
++            Vec3::new(2910., 580., -1170. - 184. * t),
++            Vec3::NEG_Z * 184.,
++            -8.,
++            22.,
++        ),
++        13 => {
++            // One second at either end, integral of the 20 m/s² speed ramp in between.
++            let a = (t - 1.).clamp(0., 10.);
++            let dist = 200. * t + 10. * a * a + 200. * (t - 11.).max(0.);
++            (
++                Vec3::new(1850., 690., 1390. - dist),
++                Vec3::NEG_Z * (200. + 20. * a),
++                4.,
++                16.,
++            )
++        }
++        _ => unreachable!(),
++    };
++    let heading = v.x.atan2(-v.z);
++    let q = Quat::from_rotation_y(-heading)
++        * Quat::from_rotation_x((v.y / v.length()).asin())
++        * Quat::from_rotation_z(-bank);
++    Pose {
++        p,
++        v,
++        q,
++        bank: bank.to_degrees(),
++        yaw: heading.to_degrees() + yaw_offset,
++        pitch,
++    }
++}
++impl Pose {
++    pub fn mach(self) -> f32 {
++        self.v.length() / (1.4 * 287.05 * (288.15 - 0.0065 * self.p.y)).sqrt()
++    }
++    pub fn agl(self) -> f32 {
++        self.p.y - sky_world::relief::floor(self.p.x as f64, self.p.z as f64) as f32
++    }
++    pub fn camera(self, aspect: f32) -> (Vec3, glam::Mat4) {
++        let rot = Quat::from_rotation_y(-self.yaw.to_radians())
++            * Quat::from_rotation_x(-self.pitch.to_radians());
++        let eye = rot * Vec3::Z * 36.;
++        let proj = glam::Mat4::perspective_infinite_reverse_rh(43f32.to_radians(), aspect, 0.55);
++        (eye, proj * glam::Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y))
++    }
++}
++/// Shared by the physical device and the offline Metal reference.
++pub fn fly(s: &mut crate::session::Session, i: usize, t: f32) {
++    let time = t + start(i);
++    let ticks = 2 + ((time + 2.) * 120.).round() as u32;
++    s.scripted(ticks, |f| {
++        let clock = (f.tick - 2) as f32 / 120. - 2.;
++        let (k, local) = if i < 5 {
++            let k = (0..5).rev().find(|&k| start(k) <= clock).unwrap_or(0);
++            (k, clock - start(k))
++        } else {
++            (i, clock)
++        };
++        let p = at(k, local);
++        f.state[..3].copy_from_slice(&p.p.to_array());
++        f.state[3..6].copy_from_slice(&p.v.to_array());
++        f.state[9..13].copy_from_slice(&p.q.to_array());
++        f.state[16] = p.mach();
++        f.extra[6] = p.v.length() as f64;
++        f.extra[7] = p.agl() as f64;
++    });
++}
++#[test]
++fn route_clearance() {
++    for (i, l) in LEGS.iter().enumerate() {
++        let mut min = f32::MAX;
++        for n in (-(warm(i) * 120.) as i32)..=(l.seconds * 120.) as i32 {
++            let pose = at(i, n as f32 / 120.);
++            min = min.min(pose.agl());
++            assert!(pose.q.is_normalized());
++        }
++        eprintln!("{} min AGL {min}", l.name);
++        assert!(min > 10., "{} AGL {min}", l.name);
++        if (1..5).contains(&i) {
++            let prev = at(i - 1, LEGS[i - 1].seconds);
++            assert_eq!(prev.p, at(i, 0.).p);
++            assert_eq!(prev.v, at(i, 0.).v);
++        }
++    }
++    assert!(at(13, 0.).mach() < 1. && at(13, 12.).mach() > 1.);
++    assert_eq!(at(13, 0.).v.length(), 200.);
++    assert_eq!(at(13, 12.).v.length(), 400.);
++}
+--- /dev/null
++++ b/graphics/src/mobile/survey.rs
+@@ -0,0 +1,435 @@
++//! Opt-in phone trial. Timing never reads pixels or waits for the GPU.
++//! Pictures are taken on a separate pass, after the stream has settled.
++use super::route::{self,LEGS};
++use foreign_types::{ForeignType,ForeignTypeRef};
++use crate::session::Session;
++use block2::RcBlock;
++use metal::*;
++use objc::{class, msg_send, runtime::Object, sel, sel_impl};
++use std::{
++    fs,
++    io::{self, Write},
++    path::PathBuf,
++    sync::{Arc, Mutex},
++    time::{Duration, Instant},
++};
++
++#[derive(Clone, Copy, Default)]
++struct Stamp {
++    present: Option<f64>,
++    gpu: Option<(f64, f64, isize)>,
++}
++struct Row {
++    prefix: String,
++    stamp: Arc<Mutex<Stamp>>,
++}
++pub(super) struct Trial {
++    pub photos: bool,
++    pub diagnostic: bool,
++    pub full_mirror: bool,
++    pub mist_test:u8, flushed:bool,
++    initialized: bool,
++    repeat: usize,
++    path: PathBuf,
++    order: Vec<usize>,
++    cursor: usize,
++    epoch: Option<Instant>,
++    end: Option<Instant>,
++    pub period: u8,
++    pub pose: route::Pose,
++    frames: Vec<Row>,
++    id: usize,
++    local: f32,
++    pub cpu: Instant,
++    pub hud: f64,
++    pub enc: f64,
++    pub wait: f64,
++    rejected: u32,
++    interrupted: bool,
++    picture: Option<Texture>,
++    thermal: (isize, i8),
++    checked: Option<Instant>,
++}
++impl Trial {
++    pub fn new(args: &[String]) -> Option<Self> {
++        let arg = |flag: &str| {
++            args.windows(2)
++                .find(|p| p[0] == flag)
++                .map(|p| p[1].as_str())
++        };
++        let mode = arg("--duo")?;
++        if !matches!(
++            mode,
++            "photos" | "timing" | "city" | "check" | "shock"
++        ) {
++            return None;
++        }
++        let photos = mode == "photos";
++        let mut order: Vec<_> = (0..4 * LEGS.len())
++            .filter(|i| match mode {
++                "city" => matches!(i % LEGS.len(), 5 | 6),
++                "check" => *i == 0,
++                "shock" => (i + 1) % LEGS.len() == 0,
++                _ => true,
++            })
++            .collect();
++        if let Some(p) = arg("--only-period")
++            .and_then(|s| s.parse::<usize>().ok())
++            .filter(|&p| p < 4)
++        {
++            order.retain(|i| i / LEGS.len() == p);
++        }
++        if let Some(n) = arg("--only-shot")
++            .and_then(|s| s.parse::<usize>().ok())
++            .filter(|n| (1..=4 * LEGS.len()).contains(n))
++        {
++            order.retain(|i| i + 1 == n);
++        }
++        if order.is_empty() {
++            return None;
++        }
++        let label = arg("--run")
++            .filter(|s| {
++                !s.is_empty()
++                    && s.len() <= 48
++                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
++            })
++            .unwrap_or(mode);
++        let path = PathBuf::from(std::env::var_os("HOME")?)
++            .join("Documents/SkyTrials")
++            .join(label);
++        if let Err(e) = fs::create_dir_all(&path) {
++            eprintln!("Duo directory: {e}");
++            return None;
++        }
++        eprintln!("Duo start mode={mode} run={label} legs={}", order.len());
++        Some(Self {
++            photos,
++            diagnostic: mode == "stages",
++            full_mirror: args.iter().any(|a| a == "--full-mirror"),
++            mist_test:0, flushed:false, repeat: 0,
++            initialized: false,
++            order,
++            cursor: 0,
++            epoch: None,
++            end: None,
++            period: 0,
++            pose: route::at(0, 0.),
++            path,
++            frames: Vec::with_capacity(28000),
++            id: 0,
++            local: 0.,
++            cpu: Instant::now(),
++            hud: 0.,
++            enc: 0.,
++            wait: 0.,
++            rejected: 0,
++            interrupted: false,
++            picture: None,
++            thermal: (-1, -1),
++            checked: None,
++        })
++    }
++    pub fn interrupt(&mut self) {
++        if self.epoch.is_some() {
++            self.interrupted = true;
++        }
++    }
++    pub fn rejected(&mut self) {
++        self.rejected += 1
++    }
++    // The first five legs are a single shot. Each subsequent cut gets its own warmup.
++    pub fn advance(&mut self, s: &mut Session, now: Instant,current:u8) -> bool {
++        self.cpu = now;
++        self.hud = 0.;
++        while self.cursor < self.order.len() {
++            let n = self.order[self.cursor];
++            let i = n % LEGS.len();
++            let l = &LEGS[i];
++            self.period = (n / LEGS.len()) as u8;
++            if current!=self.period{self.epoch=None;return false;} let warm = route::warm(i);
++            let elapsed = now
++                .duration_since(*self.epoch.get_or_insert(now))
++                .as_secs_f32();
++            let t = if self.photos || self.diagnostic {
++                l.photo
++            } else {
++                elapsed - warm
++            };
++            if t >= l.seconds {
++                self.cursor += 1;
++                self.epoch = Some(now - Duration::from_secs_f32(t - l.seconds));
++                continue;
++            }
++            let id = route::number(self.period as usize, i);
++            if self.id != id {
++                let cut = self.id + 1 != id || warm > 0. || self.id == 0;
++                if cut || self.photos || self.diagnostic {
++                    *s = Session::new(10, true);
++                }
++                self.id = id;
++                eprintln!(
++                    "Duo {id:02} {} period={} thermal={}",
++                    l.name, self.period, self.thermal.0
++                );
++            }
++            route::fly(s, i, t);
++            self.pose = route::at(i, t);
++            self.local = t;
++            if self
++                .checked
++                .is_none_or(|prev| now.duration_since(prev).as_secs_f32() >= 0.5)
++            {
++                unsafe {
++                    let info: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
++                    self.thermal = (
++                        msg_send![info, thermalState],
++                        msg_send![info, isLowPowerModeEnabled],
++                    );
++                }
++                self.checked = Some(now);
++            }
++            return true;
++        }
++        false
++    }
++    pub fn observe(
++        &mut self,
++        cmd: &CommandBufferRef,
++        drawable: &MetalDrawableRef,
++        d: &DeviceRef,
++        pose:&Sample, rays:bool, first:&CommandBufferRef,
++        base: &TextureRef,
++        fx: bool,
++        input: [u32; 2],
++        out: [u32; 2],
++        stream: bool,
++    ) {
++        if self.photos {
++            let size = [base.width() as u32, base.height() as u32];
++            let Some(read) = texture(d, size,base.pixel_format(),true) else {
++                eprintln!("Duo capture allocation failed");
++                self.cursor += 1;
++                return;
++            };
++            let b = cmd.new_blit_command_encoder();
++            let zero = MTLOrigin { x: 0, y: 0, z: 0 };
++            b.copy_from_texture(
++                base,
++                0,
++                0,
++                zero,
++                MTLSize {
++                    width: base.width(),
++                    height: base.height(),
++                    depth: 1,
++                },
++                &read,
++                0,
++                0,
++                zero,
++            );
++            b.end_encoding();
++            self.picture = Some(read);
++        }
++        let stamp = Arc::new(Mutex::new(Stamp::default()));
++        let shown = stamp.clone();
++        let presented = RcBlock::new(move |raw: *mut std::ffi::c_void| {
++            let obj = raw.cast::<Object>();
++            let t: f64 = unsafe { msg_send![obj, presentedTime] };
++            if let Ok(mut s) = shown.lock() {
++                s.present = Some(t);
++            }
++        });
++        let gpu = stamp.clone();
++        let first=first.to_owned();
++        let complete = RcBlock::new(move |raw: *mut std::ffi::c_void| {
++            let obj = raw.cast::<Object>();
++            let times = unsafe {
++                (
++                    msg_send![first.as_ref(), GPUStartTime],
++                    msg_send![obj, GPUEndTime],
++                    if first.status()==MTLCommandBufferStatus::Completed{msg_send![obj, status]}else{-1},
++                )
++            };
++            if let Ok(mut s) = gpu.lock() {
++                s.gpu = Some(times);
++            }
++        });
++        // Both Metal methods copy the blocks. Callbacks may arrive on arbitrary threads.
++        unsafe {
++            let p: *mut Object = std::ptr::from_ref(&*presented).cast_mut().cast();
++            let _: () = msg_send![drawable,addPresentedHandler:p];
++            let c: *mut Object = std::ptr::from_ref(&*complete).cast_mut().cast();
++            let _: () = msg_send![cmd,addCompletedHandler:c];
++        }
++        let i = (self.id - 1) % LEGS.len();
++        let [x, y, z] = pose.p.to_array();
++        let prefix=format!("{:02},{},{},{},{:.5},{x:.3},{y:.3},{z:.3},{:.3},{:.4},{:.2},{:.2},{:.2},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{},{},{},{},{},{},{},{}",
++        self.id,self.period,LEGS[i].name,LEGS[i].city as u8,self.local,pose.v.length(),self.pose.mach(),self.pose.bank,self.pose.yaw,-self.pose.pitch,
++        self.cpu.elapsed().as_secs_f64()*1e3,self.hud,self.enc,self.wait,
++        self.thermal.0,self.thermal.1,d.current_allocated_size(),stream as u8,std::mem::take(&mut self.rejected),
++        1,rays as u8,fx as u8,input[0],input[1],out[0],out[1]);
++        self.frames.push(Row { prefix, stamp });
++    }
++    pub fn save_photo(&mut self, cmd: &CommandBufferRef) -> io::Result<()> {
++        let Some(tex) = self.picture.take() else {
++            return Ok(());
++        };
++        cmd.wait_until_completed();
++        if cmd.status() != MTLCommandBufferStatus::Completed {
++            return Err(io::Error::other("GPU readback failed"));
++        }
++        let (w, h) = (tex.width(), tex.height());
++        let mut bytes = vec![0u8; (w * h * 4) as usize];
++        tex.get_bytes(
++            bytes.as_mut_ptr().cast(),
++            w * 4,
++            MTLRegion::new_2d(0, 0, w, h),
++            0,
++        );
++        for c in bytes.chunks_exact_mut(4) {
++            c.swap(0, 2)
++        }
++        let dest = self.path.join(format!("{:02}.png", self.id));
++        let mut png = png::Encoder::new(
++            io::BufWriter::new(fs::File::create(&dest)?),
++            w as u32,
++            h as u32,
++        );
++        png.set_color(png::ColorType::Rgba);
++        png.set_depth(png::BitDepth::Eight);
++        png.set_compression(png::Compression::Fast);
++        png.write_header()?.write_image_data(&bytes)?;
++        self.cursor += 1;
++        Ok(())
++    }
++    pub fn finished(&mut self, now: Instant) -> bool {
++        if now.duration_since(*self.end.get_or_insert(now)) < Duration::from_millis(800) {
++            return false;
++        }
++        
++        match self.flush() {
++            Ok(()) => eprintln!(
++                "Duo done rows={} interrupted={}",
++                self.frames.len(),
++                self.interrupted
++            ),
++            Err(e) => eprintln!("Duo save error {e}"),
++        }
++        true
++    }
++    fn flush(&self) -> io::Result<()> {
++        let mut out = io::BufWriter::new(fs::File::create(self.path.join("flight.csv"))?);
++        writeln!(out,"id,period,scene,city,t,x,y,z,speed,mach,bank,yaw,pitch,cpu_ms,hud_ms,encode_ms,drawable_ms,thermal,low_power,allocated_bytes,streaming,skips,quality,rt,fx,w,h,out_w,out_h,present_s,gpu_start_s,gpu_end_s,status,interrupted,mist_test,full_mirror")?;
++        for r in &self.frames {
++            let s = *r.stamp.lock().unwrap();
++            let (a, b, code) = s.gpu.unwrap_or_default();
++            writeln!(
++                out,
++                "{},{:.8},{a:.8},{b:.8},{code},{},{},{}",
++                r.prefix,
++                s.present.unwrap_or(-1.),
++                self.interrupted as u8,
++                self.mist_test as u8,
++                self.full_mirror as u8
++            )?;
++        }
++        out.flush()
++    }
++}
++
++pub(super) fn allocate_texture(d: &DeviceRef, td: &TextureDescriptorRef) -> Option<Texture> {
++    unsafe {
++        let raw: *mut Object = msg_send![d,newTextureWithDescriptor:td];
++        (!raw.is_null()).then(|| Texture::from_ptr(raw.cast()))
++    }
++}
++
++pub(super) fn texture(
++    d: &DeviceRef,
++    size: [u32; 2],
++    fmt: MTLPixelFormat,
++    shared: bool,
++) -> Option<Texture> {
++    let t = TextureDescriptor::new();
++    t.set_pixel_format(fmt);
++    t.set_width(size[0] as u64);
++    t.set_height(size[1] as u64);
++    t.set_storage_mode(if shared {
++        MTLStorageMode::Shared
++    } else {
++        MTLStorageMode::Private
++    });
++    t.set_usage(if shared {
++        MTLTextureUsage::ShaderRead
++    } else {
++        MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead
++    });
++    allocate_texture(d, &t)
++}
++
++use super::TimeOfDay;
++use crate::session::Sample;
++use std::{cell::{Cell,RefCell}, ffi::c_void};
++thread_local! {
++    static LAB: RefCell<Option<Trial>> = RefCell::new(Trial::new(&std::env::args().collect::<Vec<_>>()));
++    static CAMERA: Cell<Option<route::Pose>> = Cell::new(None);
++    static SUB: RefCell<Option<(Vec<CommandBuffer>,Sample,bool,bool,[u32;2])>> = RefCell::new(None);
++}
++pub fn active()->bool { LAB.with(|l|l.borrow().is_some()) }
++pub fn photos()->bool { LAB.with(|l|l.borrow().as_ref().is_some_and(|t|t.photos)) }
++pub fn desired()->Option<TimeOfDay>{
++    LAB.with(|l|{
++        let r=l.borrow(); let t=r.as_ref()?;
++        Some([TimeOfDay::Day,TimeOfDay::Dusk,TimeOfDay::Sunset,TimeOfDay::Night][t.order[t.cursor.min(t.order.len()-1)]/LEGS.len()])
++    })
++}
++pub fn camera()->Option<(glam::Vec3,glam::Mat4)>{
++    CAMERA.with(|p|p.get().map(|v|v.camera(2853./2007.)))
++}
++pub fn begin(s:&mut Session,current:TimeOfDay)->bool{
++    LAB.with(|l|{
++        let mut r=l.borrow_mut(); let t=r.as_mut().unwrap();
++        if t.flushed {return false;}
++        let now=Instant::now();
++        if !t.advance(s,now,current as u8) {
++            if t.cursor==t.order.len(){t.flushed=t.finished(now);}
++            return false;
++        }
++        CAMERA.with(|p|p.set(Some(t.pose)));
++        true
++    })
++}
++pub fn submitted(cmds:Vec<CommandBuffer>,s:Sample,rt:bool,pending:bool,dim:[u32;2]) {
++    LAB.with(|l|if let Some(t)=l.borrow_mut().as_mut(){t.enc=t.cpu.elapsed().as_secs_f64()*1000.;});
++    SUB.with(|c|{ c.replace(Some((cmds,s,rt,pending,dim))); });
++}
++#[no_mangle]
++pub unsafe extern "C" fn arc_lab_observe(cmd:*mut c_void, drawable:*mut c_void, base:*mut c_void, waited:f64) {
++    let Some((cmds,s,rt,pending,dim))=SUB.with(|c|c.take()) else{return};
++    LAB.with(|l|{
++        let mut r=l.borrow_mut(); let Some(t)=r.as_mut() else{return};
++        let Some(first)=cmds.first() else {eprintln!("Duo missing tracked scene");t.interrupted=true;return};
++        let cmd=unsafe{CommandBufferRef::from_ptr(cmd.cast())};
++        let drawable=unsafe{MetalDrawableRef::from_ptr(drawable.cast())};
++        let base=unsafe{TextureRef::from_ptr(base.cast())};
++        t.wait=waited;
++        t.observe(cmd,drawable,base.device(),&s,rt,first,base,true,dim,[base.width() as u32,base.height() as u32],pending);
++    })
++}
++#[no_mangle]
++pub unsafe extern "C" fn arc_lab_committed(cmd:*mut c_void){
++    if !photos(){return;}
++    LAB.with(|l|{
++        let mut r=l.borrow_mut(); let t=r.as_mut().unwrap();
++        if let Err(e)=t.save_photo(unsafe{CommandBufferRef::from_ptr(cmd.cast())}) {
++            t.interrupted=true;
++            eprintln!("Duo picture error {e}");
++        }
++    })
++}
++#[no_mangle]
++pub extern "C" fn arc_lab_missed(interrupted:i32){
++    LAB.with(|l|if let Some(t)=l.borrow_mut().as_mut(){if interrupted!=0{t.interrupt()}else{t.rejected()}});
++}
+--- a/graphics/src/mobile.rs
++++ b/graphics/src/mobile.rs
+@@ -477,7 +477,7 @@
+         let size = [w, h];
+         // SAFETY: The view keeps its CAMetalLayer alive until arcgame_close.
+         let gpu = unsafe { Gpu::apple(layer, size) };
+-        let time = period(initial, TimeOfDay::Day);
++        let time = survey::desired().unwrap_or_else(||period(initial, TimeOfDay::Day));
+         let demo = (initial.preset.saturating_sub(1) as usize).min(DEMOS.len()-1);
+         let Ok(pending) = prepare(&gpu, size, time, initial.drone != 0) else { return std::ptr::null_mut(); };
+         Box::into_raw(Box::new(Opening {
+@@ -515,7 +515,7 @@
+         let opening = unsafe { &mut *p.cast::<Opening>() };
+         let mut status = opening.poll();
+         if status == 1 {
+-            status = opening.select(period(i, opening.time));
++            status = opening.select(survey::desired().unwrap_or_else(||period(i, opening.time)));
+         }
+         if let (1, Some(g)) = (status, opening.game.as_mut()) {
+             #[cfg(target_os = "ios")]
+@@ -551,3 +551,6 @@
+         .and_then(|o| o.game.as_ref())
+         .map_or(0, |g| g.timer.micros())
+ }
++
++mod route;
++pub(crate) mod survey;
+--- a/graphics/src/session.rs
++++ b/graphics/src/session.rs
+@@ -264,7 +264,19 @@
+             self.events.push_back(event)
+         }
+     }
+-    pub fn tick(&mut self, mut input: PilotInput) {
++    pub fn tick(&mut self, input: PilotInput) {
++        self.step_frame(input, |_| {});
++    }
++    // Only the opt-in flight survey overrides the rendered trajectory. Run
++    // the normal fixed-step integrator, and apply the pose before recording
++    // chase, vapour and frame history. No changes to the simulation state.
++    pub(crate) fn scripted(&mut self, ticks: u32, mut pose: impl FnMut(&mut Frame)) {
++        while self.cur().tick < ticks && !self.finished() {
++            self.step_frame(Default::default(), &mut pose);
++        }
++        self.blend = 1.;
++    }
++    fn step_frame(&mut self, mut input: PilotInput, render_pose: impl FnOnce(&mut Frame)) {
+         if let Some(drone) = &mut self.quad {
+             let tick = self.frames.back().map_or(1, |f| f.tick+1);
+             let (frame, heading) = drone.step(input, tick);
+@@ -290,7 +302,8 @@
+             let goal = (input.axes[axis] as f32 + input.keys[axis] as f32).clamp(-1.,1.);
+             *value += (goal - *value).clamp(-0.085,0.085);
+         }
+-        let f = self.flight.step(input).expect("flight integration");
++        let mut f = self.flight.step(input).expect("flight integration");
++        render_pose(&mut f);
+         if f.state[27] > 0.5 {
+             self.wheel += f.extra[6] as f32 / 120.;
+         }
+--- a/platform/Apple/FlightLab/Display.swift
++++ b/platform/Apple/FlightLab/Display.swift
+@@ -234,7 +234,7 @@
+       #if targetEnvironment(simulator)
+         if profile != nil { return }
+       #endif
+-      if !idleTest && !verify && !args.contains("--capture") && !args.contains("--ui-test") {
++      if !args.contains("--duo") && !idleTest && !verify && !args.contains("--capture") && !args.contains("--ui-test") {
+         UserDefaults.standard.set(quality.rawValue, forKey: "skyarc.detail")
+       }
+     }
+@@ -283,7 +283,7 @@
+       }
+       return 0
+     }
+-    if verify || idleTest || args.contains("--ui-test") { quality = .balanced }
++    if args.contains("--duo") || verify || idleTest || args.contains("--ui-test") { quality = .balanced }
+     #if targetEnvironment(simulator)
+       if profile != nil { quality = .balanced }
+     #endif
+@@ -492,6 +492,7 @@
+       guard active != oldValue else { return }
+       refresh = true
+       if !active {
++        if deck?.args.contains("--duo") == true { arc_lab_missed(1) }
+         deck?.neutral()
+         timestamp = 0
+       }
+@@ -671,8 +672,8 @@
+     #endif
+ 
+     let ratio = min(max(1, traitCollection.displayScale), cap / max(bounds.width, bounds.height))
+-    let w = 2 * UInt32(bounds.width * ratio / 2)
+-    let h = 2 * UInt32(bounds.height * ratio / 2)
++    let w = deck.args.contains("--duo") ? UInt32(1536) : 2 * UInt32(bounds.width * ratio / 2)
++    let h = deck.args.contains("--duo") ? UInt32(1081) : 2 * UInt32(bounds.height * ratio / 2)
+     if link.preferredFramesPerSecond != rate { link.preferredFramesPerSecond = rate }
+     if game == nil {
+       metal.isOpaque = true
+@@ -772,7 +773,7 @@
+       || req.pan != 0 || req.tilt != 0
+     // Keep touch and lifecycle callbacks responsive without re-rendering an
+     // unchanged paused scene. Never consume the time spent paused on resume.
+-    let redraw = refresh || !deck.pausedStill || changed || lastSize != (w, h) || deck.verify
++    let redraw = deck.args.contains("--duo") || refresh || !deck.pausedStill || changed || lastSize != (w, h) || deck.verify
+     if deck.idleTest && deck.testFrame <= 80 {
+       deck.sequence +=
+         "\(deck.testFrame),\(redraw ? 1:0),\(w),\(h),\(deck.frame),\(deck.info.tick),\(deck.info.pages)\n"
+@@ -831,6 +832,7 @@
+             let status = "空间超分 → \(Int(fx.output.width))×\(Int(fx.output.height))"
+             if deck.fxStatus != status { deck.fxStatus = status }
+           case .noDrawable:
++            if deck.args.contains("--duo") { arc_lab_missed(0) }
+             // Drop this frame only. The scene keeps its last presentation.
+             presented = false
+             fxMisses += 1
+@@ -856,6 +858,10 @@
+         profile.record(out, req, start, CACurrentMediaTime(), to: deck.report)
+       }
+     #endif
++    if deck.args.contains("--duo") {
++      if out.status == 3 { return }
++      if out.status == 2 { prepared = false; timestamp = 0; switchingPeriod = true; return }
++    }
+     if out.status == 2 {
+       // Rust returned before applying this request: either it accepted a new
+       // time of day and is building it, or the drawable was unavailable.
+--- a/platform/Apple/FlightLab/FlightFX.swift
++++ b/platform/Apple/FlightLab/FlightFX.swift
+@@ -74,7 +74,9 @@
+         let color = Unmanaged<AnyObject>.fromOpaque(c).takeUnretainedValue() as? MTLTexture,
+         let cmd = queue.makeCommandBuffer()
+       else { return .failed }
++      let waitStart = CACurrentMediaTime()
+       guard active(), let drawable = layer.nextDrawable(), active() else { return .noDrawable }
++      let waited = (CACurrentMediaTime()-waitStart)*1000
+       spatial.colorTexture = color
+       spatial.outputTexture = target
+       spatial.encode(commandBuffer: cmd)
+@@ -88,6 +90,9 @@
+       enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+       enc.endEncoding()
+       guard active() else { return .noDrawable }
++      let ptr = Unmanaged.passUnretained(cmd as AnyObject).toOpaque()
++      arc_lab_observe(ptr, Unmanaged.passUnretained(drawable as AnyObject).toOpaque(),
++                      Unmanaged.passUnretained(target as AnyObject).toOpaque(), waited)
+       cmd.present(drawable)
+       cmd.addCompletedHandler { [weak self] buffer in
+         let error = buffer.status == .error ? buffer.error as NSError? : nil
+@@ -108,6 +113,7 @@
+       }
+       locked { pending += 1 }
+       cmd.commit()
++      arc_lab_committed(ptr)
+       return .presented
+     }
+ 
+--- a/platform/Apple/FlightLab/Game.h
++++ b/platform/Apple/FlightLab/Game.h
+@@ -39,3 +39,7 @@
+ ArcInfo arcvr_render(void *handle, ArcInput input, const void *views, uint32_t count, uint32_t advance, LayerTextures *out);
+ void arcvr_close(void *handle);
+ #endif
++
++void arc_lab_observe(void *,void *,void *,double);
++void arc_lab_committed(void *);
++void arc_lab_missed(int32_t);
+--- a/platform/Apple/FlightLab/SkyArc.swift
++++ b/platform/Apple/FlightLab/SkyArc.swift
+@@ -19,7 +19,7 @@
+   @State private var selection = FlightChoice(route: 1, drone: CommandLine.arguments.contains("--drone"))
+   @State private var editing = CommandLine.arguments.contains("--studio-editor")
+   @State private var choice: FlightChoice? = {
+-    let direct = ["--verify", "--profile-simulator", "--ui-test", "--idle-test", "--capture", "--preset"]
++    let direct = ["--duo", "--verify", "--profile-simulator", "--ui-test", "--idle-test", "--capture", "--preset"]
+     let args = CommandLine.arguments
+     guard args.contains(where: direct.contains) else { return nil }
+     return FlightChoice(route: 0, time: FlightChoice.launchTime(args) ?? 0, drone: args.contains("--drone"))

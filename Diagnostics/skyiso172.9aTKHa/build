@@ -1,0 +1,10 @@
+#!/bin/bash
+set -e
+export CARGO_NET_OFFLINE=true SKYARC_NATIVE_OUT="$t/Build173" CARGO_TARGET_DIR="$t/target" PYTHONDONTWRITEBYTECODE=1
+python3 reports/isolation172/tools/prepare.py "$t/source" "$t/172.metal"
+cd "$t/source"
+. tools/rust-env.sh
+rustfmt --edition 2021 --config skip_children=true graphics/src/apple/{mod,pipeline,trace,trial,scene,render}.rs graphics/src/world/reflection.rs
+bash platform/Apple/build-native.sh mac >"$t/mac.log" 2>&1 || { tail -60 "$t/mac.log"; exit 1; }
+bash platform/Apple/build-native.sh ios >"$t/ios.log" 2>&1 || { tail -60 "$t/ios.log"; exit 1; }
+echo Both-built

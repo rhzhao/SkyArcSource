@@ -1,0 +1,18 @@
+set -eu
+p=/tmp/sky165
+(
+ cd $p/before
+ CARGO_TARGET_DIR="$p" bash "$p/build" reference
+)
+bash $p/build deliver
+$p/dev-deliver > $p/deliver-tests.log 2>&1 || { tail -23 $p/deliver-tests.log;exit 1; }
+tail -3 $p/deliver-tests.log
+$p/dev-deliver crown_rebuild_cpu --ignored --nocapture >$p/crown-deliver.log 2>&1
+for variant in reference deliver;do
+ bash $p/run "$variant" pics"$variant"
+ SKYARC_DEV_MSAA=4 bash $p/run "$variant" four"$variant" 0 03,15,20,25,33,34
+ SKYARC_DEV_PROFILE=eco bash $p/run "$variant" eco"$variant" 0 03,15,20,25,33,34
+ SKYARC_DEV_PROFILE=raster bash $p/run "$variant" raster"$variant" 0 03,15,20,25,33,35,37,39
+ SKYARC_DEV_PROFILE=preview bash $p/run "$variant" preview"$variant" 0 03,15,20,25
+ SKYARC_DEV_MOVE=1 SKYARC_DEV_SAMPLES=1 bash $p/run "$variant" move"$variant" 180 03,33,34
+done

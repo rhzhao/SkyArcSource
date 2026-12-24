@@ -1,0 +1,7 @@
+set -e
+p=/tmp/sky170
+export SKYARC_NATIVE_OUT="$HOME/Applications/SkyArc-Apple/Build$1"
+bash platform/Apple/build-native.sh ios >$p/build$1.log 2>&1
+bash platform/Apple/build-native.sh mac >$p/mac$1.log 2>&1
+cargo test --release --locked -p sky-arc --lib --no-default-features --features apple-native >$p/test$1.log 2>&1
+tail -3 $p/test$1.log
