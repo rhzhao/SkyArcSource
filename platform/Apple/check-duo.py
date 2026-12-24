@@ -150,3 +150,78 @@ def exercise_update():
 
 exercise_update()
 print("PASS • fresh, replacement, stale, delayed, missing, ambiguous and downgrade readbacks")
+
+
+def exercise_native_install():
+    """The deploy path is exercised with a synthetic package and mock device only."""
+    import hashlib
+    import plistlib
+    from unittest.mock import Mock
+    driver = runpy.run_path(str(here / "install-duo.py"))["main"]
+    scope = driver.__globals__
+    sign = scope["sign_native"]
+    scope["wait_for_duo"] = Mock(return_value=("mock-device", "mock-id"))
+    scope["duo"] = Mock(return_value=("mock-device", "mock-id"))
+    scope["build"] = scope["verify"] = Mock(side_effect=AssertionError("unexpected action"))
+    scope["validate"] = Mock()
+    scope["device_build"] = Mock(side_effect=["159", "164"])
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        source, enrolled = root / "Apple.app", root / "enrolled.app"
+        scope["OUTPUT"], scope["APP"] = root, enrolled
+        source.mkdir()
+        enrolled.mkdir()
+        (enrolled / "embedded.mobileprovision").write_bytes(b"test")
+        info = {"CFBundleIdentifier": scope["BUNDLE"] + ".apple",
+                "CFBundleExecutable": "SkyArcApple",
+                "CFBundleSupportedPlatforms": ["iPhoneOS"], "CFBundleVersion": "164"}
+        (source / "Info.plist").write_bytes(plistlib.dumps(info))
+        binary = b"test native binary"
+        (source / "SkyArcApple").write_bytes(binary)
+        sha = hashlib.sha256(binary).hexdigest()
+        ent = plistlib.dumps({"application-identifier": "TEST." + scope["BUNDLE"],
+                              "get-task-allow": True})
+        installs = []
+
+        def run(args, **kwargs):
+            if "--extract-certificates" in args:
+                (kwargs["cwd"] / "codesign0").write_bytes(b"test certificate")
+            elif args[0] == "xcrun":
+                assert args[1:-1] == ["devicectl", "device", "install", "app", "--device", "mock-device"]
+                app = args[-1]
+                assert app != source and scope["app_build"](app) == "164"
+                assert (app / "SkyArcApple").read_bytes() == binary
+                installs.append(app)
+
+        argv = ["install-duo.py", "--native-app", str(source), "--native-sha256", sha]
+        with patch("subprocess.run", side_effect=run), patch("subprocess.check_output", return_value=ent):
+            with patch("sys.argv", argv), contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    driver()
+                    raise AssertionError("accepted native install without --install-only")
+                except SystemExit as error:
+                    assert error.code == 2
+                scope["wait_for_duo"].assert_not_called()
+            with tempfile.TemporaryDirectory(dir=root) as bad:
+                try:
+                    sign(source, Path(bad), "mock-id", "0" * 64)
+                    raise AssertionError("accepted changed binary")
+                except RuntimeError as error:
+                    assert "SHA-256" in str(error)
+            with patch("sys.argv", argv + ["--install-only"]), contextlib.redirect_stdout(io.StringIO()):
+                driver()
+            assert len(installs) == 1 and not installs[0].exists()
+            assert scope["device_build"].call_count == 2
+            assert plistlib.loads((source / "Info.plist").read_bytes()) == info
+            scope["duo"].return_value = ("other", "different-id")
+            with patch("sys.argv", argv + ["--install-only"]), contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    driver()
+                    raise AssertionError("target change did not block the update")
+                except RuntimeError as error:
+                    assert "设备发生变化" in str(error)
+            assert len(installs) == 1
+
+
+exercise_native_install()
+print("PASS • native install-only, frozen binary, isolated signing, target recheck and exact readback")

@@ -1,3 +1,4 @@
+pub(crate) mod survey;
 pub(crate) mod quad;
 mod airfield;
 mod canoes;

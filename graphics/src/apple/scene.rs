@@ -161,26 +161,19 @@ fn reflected_runs(
     m: &Geometry,
     e: &Encoder,
     tiles: &[Tile],
+    flags: &[bool],
     opaque: &RenderPipelineStateRef,
     clipped: &RenderPipelineStateRef,
-    mut visible: impl FnMut(&Tile) -> bool,
+    visible: impl FnMut(&Tile) -> bool,
 ) {
-    let mut ix = 0..0;
     let mut mode = None;
-    for t in tiles.iter().filter(|t| visible(t)) {
-        let clear = m.above_water.contains(&t.far.start);
-        if ix.end != t.far.start || mode != Some(clear) {
-            m.draw(e, ix);
-            ix = t.far.clone();
-            if mode != Some(clear) {
-                e.set_render_pipeline_state(if clear { opaque } else { clipped });
-                mode = Some(clear);
-            }
-        } else {
-            ix.end = t.far.end;
+    crate::world::survey::mirror_runs(tiles, flags, visible, |dry, ix| {
+        if mode != Some(dry) {
+            e.set_render_pipeline_state(if dry { opaque } else { clipped });
+            mode = Some(dry);
         }
-    }
-    m.draw(e, ix);
+        m.draw(e, ix);
+    });
 }
 
 fn triangle(e: &Encoder, pipe: &RenderPipelineStateRef, n: u64) {
@@ -571,7 +564,10 @@ impl Scene {
             }
             e.end_encoding();
         }
-        if u.atmosphere[3] > 0. {
+        let mut sea =
+            world::water::visible(&self.water, Vec3::new(eye.x, -s.p.y, eye.z), &clip, cutoff)
+                .peekable();
+        if u.atmosphere[3] > 0. && sea.peek().is_some() {
             let rev = u.mirror();
             let sides = planes(Mat4::from_cols_array(&rev.vp));
             let e = pass(
@@ -595,16 +591,26 @@ impl Scene {
                 } else {
                     (&pipes.town, &pipes.mirror_land)
                 };
-                reflected_runs(m, e, &m.scenery, opaque, clipped, |t| {
-                    visible(&sides, t) && range(t, 0.18)
-                });
+                reflected_runs(
+                    m,
+                    e,
+                    &m.scenery,
+                    &m.above_water.scenery,
+                    opaque,
+                    clipped,
+                    |t| visible(&sides, t) && range(t, 0.18),
+                );
             }
 
-            for tiles in [&self.land.scenery, &self.land.tiles] {
+            for (tiles, flags) in [
+                (&self.land.scenery, &self.land.above_water.scenery),
+                (&self.land.tiles, &self.land.above_water.tiles),
+            ] {
                 reflected_runs(
                     &self.land,
                     e,
                     tiles,
+                    flags,
                     &pipes.ridge,
                     &pipes.mirror_ridge,
                     |t| visible(&sides, t),
@@ -693,21 +699,15 @@ impl Scene {
             m.draw(e, 0..m.cut);
         }
         e.set_render_pipeline_state(&pipes.sea);
-        world::water::visible(
-            &self.water,
-            Vec3::new(eye.x, -s.p.y, eye.z),
-            &clip,
-            cutoff,
-            |i| {
-                e.draw_indexed_primitives(
-                    TRI,
-                    i.len() as u64,
-                    MTLIndexType::UInt32,
-                    &self.grid,
-                    i.start as u64 * 4,
-                );
-            },
-        );
+        for i in sea {
+            e.draw_indexed_primitives(
+                TRI,
+                i.len() as u64,
+                MTLIndexType::UInt32,
+                &self.grid,
+                i.start as u64 * 4,
+            );
+        }
         if let Some((batch, n)) = traffic.filter(|_| night) {
             e.set_render_pipeline_state(&pipes.headlights);
             e.set_depth_stencil_state(&self.alpha);

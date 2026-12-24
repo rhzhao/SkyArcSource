@@ -633,7 +633,7 @@ impl ApplicationHandler<Notice> for Host {
         let start = Instant::now();
         let attrs = Window::default_attributes()
             .with_visible(false)
-            .with_title("SkyArc   /   Flight Lab   0.9.6")
+            .with_title(concat!("SkyArc   /   Dev   ", env!("CARGO_PKG_VERSION"), "   /   Build 165"))
             .with_inner_size(LogicalSize::new(1120, 660))
             .with_min_inner_size(LogicalSize::new(720, 420));
         let window = Arc::new(el.create_window(attrs).unwrap());

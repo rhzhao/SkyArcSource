@@ -5,6 +5,11 @@ use super::*;
 use std::{fs, io::Write, path::Path, time::Instant};
 
 fn pose(id: u8) -> (Vec3, f32, f32) {
+    // 49 is an upward tilt from 03. No sea patch reaches the frustum.
+    if id == 49 {
+        let (p, orbit, _) = pose(3);
+        return (p, orbit, 65f32.to_radians());
+    }
     let text = if id >= 45 {
         include_str!("../../../reports/apple163/extra.txt")
     } else {
@@ -87,6 +92,11 @@ fn dev_render_review() {
         "full" | "eco" | "preview" | "raster"
     ));
     let moving = std::env::var_os("SKYARC_DEV_MOVE").is_some();
+    assert!(!moving || frames > 0);
+    assert!(matches!(msaa, 1 | 4));
+    if let Some(ids) = &selected {
+        assert!(!ids.is_empty() && ids.iter().all(|v| matches!(v, 1..=40 | 45..=49)));
+    }
     let mut times = fs::File::create(dir.join("frames.csv")).unwrap();
     writeln!(times, "view,frame,encode_ms,total_ms").unwrap();
     let mut pages = fs::File::create(dir.join("geometry.csv")).unwrap();
@@ -102,7 +112,7 @@ fn dev_render_review() {
     let view = target.create_view(&Default::default());
     let mut last = None;
     let mut renderer = None;
-    for id in (1..=40u8).chain(45..=48) {
+    for id in (1..=40u8).chain(45..=49) {
         if selected.as_ref().is_some_and(|s| !s.contains(&id)) {
             continue;
         }
@@ -112,7 +122,14 @@ fn dev_render_review() {
         } else {
             profile != "preview"
         });
-        let slot = if map { (id - 1) / 8 % 4 } else { (id - 33) / 2 };
+        let slot = match id {
+            1..=32 => (id - 1) / 8,
+            33..=40 => (id - 33) / 2,
+            45 | 47 => 1,
+            46 | 48 => 2,
+            49 => 0,
+            _ => unreachable!(),
+        };
         let period = [
             TimeOfDay::Day,
             TimeOfDay::Dusk,

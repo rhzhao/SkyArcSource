@@ -4,7 +4,7 @@
 //! [`Stream::advance`] touches the device.
 use super::render::buffer;
 use crate::world::{self, Mesh, Tile, Vertex, TILE_COUNT};
-use bytemuck::{Pod, Zeroable};
+use bytemuck::Pod;
 use glam::Vec3;
 use metal::{Buffer, DeviceRef, MTLIndexType, MTLPrimitiveType, RenderCommandEncoderRef};
 use std::{
@@ -20,41 +20,8 @@ const ATLAS: Option<u8> = Some(127);
 const LIMIT: u64 = 112 * 1024 * 1024;
 const STRIDE: u64 = std::mem::size_of::<Vertex>() as u64;
 
-// Static world positions, road UVs and boat offsets keep their full bits.
-// 28 B per vertex vs 44 B in the editor. The last signed byte stores the
-// material family. A zero normal requests reconstruction on a flat facet.
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct SurveyVertex {
-    xyz: [f32; 3],
-    normal_class: [i8; 4],
-    u: f32,
-    vw: [i16; 2],
-    info: f32,
-}
-pub(super) const SURVEY_STRIDE: u64 = std::mem::size_of::<SurveyVertex>() as u64;
-const _: () =
-    assert!(SURVEY_STRIDE == 28 && std::mem::offset_of!(SurveyVertex, xyz) == 0 && STRIDE == 44);
-impl SurveyVertex {
-    fn quantize(v: &Vertex) -> Self {
-        let [nx, ny, nz] = if v.n == [0.6, -0.8, 0.] {
-            [0; 3]
-        } else {
-            v.n.map(|k| (k * 127.).round() as i8)
-        };
-        let class = if v.part == 3.5 { 127 } else { v.part as i8 };
-        let [u, v1, w, info] = v.paint;
-        let vw = [v1, w].map(|f| (f * 1024.).round() as i16);
-        Self {
-            xyz: v.p,
-            normal_class: [nx, ny, nz, class],
-            u,
-            vw,
-            info,
-        }
-    }
-}
-
+use crate::world::survey::{FacadeVertex, MirrorFlags, SurveyVertex};
+pub(super) use crate::world::survey::{FACADE_STRIDE, SURVEY_STRIDE};
 // An empty page is legal and never drawn, but Metal has no empty buffers.
 fn store<T: Pod>(d: &DeviceRef, data: &[T]) -> Result<Buffer, String> {
     let bytes: &[u8] = if data.is_empty() {
@@ -96,44 +63,6 @@ fn pack<S, T: Pod>(
     Ok(dst)
 }
 
-// Standalone Kovik faces all have part=3.5 and an integer material.
-// Use the former class byte for that material. Keep every other bit and
-// index in place; no vertex merging, welding or triangle reordering.
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct FacadeVertex {
-    xyz: [f32; 3],
-    normal_material: [i8; 4],
-    u: f32,
-    vw: [i16; 2],
-}
-pub(super) const FACADE_STRIDE: u64 = std::mem::size_of::<FacadeVertex>() as u64;
-const _: () = assert!(FACADE_STRIDE == 24);
-impl FacadeVertex {
-    fn eligible(v: &Vertex) -> bool {
-        let k = v.paint[3];
-        v.part == 3.5 && (k as i8 as f32).to_bits() == k.to_bits()
-    }
-    fn encode(v: &Vertex) -> Self {
-        let mut packed = SurveyVertex::quantize(v);
-        packed.normal_class[3] = packed.info as i8;
-        Self {
-            xyz: packed.xyz,
-            normal_material: packed.normal_class,
-            u: packed.u,
-            vw: packed.vw,
-        }
-    }
-}
-
-fn static_dry(v: &Vertex) -> bool {
-    v.p[1] > 1.0
-        && matches!(
-            v.part,
-            0. | 1. | 3. | 3.5 | 7. | 8. | 9. | 85. | 86. | 89. | 90.
-        )
-}
-
 pub(super) struct Geometry {
     pub v: Buffer,
     i: Buffer,
@@ -146,7 +75,7 @@ pub(super) struct Geometry {
     pub casters: Range<u32>,
     pub tiles: Vec<Tile>,
     pub scenery: Vec<Tile>,
-    pub above_water: HashSet<u32>,
+    pub above_water: MirrorFlags,
     pub facade: bool,
 }
 impl Geometry {
@@ -154,33 +83,12 @@ impl Geometry {
         Self::page(d, m, false)
     }
     pub fn district(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
-        let compact = !m.scenery.is_empty()
-            && m.tiles.is_empty()
-            && m.vertices.iter().all(FacadeVertex::eligible);
+        let compact = FacadeVertex::supports(&m);
         Self::page(d, m, compact)
     }
     fn page(d: &DeviceRef, m: Mesh, facade: bool) -> Result<Self, String> {
         let count = m.vertices.len();
-        // Evaluate before packing. The 1 m guard keeps the no-discard path
-        // well away from roundoff in camera-relative interpolation. Moving
-        // props, enlarged lamps and RT-only exclusions stay on the original
-        // path. Both coarse ground and architecture keep the exact same LOD.
-        let above_water = m
-            .tiles
-            .iter()
-            .chain(&m.scenery)
-            .filter(|t| {
-                // The mixed scenery pages contain coplanar, distance-limited
-                // facade details. Changing discard/early depth on those runs
-                // changes reflected pixels in moving views. Leave them intact.
-                (facade || !m.tiles.is_empty() || !t.reach.is_finite())
-                    && !t.far.is_empty()
-                    && m.indices[t.far.start as usize..t.far.end as usize]
-                        .iter()
-                        .all(|&i| static_dry(&m.vertices[i as usize]))
-            })
-            .map(|t| t.far.start)
-            .collect();
+        let above_water = MirrorFlags::new(&m, facade);
         let v = if facade {
             pack(d, &m.vertices, FacadeVertex::encode)?
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
@@ -451,75 +359,6 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn packed_vertices_preserve_survey_positions_and_custom_materials() {
-        for (part, tag) in [(3.5, 127), (85., 85), (83., 83), (93., 93)] {
-            let v = Vertex {
-                p: [24339.074, 99.29, -17820.],
-                n: [0.6, -0.8, 0.],
-                paint: [7545.564, -4.391, 19.6, 16777215.],
-                part,
-            };
-            let p = SurveyVertex::quantize(&v);
-            assert_eq!(p.xyz, v.p);
-            assert_eq!(p.normal_class, [0, 0, 0, tag]);
-            assert_eq!((p.u, p.info), (v.paint[0], v.paint[3]));
-            for i in 0..2 {
-                assert!((f32::from(p.vw[i]) / 1024. - v.paint[i + 1]).abs() <= 0.00049);
-            }
-        }
-    }
-
-    #[test]
-    fn compact_facades_keep_every_input_bit_the_shader_consumes() {
-        let mut v = Vertex {
-            p: [24_339.074, 99.29, -17_820.],
-            n: [0.143, -0.81, 0.560],
-            paint: [7545.564, -4.391, 19.6, 0.],
-            part: 3.5,
-        };
-        for k in i8::MIN..=i8::MAX {
-            v.paint[3] = f32::from(k);
-            assert!(FacadeVertex::eligible(&v));
-            let old = SurveyVertex::quantize(&v);
-            let f = FacadeVertex::encode(&v);
-            assert_eq!(old.xyz, f.xyz);
-            assert_eq!(old.normal_class[3], 127);
-            assert_eq!(&old.normal_class[..3], &f.normal_material[..3]);
-            assert_eq!(
-                (old.u, old.vw, old.info),
-                (f.u, f.vw, f32::from(f.normal_material[3]))
-            );
-        }
-        for k in [-129., -0., 0.5, 128., f32::NAN] {
-            v.paint[3] = k;
-            assert!(!FacadeVertex::eligible(&v));
-        }
-        v.paint[3] = 0.;
-        v.part = 3.;
-        assert!(!FacadeVertex::eligible(&v));
-    }
-
-    #[test]
-    fn mirror_fast_path_excludes_moving_and_waterline_vertices() {
-        let mut v = Vertex {
-            p: [0., 1.01, 0.],
-            n: [0.; 3],
-            paint: [0.; 4],
-            part: 3.5,
-        };
-        assert!(static_dry(&v));
-        for part in [4., 6., 10., 57., 70., 83., 87., 88., 91., 101.] {
-            v.part = part;
-            assert!(!static_dry(&v));
-        }
-        v.part = 0.;
-        for y in [-1., 0., 1., f32::NAN] {
-            v.p[1] = y;
-            assert!(!static_dry(&v));
-        }
-    }
 
     #[test]
     fn known_costs_evict_far_tiles_and_stop_impossible_retries() {
