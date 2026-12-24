@@ -1,7 +1,5 @@
 //! One material library per run: A, F (facade split), D (64 m bound before `detail_sun`) or FD.
 //! The answer is read once in `Scene::build`. There is no branch per draw or per pixel.
-#[cfg(target_os = "ios")]
-compile_error!("helper243 borrows the number of library D and is for the Mac lab only");
 use super::pipeline::Programs;
 use metal::DeviceRef;
 
@@ -86,8 +84,7 @@ fn choose<T>(
         result => (text, result?),
     };
     let got = Pick::of(text);
-    let note = text.lines().next().and_then(|l| l.split_once(" helper243=")).map_or("none", |l| l.1);
-    log(format!("asked={} got={} bytes={} helper243={note}", asked.name(), got.name(), text.len()));
+    log(format!("asked={} got={} bytes={}", asked.name(), got.name(), text.len()));
     Ok((programs, got))
 }
 
@@ -143,10 +140,7 @@ mod tests {
                 let text = p.source(dusk);
                 assert_eq!(Pick::of(text), p);
                 assert_eq!(text.contains("facade_landscape("), matches!(p, Pick::F | Pick::Fd));
-                assert_eq!(text.contains("detail_clear("), p == Pick::Fd);
-                let five = if p == Pick::D { 5 } else { 0 };
-                assert_eq!(text.matches("simd_is_helper_thread()").count(), five);
-                assert_eq!(text.lines().next() == Some("// pick240 D helper243=W"), p == Pick::D);
+                assert_eq!(text.contains("detail_clear("), matches!(p, Pick::D | Pick::Fd));
                 for word in [
                     "tracer.intersect(",
                     "opaque.intersect(",

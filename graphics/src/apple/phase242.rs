@@ -5,6 +5,10 @@ use super::pick240::{self, Pick};
 use super::pipeline::Programs;
 use metal::DeviceRef;
 
+#[cfg(all(test, target_os = "macos"))]
+#[path = "bound243.rs"]
+pub(super) mod bound243;
+
 const RUN: usize = 8;
 
 /// `n` is the number of frames already committed, CSV serial - 1, lead-in included.
@@ -38,9 +42,16 @@ impl Use {
 pub(super) struct Rival<P = Programs> {
     pick: Pick,
     sets: [P; 2],
+    /// For the main pass alone, see bound243.rs.
+    #[cfg(all(test, target_os = "macos"))]
+    main: Option<[P; 2]>,
 }
 impl Rival {
     pub(super) fn build(d: &DeviceRef, asked: Pick) -> Option<Self> {
+        #[cfg(all(test, target_os = "macos"))]
+        if bound243::wanted() {
+            return Some(bound243::build(d, asked));
+        }
         let before = d.current_allocated_size();
         let load = |dusk: bool| objc::rc::autoreleasepool(|| pick240::load(d, asked, dusk));
         match Self::pair(asked, load) {
@@ -66,7 +77,12 @@ impl<P> Rival<P> {
                 Err(e) => Err(format!("{period} {e}")),
             }
         };
-        Ok(Self { pick: asked, sets: [one(false)?, one(true)?] })
+        Ok(Self {
+            pick: asked,
+            sets: [one(false)?, one(true)?],
+            #[cfg(all(test, target_os = "macos"))]
+            main: None,
+        })
     }
 
     pub(super) fn pipes(&self, dusk: bool) -> &P {

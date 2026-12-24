@@ -440,52 +440,6 @@ fn clear_dusk240(day: &str) -> String {
     }
     clear
 }
-/// 243, Mac experiment in the place of library D. Edits the five hardware queries, nothing else.
-/// H: a helper thread answers "miss" without a ray. N: the same test, never true. W: a helper
-/// thread sends four extra rays first, so W is slower than N only if helpers get this far.
-fn helper243(msl: &str, mode: &str) -> String {
-    const HEAD: &str = "    using namespace metal::raytracing;\n";
-    fn between<'a>(s: &'a str, a: &str, b: &str) -> &'a str {
-        let tail = &s[s.find(a).unwrap_or_else(|| panic!("helper243: {a}")) + a.len()..];
-        &tail[..tail.find(b).unwrap_or_else(|| panic!("helper243: {b}"))]
-    }
-    let parts = msl.split(HEAD).collect::<Vec<_>>();
-    assert_eq!(parts.len(), 6, "helper243: hardware queries");
-    let mut out = parts[0].to_string();
-    for body in &parts[1..] {
-        let query = &body[..body.find("\n}\n").expect("helper243: end of query")];
-        let origin = between(query, "    r.origin = ", ";");
-        let vector = between(query, "    r.direction = ", ";");
-        let bias = between(query, "    r.min_distance = ", ";");
-        let reach = between(query, "    r.max_distance = ", ";");
-        let scene = between(query, ".intersect(r, ", ")");
-        let miss = between(query, "    if (hit.type == intersection_type::none) ", "\n");
-        assert!(miss.starts_with("return metal::float2(") && miss.ends_with(", -1.0f);"), "helper243: {miss}");
-        out.push_str(&match mode {
-            "H" => format!("    if (metal::simd_is_helper_thread()) {miss}\n"),
-            "N" => format!("    if (metal::simd_is_helper_thread() && {origin}.y > 1.0e30f) {miss}\n"),
-            "W" => format!(
-                "    if (metal::simd_is_helper_thread()) {{
-        metal::raytracing::ray extra;
-        extra.direction = {vector};
-        extra.min_distance = {bias};
-        extra.max_distance = {reach};
-        metal::raytracing::intersector<metal::raytracing::triangle_data> again;
-        float sum = 0.0f;
-        for (int k = 1; k < 5; ++k) {{
-            extra.origin = {origin} + {vector} * (0.001f * float(k));
-            auto ehit = again.intersect(extra, {scene}); if (ehit.type != metal::raytracing::intersection_type::none) sum += ehit.distance;
-        }}
-        if (sum < 0.0f) {miss}
-    }}\n"
-            ),
-            _ => panic!("helper243: mode {mode}"),
-        });
-        out.push_str(HEAD);
-        out.push_str(body);
-    }
-    out
-}
 // Build 189 D and Build 191 N both specialize the two predicates in MSL.
 // The sun direction, sky, lamps, RT and material inputs remain frame data.
 // Keep every entry point, argument, hardware intersection and sampling site.
@@ -550,13 +504,9 @@ pub(super) fn generate() {
             fs::write(dir.join("daylight.metal"), day).unwrap();
             fs::write(dir.join("nocturnal.metal"), period_library(library, true)).unwrap();
             // The first line tells pick240.rs which text it has compiled.
-            for (tag, split, bound) in [("f", true, false), ("d", false, false), ("fd", true, true)] {
-                let mut day = period_library(compile(&source240(&source, split, bound), true), false);
-                let mut label = format!("// pick240 {}\n", tag.to_uppercase());
-                if tag == "d" {
-                    day = helper243(&day, "W");
-                    label = "// pick240 D helper243=W\n".into();
-                }
+            for (tag, split, bound) in [("f", true, false), ("d", false, true), ("fd", true, true)] {
+                let day = period_library(compile(&source240(&source, split, bound), true), false);
+                let label = format!("// pick240 {}\n", tag.to_uppercase());
                 fs::write(dir.join(format!("daylight_{tag}.metal")), format!("{label}{day}")).unwrap();
                 let clear = clear_dusk240(&day);
                 fs::write(dir.join(format!("clear_dusk_{tag}.metal")), format!("{label}{clear}")).unwrap();

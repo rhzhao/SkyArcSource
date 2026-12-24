@@ -1302,6 +1302,8 @@ impl Scene {
             triangle(e, &pipes.sky, 3);
             e.end_encoding();
         }
+        #[cfg(all(test, target_os = "macos"))]
+        let pipes = self.rival.as_ref().map_or(pipes, |r| r.main243(pipes));
         let e = pass("Survey and flight", Some(&t.image), Some(&t.depth));
         self.bind(e, &u, t);
         e.set_fragment_texture(8, Some(&t.mirror));
