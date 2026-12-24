@@ -1570,7 +1570,7 @@ impl Renderer {
         let main_planes = planes(vp);
         // The normal non-RT fallback draws a second scene out to 1.9 km.
         // Economy uses the analytic water shading without a mirror pass.
-        let mirror_mix = if real239::CHOICE.get() & 4 !=0 {0.}else{quality.mirror(settings.time_of_day, s.p.y + eye.y)};
+        let mirror_mix = quality.mirror(settings.time_of_day, s.p.y + eye.y);
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
         let mirror_mix = if std::env::args().any(|a| a == "--profile-simulator")
             && std::env::args().any(|a| a == "--skip-mirror")
@@ -1677,7 +1677,7 @@ impl Renderer {
             district: district.to_cols_array(),
             eye: eye.extend(s.time).to_array(),
             origin: s.p.extend(0.).to_array(),
-            canopy_origin: [crown_origin.x, crown_origin.y, u8::from(map) as f32, look.bits() as f32+(real239::CHOICE.get()*1024) as f32],
+            canopy_origin: [crown_origin.x, crown_origin.y, u8::from(map) as f32, look.bits() as f32],
             sun: sun.extend(look.intensity).to_array(),
             controls: s.act,
             flap: [s.flap[0], s.flap[1], s.wheel[0], u8::from(quad) as f32],
@@ -1889,7 +1889,6 @@ impl Renderer {
                 if proxy_end > 0 { proxy.draw(&mut r, 0..proxy_end); }
             }
             for page in &self.places {
-                if real239::CHOICE.get() & 1 !=0{continue}
                 page.bind(&mut r);
                 self.city[page.facade as usize].mirror.draw(
                     &mut r, &page.scenery, &page.above_water.scenery,
@@ -1965,7 +1964,6 @@ impl Renderer {
         // distant glazing and trim on the first settled frame (also for picking).
         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
         for page in &self.places {
-            if real239::CHOICE.get() & 2 !=0{continue}
             p.set_pipeline(&self.city[page.facade as usize].main);
             page.bind(&mut p);
             runs(
