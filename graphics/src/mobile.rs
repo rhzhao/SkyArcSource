@@ -387,7 +387,7 @@ fn prepare(gpu: &Gpu, size: [u32; 2], time: TimeOfDay, drone: bool)
         // Let the previous period's frames retire before allocating again.
         |gpu| { let _ = gpu.device.poll(wgpu::Maintain::Wait); },
         move |gpu| {
-            let renderer = Renderer::for_single_period_flight(gpu, size, 1, time, drone);
+            let renderer = Renderer::for_vehicle(gpu, size, 1, time, drone);
             let _ = gpu.device.poll(wgpu::Maintain::Wait);
             renderer
         },
