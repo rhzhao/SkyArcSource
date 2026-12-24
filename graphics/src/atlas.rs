@@ -67,7 +67,7 @@ struct Atlas {
     gpu: Option<Gpu>,
     active: Option<(TimeOfDay, Renderer)>,
     fx: Option<w::Texture>,
-    timer: timing::Timing,
+    timer: timing::Timing<1>,
     size: [u32; 2],
     /// Set by a caught panic or a wgpu error/device-loss callback, from any
     /// thread. Never cleared.
@@ -92,6 +92,7 @@ enum Retired {
     Failed,
 }
 
+#[allow(unexpected_cfgs)] // objc 0.2 msg_send! expands its own cargo-clippy cfg.
 fn command_error(cmd: &metal::CommandBufferRef) -> isize {
     use metal::foreign_types::ForeignTypeRef;
     use metal::objc::{msg_send, runtime::Object, sel, sel_impl};

@@ -150,6 +150,8 @@
       if let ptr { closeMap(ptr); self.ptr = nil }
     }
     private func deferFX() {
+      // A system refusal while switching apps says nothing about FX support.
+      if fx?.interrupted == true { resumeFX(); return }
       fx = nil
       retryCount += 1
       guard retryCount <= 5 else { retryAfter = .infinity; return }
@@ -426,6 +428,9 @@
           engine.queue.async { [weak self, engine] in
             let status = lease.active ? engine.pendingTerrain(eye, pump: pump) : 0
             if status == 255 { engine.reset() }
+            else if status & 2 == 0, let ptr = engine.ptr {
+              MapTrace.shared.completedSubmission(gpuMicros(ptr))
+            }
             DispatchQueue.main.async { [weak self] in
               guard let self else { return }
               self.busy = false
@@ -497,8 +502,8 @@
           } else {
             self.presented = nil
             self.transientFailures += 1
-            if ok == -4 { self.recoverOrFail() }
-            else if ok == -2 || ok == -5 || self.transientFailures >= 8 { self.fail() }
+            if ok == -4 || ok == -5 { self.recoverOrFail() }
+            else if ok == -2 || self.transientFailures >= 8 { self.fail() }
           }
           if let request {
             self.locating = false

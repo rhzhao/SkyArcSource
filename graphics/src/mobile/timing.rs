@@ -1,4 +1,5 @@
-//! Time one submission every eight frames. Clear the target when the HUD
+//! Sample every eighth flight frame and each on-demand map frame.
+//! Clear the target when the HUD
 //! is hidden so a delayed completion cannot contaminate the next reading.
 use std::sync::{
     atomic::{AtomicU32, Ordering},
@@ -7,18 +8,18 @@ use std::sync::{
 use wgpu::hal::metal::flight_time::sample_next;
 
 #[derive(Default)]
-pub(super) struct Timing {
+pub(super) struct Timing<const INTERVAL: u32 = 8> {
     result: Option<Arc<AtomicU32>>,
     seq: u32,
 }
 
-impl Timing {
+impl<const INTERVAL: u32> Timing<INTERVAL> {
     pub fn start(&mut self, enabled: bool) {
         if !enabled {
             self.result = None;
             self.seq = 0;
         } else {
-            if self.seq % 8 == 0 {
+            if self.seq % INTERVAL == 0 {
                 sample_next(Some(
                     self.result.get_or_insert_with(Default::default).clone(),
                 ));

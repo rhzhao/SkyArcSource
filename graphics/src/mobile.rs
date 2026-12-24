@@ -114,13 +114,13 @@ impl Game {
                     ..Default::default()
                 };
             }
-            Err(wgpu::SurfaceError::Timeout) => {
+            Err(wgpu::SurfaceError::Timeout | wgpu::SurfaceError::Other) => {
                 return ArcInfo {
                     status: 2,
                     ..Default::default()
                 }
             }
-            Err(_) => return ArcInfo::default(),
+            Err(wgpu::SurfaceError::OutOfMemory) => return ArcInfo::default(),
         };
         self.advance(i, false);
         #[cfg(all(target_os = "ios", target_abi = "sim"))]

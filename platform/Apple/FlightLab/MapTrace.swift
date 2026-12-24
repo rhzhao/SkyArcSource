@@ -114,6 +114,15 @@
         }
       }
     }
+    // A final map frame may finish after finish() but before going idle.
+    // Consume its timing once without attributing another draw to the host.
+    func completedSubmission(_ gpuUs: UInt32) {
+      guard gpuUs > 0 else { return }
+      io.async {
+        self.gpuPeak = max(self.gpuPeak, gpuUs)
+        self.gpuSamples += 1
+      }
+    }
     func finish(_ code: Int32, quality: String, gpuUs: UInt32 = 0) {
       let t = CACurrentMediaTime()
       io.async {
