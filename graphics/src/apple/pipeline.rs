@@ -76,24 +76,15 @@ fn descriptors(vs: &str) -> Option<&VertexDescriptorRef> {
     Some(desc)
 }
 fn make(d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool) -> Result<Pipe, String> {
-    make_period(d,lib,vs,fs,alpha,false)
-}
-fn make_period(d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool, day_dusk:bool) -> Result<Pipe, String> {
-    let values=|| day_dusk.then(||{
-        let spec = FunctionConstantValues::new();
-        let flag:u8=0;
-        spec.set_constant_value_at_index((&flag as *const u8).cast(),MTLDataType::Bool,0);
-        spec
-    });
     let p = RenderPipelineDescriptor::new();
     p.set_label(&format!("{vs} + {fs}"));
-    p.set_vertex_function(Some(&*lib.get_function(vs, values())?));
+    p.set_vertex_function(Some(&*lib.get_function(vs, None)?));
     p.set_vertex_descriptor(descriptors(vs));
     if !matches!(fs, "cloud_fs" | "shock_fs" | "fs" | "compose_fs") {
         p.set_depth_attachment_pixel_format(DEPTH);
     }
     if !fs.is_empty() {
-        p.set_fragment_function(Some(&*lib.get_function(fs, values())?));
+        p.set_fragment_function(Some(&*lib.get_function(fs, None)?));
     }
     if !fs.is_empty() && !matches!(fs, "leaf_fs" | "solar_depth") {
         let a = p.color_attachments().object_at(0).unwrap();
@@ -176,7 +167,7 @@ impl Programs {
 
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn experiment(d: &DeviceRef, src: &str) -> Result<Self, String> {
-        assert_eq!(src.matches("tracer.intersect(").count(), if src.contains("float town_occluder(") {7} else {5});
+        assert_eq!(src.matches("tracer.intersect(").count(), 5);
         Self::compile(d, true, src)
     }
 
@@ -189,13 +180,13 @@ impl Programs {
         make(d, &shader, "settlement_vs", "land_fs", false)
     }
 
-    pub(super) fn compile(d: &DeviceRef, rt: bool, src: &str) -> Result<Self, String> {
+    fn compile(d: &DeviceRef, rt: bool, src: &str) -> Result<Self, String> {
         let opt = CompileOptions::new();
         let shader = d.new_library_with_source(src, &opt)?;
         let post =
             d.new_library_with_source(include_str!(concat!(env!("OUT_DIR"), "/post.metal")), &opt)?;
-        let pipe = |vs, fs| make_period(d, &shader, vs, fs, false,src.contains("skyarc_other_period"));
-        let alpha = |vs, fs| make_period(d, &shader, vs, fs, true,src.contains("skyarc_other_period"));
+        let pipe = |vs, fs| make(d, &shader, vs, fs, false);
+        let alpha = |vs, fs| make(d, &shader, vs, fs, true);
         Ok(Self {
             air: pipe("air_vs", "air_fs")?,
             skin: pipe("air_vs", "skin_fs")?,

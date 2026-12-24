@@ -91,8 +91,6 @@ impl LeafKey {
     }
 }
 pub(super) struct Scene {
-    pub(super) isolation: u8,
-    labs: std::collections::BTreeMap<u8,Programs>,
     pub(super) mist_test: MistTest,
     pub(super) full_mirror: bool,
     cover: super::mirror_crop::Cover,
@@ -100,7 +98,7 @@ pub(super) struct Scene {
     leaves: Option<LeafKey>,
     raster: Programs,
     rt: Option<(Programs, Trace)>,
-    #[cfg(any(target_os = "ios", test))]
+    #[cfg(target_os = "ios")]
     night_town: Option<RenderPipelineState>,
     inputs: Inputs,
     block_count: usize,
@@ -394,7 +392,7 @@ impl Scene {
             .ok()
             .flatten();
         // This runs on the scene loader. Never compile during a period switch.
-        #[cfg(any(target_os = "ios", test))]
+        #[cfg(target_os = "ios")]
         let night_town = rt.as_ref().and_then(|_| {
             let started = Instant::now();
             match Programs::night_town(d) {
@@ -408,36 +406,6 @@ impl Scene {
                 }
             }
         });
-        // Build only requested libraries outside the measurement window.
-        let mut labs = std::collections::BTreeMap::new();
-        let args:Vec<_> = std::env::args().collect();
-        let selection=args.windows(2).find(|p|p[0]=="--isolate"||p[0]=="--flight-arm")
-            .map(|p|p[1].as_str()).unwrap_or("A");
-        for x in selection.bytes() {
-            let id = if b"RTKYEX".contains(&x) {b'D'} else {x};
-            if labs.contains_key(&id) {continue;}
-            let src=match id {
-                b'S' => include_str!("lab019/S.metal"),
-                b'G' => include_str!("lab019/G.metal"),
-                b'W' => include_str!("lab019/W.metal"),
-                b'I' => include_str!("lab019/I.metal"),
-                b'H' => include_str!("lab019/H.metal"),
-                b'B' => include_str!("lab019/B.metal"),
-                b'D' => include_str!("lab019/D.metal"),
-                b'F' => include_str!("lab019/F.metal"),
-                b'C' => include_str!("lab019/C.metal"),
-                b'V' => include_str!("lab019/V.metal"),
-                b'P' => include_str!("lab019/P.metal"),
-                b'U' => include_str!("lab019/U.metal"),
-                b'O' => include_str!("lab019/O.metal"),
-                b'Z' => include_str!("lab019/Z.metal"),
-                _ => continue,
-            };
-            let tic=Instant::now();
-            let item=objc::rc::autoreleasepool(||Programs::compile(d,true,src))?;
-            eprintln!("SkyArc 019 pipeline={} GPU={} compile={:?} memory={}",id as char,d.name(),tic.elapsed(),d.current_allocated_size());
-            labs.insert(id,item);
-        }
         let sampler = SamplerDescriptor::new();
         sampler.set_min_filter(MTLSamplerMinMagFilter::Linear);
         sampler.set_mag_filter(MTLSamplerMinMagFilter::Linear);
@@ -449,14 +417,13 @@ impl Scene {
             start.elapsed()
         );
         Ok(Self {
-            isolation: b'A',labs,
             mist_test: MistTest::Normal,
             full_mirror: false,
             cover: super::mirror_crop::Cover::new(heights),
             rects: Vec::new(),
             raster,
             rt,
-            #[cfg(any(target_os = "ios", test))]
+            #[cfg(target_os = "ios")]
             night_town,
             inputs,
             block_count,
@@ -641,16 +608,6 @@ impl Scene {
             u.pulse = [0.; 4];
         }
         u.canopy_origin[0] = self.block_count as f32;
-        let arm=self.isolation;
-        if arm!=b'A' {
-            assert!(hardware.is_some() && !map && v.quality==1 && u.optics[..2]==[1.,1.]);
-            if b"DFPURTKYEX".contains(&arm) {
-                assert!(v.period<2 && u.sun[3]>0. && u.canopy_origin[3]==0.);
-            }
-        }
-        if arm==b'Q' {self.mist_test=MistTest::Clear;u.aero[0]=0.;u.pulse=[0.;4];}
-        let pipes=if b"AJLMQRTKYEX".contains(&arm) {pipes} else {&self.labs[&arm]};
-        let specific=|mask:&[u8]| if mask.contains(&arm) {&self.labs[&b'D']} else {pipes};
         let clip = planes(v.vp);
         let cutoff = if u.atmosphere[0] > 0. {
             u.atmosphere[0] * 1.35
@@ -781,12 +738,10 @@ impl Scene {
                 self.leaves = Some(key);
             }
         }
-        if self.isolation==b'M' {u.atmosphere[3]=0.;}
         let mut sea =
             world::water::visible(&self.water, Vec3::new(eye.x, -s.p.y, eye.z), &clip, cutoff)
                 .peekable();
         if u.atmosphere[3] > 0. && sea.peek().is_some() {
-            let pipes=specific(b"Y");
             let rev = u.mirror();
             let sides = planes(Mat4::from_cols_array(&rev.vp));
             let e = pass(
@@ -903,15 +858,15 @@ impl Scene {
         } else {
             1.
         };
-        let town = &specific(b"TX").town;
-        #[cfg(any(target_os = "ios", test))]
+        let town = &pipes.town;
+        #[cfg(target_os = "ios")]
         let town = if use_night_town(time, v.quality, !map && !v.map, hardware.is_some(), &u) {
             self.night_town.as_ref().unwrap_or(town)
         } else {
             town
         };
-        for m in self.city.iter().filter(|_| self.isolation!=b'J') {
-            e.set_render_pipeline_state(if m.facade { &specific(b"TX").facade } else { town });
+        for m in &self.city {
+            e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
             subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
         }
         let traffic = if map {
@@ -931,7 +886,7 @@ impl Scene {
                 cutoff,
             )
         };
-        e.set_render_pipeline_state(&specific(b"RX").ridge);
+        e.set_render_pipeline_state(&pipes.ridge);
         subset(&self.land, e, &self.land.scenery, |t| visible(&clip, t));
         let mut fine = Vec::with_capacity(geometry::SLOTS);
         subset(&self.land, e, &self.land.tiles, |t| {
@@ -946,11 +901,11 @@ impl Scene {
             }
             true
         });
-        e.set_render_pipeline_state(&specific(b"RX").land);
+        e.set_render_pipeline_state(&pipes.land);
         for (_, m) in &fine {
             m.draw(e, 0..m.cut);
         }
-        e.set_render_pipeline_state(&specific(b"K").sea);
+        e.set_render_pipeline_state(&pipes.sea);
         for i in sea {
             e.draw_indexed_primitives(
                 TRI,
@@ -967,15 +922,14 @@ impl Scene {
             e.draw_primitives_instanced(TRI, 0, 30, n);
             e.set_depth_stencil_state(&self.opaque);
         }
-        if self.isolation!=b'L' {
-        e.set_render_pipeline_state(&specific(b"EX").grove);
+        e.set_render_pipeline_state(&pipes.grove);
         if let Some(a) = &self.avenues {
             e.set_vertex_buffer(0, Some(a), 0);
             e.draw_primitives_instanced(TRI, 0, 24, a.length() / 44);
         }
         for (tile, m) in fine {
             m.grove(e, tile, absolute);
-        }}
+        }
         e.set_depth_stencil_state(&self.alpha);
         triangle(e, &pipes.sky, 3);
         if let Some(b) = &self.beacons {
