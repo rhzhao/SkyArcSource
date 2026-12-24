@@ -270,6 +270,7 @@ impl Session {
     // Only the opt-in flight survey overrides the rendered trajectory. Run
     // the normal fixed-step integrator, and apply the pose before recording
     // chase, vapour and frame history. No changes to the simulation state.
+    #[cfg(feature = "apple-native")]
     pub(crate) fn scripted(&mut self, ticks: u32, mut pose: impl FnMut(&mut Frame)) {
         while self.cur().tick < ticks && !self.finished() {
             self.step_frame(Default::default(), &mut pose);

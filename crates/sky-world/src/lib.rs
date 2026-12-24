@@ -190,7 +190,7 @@ fn parallel_field_is_level_and_connected() {
     }
     assert_eq!(pavement(1010., 6400.), Pavement::Outside);
 }
-pub extern "C" fn query(x: f32, z: f32) -> f32 {
+pub fn query(x: f32, z: f32) -> f32 {
     std::panic::catch_unwind(|| relief::floor(x.into(), z.into()) as f32).unwrap_or(f32::NAN)
 }
 

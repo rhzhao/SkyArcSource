@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<base href="/catalog/"><title>SkyArc · 场景图鉴</title><link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+:root{--ink:#153937;--muted:#60716d;--sea:#086557;--paper:#faf9f3;--rule:#d6dcd2;--mono:ui-monospace,Menlo,monospace}
+body{margin:0;background:var(--paper);color:var(--ink);font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft Yahei",sans-serif}
+header,.row,nav,.stack,.tabs,.pager,.tools{display:flex;align-items:center;gap:10px}
+header{background:#112f30;color:white;padding:0 max(4vw,env(safe-area-inset-left));height:62px;gap:16px}
+header svg{width:37px}header strong{font:bold 18px var(--mono);letter-spacing:2px}header span{border-left:1px solid #66867d;padding-left:17px;letter-spacing:1.2px}
+a,button,input,select{font:inherit;color:inherit}a,button{cursor:pointer;text-decoration:none;border:0;border-radius:7px;padding:9px 13px;background:#e6ece4;white-space:nowrap}
+a:hover,button:hover{background:#d9e4d9}button:disabled{opacity:.45;cursor:default}
+header a{margin-left:auto;color:#163d39;background:#c4ebcc;font-weight:600}
+:focus-visible{outline:3px solid #d68e32;outline-offset:2px}
+main{max-width:1650px;margin:auto;padding:0 4vw 60px}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(27px,3.7vw,44px);letter-spacing:.04em;font-weight:650;line-height:1.23}small,.mono,.num{font:12px var(--mono);letter-spacing:.04em}
+.intro{justify-content:space-between;align-items:flex-end;padding:34px 0 24px;gap:24px}
+.intro p{margin-top:9px;color:var(--muted)}.intro small{display:block;color:var(--sea);letter-spacing:.16em;font-size:11px;margin:0 0 8px}
+input,select{border:1px solid #cad4ca;background:#fffefa;min-height:40px;border-radius:8px;padding:0 12px;max-width:100%}
+#q{width:min(100%,335px);font-size:16px;padding-left:16px;min-height:45px}
+.sticky{position:sticky;top:0;z-index:2;background:var(--paper);padding-top:5px;border-bottom:1px solid var(--rule)}
+nav,.tabs{overflow:auto;scrollbar-width:none;gap:6px}
+nav::-webkit-scrollbar,.tabs::-webkit-scrollbar{display:none}
+nav{border-bottom:1px solid var(--rule);padding-bottom:10px}
+nav button{background:transparent;padding:9px 12px;font-weight:590}
+nav small{margin-left:7px;opacity:.68;font-size:11px}
+button.chosen,.primary,.primary:hover{color:white;background:var(--sea)}
+#filters{justify-content:space-between;padding:12px 0;color:var(--muted);gap:8px}
+#summary{font-size:13px;white-space:nowrap}#filters select{min-width:0;min-height:36px;padding:0 7px;font-size:13px;color:var(--ink)}
+.group{margin-top:27px}.group h2{font-size:19px;letter-spacing:.03em;display:flex;align-items:center;gap:12px;margin-bottom:13px}
+.group h2 small{color:#67837a}.group h2:after{content:"";height:1px;flex:1;background:var(--rule)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:16px}
+.card{position:relative;padding:0;overflow:hidden;background:#fffefa;text-align:left;box-shadow:0 0 0 1px #dbe0d7;border-radius:11px;display:flex;flex-direction:column;white-space:normal;transition:box-shadow .2s}
+.card:hover{background:white;box-shadow:0 0 0 1.5px #65978d,0 5px 15px #245c4d14}
+.studio{position:relative;background-color:#e8eee8;background-image:linear-gradient(#eff4ef55,#91a4950f),radial-gradient(ellipse at 50% 38%,#fafbf6,#e2eae5)}
+.studio:before{content:"";position:absolute;inset:0;background-image:linear-gradient(#5369510a 1px,transparent 1px),linear-gradient(90deg,#5369510a 1px,transparent 1px);background-size:24px 24px;pointer-events:none}
+.shot{width:100%;aspect-ratio:1.3;display:grid;place-items:center}
+.shot img,.screen img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;padding:16px 6px 5px;filter:drop-shadow(0 6px 5px #123f3c20)}
+.shot .num{position:absolute;top:9px;left:10px;z-index:1;color:#395d56;font-size:11px}
+.shot .tag{position:absolute;top:9px;right:9px;font:10px var(--mono);color:#5d7770;letter-spacing:.05em}
+.caption{padding:13px 14px 12px;width:100%;margin-top:auto}
+.caption b{font-size:16px;font-weight:620;display:block;line-height:1.4}
+.caption .row{justify-content:space-between;font-size:12px;color:var(--muted);margin-top:7px;gap:2px;flex-wrap:wrap}
+.caption .row span+span{font-variant-numeric:tabular-nums;color:#246858}
+#empty{padding:60px 0;text-align:center}footer{padding:30px 0;color:var(--muted);font-size:12px;max-width:800px}
+dialog{width:min(1060px,96vw);padding:0;border:none;border-radius:16px;max-height:94dvh;overflow:auto;color:var(--ink);background:var(--paper);overscroll-behavior:contain}
+dialog::backdrop{background:#051e23a1}body:has(dialog[open]){overflow:hidden}
+.head{position:sticky;top:0;z-index:4;background:#112f30;color:white;padding:10px 16px;justify-content:space-between}
+.head button{font-size:18px;background:#ffffff17;height:36px;min-width:38px;padding:0 9px}.head .row{gap:5px}
+.head small{color:#abdcc5}
+.layout{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(347px,1fr)}
+.screen{min-height:534px;overflow:hidden}
+.screen canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:grab;filter:drop-shadow(0 10px 7px #19483c22)}
+.screen canvas:active{cursor:grabbing}
+.screen img{padding:32px;pointer-events:none}
+.screen.texture,.shot.dark{background:#213e40}.dark .num,.dark .tag,.texture #notice{color:#e0efe4}
+.texture img{image-rendering:pixelated}
+.tools{position:absolute;bottom:14px;right:14px;gap:5px}
+.tools button{background:#fffffff0;font-size:13px;min-width:38px;padding:9px}
+#notice{position:absolute;top:12px;left:14px;color:#375954;font-size:12px;pointer-events:none}
+.body{padding:23px 22px 24px;min-width:0}
+.body h2{font-size:25px;line-height:1.26;margin-bottom:6px}
+.body p,.muted{color:var(--muted);font-size:13px}.body .tabs{margin-top:17px;flex-wrap:wrap}
+.tabs button{font-size:13px;padding:8px 10px}
+#facade{margin-top:14px;display:flex;gap:8px;align-items:center;justify-content:space-between;padding:11px 12px;border:1px solid #c6dad7;background:#ecf4ef;border-radius:10px}
+#budget{font-variant-numeric:tabular-nums;font-size:12px;line-height:1.7}#budget strong{display:block;color:#115b53;font-size:14px}
+#glass{flex-shrink:0;border-color:#b6d2d1;padding:9px 11px}#glass[aria-pressed=true]{background:#06445a;color:white}
+#glass:before{content:"";display:inline-block;margin-right:6px;background:#17d5f4;width:9px;height:9px;border-radius:2px}
+#stats{margin-top:14px;line-height:1.8;font-size:13px}
+#palette{display:flex;gap:4px;height:19px;margin:10px 0}
+#palette span{flex:1;border-radius:4px;border:1px solid #0001}
+#loc{border-top:1px solid var(--rule);margin-top:17px;padding:15px 0 0}
+.pager{margin:10px 0;gap:5px;flex-wrap:wrap}
+.pager input{width:100px;text-align:center;font:16px var(--mono);padding:0 5px}
+.pager button{min-width:40px;padding:8px 10px}
+#location{display:block;padding:6px 0;color:#466b63}
+.links{display:flex;gap:7px;flex-wrap:wrap;margin-top:13px}.links a{text-align:center;flex:1;font-size:13px;padding:11px 9px}
+#explain{margin-top:17px;line-height:1.65;font-size:12px}
+[hidden]{display:none!important}
+@media(max-width:780px){
+header{height:52px;gap:9px}header svg{width:26px}header strong{font-size:15px}header span{padding-left:10px;font-size:13px}header a{font-size:13px}
+.intro{display:block;padding:20px 0 12px}.intro p{font-size:13px}#q{width:100%;margin-top:14px}
+nav{gap:3px;margin-right:-4vw}nav button{padding:10px 11px}#filters{padding:8px 0}
+.grid{grid-template-columns:repeat(auto-fill,minmax(min(40vw,185px),1fr));gap:11px}
+.caption{padding:10px}.caption b{font-size:14px}.caption .row{font-size:11px}.shot{aspect-ratio:1.15}.group{margin-top:18px}.group h2{font-size:17px}
+dialog{width:100vw;max-width:100vw;margin:auto 0 0;border-radius:16px 16px 0 0;max-height:96dvh}
+.layout{display:block}.screen{height:38dvh;min-height:260px}.body{padding:16px 17px calc(30px + env(safe-area-inset-bottom))}
+.body h2{font-size:22px}#stats{margin-top:9px}.body .tabs{margin-top:11px}.head{padding:9px 13px}.tools{bottom:8px;right:8px}
+}
+@media(max-height:510px) and (min-width:660px){.layout{display:grid;grid-template-columns:1fr 320px}.screen{position:sticky;top:54px;min-height:0;height:calc(94dvh - 54px)}}
+</style></head>
+<body><header><svg viewBox="0 0 44 34" fill="none" stroke="#bde9c7" stroke-width="2.2" aria-hidden="true"><path d="M2 28 19 4 38 28H2ZM10 28l9-13 5 7 11-14 7 10M4 32h31"/></svg><strong>SKYARC</strong><span>场景图鉴</span><a href="/">← 飞行地图</a></header>
+<main>
+<div class="row intro"><div><small>SKYARC　 /　 WORLD COLLECTION　 HD</small><h1>群山与海湾</h1><p>旋转模型查看细节，点「标出玻璃」查看窗格。搜索「重点地标」可查看 15 处高精度地标。</p></div>
+<input id="q" type="search" placeholder="搜索名称、分类或编号" aria-label="搜索图鉴"></div>
+<div class="sticky"><nav id="nav" aria-label="物件分类"></nav><div id="filters" class="row"><span id="summary" aria-live="polite">正在载入图鉴…</span><div style="display:flex;gap:5px;max-width:72%"><select id="choose" aria-label="物件分类"></select><select id="sub" aria-label="细分类型"></select></div></div></div>
+<div id="list"></div><p id="empty" hidden>没有匹配的物件。 <button id="reset">查看全部</button></p>
+<footer>编号对应游戏源资产与场景组合。同款合并展示，位置来自场景生成时的布局。组合与其中的单件可能重复收录，数量不宜相加。图鉴使用独立照明，实际飞行时的细节会随距离、天气和设备变化。</footer></main>
+<dialog id="detail" aria-labelledby="name">
+<div class="head row"><div><small id="number"></small>　<span id="category"></span></div><div class="row"><button id="prev" aria-label="上一个条目">‹</button><button id="next" aria-label="下一个条目">›</button><button id="close" aria-label="关闭">×</button></div></div>
+<div class="layout">
+<div id="screen" class="screen studio"><img id="still" alt=""><canvas hidden id="model" aria-label="三维模型，拖动旋转，双指缩放"></canvas><span id="notice"></span>
+<div class="tools" id="tools" hidden><button id="less" aria-label="缩小">−</button><button id="more" aria-label="放大">＋</button><button id="top">俯视</button><button id="home">复位</button></div></div>
+<div class="body"><h2 id="name"></h2><p id="subtitle"></p><div id="tabs" class="tabs"></div>
+<div id="facade" hidden><div id="budget"></div><button id="glass" aria-pressed="false">标出玻璃</button></div><div id="stats"></div><div id="palette"></div>
+<div id="loc"><b id="count"></b><div class="pager" id="pager"><button id="back" aria-label="上一处">−</button><input id="idx" type="number" inputmode="numeric" min="1" aria-label="位置序号"><button id="forward" aria-label="下一处">＋</button><button id="random">随机一处</button></div><span id="location" class="mono"></span></div>
+<div class="links"><a id="jump" class="primary">地图定位 ↗</a><a id="distribution">查看分布</a><a id="download" download>保存贴图 ↓</a></div><p id="explain"></p>
+</div></div></dialog><script type="module" src="app.js"></script></body></html>
