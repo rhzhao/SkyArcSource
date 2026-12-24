@@ -3,6 +3,8 @@
 //! binary and separate output directories for timing and screenshots.
 use super::*;
 use std::{fs, io::Write, path::Path, time::Instant};
+#[path = "sweep4.rs"]
+mod sweep4;
 
 fn pose(id: u8) -> (Vec3, f32, f32) {
     // 49 is an upward tilt from 03. No sea patch reaches the frustum.
