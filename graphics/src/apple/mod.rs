@@ -1107,7 +1107,11 @@ impl Client {
             let (eye, local) = self
                 .trial
                 .as_ref()
-                .map_or((eye, local), |t| t.pose.camera(w / h));
+                .map_or((eye, local), |_| {
+                    let eye=Vec3::new(22.,3.2,-3.);
+                    (eye,Mat4::perspective_infinite_reverse_rh(43f32.to_radians(),w/h,0.55)
+                       *Mat4::look_at_rh(eye, Vec3::new(0.,-0.35,0.),Vec3::Y))
+                });
             v.eye = eye;
             v.vp = local;
             v.pose = f;

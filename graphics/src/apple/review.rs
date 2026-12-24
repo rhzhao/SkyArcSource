@@ -806,3 +806,5 @@ fn shader_cycle() {
 
 include!("review_conditions.rs");
 include!("../../../bench/render024/roll_review.rs");
+
+include!("../../../bench/render024/edges.rs");

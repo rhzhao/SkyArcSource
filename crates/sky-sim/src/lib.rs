@@ -294,8 +294,17 @@ impl Flight {
             let ease = (1. - smooth(3., 13., above)) * (1. - smooth(0.01, 0.15, pitch.abs()));
             cmd += 0.102 * ease * smooth(1.5, 5.5, -f64::from(self.state[4]));
         }
-        let pedal = if was_ground && self.live_contact() {
-            field::steer(yaw, &self.state)
+        // Live profiles fade pedal authority with wheel height instead of
+        // switching on the contact flag, so touchdown, bounces and liftoff
+        // carry no step in yaw command. Full ground shaping on the wheels,
+        // full air authority from about 6 m. Replay profiles keep the switch.
+        let pedal = if self.live_contact() {
+            let ground = if was_ground {
+                1.
+            } else {
+                smooth(0.80, 0.96, f64::from(self.state[13])) * (1. - smooth(0.5, 6., above - 2.))
+            };
+            yaw + ground * (field::steer(yaw, &self.state) - yaw)
         } else {
             yaw
         };

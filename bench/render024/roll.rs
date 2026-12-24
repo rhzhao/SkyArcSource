@@ -43,3 +43,34 @@ impl Session {
         s
     }
 }
+
+#[test]
+fn drawn_gear_follows_the_interpolated_airport_surface() {
+    for x in [1160., 1276., 1233.] {
+        for tick in [1, 13, 21, 25, 29, 33, 41, 53, 73, 97, 121, 157, 237, 4800] {
+            let s = Session::touchdown_sample(x, tick);
+            let a = s.sample();
+            let wheel = a.visual_gear(Some(&s));
+            assert_eq!(wheel[3], a.wheel[3]);
+            for (i, (x, y, z, r)) in [
+                (0., -1.8, -5.13, 0.30),
+                (-2.17, -1.6, 1.02, 0.4),
+                (2.17, -1.6, 1.02, 0.4),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let hub = a.p + a.q * Vec3::new(x, y + wheel[i], z);
+                let floor = sky_world::relief::surface(hub.x.into(), hub.z.into()) as f32;
+                let gap = hub.y - floor - r;
+                assert!(gap >= -0.003, "{tick} wheel {i} penetrated {gap}");
+                if tick >= 41 {
+                    assert!(gap.abs() < 0.003, "{tick} wheel {i} clearance {gap}");
+                }
+                if tick == 1 {
+                    assert!(gap > 0.5);
+                }
+            }
+        }
+    }
+}

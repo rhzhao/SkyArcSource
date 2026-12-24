@@ -193,9 +193,20 @@ impl Trial {
                     l.name, self.period, self.thermal.0
                 );
             }
-            route::fly(s, i, t);
-            self.pose = route::at(i, t);
-            self.local = t;
+            let lane = std::env::args().find_map(|a| a.strip_prefix("--touchdown=").and_then(|v| v.parse::<usize>().ok())).unwrap();
+            assert!(self.period==1 && (self.photos || self.diagnostic));
+            let x = [1160.,1276.,1233.][lane];
+            let ticks = [1,13,21,25,29,33,41,53,73,97,121,157,237,4800][i];
+            *s=Session::touchdown_sample(x,ticks);
+            let a=s.sample();
+            let (heading,pitch,roll)=a.q.to_euler(glam::EulerRot::YXZ);
+            self.pose=route::Pose{p:a.p,v:a.v,q:a.q,bank:-roll.to_degrees(),
+                pitch:-pitch.to_degrees(),yaw:-heading.to_degrees()};
+            self.local=a.time;
+            let f=s.cur();
+            if i==13 {assert_eq!(f.end,sky_sim::End::Landed);}
+            eprintln!("Touchdown T{:02} tick={} speed={:.3} agl={:.4} ground={} nose={:.4} left={:.4} right={:.4} end={:?}",
+              i+1,f.tick,a.v.length(),a.power[3],f.state[27],a.wheel[0],a.wheel[1],a.wheel[2],f.end);
             if self
                 .checked
                 .is_none_or(|prev| now.duration_since(prev).as_secs_f32() >= 0.5)
@@ -285,12 +296,10 @@ impl Trial {
         let i = (self.id - 1) % LEGS.len();
         let [x, y, z] = v.pose.p.to_array();
         let prefix=format!("{:02},{},{},{},{:.5},{x:.3},{y:.3},{z:.3},{:.3},{:.4},{:.2},{:.2},{:.2},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{},{},{},{},{},{},{},{}",
-        self.id,v.period,LEGS[i].name,LEGS[i].city as u8,self.local,v.pose.v.length(),self.pose.mach(),self.pose.bank,self.pose.yaw,-self.pose.pitch,
+        self.id,v.period,"Touchdown",0,self.local,v.pose.v.length(),self.pose.mach(),self.pose.bank,self.pose.yaw,-self.pose.pitch,
         self.cpu.elapsed().as_secs_f64()*1e3,self.hud,self.enc,self.wait,
         self.thermal.0,self.thermal.1,d.current_allocated_size(),stream as u8,std::mem::take(&mut self.rejected),
         v.quality,v.rays as u8,fx as u8,input[0],input[1],out[0],out[1]);
-        let flags=super::scene::OBS.load(std::sync::atomic::Ordering::Relaxed);
-        let prefix=format!("{prefix},{},{},{}",super::scene::lab_arm(),flags&1,(flags>>1)&1);
         self.frames.push(Row { prefix, stamp });
     }
     pub fn start_diagnostic(&mut self, d: &DeviceRef) {
@@ -391,7 +400,7 @@ impl Trial {
     }
     fn write_rows(&self, file: PathBuf, rows: &[Row]) -> io::Result<()> {
         let mut out = io::BufWriter::new(fs::File::create(file)?);
-        writeln!(out,"id,period,scene,city,t,x,y,z,speed,mach,bank,yaw,pitch,cpu_ms,hud_ms,encode_ms,drawable_ms,thermal,low_power,allocated_bytes,streaming,skips,quality,rt,fx,w,h,out_w,out_h,arm,specialized,leaf_redraw,present_s,gpu_start_s,gpu_end_s,status,interrupted,mist_test,full_mirror,weather")?;
+        writeln!(out,"id,period,scene,city,t,x,y,z,speed,mach,bank,yaw,pitch,cpu_ms,hud_ms,encode_ms,drawable_ms,thermal,low_power,allocated_bytes,streaming,skips,quality,rt,fx,w,h,out_w,out_h,present_s,gpu_start_s,gpu_end_s,status,interrupted,mist_test,full_mirror,weather")?;
         for r in rows {
             let s = *r.stamp.lock().unwrap();
             let (a, b, code) = s.gpu.unwrap_or_default();

@@ -126,14 +126,15 @@ fn safe(o: &Outcome) -> bool {
 
 #[test]
 fn touchdown_on_every_airfield_surface() {
-    // Runway, parallel runway, taxi lane, east apron, west apron, infield
-    // grass between the strips, and the grass bay beyond the taxi end cap.
+    // Runway, parallel runway, taxi lane, east satellite taxilane in front
+    // of the parked tails, west apron, infield grass between the strips,
+    // and the grass bay beyond the taxi end cap.
     let sites = [
         (1160., 7400.),
         (860., 7400.),
         (1276., 7400.),
-        (1330., 7300.),
-        (560., 5600.),
+        (1316., 7400.),
+        (665., 5600.),
         (1010., 7400.),
         (1010., 7860.),
     ];
@@ -177,8 +178,11 @@ fn rollout_across_every_boundary_with_brakes() {
         brake: false,
         ..BASE
     };
+    // Braking needs about 195 m from 49 m/s. Starting just west of the main
+    // runway stops on the east taxi lane, short of the freight hall that
+    // bounds the apron beyond it (braking from 1180 ran into it).
     let o = run(c, 120 * 40, |_, s| PilotInput {
-        wheel_brake: s[0] > 1180.,
+        wheel_brake: s[0] > 1090.,
         ..Default::default()
     });
     println!("CROSS {:?} {:?} low {:.2}", o.end, o.last, o.low);
@@ -214,7 +218,7 @@ fn rollout_across_every_boundary_with_brakes() {
     assert!(safe(&o), "{:?}", o.end);
     // Short hops: release 1.5–2.5 m above runway, taxi lane and infield.
     // A 5 m drop at this speed is a hard landing (see the hazard test).
-    for (x, clearance) in [(1010., 2.5), (1160., 2.5), (1276., 1.5), (560., 2.)] {
+    for (x, clearance) in [(1010., 2.5), (1160., 2.5), (1276., 1.5), (1316., 2.)] {
         let o = run(
             Case {
                 x,
@@ -318,7 +322,16 @@ fn hazards_still_end_the_flight() {
             },
         ),
     ];
-    for (name, c) in cases {
+    // Known structures and parked aircraft on level apron: the satellite
+    // pier, a parked liner, the west terminal and a maintenance hangar.
+    let structures = [
+        ("satellite pier", 1400., 7200.),
+        ("parked liner", 1330., 7300.),
+        ("west terminal", 612., 6000.),
+        ("hangar", 548., 6800.),
+    ]
+    .map(|(name, x, z)| (name, Case { x, z, ..BASE }));
+    for (name, c) in cases.into_iter().chain(structures) {
         let o = run(c, 120 * 6, idle);
         println!("HAZARD {name}: {:?} t{} at {:?}", o.end, o.ticks, o.last);
         assert!(crash(&o), "{name}: {:?}", o.end);
@@ -345,6 +358,20 @@ fn hazards_still_end_the_flight() {
     let o = run(c, 120 * 20, idle);
     println!("SEAWALL {:?} {:?}", o.end, o.last);
     assert!(crash(&o), "{:?}", o.end);
+    // Taxiing east out of the gap between two stands into the pier.
+    let c = Case {
+        x: 1336.,
+        z: 7338.,
+        heading: 90.,
+        speed: 12.,
+        sink: 0.3,
+        brake: false,
+        ..BASE
+    };
+    let o = run(c, 120 * 20, idle);
+    println!("PIER {:?} {:?}", o.end, o.last);
+    assert_eq!(o.end, End::Ground, "{:?}", o.last);
+    assert!(o.touched && o.last[0] > 1350., "{:?}", o.last);
 }
 
 #[test]
@@ -471,8 +498,19 @@ fn pedal_held_before_contact_through_braking_and_bounces() {
                                     ..Default::default()
                                 }
                             });
-                            assert!(o.touched && safe(&o), "{mode:?} x={x} v={speed} sink={sink} wx={weather} side={side} brake={brake} t={} at {:?} end={:?}", o.ticks, o.last, o.end);
-                            if brake {
+                            // Drifting off the east taxi lane onto the apron may
+                            // reach the fire station; that must be a real footprint.
+                            let blocked = o.end == End::Ground
+                                && (-2..=2).any(|i| {
+                                    (-2..=2).any(|j| {
+                                        crate::field::obstructed(
+                                            f64::from(o.last[0]) + 3. * f64::from(i),
+                                            f64::from(o.last[2]) + 3. * f64::from(j),
+                                        )
+                                    })
+                                });
+                            assert!(o.touched && (safe(&o) || blocked), "{mode:?} x={x} v={speed} sink={sink} wx={weather} side={side} brake={brake} t={} at {:?} end={:?}", o.ticks, o.last, o.end);
+                            if brake && !blocked {
                                 assert_eq!(o.end, End::Landed);
                             }
                         }

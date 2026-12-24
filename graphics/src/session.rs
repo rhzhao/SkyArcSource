@@ -420,6 +420,43 @@ pub struct Sample {
     pub wheel: [f32; 4],
 }
 impl Sample {
+    /// The mesh pivot is measured from the fuselage datum. Sim and Arcade
+    /// raise the extended nose mount by 18 cm (sky_aero::Aircraft::handling).
+    /// Match the interpolated visual hub to the ground at the drawn wheel,
+    /// not the previous physics tick's compression at the dynamics probe.
+    /// Keep the original compression for the cockpit and replay channels.
+    pub(crate) fn visual_gear(&self, session: Option<&Session>) -> [f32; 4] {
+        let mut gear = self.wheel;
+        if self.quad || self.act[3] <= 0.9 ||
+            !session.is_some_and(|s| s.profile() != Profile::Legacy) {
+            return gear;
+        }
+        let extension = ((self.act[3] - 0.9) / 0.085).clamp(0., 1.);
+        gear[0] += 0.18 * extension * extension * (3. - 2. * extension);
+        let up = self.q * Vec3::Y;
+        if self.act[3] < 0.985 || self.power[3] > 5. || up.y < 0.9
+            || !sky_world::airfield_reserve(self.p.x, self.p.z) {
+            return gear;
+        }
+        let axle = self.q * Vec3::X;
+        let vertical_radius = (1. - axle.y * axle.y).sqrt();
+        for (i, (x, y, z, radius, free)) in [
+            (0., -1.80, -5.13, 0.30, 0.18),
+            (-2.17, -1.60, 1.02, 0.40, 0.),
+            (2.17, -1.60, 1.02, 0.40, 0.),
+        ].into_iter().enumerate() {
+            let hub = self.p + self.q * Vec3::new(x, y, z);
+            let ground = sky_world::relief::surface(hub.x.into(), hub.z.into()) as f32;
+            let stroke = (ground + radius * vertical_radius - hub.y) / up.y;
+            // Bound the adjustment to normal oleo travel. A terrain step
+            // under an airborne aircraft must never retract the gear.
+            if (stroke - gear[i]).abs() < 0.12 {
+                gear[i] = stroke.max(free);
+            }
+        }
+        gear
+    }
+
     pub(crate) fn map(p:Vec3,time:f32)->Self{
         Self{p,time,quad:false,track:Quat::IDENTITY,chase:Quat::IDENTITY,q:Quat::IDENTITY,v:Vec3::ZERO,tail:[0.;2],flap:[0.;2],act:[0.;4],power:[0.;4],wheel:[0.;4]}
     }
@@ -850,5 +887,4 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "apple-native", target_os = "macos"))]
 include!("../../bench/render024/roll.rs");

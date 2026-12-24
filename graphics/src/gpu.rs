@@ -1539,10 +1539,10 @@ impl Renderer {
             canopy_origin: [crown_origin.x, crown_origin.y, u8::from(map) as f32, look.bits() as f32],
             sun: sun.extend(look.intensity).to_array(),
             controls: s.act,
-            flap: [s.flap[0], s.flap[1], 0., u8::from(quad) as f32],
+            flap: [s.flap[0], s.flap[1], s.wheel[0], u8::from(quad) as f32],
             tail: [s.tail[0], s.tail[1], -0.012, 5.52],
             power: visual_power(s.power, f.extra[0] as f32),
-            gear: s.wheel,
+            gear: s.visual_gear(session),
             size: [
                 self.dim[0] as f32,
                 self.dim[1] as f32,

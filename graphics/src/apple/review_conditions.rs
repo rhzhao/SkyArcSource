@@ -272,7 +272,7 @@ fn review_airport() {
             pose.power[0]=49.;
             pose.power[3]=agl;
             pose.act[3]=1.;
-            pose.wheel= if i==7 {[0.;4]} else {[0.26,0.16,0.16,0.]};
+            pose.wheel= if i==7 {[0.;4]} else {[0.08,0.16,0.16,0.]};
             let vp = Mat4::perspective_infinite_reverse_rh(43f32.to_radians(),1536./1081.,0.55)
                 * Mat4::look_at_rh(eye, Vec3::new(0.,-0.35,0.),Vec3::Y);
             let v=View{eye,vp,pose,camera:0,period,quality,preview:false,map:false,rays:rt};
