@@ -142,6 +142,11 @@ fn scene_source() -> std::borrow::Cow<'static, str> {
 }
 pub const OUTPUT: w::TextureFormat = w::TextureFormat::Rgba8UnormSrgb;
 const DEPTH: w::TextureFormat = w::TextureFormat::Depth32Float;
+#[cfg(test)]
+thread_local! {
+    /// NDC shift of the whole frame. Only the sweep4 probe sets it.
+    static TEST_JITTER: std::cell::Cell<[f32; 2]> = const { std::cell::Cell::new([0.; 2]) };
+}
 #[repr(C)]
 #[derive(Pod, Zeroable, Clone, Copy)]
 struct Uniforms {
@@ -1647,6 +1652,11 @@ impl Renderer {
             let rotation=glam::Quat::from_rotation_y(-settings.orbit)*glam::Quat::from_rotation_x(settings.look);
             (Vec3::ZERO,Mat4::perspective_infinite_reverse_rh(settings.map_fov,aspect,0.15)*Mat4::from_quat(rotation.conjugate()))
         };
+        #[cfg(test)]
+        let vp = match TEST_JITTER.get() {
+            [0., 0.] => vp,
+            [x, y] => Mat4::from_translation(Vec3::new(x, y, 0.)) * vp,
+        };
         let preview = map && !settings.fx;
         let rays_requested = session.is_none_or(|v| v.rays);
         #[cfg(test)]
@@ -1884,7 +1894,8 @@ impl Renderer {
         // their own view and the light proxy even when the aircraft is offscreen.
         let air_visible = session.is_some() && !(quad && settings.camera == 0) && main_planes.iter().all(|a| a.w >= -15.);
         let plane = vehicle.jet.as_ref().map_or(proxy, |jet| {
-            if eye.length() > 108. || (eye.length() > 37. && self.samples == 1) {
+            // Dedicated test binary: hold the native 4x aircraft mesh policy for every arm.
+            if eye.length() > 108. || (!cfg!(test) && eye.length() > 37. && self.samples == 1) {
                 &jet.medium
             } else {
                 &jet.plane
