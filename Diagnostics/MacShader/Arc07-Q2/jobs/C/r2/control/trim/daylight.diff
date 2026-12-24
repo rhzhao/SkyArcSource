@@ -1,0 +1,26 @@
+--- F/daylight.metal
++++ control/trim/daylight.metal
+@@ -2807,7 +2807,11 @@
+     float fresnel = 0.055 + (0.945 * metal::pow(1.0 - _e169, 5.0));
+     metal::float4 _e180 = g.sun;
+     float _e183 = sat(metal::dot(ray_9, _e180.xyz));
+-    float gloss_1 = _e18 ? 0.0 : metal::pow(_e183, 1650.0 / (1.0 + (metal::min(fp_5, 3.0) * 2.0)));
++    // The product below also holds light, dot(n, sun) and blend_1. exposure_2 is 0 without direct sun.
++    float gloss_1 = 0.0;
++    if (!(exposure_2 <= -2.0) && !(ray_9.y <= -2.0)) {
++        gloss_1 = metal::pow(_e183, 1650.0 / (1.0 + (metal::min(fp_5, 3.0) * 2.0)));
++    }
+     float _e198 = g.sun.w;
+     metal::float3 back = (tint_3 * (0.28 + (0.23 * _e198))) + metal::float3(0.009, 0.016, 0.021);
+     float clear_3 = 1.0 - metal::smoothstep(0.049, 0.084, tint_3.x);
+@@ -2822,6 +2826,10 @@
+         float _e279 = sq(1.0 - _e276);
+         float occupied = metal::smoothstep(0.103, 0.131, tint_3.x) * _e279;
+         return glass_2 + ((metal::float3(0.63, 0.34, 0.14) * occupied) * (1.0 - fresnel));
++    }
++    // From 0.56 m per pixel on, F fades the joints out completely.
++    if (fp_5 >= 1.0e30) {
++        return glass_2;
+     }
+     metal::float2 cells = metal::float2((metal::abs(n_11.x) > metal::abs(n_11.z)) ? p_41.z : p_41.x, p_41.y) / metal::float2(2.55, 3.35);
+     metal::float2 joint = metal::abs(metal::fract(cells) - metal::float2(0.5));

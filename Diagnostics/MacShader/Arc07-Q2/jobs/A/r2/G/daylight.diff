@@ -1,0 +1,221 @@
+--- F/daylight
++++ G/daylight
+@@ -10667,6 +10667,209 @@
+ struct facade_fsOutput {
+     metal::float4 member_50 [[color(0)]];
+ };
++// Arc07-Q2 A r2 G
++metal::float3 qg_paving(
++    metal::float4 a_8,
++    metal::float3 p_42,
++    float fp_6,
++    metal::float3 n_12,
++    float light_1,
++    constant Globals& g,
++    metal::texture2d<float, metal::access::sample> noise_tex,
++    metal::sampler repeat_samp,
++    metal::texture2d<float, metal::access::sample> height_tex,
++    metal::texture2d<float, metal::access::sample> twilight_map,
++    device type_15 const& vehicleColors,
++    metal::raytracing::primitive_acceleration_structure nativeVehicle,
++    metal::raytracing::primitive_acceleration_structure nativeScene,
++    device type_15 const& surfaceColors,
++    metal::raytracing::primitive_acceleration_structure nativeRelief,
++    metal::texture2d<float, metal::access::sample> ridge_mask,
++    constant _mslBufferSizes& _buffer_sizes
++) {
++    metal::float3 c_19 = {};
++    float k_6 = metal::rint(a_8.w);
++    c_19 = a_8.xyz;
++    if (k_6 == 48.0) {
++        float _e116 = noise(p_42.xz * 13.0, noise_tex, repeat_samp);
++        float grain_2 = metal::mix(_e116, 0.5, metal::smoothstep(0.026, 0.15, fp_6));
++        metal::float3 _e122 = c_19;
++        float _e126 = noise(p_42.xz * 0.36, noise_tex, repeat_samp);
++        return _e122 * ((0.79 + (0.24 * _e126)) + (0.19 * grain_2));
++    }
++    if (k_6 == 46.0) {
++        metal::float2 _e139 = rotate(p_42.xz, 0.25);
++        metal::float2 uv_18 = _e139 * metal::float2(0.74, 1.57);
++        metal::float2 joint_1 = metal::abs(metal::fract(uv_18) - metal::float2(0.5));
++        float _e152 = noise(p_42.xz * 1.46, noise_tex, repeat_samp);
++        float _e157 = curb_line(metal::min(joint_1.x, joint_1.y), 0.036, fp_6);
++        float _e161 = noise(metal::floor(uv_18) * 0.28, noise_tex, repeat_samp);
++        metal::float3 _e162 = c_19;
++        return _e162 * (((0.84 + (0.28 * _e161)) + (0.19 * (_e152 - 0.5))) - ((0.28 * _e157) * (1.0 - metal::smoothstep(0.25, 1.0, fp_6))));
++    }
++    float _e1137 = curb_line(metal::fract(p_42.y * 0.193) - 0.5, 0.036, fp_6 * 0.193);
++    float _e1141 = noise(p_42.xz * 0.23, noise_tex, repeat_samp);
++    metal::float3 _e1154 = c_19;
++    c_19 = _e1154 * ((0.85 + (0.16 * _e1141)) - ((0.21 * _e1137) * (1.0 - metal::abs(n_12.y))));
++    metal::float3 _e1156 = c_19;
++    return _e1156;
++}
++
++inline F1Surface qg_forward(
++    Surface s_22,
++    metal::float3 p_72, metal::float3 n_27, float dist_16, float footprint_1,
++    float light_5, float vis_3, metal::float3 c_23,
++    constant Globals& g,
++    metal::texture2d<float, metal::access::sample> noise_tex,
++    metal::sampler repeat_samp,
++    metal::texture2d<float, metal::access::sample> height_tex,
++    metal::texture2d<float, metal::access::sample> twilight_map,
++    metal::texture2d<float, metal::access::sample> sky_volume,
++    device type_15 const& vehicleColors,
++    metal::raytracing::primitive_acceleration_structure nativeVehicle,
++    metal::raytracing::primitive_acceleration_structure nativeScene,
++    device type_15 const& surfaceColors,
++    metal::raytracing::primitive_acceleration_structure nativeRelief,
++    metal::texture2d<float, metal::access::sample> ridge_mask,
++    device type_15 const& blocks,
++    constant _mslBufferSizes& _buffer_sizes
++) {
++    metal::float3 finish = {};
++    float material_1 = metal::rint(s_22.paint.w);
++    if (material_1 >= 32.0) {
++        if (s_22.paint.w == 33.0) {
++            metal::float4 _e2427 = g.eye;
++            metal::float3 view_1 = metal::normalize(s_22.p - _e2427.xyz);
++            metal::float3 _e2431 = n_27;
++            metal::float3 ray_13 = metal::reflect(view_1, _e2431);
++            metal::float3 _e2433 = n_27;
++            float _e2436 = sat(metal::abs(metal::dot(view_1, _e2433)));
++            metal::float4 _e2439 = g.sun;
++            float _e2442 = sat(metal::dot(ray_13, _e2439.xyz));
++            metal::float3 _e2445 = n_27;
++            metal::float4 _e2448 = g.sun;
++            float _e2451 = sat(metal::dot(_e2445, _e2448.xyz));
++            float glint_1 = metal::pow(_e2442, 68.0) * _e2451;
++            float rim_6 = 0.046 + (0.34 * metal::pow(1.0 - _e2436, 4.0));
++            metal::float3 _e2461 = c_23;
++            metal::float3 _e2462 = n_27;
++            float _e2463 = vis_3;
++            metal::float3 _e2466 = c_23;
++            metal::float3 _e2467 = land_radiance(_e2461, p_72, _e2462, dist_16, light_5 * _e2463, 3.5, _e2466, g, height_tex);
++            finish = _e2467;
++            float _e2480 = sat(ray_13.y + 0.28);
++            float _e2486 = g.sun.w;
++            metal::float3 _e2488 = finish;
++            finish = _e2488 + ((metal::mix(metal::float3(0.076, 0.066, 0.054), metal::float3(0.38, 0.46, 0.52), _e2480) * rim_6) * _e2486);
++            metal::float3 _e2490 = sunColor(g);
++            float _e2493 = vis_3;
++            metal::float3 _e2497 = finish;
++            finish = _e2497 + ((((_e2490 * glint_1) * light_5) * _e2493) * 0.44);
++            metal::float3 _e2521 = finish;
++            metal::float3 _e2523 = fog(_e2521, s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++            metal::float4 _e2524 = tonemap(_e2523);
++            return F1Surface { _e2524, true };
++        }
++        if ((material_1 == 32.0) || (material_1 == 37.0)) {
++            metal::float3 _e2359 = n_27;
++            metal::float3 _e2360 = c_23;
++            float _e2361 = vis_3;
++            metal::float3 _e2365 = facade_glass(p_72, _e2359, _e2360, light_5 * _e2361, footprint_1, material_1 == 37.0, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
++            metal::float3 _e2367 = fog(_e2365, s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++            metal::float4 _e2368 = tonemap(_e2367);
++            return F1Surface { _e2368, true };
++        }
++    }
++    metal::float3 _e2526 = n_27;
++    float _e2527 = vis_3;
++    metal::float3 _e2529 = qg_paving(s_22.paint, p_72, footprint_1, _e2526, light_5 * _e2527, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
++    c_23 = _e2529;
++    if ((s_22.paint.w == 46.0) || (s_22.paint.w == 48.0)) {
++        metal::float3 _e2549 = street_contact(p_72, dist_16, blocks, _buffer_sizes);
++        metal::float3 _e2551 = c_23;
++        c_23 = _e2551 * _e2549.x;
++    }
++    return F1Surface { metal::float4(c_23, 0.0), false };
++}
++
++inline metal::float4 qg_landscape(
++    Surface s_22,
++    constant Globals& g,
++    metal::texture2d<float, metal::access::sample> noise_tex,
++    metal::sampler repeat_samp,
++    metal::texture2d<float, metal::access::sample> height_tex,
++    metal::texture2d<float, metal::access::sample> twilight_map,
++    metal::depth2d<float, metal::access::sample> shadow_tex,
++    metal::sampler shadow_sampler,
++    metal::texture2d<float, metal::access::sample> sky_volume,
++    metal::depth2d<float, metal::access::sample> district_depth,
++    device type_15 const& vehicleColors,
++    metal::raytracing::primitive_acceleration_structure nativeVehicle,
++    metal::raytracing::primitive_acceleration_structure nativeScene,
++    device type_15 const& surfaceColors,
++    metal::raytracing::primitive_acceleration_structure nativeRelief,
++    metal::texture2d<float, metal::access::sample> ridge_mask,
++    device type_15 const& blocks,
++    metal::depth2d<float, metal::access::sample> leafDepth,
++    constant _mslBufferSizes& _buffer_sizes
++) {
++    metal::float3 n_27 = {};
++    float vis_3 = 0.0;
++    metal::float3 c_23 = {};
++    metal::float4 _e5 = g.eye;
++    metal::float4 _e9 = g.origin;
++    metal::float3 p_72 = s_22.local + (_e5.xyz + _e9.xyz);
++    metal::float3 _e22 = district_normal(s_22.n, s_22.local, true, g);
++    n_27 = _e22;
++    metal::float4 _e27 = g.eye;
++    float dist_16 = metal::length(s_22.p - _e27.xyz);
++    metal::float3 _e54 = metal::fwidth(s_22.local);
++    float footprint_1 = metal::max(0.01, metal::length(_e54));
++    bool _e90 = no_direct_sun(g);
++    if (!(_e90)) {
++        float _e128 = flight_sun(s_22.p, g, shadow_tex, shadow_sampler);
++        float _e131 = crown_sun(p_72, dist_16, g, shadow_sampler, leafDepth);
++        vis_3 = _e128 * _e131;
++        float _e163 = g.optics.x;
++        if (_e163 < 0.5) {
++            float _e167 = district_shadow(s_22.p, g, shadow_sampler, district_depth);
++            float _e168 = vis_3;
++            vis_3 = _e168 * _e167;
++        } else {
++            float _e173 = g.origin.w;
++            if (_e173 < 0.5) {
++                float _e176 = town_sun(p_72, dist_16, g, nativeScene, surfaceColors, blocks, _buffer_sizes);
++                float _e177 = vis_3;
++                vis_3 = _e177 * _e176;
++            }
++        }
++        bool _e199 = architectural_surface(3.5);
++        float _e200 = vis_3;
++        metal::float3 _e204 = n_27;
++        metal::float4 _e207 = g.sun;
++        if ((_e199 && (_e200 > 0.04)) && (metal::dot(_e204, _e207.xyz) > 0.0)) {
++            float _e213 = building_eclipse(p_72, g, repeat_samp, height_tex, nativeRelief, ridge_mask, blocks, _buffer_sizes);
++            float _e218 = vis_3;
++            vis_3 = _e218 * (1.0 - (0.97 * _e213));
++        }
++    }
++    c_23 = s_22.paint.xyz;
++    float _e226 = fbm(p_72.xz * 0.00073, noise_tex, repeat_samp);
++    float _e231 = sun_visibility(p_72, g, noise_tex, repeat_samp);
++    float light_5 = _e90 ? 1.0 : ((0.9 + (0.1 * _e226)) * _e231);
++    const F1Surface valueF1 = qg_forward(s_22, p_72, n_27, dist_16, footprint_1, light_5, vis_3, c_23, g, noise_tex, repeat_samp, height_tex, twilight_map, sky_volume, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, _buffer_sizes);
++    if (valueF1.complete) { return valueF1.color; }
++    c_23 = valueF1.color.xyz;
++    metal::float3 _e3031 = c_23;
++    metal::float3 _e3032 = n_27;
++    float _e3033 = vis_3;
++    metal::float3 _e3040 = ground_radiance(_e3031, p_72, _e3032, dist_16, light_5 * _e3033, 3.5, s_22.paint.xyz, 1.0, 1.0, g, height_tex);
++    metal::float3 lit_9 = _e3040 * (1.0 - (0.18 * s_22.occlusion.y));
++    metal::float3 _e3051 = fog(lit_9, s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
++    metal::float4 _e3052 = tonemap(_e3051);
++    return _e3052;
++}
++
+ fragment facade_fsOutput facade_fs(
+   facade_fsInput varyings_50 [[stage_in]]
+ , metal::float4 clip_26 [[position]]
+@@ -10694,7 +10897,7 @@
+     f_2 = s_16;
+     f_2.part = 3.5;
+     Surface _e4 = f_2;
+-    metal::float4 _e5 = f1_landscape(_e4, g, noise_tex, repeat_samp, height_tex, twilight_map, shadow_tex, shadow_sampler, sky_volume, district_depth, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, leafDepth, _buffer_sizes);
++    metal::float4 _e5 = qg_landscape(_e4, g, noise_tex, repeat_samp, height_tex, twilight_map, shadow_tex, shadow_sampler, sky_volume, district_depth, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, leafDepth, _buffer_sizes);
+     return facade_fsOutput { _e5 };
+ }
+ 

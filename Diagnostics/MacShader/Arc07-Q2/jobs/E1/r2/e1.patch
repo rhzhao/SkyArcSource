@@ -1,0 +1,880 @@
+--- a/graphics/src/apple/geometry.rs
++++ b/graphics/src/apple/geometry.rs
+@@ -92,6 +92,8 @@
+     pub above_water: MirrorFlags,
+     pub facade: bool,
+     #[cfg(all(test,target_os="macos"))]
++    /// Vertices, vertices of material 31, vertex and index CRC, material mask,
++    /// one material per triangle, direct glass vertices, wall vertices.
+     pub(super) packed231: (usize,usize,u32,u32,u128,bool,usize,usize),
+     /// B/r1 choice for exactly this upload. None unless MAC_RULE=cleanfb.
+     #[cfg(all(test,target_os="macos"))]
+@@ -160,10 +162,10 @@
+                 let vert=unsafe { std::slice::from_raw_parts(v.contents().cast::<u8>(),count*24) };
+                 let idx=unsafe {std::slice::from_raw_parts(i.contents().cast::<u8>(),nb*m.indices.len())};
+                 let now=std::time::Instant::now();
+-                let (mask,same,n37,nglass)=capability_mac(vert,idx,nb);
+-                eprintln!("MAC_MAT,{count},{mask:x},{same},{n37},{nglass},{}",now.elapsed().as_nanos());
++                let (mask,same,panes,walls)=capability_mac(vert,idx,nb);
++                eprintln!("MAC_MAT,{count},{mask:x},{same},{panes},{walls},{}",now.elapsed().as_nanos());
+                 (count,vert.chunks_exact(24).filter(|row|row[15]==31).count(),
+-                    super::gp219::crc(vert),super::gp219::crc(idx),mask,same,n37,nglass)
++                    super::gp219::crc(vert),super::gp219::crc(idx),mask,same,panes,walls)
+             }else{(0,0,0,0,0,false,0,0)},
+             #[cfg(all(test,target_os="macos"))]
+             clean231: (facade && mac_clean::requested()).then(|| {
+@@ -603,16 +605,21 @@
+     }
+ }
+ 
++/// Vertex counts for the log only, no route reads them. Materials in F:
++/// 32, 37, 63 call `facade_glass` directly. 38..=45 and 64 are `wall_finish`.
++/// Counted as neither: 1..=5 paving and roofs whose glass depends on the normal,
++/// 54..=58 painted procedural windows without `facade_glass`, 59 a curtain wall
++/// that adds a grid over `facade_glass`, 60 ribbed wall tile.
+ #[cfg(all(test,target_os="macos"))]
+ fn capability_mac(v:&[u8],ix:&[u8],width:usize)->(u128,bool,usize,usize) {
+     if !matches!(width,2|4) || v.is_empty() || v.len()%24!=0 || ix.is_empty() || ix.len()%(3*width)!=0 {return (0,false,0,0)}
+-    let (mut mask,mut n37,mut glass)=(0u128,0,0);
++    let (mut mask,mut panes,mut walls)=(0u128,0,0);
+     for a in v.chunks_exact(24) {
+         let k=a[15];
+         if k>=128 {return (0,false,0,0)}
+         mask|=1u128<<k;
+-        n37+=usize::from(k==37);
+-        glass+=usize::from(matches!(k,38..=45|64));
++        panes+=usize::from(matches!(k,32|37|63));
++        walls+=usize::from(matches!(k,38..=45|64));
+     }
+     let key=|x:&[u8]| {
+         let id=if width==2 {u16::from_le_bytes(x.try_into().unwrap()) as usize}
+@@ -624,7 +631,7 @@
+         let k=i.next().unwrap();
+         k.is_some() && i.all(|n|n==k)
+     });
+-    (mask,same,n37,glass)
++    (mask,same,panes,walls)
+ }
+ #[cfg(all(test,target_os="macos"))]
+ #[test]
+@@ -633,10 +640,18 @@
+         let mut v=[0u8;72];
+         v[15]=32; v[39]=32; v[63]=32;
+         let mut ix=vec![0u8;nb*3];ix[nb]=1;ix[2*nb]=2;
+-        assert_eq!(capability_mac(&v,&ix,nb),(1u128<<32,true,0,0));
++        assert_eq!(capability_mac(&v,&ix,nb),(1u128<<32,true,3,0));
+         v[15]=0;assert!(!capability_mac(&v,&ix,nb).1);
+         v[15]=32;ix[0]=3;assert!(!capability_mac(&v,&ix,nb).1);
+         ix[0]=0;v[15]=128;assert!(!capability_mac(&v,&ix,nb).1);
+         assert!(!capability_mac(&v,&ix[..nb*2],nb).1);
+-    }
+-}
++        // One triangle of each material.
++        ix[0]=0;
++        for k in 0..128u8 {
++            for at in [15,39,63] {v[at]=k;}
++            let want=match k {32|37|63=>(3,0),38..=45|64=>(0,3),_=>(0,0)};
++            let (mask,same,panes,walls)=capability_mac(&v,&ix,nb);
++            assert_eq!((mask,same,(panes,walls)),(1u128<<k,true,want),"material {k}");
++        }
++    }
++}
+--- /dev/null
++++ b/graphics/src/apple/mac_label_draws.csv
+@@ -0,0 +1,154 @@
++serial,rep,page,first_index,end_index,index_bytes,alternate
++211,1,1,0,165738,4,1
++211,1,1,167112,230148,4,1
++211,1,1,244416,291258,4,1
++211,1,1,296208,318234,4,1
++211,1,1,512514,549348,4,1
++211,1,1,549966,586452,4,1
++211,1,1,591006,594294,4,1
++211,1,2,115839,176472,4,1
++211,1,2,176496,410382,4,1
++211,1,2,745224,913992,4,1
++211,1,2,1316604,1492548,4,1
++211,1,3,12582,20724,2,1
++211,1,3,20748,52464,2,1
++211,1,3,53904,58032,2,1
++211,1,3,58482,59772,2,1
++211,1,4,0,372507,4,1
++211,1,5,0,1499892,4,1
++211,1,6,0,1113456,4,1
++211,1,6,1345590,1493970,4,1
++211,1,7,0,745392,4,1
++211,1,7,1467156,1497126,4,1
++211,1,8,0,757068,4,1
++211,1,8,1456578,1497288,4,1
++211,1,9,0,759660,4,1
++211,1,9,1427358,1497768,4,1
++211,1,10,0,318333,4,1
++211,1,10,336555,341565,4,1
++211,1,10,395595,429333,4,1
++211,1,11,0,454611,4,1
++211,1,12,0,1496943,4,1
++211,1,13,0,1497147,4,1
++211,1,14,0,1497219,4,1
++211,1,15,0,1496796,4,1
++211,1,16,0,1497534,4,1
++211,1,17,0,1498164,4,1
++211,1,18,0,1428537,4,1
++211,1,19,21561,22125,4,0
++211,1,19,26547,417651,4,0
++211,1,19,427869,431262,4,0
++211,1,19,701376,1265430,4,0
++211,1,19,1310634,1453986,4,0
++211,1,19,1479630,1487742,4,0
++211,1,19,1490634,1492560,4,0
++211,1,20,64548,125967,4,1
++211,1,20,219141,548604,4,1
++211,1,20,721698,826020,4,1
++211,1,20,985716,1485768,4,1
++211,1,22,174966,182763,4,1
++211,1,22,183969,203748,4,1
++211,1,22,347112,355980,4,1
++211,1,22,396480,401676,4,1
++325,1,1,88473,165738,4,1
++325,1,1,167112,230148,4,1
++325,1,1,278442,291258,4,1
++325,1,1,301152,316080,4,1
++325,1,1,520206,549348,4,1
++325,1,1,559014,583632,4,1
++325,1,2,407592,409626,4,1
++325,1,3,44313,48639,2,1
++325,1,4,84,80457,4,1
++325,1,4,137334,213369,4,1
++325,1,4,240123,273075,4,1
++325,1,4,359445,372105,4,1
++325,1,5,0,1499892,4,1
++325,1,6,0,1493970,4,1
++325,1,7,0,1497126,4,1
++325,1,8,0,1497288,4,1
++325,1,9,0,1497768,4,1
++325,1,10,0,429333,4,1
++325,1,11,123,454611,4,1
++325,1,12,23319,387786,4,1
++325,1,12,445680,1407162,4,1
++325,1,12,1412028,1496943,4,1
++325,1,13,0,1497147,4,1
++325,1,14,0,1497219,4,1
++325,1,15,0,33036,4,1
++325,1,15,33579,476607,4,1
++325,1,15,477831,1384125,4,1
++325,1,15,1384203,1496796,4,1
++325,1,16,0,1497534,4,1
++325,1,17,0,1498164,4,1
++325,1,18,1770,985989,4,1
++325,1,18,1027023,1299795,4,1
++325,1,18,1305735,1306341,4,1
++325,1,18,1309209,1347285,4,1
++325,1,18,1403187,1428537,4,1
++325,1,22,196365,203748,4,1
++490,1,6,4506,407037,4,1
++490,1,6,412005,737778,4,1
++490,1,6,738498,1112166,4,1
++490,1,6,1113456,1350492,4,1
++490,1,6,1350612,1352190,4,1
++490,1,6,1395972,1404336,4,1
++490,1,6,1405914,1493970,4,1
++490,1,7,0,1497126,4,1
++490,1,8,27135,757068,4,1
++490,1,8,782226,1456578,4,1
++490,1,8,1458768,1497288,4,1
++490,1,9,28710,759660,4,1
++490,1,9,786456,1427358,4,1
++490,1,9,1428708,1497768,4,1
++490,1,10,107910,169824,4,1
++490,1,10,177822,264699,4,1
++490,1,10,318525,339375,4,1
++490,1,10,341565,395595,4,1
++490,1,10,412479,417627,4,1
++490,1,10,420633,429333,4,1
++490,1,18,673776,679017,4,1
++565,1,6,710340,737778,4,1
++565,1,6,1345590,1350492,4,1
++565,1,6,1464582,1493970,4,1
++565,1,7,170763,745392,4,1
++565,1,7,908268,1291764,4,1
++565,1,7,1359882,1467156,4,1
++565,1,7,1478226,1487556,4,1
++565,1,7,1490646,1497126,4,1
++565,1,8,243168,757068,4,1
++565,1,8,976128,1456578,4,1
++565,1,8,1470738,1495908,4,1
++565,1,9,366003,759660,4,1
++565,1,9,1077654,1427358,4,1
++565,1,9,1470108,1474278,4,1
++565,1,9,1480878,1497768,4,1
++565,1,10,121830,169824,4,1
++565,1,10,177822,264699,4,1
++565,1,10,320733,339375,4,1
++565,1,10,341565,395595,4,1
++565,1,10,413169,417627,4,1
++565,1,10,420633,429333,4,1
++610,1,6,710340,723543,4,1
++610,1,6,734292,737244,4,1
++610,1,6,1345590,1349226,4,1
++610,1,6,1464582,1472556,4,1
++610,1,6,1487238,1493034,4,1
++610,1,7,170763,379401,4,1
++610,1,7,638124,745392,4,1
++610,1,7,908268,1106400,4,1
++610,1,7,1359882,1467156,4,1
++610,1,7,1490646,1497126,4,1
++610,1,8,243168,408204,4,1
++610,1,8,551160,741552,4,1
++610,1,8,976128,1134714,4,1
++610,1,8,1270998,1440648,4,1
++610,1,8,1470738,1475658,4,1
++610,1,8,1486218,1495908,4,1
++610,1,9,366003,456519,4,1
++610,1,9,691170,740079,4,1
++610,1,9,1077654,1157586,4,1
++610,1,9,1369362,1411368,4,1
++610,1,10,121830,146757,4,1
++610,1,10,213279,257298,4,1
++610,1,10,363291,393867,4,1
++610,1,10,424053,428793,4,1
+--- a/graphics/src/apple/mac_multi.rs
++++ b/graphics/src/apple/mac_multi.rs
+@@ -142,6 +142,8 @@
+     pub draw_switch: bool,
+     pub clean: &'static str,
+     pub clean_ns: u64,
++    /// False only for a page without draws under MAC_DEFER=1.
++    pub bound: bool,
+ }
+ 
+ #[cfg(test)]
+--- /dev/null
++++ b/graphics/src/apple/mac_period.rs
+@@ -0,0 +1,205 @@
++//! Mac offline test host only. Strict run options, and proof that a facade
++//! library belongs to the period under test. Std only, no Metal.
++//!
++//! Clear dusk is F with three globals frozen, see `LIVE`. A library is admitted
++//! only if its registered row and its code both agree with SKYARC_PERIOD.
++//! The row is a declaration that lineage.py made from the file name.
++use std::{collections::HashSet, ffi::OsString};
++
++/// Live global in daylight, and the literal that replaces it in clear dusk.
++pub const LIVE: [(&str, &str); 3] =
++    [("g.sun.w", "0.24f"), ("g.climate.x", "0.0f"), ("g.atmosphere.x", "0.0f")];
++pub const HEADER: &str = "period\tbase_sha256\tsha256\tdusk_sha256\tpath";
++
++pub fn period(v: Option<OsString>) -> Result<u8, String> {
++    match v.as_deref().and_then(|s| s.to_str()) {
++        Some("0") => Ok(0),
++        Some("1") => Ok(1),
++        _ => Err(format!("SKYARC_PERIOD must be 0 (daylight) or 1 (clear dusk), not {v:?}")),
++    }
++}
++/// Unset and 0 are off, 1 is on. Anything else is a mistake.
++pub fn flag(name: &str, v: Option<OsString>) -> Result<bool, String> {
++    match v.as_deref().map(|s| s.to_str()) {
++        None | Some(Some("0")) => Ok(false),
++        Some(Some("1")) => Ok(true),
++        _ => Err(format!("{name} must be 0 or 1, not {v:?}")),
++    }
++}
++
++/// The clear dusk form of a source. A clear dusk source maps to itself.
++pub fn dusk_of(text: &str) -> String {
++    let mut out = text.to_owned();
++    for (live, fixed) in LIVE { out = out.replace(live, fixed); }
++    out
++}
++
++/// Comments may mention either period.
++fn code(text: &str) -> String {
++    let mut out = String::with_capacity(text.len());
++    let mut rest = text;
++    while let Some(at) = rest.find('/') {
++        let (head, tail) = rest.split_at(at);
++        out.push_str(head);
++        rest = if tail.starts_with("//") {
++            tail.find('\n').map_or("", |n| &tail[n..])
++        } else if tail.starts_with("/*") {
++            out.push(' ');
++            tail[2..].find("*/").map_or("", |n| &tail[n + 4..])
++        } else {
++            out.push('/');
++            &tail[1..]
++        };
++    }
++    out.push_str(rest);
++    out
++}
++fn lines(code: &str) -> HashSet<&str> {
++    code.lines().map(str::trim).filter(|l| !l.is_empty()).collect()
++}
++
++#[derive(Debug, PartialEq)]
++pub struct Evidence {
++    /// Uses of each `LIVE` global in code.
++    pub live: [usize; 3],
++    /// Distinct F lines that differ between the periods, and how many survive.
++    pub sites: usize,
++    pub kept: usize,
++}
++/// `day` and `dusk` are the two frozen F sources.
++pub fn content(text: &str, period: u8, day: &str, dusk: &str) -> Result<Evidence, String> {
++    let (text, day, dusk) = (code(text), code(day), code(dusk));
++    let (mine, day, dusk) = (lines(&text), lines(&day), lines(&dusk));
++    let (own, other) = if period == 0 { (&day, &dusk) } else { (&dusk, &day) };
++    let live = LIVE.map(|(name, _)| text.matches(name).count());
++    if period == 0 && live.contains(&0) {
++        return Err(format!("not daylight: live globals {live:?}"));
++    }
++    if period != 0 && live != [0; 3] {
++        return Err(format!("not clear dusk: live globals {live:?}"));
++    }
++    // Daylight with single lines frozen. Merely containing a line such as
++    // `float _e6 = 0.0f;` is fine, so the live original must also be gone.
++    if period == 0 {
++        for line in day.difference(&dusk).filter(|l| !mine.contains(**l)) {
++            let frozen = dusk_of(line);
++            if !day.contains(frozen.as_str()) && mine.contains(frozen.as_str()) {
++                return Err(format!("not daylight: frozen line {frozen}"));
++            }
++        }
++    }
++    let sites = own.difference(other).count();
++    let kept = own.difference(other).filter(|l| mine.contains(**l)).count();
++    if kept == 0 { return Err("no period line of F is left, origin unknown".into()); }
++    Ok(Evidence { live, sites, kept })
++}
++
++/// Every row is checked, so a damaged list never admits anything.
++fn row<'a>(list: &'a str, sha: &str) -> Result<[&'a str; 5], String> {
++    let body = list.strip_suffix('\n').unwrap_or(list);
++    let mut all = body.split('\n');
++    if all.next() != Some(HEADER) { return Err("lineage: bad header".into()); }
++    let hex = |s: &str| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
++    let mut seen = HashSet::new();
++    let mut found = None;
++    for (n, line) in all.enumerate() {
++        let c: Vec<&str> = line.split('\t').collect();
++        let [p, base, own, dusk, path] = c[..] else { return Err(format!("lineage row {}: need 5 columns", n + 1)) };
++        if !matches!(p, "0" | "1") || !hex(base) || !hex(own) || !hex(dusk) || !path.starts_with('/') {
++            return Err(format!("lineage row {}: bad value", n + 1));
++        }
++        if !seen.insert(own) { return Err(format!("lineage row {}: repeated sha256", n + 1)); }
++        if own == sha { found = Some([p, base, own, dusk, path]); }
++    }
++    found.ok_or_else(|| format!("lineage: {sha} is not registered"))
++}
++
++/// `sha` must already be the digest of `text`.
++pub fn admit(text: &str, sha: &str, period: u8, day: &str, dusk: &str, list: &str,
++    sha256: fn(&[u8]) -> String) -> Result<Evidence, String> {
++    let [p, base, _, frozen, _] = row(list, sha)?;
++    if p != period.to_string() { return Err(format!("lineage: registered for period {p}, run is {period}")); }
++    let own = if period == 0 { day } else { dusk };
++    if base != sha256(own.as_bytes()) {
++        return Err("lineage: registered for another F".into());
++    }
++    if frozen != sha256(dusk_of(text).as_bytes()) { return Err("lineage: wrong clear dusk digest".into()); }
++    content(text, period, day, dusk)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    const DAY: &str = "// F\nfloat a = g.sun.w;\nfloat b = g.climate.x;\nfloat c = g.atmosphere.x;\nreturn a / b;\n";
++    /// A stand-in digest. The host passes its real SHA-256.
++    fn sum(b: &[u8]) -> String {
++        format!("{:064x}", b.iter().fold(7u128, |h, &x| (h ^ u128::from(x)).wrapping_mul(0x100000001b3)))
++    }
++    fn line(p: u8, text: &str) -> String {
++        let base = if p == 0 { DAY.to_owned() } else { dusk_of(DAY) };
++        format!("{p}\t{}\t{}\t{}\t/x.metal", sum(base.as_bytes()), sum(text.as_bytes()), sum(dusk_of(text).as_bytes()))
++    }
++    fn go(text: &str, p: u8, list: &str) -> Result<Evidence, String> {
++        admit(text, &sum(text.as_bytes()), p, DAY, &dusk_of(DAY), list, sum)
++    }
++
++    #[test]
++    fn options_are_explicit() {
++        assert_eq!((period(Some("0".into())), period(Some("1".into()))), (Ok(0), Ok(1)));
++        for bad in [None, Some(""), Some("2"), Some("00"), Some("01"), Some("+1"), Some(" 1"), Some("dusk")] {
++            assert!(period(bad.map(OsString::from)).is_err(), "{bad:?}");
++        }
++        assert_eq!((flag("X", None), flag("X", Some("0".into())), flag("X", Some("1".into()))), (Ok(false), Ok(false), Ok(true)));
++        for bad in ["", "2", "true", "on", " 1"] { assert!(flag("X", Some(bad.into())).is_err(), "{bad}"); }
++    }
++    #[test]
++    fn both_periods_and_edited_candidates_pass() {
++        let edited = DAY.replace("return a / b;", "return a * 0.0f + 0.24f; // was g.sun.w");
++        for text in [DAY.to_owned(), edited] {
++            let list = [HEADER.to_owned(), line(0, &text), line(1, &dusk_of(&text))].join("\n");
++            for (p, t, live) in [(0, text.clone(), [1; 3]), (1, dusk_of(&text), [0; 3])] {
++                assert_eq!(go(&t, p, &list), Ok(Evidence { live, sites: 3, kept: 3 }));
++                assert_eq!(go(&t, p, &format!("{list}\n")), go(&t, p, &list));
++                assert!(go(&t, 1 - p, &list).unwrap_err().contains("registered for period"));
++            }
++        }
++    }
++    #[test]
++    fn content_overrules_a_wrong_label() {
++        // Registered with matching digests, but under the other period.
++        let dusk = dusk_of(DAY);
++        for (p, text) in [(1, DAY), (0, dusk.as_str())] {
++            let e = go(text, p, &[HEADER.to_owned(), line(p, text)].join("\n")).unwrap_err();
++            assert!(e.contains("live globals"), "{e}");
++        }
++        // One frozen line among live ones, and one live line among frozen ones.
++        let half = DAY.replace("float a = g.sun.w;", "float a = 0.24f;\nfloat d = g.sun.w;");
++        assert!(content(&half, 0, DAY, &dusk).unwrap_err().contains("frozen line"));
++        // The same generic line beside its live original is ordinary code.
++        assert!(content(&format!("{DAY}float a = 0.24f;\n"), 0, DAY, &dusk).is_ok());
++        assert!(content(&format!("{dusk}float d = g.climate.x;\n"), 1, DAY, &dusk).is_err());
++        // Comments do not count as code, in either direction.
++        assert!(content(&format!("{dusk}/* g.sun.w */ // g.climate.x\n"), 1, DAY, &dusk).is_ok());
++        assert!(content("// g.sun.w g.climate.x g.atmosphere.x\n", 0, DAY, &dusk).is_err());
++        assert!(content("x = 1.0;", 1, DAY, &dusk).unwrap_err().contains("origin unknown"));
++    }
++    #[test]
++    fn damaged_lists_admit_nothing() {
++        let good = line(0, DAY);
++        for bad in [String::new(), good.clone(), HEADER.into(), format!("{HEADER}\n{good}\n{good}"),
++            format!("{HEADER}\n{good}\n\n"), format!("{HEADER}\n{good}\tx"), format!("{HEADER}\r\n{good}"),
++            format!("{HEADER}\n{}", good.replacen('0', "2", 1)), format!("{HEADER}\n{}", good.replace("/x", "x")),
++            format!("{HEADER}\n{good}\nbroken"),
++            format!("{HEADER}\n{}", good.replace(&sum(dusk_of(DAY).as_bytes()), &"0".repeat(64)))] {
++            assert!(go(DAY, 0, &bad).is_err(), "{bad}");
++        }
++        let other = good.split('\t').enumerate().map(|(i, c)| if i == 1 { "f".repeat(64) } else { c.into() }).collect::<Vec<_>>().join("\t");
++        assert!(go(DAY, 0, &format!("{HEADER}\n{other}")).unwrap_err().contains("another F"));
++        assert!(go(DAY, 0, &format!("{HEADER}\n{good}")).is_ok());
++    }
++    #[test]
++    fn comments_are_removed_exactly() {
++        assert_eq!(code("a/b//c\nd/*e\nf*/g/"), "a/b\nd g/");
++        assert_eq!((code("/*x"), code("//"), code("/**/")), (" ".into(), String::new(), " ".into()));
++    }
++}
+--- a/graphics/src/apple/pipeline.rs
++++ b/graphics/src/apple/pipeline.rs
+@@ -5,6 +5,9 @@
+ #[cfg(all(test,target_os="macos"))]
+ #[path = "mac_multi.rs"]
+ pub(super) mod mac_multi;
++#[cfg(all(test,target_os="macos"))]
++#[path = "mac_period.rs"]
++pub(super) mod mac_period;
+ pub(super) const COLOR: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm_sRGB;
+ pub(super) const DEPTH: MTLPixelFormat = MTLPixelFormat::Depth32Float;
+ pub(super) const CLOUD: MTLPixelFormat = MTLPixelFormat::RGBA16Float;
+@@ -469,24 +472,95 @@
+         .map_err(|e| format!("{vs} + {fs}: {e}"))
+ }
+ #[cfg(all(test,target_os="macos"))]
++const F231:[&str;2]=[include_str!("bench219/F/daylight.metal"),include_str!("bench219/F/clear_dusk.metal")];
++/// Never defaulted: a missing or misspelled period stops the test.
++#[cfg(all(test,target_os="macos"))]
++pub(super) fn period231()->u8 {
++    mac_period::period(std::env::var_os("SKYARC_PERIOD")).unwrap_or_else(|e|panic!("{e}"))
++}
++/// Refuses a facade library of the wrong or an unknown period before Metal compiles it.
++#[cfg(all(test,target_os="macos"))]
++fn admit231(name:&str,text:&str,sha:&str,period:u8){
++    let path=std::env::var("MAC_LINEAGE").unwrap_or_else(|e|panic!("MAC_PERIOD {name}: MAC_LINEAGE: {e}"));
++    assert!(path.starts_with('/'),"MAC_PERIOD {name}: MAC_LINEAGE must be absolute");
++    let list=std::fs::read_to_string(&path).unwrap_or_else(|e|panic!("MAC_PERIOD {name}: {path}: {e}"));
++    let found=mac_period::admit(text,sha,period,F231[0],F231[1],&list,source_digest::sha256_hex)
++        .unwrap_or_else(|e|panic!("MAC_PERIOD {name}: {e}"));
++    let [a,b,c]=found.live;
++    eprintln!("MAC_PERIOD,{name},{period},{sha},{},{a},{b},{c},{},{}",source_digest::sha256_hex(list.as_bytes()),found.kept,found.sites);
++}
++#[cfg(all(test,target_os="macos"))]
++#[test]
++fn mac_period_real_sources(){
++    let hex=source_digest::sha256_hex;
++    let [day,dusk]=F231;
++    assert_eq!(mac_period::dusk_of(day),dusk);
++    let line=|p:u8,text:&str|format!("{p}\t{}\t{}\t{}\t/x.metal",hex(F231[usize::from(p)].as_bytes()),hex(text.as_bytes()),hex(mac_period::dusk_of(text).as_bytes()));
++    let go=|text:&str,p:u8,rows:&[String]|{
++        let list=format!("{}\n{}\n",mac_period::HEADER,rows.join("\n"));
++        mac_period::admit(text,&hex(text.as_bytes()),p,day,dusk,&list,hex)
++    };
++    for (p,text,other) in [(0u8,day,dusk),(1,dusk,day)] {
++        let both=[line(p,text),line(1-p,other)];
++        let found=go(text,p,&both).unwrap();
++        assert!(found.sites>0 && found.kept==found.sites);
++        assert_eq!(found.live.iter().all(|&n|n>0),p==0);
++        // The other period's library: honest row, false row, no row, two rows.
++        assert!(go(other,p,&both).unwrap_err().contains("registered for period"));
++        assert!(go(other,p,&[line(p,other)]).unwrap_err().contains("live globals"));
++        assert!(go(text,p,&both[1..]).unwrap_err().contains("not registered"));
++        assert!(go(text,p,&[line(p,text),line(p,text)]).unwrap_err().contains("repeated"));
++    }
++    // One line of a daylight library frozen, and one line of a dusk library live.
++    let site=day.lines().map(str::trim).find(|l|l.ends_with("= g.sun.w;")).expect("site");
++    let half=day.replace(site,&mac_period::dusk_of(site));
++    assert!(half!=day && go(&half,0,&[line(0,&half)]).unwrap_err().contains("frozen line"));
++    let half=format!("{dusk}\n{site}\n");
++    assert!(go(&half,1,&[line(1,&half)]).unwrap_err().contains("live globals"));
++}
++/// Every library in MAC_LINEAGE passes in its period and is refused in the other. No GPU.
++#[cfg(all(test,target_os="macos"))]
++#[test]
++#[ignore = "reads the files listed in MAC_LINEAGE"]
++fn mac_lineage_files(){
++    let hex=source_digest::sha256_hex;
++    let list=std::fs::read_to_string(std::env::var("MAC_LINEAGE").unwrap()).unwrap();
++    let mut seen=[0;2];
++    for row in list.lines().skip(1){
++        let c:Vec<&str>=row.split('\t').collect();
++        let text=std::fs::read_to_string(c[4]).unwrap();
++        assert_eq!(hex(text.as_bytes()),c[2],"{}",c[4]);
++        let p:u8=c[0].parse().unwrap();
++        for q in 0..2u8 {
++            let r=mac_period::admit(&text,c[2],q,F231[0],F231[1],&list,hex);
++            assert_eq!(r.is_ok(),p==q,"{} in period {q}: {r:?}",c[4]);
++            // The code alone decides the same.
++            assert_eq!(mac_period::content(&text,q,F231[0],F231[1]).is_ok(),p==q,"{}",c[4]);
++        }
++        seen[usize::from(p)]+=1;
++    }
++    assert!(seen[0]>0 && seen[1]>0);
++    eprintln!("MAC_LINEAGE_OK,{},{}",seen[0],seen[1]);
++}
++#[cfg(all(test,target_os="macos"))]
+ type Extra231=(&'static str,u8,&'static str,Pipe);
+ #[cfg(all(test,target_os="macos"))]
+ fn extra231(d:&DeviceRef,base:&LibraryRef,src:&str,rt:bool)->Result<Option<Extra231>,String>{
+     use std::env::var_os;
+     let Some((mode,choice))=request5(var_os("SKYARC_LAB_GATE"), var_os("SKYARC_CONTROL"))? else{return Ok(None)};
+     if !rt || mode=="F" {return Ok(None)}
+-    let period=std::env::var("SKYARC_PERIOD").unwrap();
+-    let (base_src,profile)=match period.as_str(){
+-      "0"=>(include_str!("bench219/F/daylight.metal"),2u8),
+-      "1"=>(include_str!("bench219/F/clear_dusk.metal"),3u8),
+-      _=>panic!("bad period")
+-    };
++    let period=period231();
++    let (base_src,profile)=(F231[usize::from(period)],2+period);
+     if src!=base_src {return Ok(None)}
+     if var_os("MAC_MULTI").is_some() {return Ok(None)} // see multi231
++    // Here, not at the first page, so a run without any candidate page fails too.
++    let rule=std::env::var("MAC_RULE").unwrap();
++    assert!(super::scene::material_rule(&rule,false).is_some(),"MAC_RULE must be set or cleanfb, not {rule:?}");
+     let path=std::env::var("MAC_SOURCE").unwrap();
+     let txt=std::fs::read_to_string(path).map_err(|e|e.to_string())?;
+     let sha=source_digest::sha256_hex(txt.as_bytes());
+     assert_eq!(std::env::var("MAC_DIGEST").unwrap(),sha);
++    admit231("single",&txt,&sha,period);
+     let hex:&'static str=Box::leak(sha.into_boxed_str());
+     let name=std::env::var("MAC_ENTRY").unwrap();
+     assert!(matches!(name.as_str(),"facade_fs"|"n01_facade_fs"));
+@@ -526,16 +600,18 @@
+     let Some(path)=var_os("MAC_MULTI") else{return Ok(None)};
+     let Some((mode,choice))=request5(var_os("SKYARC_LAB_GATE"), var_os("SKYARC_CONTROL"))? else{return Ok(None)};
+     if !rt || mode=="F" {return Ok(None)}
+-    let (base_src,profile)=match std::env::var("SKYARC_PERIOD").unwrap().as_str(){
+-      "0"=>(include_str!("bench219/F/daylight.metal"),2u8),
+-      "1"=>(include_str!("bench219/F/clear_dusk.metal"),3u8),
+-      _=>panic!("bad period")
+-    };
++    let period=period231();
++    let (base_src,profile)=(F231[usize::from(period)],2+period);
+     if src!=base_src {return Ok(None)}
+     assert_eq!(choice,"ALT","MAC_MULTI needs SKYARC_CONTROL=ALT");
+     for key in mac_multi::SINGLE {assert!(var_os(key).is_none(),"{key} must be unset with MAC_MULTI");}
+     let path=path.into_string().expect("MAC_MULTI is not UTF-8");
+     let plan=mac_multi::open(&path,source_digest::sha256_hex).unwrap_or_else(|e|panic!("MAC_MULTI: {e}"));
++    // All libraries are admitted before the first one is compiled.
++    for (i,text) in plan.libraries.iter().enumerate(){
++        let r=plan.rules.iter().find(|r|r.library==i).unwrap();
++        admit231(r.name,text,r.sha,period);
++    }
+     let libraries:Vec<Library>=plan.libraries.iter().enumerate().map(|(i,text)|
+         d.new_library_with_source(text,&CompileOptions::new())
+             .unwrap_or_else(|e|panic!("MAC_MULTI library {i}: {e}"))).collect();
+--- a/graphics/src/apple/review.rs
++++ b/graphics/src/apple/review.rs
+@@ -830,24 +830,26 @@
+         Err(env::VarError::NotPresent)|Ok("0")=>false,Ok("1")=>true,_=>panic!("sequence flag"),
+     };
+     assert!(!sequence || sequence_ok(&pts,warm,reps),"sequence: consecutive points, warm=0, reps=1");
+-    assert!(warm >= 1 || capture || sequence);
++    assert!(warm_ok(warm,capture,sequence),"timing needs SKYARC_WARM>=2");
+     let head=sequence.then(||pts[0]);
+     eprintln!("MAC_Q2 target={} desktop=true pid={} read={} warm={} reps={}",std::env::consts::OS,std::process::id(),capture,warm,reps);
+-    let period:u8=env::var("SKYARC_PERIOD").map_or(0,|v|v.parse().unwrap());
++    let period=super::pipeline::period231();
++    let defer=super::pipeline::mac_period::flag("MAC_DEFER",env::var_os("MAC_DEFER")).unwrap_or_else(|e|panic!("{e}"));
++    eprintln!("MAC_OPTIONS,{period},{},{}",u8::from(defer),u8::from(sequence));
+     assert!((1..=32).contains(&reps) && warm<=8 && period<=1);
+     let mut log=fs::File::create(dir.join("observed.csv")).unwrap();
+-    writeln!(log,"serial,t,rep,role,library,origin,sha,rt,planar,uploads,charged,eye_x,eye_y,eye_z,px,py,pz,cpu_ms,gpu_start,gpu_end,gpu_ms,heat,allocated").unwrap();
++    writeln!(log,"serial,t,rep,role,library,origin,sha,rt,planar,uploads,charged,eye_x,eye_y,eye_z,px,py,pz,cpu_ms,gpu_start,gpu_end,gpu_ms,heat,allocated,heat_before,read_blits").unwrap();
+     let mode=env::var("SKYARC_LAB_GATE").expect("explicit host route");
+     let control=env::var("SKYARC_CONTROL").expect("explicit experiment name");
+     assert!(valid_pair4(&mode,&control));
+     assert!(period<=1 && !super::mobile_profile());
+     fs::write(dir.join("EXPERIMENT.txt"),format!("macOS desktop period {period}; host library F, route {mode}/{control}. Read routes.csv, draws.csv and log together.")).unwrap();
+     let mut enc=std::io::BufWriter::new(fs::File::create(dir.join("draws.csv")).unwrap());
+-    writeln!(enc,"serial,rep,page,first_index,end_index,index_bytes,alternate").unwrap();
++    writeln!(enc,"serial,rep,page,first_index,end_index,index_bytes,alternate,role").unwrap();
+     let mut active=fs::File::create(dir.join("routes.csv")).unwrap();
+     writeln!(active,"serial,rep,role,mode,library,shader,pages,active_draws,page_switches,drawn_switches,control,facade_binds").unwrap();
+     let mut multi=std::io::BufWriter::new(fs::File::create(dir.join("multi.csv")).unwrap());
+-    writeln!(multi,"serial,rep,page,slot,name,digest,mask,draws,indices,role,reason,uniform,bind_switch,draw_switch,clean,clean_ns").unwrap();
++    writeln!(multi,"serial,rep,page,slot,name,digest,mask,draws,indices,role,reason,uniform,bind_switch,draw_switch,clean,clean_ns,bound").unwrap();
+     let args=vec!["--experiment219".to_string(),"F".to_string()];
+     lab::init(&args,true);
+     assert_eq!(lab::arm(),lab::Arm::F);
+@@ -875,7 +877,7 @@
+                     s.encode(&d,cmd,&targets,&v,Some(&flight),true);
+                     cmd.commit();cmd.wait_until_completed();assert_eq!(cmd.status(),MTLCommandBufferStatus::Completed);
+                     let state=super::scene::retire231();
+-                    assert_eq!((state.frames,state.pages,state.bindings),(1,22,22));
++                    assert_eq!((state.frames,state.pages,state.bindings),(1,22,state.expected_binds()));
+                     assert!(!s.streaming());
+                     record(0,0,0.); // drain stage samples, a no-op unless counters are enabled
+                     let (uploads,bytes)=s.uploaded();
+@@ -885,6 +887,7 @@
+             for rep in 0..(warm+reps) {
+                 objc::rc::autoreleasepool(||{
+                     super::scene::arm231(&mode,capture && rep>=warm);
++                    let heat_before=thermal_state();
+                     let begin=Instant::now();
+                     let cmd=q.new_command_buffer();
+                     s.encode(&d,cmd,&targets,&v,Some(&flight),true);
+@@ -897,7 +900,8 @@
+                     let id=s.experiment218.library;
+                     let state=super::scene::retire231();
+                     assert_eq!(state.frames,1);
+-                    assert_eq!((state.pages,state.bindings),(22,22));
++                    assert_eq!(state.defer,defer);
++                    assert_eq!((state.pages,state.bindings),(22,state.expected_binds()));
+                     assert_eq!(state.profile!=0,control!="F");
+                     if state.profile!=0 {assert_eq!(state.profile,id);}
+                     {
+@@ -912,6 +916,7 @@
+                         let mine=state.trace.iter().filter(|t|t.0==r.page);
+                         assert!(mine.clone().all(|t|t.4==(r.slot!=0)));
+                         assert_eq!(mine.count(),r.draws);
++                        assert_eq!(r.bound,!defer || r.draws>0);
+                     }
+                     if state.plan.is_empty() {
+                         assert_eq!(state.rows.iter().filter(|r|r.bind_switch).count(),state.switches);
+@@ -921,23 +926,22 @@
+                     }
+                     for r in &state.rows {
+                         let digest=if r.slot==0 {lab::lib_sha(id)} else {r.digest};
+-                        writeln!(multi,"{serial},{rep},{},{},{},{digest},{:x},{},{},{role},{},{},{},{},{},{}",r.page,r.slot,r.name,r.mask,r.draws,r.indices,
+-                            r.reason,u8::from(r.uniform),u8::from(r.bind_switch),u8::from(r.draw_switch),r.clean,r.clean_ns).unwrap();
++                        writeln!(multi,"{serial},{rep},{},{},{},{digest},{:x},{},{},{role},{},{},{},{},{},{},{}",r.page,r.slot,r.name,r.mask,r.draws,r.indices,
++                            r.reason,u8::from(r.uniform),u8::from(r.bind_switch),u8::from(r.draw_switch),r.clean,r.clean_ns,u8::from(r.bound)).unwrap();
+                     }
+                     for (page,lo,hi,bytes,alt) in state.trace{
+-                        writeln!(enc,"{serial},{rep},{page},{lo},{hi},{bytes},{}",u8::from(alt)).unwrap();
++                        writeln!(enc,"{serial},{rep},{page},{lo},{hi},{bytes},{},{role}",u8::from(alt)).unwrap();
+                     }
+                     assert_eq!(id,2+period);
+                     assert_eq!(lab::actual_for(id),"F");
+                     assert!(s.supports_rt()&&!s.streaming()&&!s.experiment218.hidden_sea);
+                     let (uploads,bytes)=s.uploaded();
+-                    let heat:isize=unsafe{
+-                        let info:*mut objc::runtime::Object=msg_send![objc::class!(NSProcessInfo), processInfo];
+-                        msg_send![info, thermalState]
+-                    };
++                    let heat=thermal_state();
+                     let alloc=d.current_allocated_size();
+                     let p=v.pose.p;
+-                    writeln!(log,"{serial},{t:.7},{rep},{role},{id},{},{},true,{},{uploads},{bytes},{},{},{},{},{},{},{elapsed:.6},{start:.9},{end:.9},{:.6},{heat},{alloc}",lab::lib_origin(id),lab::lib_sha(id),s.planar_encoded,eye.x,eye.y,eye.z,p.x,p.y,p.z,1000.*(end-start)).unwrap();
++                    writeln!(log,"{serial},{t:.7},{rep},{role},{id},{},{},true,{},{uploads},{bytes},{},{},{},{},{},{},{elapsed:.6},{start:.9},{end:.9},{:.6},{heat},{alloc},{heat_before},{}",lab::lib_origin(id),lab::lib_sha(id),s.planar_encoded,eye.x,eye.y,eye.z,p.x,p.y,p.z,1000.*(end-start),u8::from(read.is_some())).unwrap();
++                    // After the row, so a refused frame can still be inspected.
++                    assert!(settled(role,sequence,uploads,bytes),"timed frame {serial}/{rep} uploaded {uploads}, {bytes} bytes");
+                     if sequence {
+                         let tick=flight.cur().tick as usize;
+                         assert_eq!(tick,2+4*(serial-1),"Nora clock");
+@@ -954,6 +958,29 @@
+     });
+ }
+ 
++fn thermal_state()->isize {
++    unsafe{
++        let info:*mut objc::runtime::Object=msg_send![objc::class!(NSProcessInfo), processInfo];
++        msg_send![info, thermalState]
++    }
++}
++/// Fixed timing discards at least two frames per point. A sequence has its own gate.
++fn warm_ok(warm:usize,capture:bool,sequence:bool)->bool {capture || sequence || warm>=2}
++/// A fixed timed frame must not stream. Reads and sequences may, and report it.
++fn settled(role:&str,sequence:bool,uploads:u32,bytes:u64)->bool {
++    role!="time" || sequence || (uploads,bytes)==(0,0)
++}
++#[test]
++fn mac_timing_gates(){
++    assert!(warm_ok(2,false,false) && warm_ok(8,false,false) && warm_ok(0,true,false) && warm_ok(0,false,true));
++    assert!(!warm_ok(0,false,false) && !warm_ok(1,false,false));
++    assert!(settled("time",false,0,0));
++    for (uploads,bytes) in [(1,0),(0,1),(3,4096)] {
++        assert!(!settled("time",false,uploads,bytes));
++        assert!(settled("time",true,uploads,bytes) && settled("warm",false,uploads,bytes) && settled("read",false,uploads,bytes));
++    }
++}
++
+ pub(super) fn valid_pair4(mode:&str,control:&str)->bool {
+     matches!((mode,control),("F","F")|("P1B","TRUE"|"COPY"|"FC"|"ALT"))
+ }
+@@ -961,8 +988,8 @@
+ fn strict_labels_5(){
+     assert!(valid_pair4("F","F"));
+     for p in ["F","P1B","","missing","x"] {
+-        for c in ["","A","F","TRUE","FC","COPY","HLP","none","f"] {
+-            let expected=(p=="F" && c=="F") || (p=="P1B" && ["TRUE","COPY","FC"].contains(&c));
++        for c in ["","A","F","TRUE","FC","COPY","ALT","HLP","none","f"] {
++            let expected=(p=="F" && c=="F") || (p=="P1B" && ["TRUE","COPY","FC","ALT"].contains(&c));
+             assert_eq!(valid_pair4(p,c),expected);
+             let req=super::pipeline::request5(Some(p.into()),Some(c.into()));
+             if expected {assert_eq!(req.unwrap().unwrap(),(p.to_owned(),c.to_owned()));}else{assert!(req.is_err());}
+@@ -970,12 +997,16 @@
+     }
+ 
+     use super::{pipeline::request5,scene::{arm231,retire231}};
++    assert!(valid_pair4("P1B","ALT") && request5(Some("P1B".into()),Some("ALT".into())).is_ok());
++    for (p,c) in [("F","ALT"),("ALT","ALT"),("P1B","alt"),("P1B","ALT ")] {
++        assert!(!valid_pair4(p,c) && request5(Some(p.into()),Some(c.into())).is_err());
++    }
+     assert_eq!(request5(None,None).unwrap(),None);
+     assert!(request5(None,Some("F".into())).is_err());
+     assert!(request5(Some("F".into()),None).is_err());
+     use std::os::unix::ffi::OsStringExt;
+     assert!(request5(Some("F".into()),Some(std::ffi::OsString::from_vec(vec![255]))).is_err());
+-    let csv=include_str!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/maclab/r3a-fc/draws.csv");
++    let csv=include_str!("mac_label_draws.csv");
+     for (s,n)in [(211,51),(325,36),(490,21),(565,21),(610,24)] {
+         for extra in [false,true]{
+             arm231(if extra{"P1B"}else{"F"},true);
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -2513,6 +2513,8 @@
+ pub(super) struct Lab231 {
+     mode: String,
+     capture: bool,
++    /// MAC_DEFER=1: a facade page binds at its first real draw, not before.
++    pub defer: bool,
+     pub uses: usize,
+     pub switches: usize,
+     pub drawn_switches: usize,
+@@ -2535,7 +2537,8 @@
+     assert!(matches!(mode,"F"|"P1B"));
+     LAB.with(|a|{
+         assert!(a.borrow().is_none());
+-        *a.borrow_mut()=Some(Lab231{mode:mode.to_string(),capture,uses:0,bindings:0,switches:0,drawn_switches:0,pages:0,
++        *a.borrow_mut()=Some(Lab231{mode:mode.to_string(),capture,
++            defer:super::pipeline::mac_period::flag("MAC_DEFER",std::env::var_os("MAC_DEFER")).unwrap_or_else(|e|panic!("{e}")),uses:0,bindings:0,switches:0,drawn_switches:0,pages:0,
+             frames:0,trace:Vec::with_capacity(1024),source:"",profile:0,plan:"",rows:Vec::with_capacity(22)});
+     });
+ }
+@@ -2572,18 +2575,18 @@
+                 e.set_render_pipeline_state(town);
+                 subset(m,e,&m.scenery,&select);continue
+             }
+-            let (nv,n31,vc,ic,mask,same,n37,nglass)=m.packed231;
++            let (nv,n31,vc,ic,mask,same,panes,walls)=m.packed231;
+             assert!(nv>0);
+             use super::{geometry::mac_clean::Choice,pipeline::mac_multi::{pick,Row}};
+             let (slot,reason)=match multi {
+                 Some(p)=>pick(&p.rules,mask,same),
+                 None if !extra=>(0,"base"),
+-                None if route_mac(mask,same,n37,nglass,nv,Choice::takes(m.clean231))=>(1,"single"),
++                None if route_mac(mask,same,Choice::takes(m.clean231))=>(1,"single"),
+                 None=>(0,"rule"),
+             };
+             let alt=slot!=0;
+             if measured && r.capture {
+-                eprintln!("MAC_PAGE,{page},{nv},{n31},{vc},{ic},{mask:x},{same},{n37},{nglass},{}",u8::from(alt));
++                eprintln!("MAC_PAGE,{page},{nv},{n31},{vc},{ic},{mask:x},{same},{panes},{walls},{}",u8::from(alt));
+             }
+             if measured && r.capture {
+                 eprintln!("LAB_ROUTE,{page},{nv},{n31},{vc},{ic},{},{},{}",m.len,m.main_index_bytes219(),u8::from(alt));
+@@ -2594,13 +2597,21 @@
+                 (n,Some(p))=>{let n=usize::from(n)-1;(&p.pipes[n],p.rules[n].name,p.rules[n].sha)},
+                 (_,None)=>{let o=pipes.option231.as_ref().unwrap();(&o.3,"single",o.2)},
+             };
+-            e.set_render_pipeline_state(chosen);
+-            r.binding5(&mut prev,alt);
++            let mut bound_here=!r.defer;
++            if bound_here {
++                e.set_render_pipeline_state(chosen);
++                r.binding5(&mut prev,alt);
++            }
+             let split=false;
+             let (mut draws,mut indices)=(0usize,0u64);
+             let mut emit=|ix:Range<u32>| {
+                 if ix.is_empty(){return}
+                 assert!(ix.start%3==0 && ix.end%3==0 && ix.end<=m.len);
++                if !bound_here {
++                    e.set_render_pipeline_state(chosen);
++                    r.binding5(&mut prev,alt);
++                    bound_here=true;
++                }
+                 m.draw(e,ix.clone());
+                 draws+=1;indices+=ix.len() as u64;
+                 r.draw5(&mut last_draw,alt);
+@@ -2614,11 +2625,11 @@
+                 } else {ix.end=t.far.end;}
+             }
+             emit(ix);
+-            let bind_switch=bound.replace(slot).is_some_and(|s|s!=slot);
++            let bind_switch=bound_here && bound.replace(slot).is_some_and(|s|s!=slot);
+             let draw_switch=draws>0 && drawn.replace(slot).is_some_and(|s|s!=slot);
+             if measured {
+                 let (clean,clean_ns)=Choice::label(m.clean231);
+-                r.rows.push(Row{page,slot,name,digest,reason,mask,uniform:same,draws,indices,bind_switch,draw_switch,clean,clean_ns});
++                r.rows.push(Row{page,slot,name,digest,reason,mask,uniform:same,draws,indices,bind_switch,draw_switch,clean,clean_ns,bound:bound_here});
+             }
+         }
+         assert_eq!(r.pages,22);
+@@ -2631,6 +2642,10 @@
+ 
+ #[cfg(all(test,target_os="macos"))]
+ impl Lab231 {
++    /// Every facade page binds once. With MAC_DEFER=1 only the drawn ones do.
++    pub(super) fn expected_binds(&self)->usize {
++        if self.defer {self.rows.iter().filter(|r|r.draws>0).count()} else {22}
++    }
+     pub(super) fn reset5(&mut self){
+         self.uses=0; self.bindings=0; self.switches=0; self.drawn_switches=0;
+         self.pages=0; self.profile=0; self.source=""; self.trace.clear();
+@@ -2646,16 +2661,27 @@
+     }
+ }
+ 
++/// None refuses the name, extra231 checks it once. lowglass, wall and noglass were removed: they read the
++/// wall count as glass and the count of material 37 as walls.
+ #[cfg(all(test,target_os="macos"))]
+-fn route_mac(mask:u128,same:bool,n37:usize,glass:usize,nv:usize,clean:bool)->bool {
++pub(super) fn material_rule(rule:&str,clean:bool)->Option<bool> {
++    match rule {"set"=>Some(true),"cleanfb"=>Some(clean),_=>None}
++}
++#[cfg(all(test,target_os="macos"))]
++#[test]
++fn mac_rule_names(){
++    for clean in [false,true] {
++        assert_eq!((material_rule("set",clean),material_rule("cleanfb",clean)),(Some(true),Some(clean)));
++        for bad in ["lowglass","wall","noglass","","SET","set ","cleanfb2"] {assert_eq!(material_rule(bad,clean),None,"{bad}");}
++    }
++}
++#[cfg(all(test,target_os="macos"))]
++fn route_mac(mask:u128,same:bool,clean:bool)->bool {
+     static RULE:std::sync::OnceLock<(String,u128,u128)>=std::sync::OnceLock::new();
+     let (rule,allow,include)=RULE.get_or_init(||{
+         let get=|key|u128::from_str_radix(&std::env::var(key).unwrap(),16).unwrap();
+         (std::env::var("MAC_RULE").unwrap(),get("MAC_ALLOW"),get("MAC_ANY"))
+     });
+     if !same || mask==0 || (mask & !*allow)!=0 || (*include!=0 && (mask & *include)==0) {return false}
+-    match rule.as_str(){
+-       "set"=>true, "lowglass"=>glass*5<nv,"wall"=>n37>0,"noglass"=>glass==0,"cleanfb"=>clean,
+-       _=>panic!("bad material rule")
+-    }
+-}
++    material_rule(rule,clean).expect("MAC_RULE")
++}

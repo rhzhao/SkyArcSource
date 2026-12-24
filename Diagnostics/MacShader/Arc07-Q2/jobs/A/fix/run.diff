@@ -1,0 +1,37 @@
+--- r2/run.sh
++++ fix/run.sh
+@@ -1,15 +1,23 @@
+ #!/bin/zsh
+-# MAIN THREAD ONLY, in a free compile window. CPU compilers, no GPU, cargo or device.
+-# Not run by A in r2. Writes this folder only.
++# MAIN THREAD ONLY, in a free compile window: the ten CPU checks that failed in
++# jobs/A/r2. CPU clang only. No GPU, cargo, Metal compile or generation.
++# Reads jobs/A/r2, writes jobs/A/fix/{tmp,out}.   ./run.sh [parallel checks, default 5]
+ set -uo pipefail
+ cd "${0:A:h}"; mkdir -p tmp out; export TMPDIR="$PWD/tmp"
+-R=/Volumes/SkyArcStorage/Library/SkyArc/Rust/rustup/toolchains/stable-aarch64-apple-darwin/bin/rustc
+-python3 -B gen.py > out/gen.log && shasum -a 256 -c metal.sha256 > out/sha.log || exit 1
+-pids=(); names=()
+-go() { local n=$1; shift; "$@" > out/$n.log 2>&1 & pids+=($!); names+=($n) }
+-for l in daylight clear_dusk; do for c in H O G P W; do go semantics-$c-$l python3 -B semantics.py $c $l; done; done
+-go native python3 -B native.py 6
+-go contract zsh -c "python3 -B contract.py && $R --edition=2021 -O contract.rs -o tmp/contract && tmp/contract tmp/materials.bin slots"
+-bad=0
+-for i in {1..$#pids}; do if wait $pids[$i]; then echo "ok $names[$i]"; else echo "FAILED $names[$i], see out/$names[$i].log"; bad=1; fi; done
++N=${1:-5}; [[ $N == <1-10> ]] || { echo "parallel checks must be 1 to 10"; exit 2 }
++(cd ../r2 && shasum -a 256 -c metal.sha256 && shasum -a 256 -c "$OLDPWD/inputs.sha256") > out/inputs.log 2>&1 || { echo "r2 inputs changed, see out/inputs.log"; exit 1 }
++python3 -B semantics.py --static > out/static.log 2>&1 || { echo "static check failed, see out/static.log"; exit 1 }
++pids=(); names=(); bad=0
++halt() { trap - INT TERM HUP; (( $#pids )) && kill -TERM $pids 2>/dev/null; wait; exit 130 }
++trap halt INT TERM HUP
++flush() {
++  local i
++  for i in {1..$#pids}; do if wait $pids[$i]; then echo "ok $names[$i]"; else echo "FAILED $names[$i], see out/$names[$i].log"; bad=1; fi; done
++  pids=(); names=()
++}
++for l in daylight clear_dusk; do for c in H O G P W; do
++  python3 -B semantics.py $c $l > out/semantics-$c-$l.log 2>&1 & pids+=($!); names+=(semantics-$c-$l)
++  if (( $#pids == N )); then flush; fi
++done; done
++(( $#pids )) && flush
+ exit $bad

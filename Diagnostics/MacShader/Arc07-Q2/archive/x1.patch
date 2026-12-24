@@ -1,0 +1,72 @@
+--- a/graphics/src/apple/review.rs
++++ b/graphics/src/apple/review.rs
+@@ -824,19 +824,22 @@
+     assert!(!pts.is_empty() && pts.iter().all(|i|(1..=690).contains(i)) && pts.windows(2).all(|w|w[0]<w[1]));
+     let reps:usize=env::var("SKYARC_REPS").map(|x|x.parse::<usize>().unwrap()).unwrap_or(1);
+     let warm:usize=env::var("SKYARC_WARM").map(|x|x.parse::<usize>().unwrap()).unwrap_or(0);
+-    let capture=env::var("SKYARC_READ").map_or(true,|v|v=="1");
++    let capture=match env::var("SKYARC_READ").unwrap().as_str(){"0"=>false,"1"=>true,_=>panic!("read flag")};
++    assert!(!super::mobile_profile());
++    assert!(warm >= 1 || capture);
++    eprintln!("MAC_Q2 target={} desktop=true pid={} read={} warm={} reps={}",std::env::consts::OS,std::process::id(),capture,warm,reps);
+     let period:u8=env::var("SKYARC_PERIOD").map_or(0,|v|v.parse().unwrap());
+     assert!((1..=32).contains(&reps) && warm<=8 && period<=1);
+     let taps=match env::var("SKYARC_TAP").unwrap().as_str() {"yes"=>true,"no"=>false,_=>panic!("tap must be yes or no")};
+-    assert!(period==0 && capture && reps==1 && warm==0 && taps);
++    assert!(period==0 && (!taps || capture));
+     let kind=env::var("SKYARC_XFULL").expect("explicit diagnostic required");
+     assert!(matches!(kind.as_str(),"F"|"B"|"C"|"D"|"N"));
+-    assert_eq!(env::var("SKYARC_MOBILE_BUDGET").as_deref(),Ok("1"));
++    assert!(!super::mobile_profile());
+     let mut actual=fs::File::create(dir.join("switch.csv")).unwrap();
+-    writeln!(actual,"serial,variant,aux,resolve,mask,applied,src").unwrap();
++    writeln!(actual,"serial,rep,role,variant,aux,resolve,mask,applied,src").unwrap();
+     if taps {for name in ["main","planar"]{fs::create_dir(dir.join(name)).unwrap();}}
+     let mut log=fs::File::create(dir.join("observed.csv")).unwrap();
+-    writeln!(log,"serial,t,rep,role,library,origin,sha,rt,planar,uploads,charged,eye_x,eye_y,eye_z,px,py,pz,cpu_ms,gpu_start,gpu_end,gpu_ms").unwrap();
++    writeln!(log,"serial,t,rep,role,library,origin,sha,rt,planar,uploads,charged,eye_x,eye_y,eye_z,px,py,pz,cpu_ms,gpu_start,gpu_end,gpu_ms,heat,allocated").unwrap();
+     let mode=env::var("SKYARC_LAB_GATE").unwrap();assert_eq!(mode,"F");
+     let mut enc=std::io::BufWriter::new(fs::File::create(dir.join("draws.csv")).unwrap());
+     writeln!(enc,"serial,rep,page,first_index,end_index,index_bytes,alternate").unwrap();
+@@ -865,7 +868,7 @@
+             let v=View{eye,vp,pose:flight.sample(),camera:0,period,quality:1,preview:false,map:false,rays:true};
+             for rep in 0..(warm+reps) {
+                 objc::rc::autoreleasepool(||{
+-                    super::scene::arm231(&mode,capture && rep>=warm);
++                    super::scene::arm231(&mode,true);
+                     let begin=Instant::now();
+                     let cmd=q.new_command_buffer();
+                     s.encode(&d,cmd,&targets,&v,Some(&flight),true);
+@@ -873,7 +876,7 @@
+                     let read=(capture && rep>=warm).then(||SampledFrame::take(&d,cmd,&targets,&dir,serial as u32,rep as u32));
+                     assert_eq!(mode,"F");
+                     assert!(s.planar_encoded);
+-                    let taps=taps.then(|| targets.inputs231().map(|(tag,t)| SampledFrame::pre231(&d,cmd,t,tag,&dir,serial as u32,rep as u32)));
++                    let taps=(taps && rep>=warm).then(|| targets.inputs231().map(|(tag,t)| SampledFrame::pre231(&d,cmd,t,tag,&dir,serial as u32,rep as u32)));
+                     let role=if rep<warm {"warm"} else if capture {"read"} else {"time"};
+                     cmd.commit();cmd.wait_until_completed();assert_eq!(cmd.status(),MTLCommandBufferStatus::Completed);
+                     let (start,end):(f64,f64)=unsafe{(msg_send![cmd,GPUStartTime],msg_send![cmd,GPUEndTime])};
+@@ -883,7 +886,7 @@
+                     let applied=targets.full_evidence(&kind);
+                     if kind!="F"{count+=1;} assert_eq!(applied,count);
+                     let source=if kind=="F"{lab::lib_sha(id)}else{"67d7530bbdff079d0ca16c2e3417426330bcc2d8aba77bb71e3a6c8ea53078c7"};
+-                    writeln!(actual,"{serial},{kind},{},{},{},{applied},{source}",matches!(kind.as_str(),"C"|"D"|"N"),matches!(kind.as_str(),"D"|"N"),matches!(kind.as_str(),"C"|"D")).unwrap();
++                    writeln!(actual,"{serial},{rep},{role},{kind},{},{},{},{applied},{source}",matches!(kind.as_str(),"C"|"D"|"N"),matches!(kind.as_str(),"D"|"N"),matches!(kind.as_str(),"C"|"D")).unwrap();
+                     assert_eq!(state.frames,1);
+                     if state.profile!=0 {assert_eq!(state.profile,id);}
+                     let key=if state.profile==0 {lab::lib_sha(id)} else {state.source};
+@@ -895,8 +898,13 @@
+                     assert_eq!(lab::actual_for(id),"F");
+                     assert!(s.supports_rt()&&!s.streaming()&&!s.experiment218.hidden_sea);
+                     let (uploads,bytes)=s.uploaded();
++                    let heat:isize=unsafe{
++                        let info:*mut objc::runtime::Object=msg_send![objc::class!(NSProcessInfo), processInfo];
++                        msg_send![info, thermalState]
++                    };
++                    let alloc=d.current_allocated_size();
+                     let p=v.pose.p;
+-                    writeln!(log,"{serial},{t:.7},{rep},{role},{id},{},{},true,{},{uploads},{bytes},{},{},{},{},{},{},{elapsed:.6},{start:.9},{end:.9},{:.6}",lab::lib_origin(id),lab::lib_sha(id),s.planar_encoded,eye.x,eye.y,eye.z,p.x,p.y,p.z,1000.*(end-start)).unwrap();
++                    writeln!(log,"{serial},{t:.7},{rep},{role},{id},{},{},true,{},{uploads},{bytes},{},{},{},{},{},{},{elapsed:.6},{start:.9},{end:.9},{:.6},{heat},{alloc}",lab::lib_origin(id),lab::lib_sha(id),s.planar_encoded,eye.x,eye.y,eye.z,p.x,p.y,p.z,1000.*(end-start)).unwrap();
+                     if let Some(r)=read {r.save();}
+                     if let Some(values)=taps { for tap in values {tap.save();} }
+                 });

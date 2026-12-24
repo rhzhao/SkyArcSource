@@ -1,0 +1,48 @@
+--- ../r2/check/driver.cpp	2026-12-22 15:51:55
++++ driver.cpp	2026-12-22 16:10:13
+@@ -38,6 +38,11 @@
+  q.hf=n;q.hc=q.paint;q.hd=i%5?U(0,1):0.f;q.hfp=U(.01f,.9f);q.flag=i%2;
+  if(i%8==0){q.optics_x=(float)(i/8%3-1);q.origin.w=(float)(i/24%2);}
+ }
++// glass_y() behind a far eye rounds the direction by up to about 1e-6. With the eye at 0 it stays within a few ulp of -0.04: count below, at, above.
++static void near_limit(const In&q,long*edge){
++ V r=metal::reflect(metal::normalize(V(q.ho-q.origin.xyz-q.eye.xyz)),q.hf);float at=-.04f;
++ if(r.y>=ulp(at,-4)&&r.y<=ulp(at,4))edge[r.y<at?0:r.y==at?1:2]++;
++}
+ static void wall(In&q,int i){
+  q.mode=1;q.ho=V{2000+U(-900,900),U(0,300),-2500+U(-900,900)};q.hr=unit();if(i%3)q.hr=metal::normalize(V{q.hr.x,-fabsf(q.hr.y)*.4f,q.hr.z});
+  q.hf=i%6?flat():unit();if(metal::dot(q.hf,q.hr)>0)q.hf=-q.hf;q.hd=U(.11f,1100);q.hdist=U(20,3200);q.hfp=i%2?U(.01f,.3f):U(.01f,4.f);
+@@ -56,7 +61,7 @@
+ 
+ int main(int c,char**v){
+  bool dusk=atoi(v[1]);int N=atoi(v[2]);std::string set=v[3];int helper=atoi(v[4]);
+- long all=0,diff=0,trace=0,byte=0,nfx=0,nfy=0,L[2][6]={},W[2][5]={};double worst=0;
++ long all=0,diff=0,trace=0,byte=0,nfx=0,nfy=0,lost=0,edge[3]={},L[2][6]={},W[2][5]={};double worst=0;
+  for(int k=5;k<c;k++)for(int i=0;i<N;i++){In q;base(q,i,dusk,(float)atof(v[k]));
+   if(set=="wide"){q.p.x+=U(-2500,2500);q.p.z+=U(-4500,4500);}
+   else if(set=="glint")glint(q);
+@@ -65,20 +70,21 @@
+   else if(set=="fp"){static const float f[]={.56f,.57f,.15f,.01f};q.dx=V{i%2?pick(f):U(.01f,.9f),0,0};q.dy=V{0,0,0};}
+   else if(set=="period")period(q,i);
+   else if(set=="glass_y")glass_y(q,i);
++  else if(set=="glass_ulp"){q.eye.xyz=V{0,0,0};glass_y(q,i);near_limit(q,edge);}
+   else if(set=="wall")wall(q,i);
+   else if(set=="wall_edge")wall_edge(q,i);
+   else if(set=="wall_period"){wall(q,i);period(q,i);q.night=i%7==0;}
+   else if(set=="sea")sea(q,i);
+-  else if(set!="glass"){fprintf(stderr,"unknown set\n");return 2;}
++  else if(set!="glass"&&set!="rest"){fprintf(stderr,"unknown set\n");return 2;}
+   if(i%7==0&&q.mode==0&&set!="ridge")near_aircraft(q);
+   g_miss=false;g_helper=false;Out x=ref(q);g_helper=helper==1;Out y=alt(q);g_helper=false;
+   all++;bool eq=true,fx=true,fy=true,lsb=false;
+   for(int j=0;j<4;j++){float a=x.c[j],b=y.c[j];eq&=!memcmp(&a,&b,4);fx&=(bool)std::isfinite(a);fy&=(bool)std::isfinite(b);
+    if(std::isfinite(a)&&std::isfinite(b)){double e=fabs((double)a-(double)b);if(e>worst)worst=e;lsb|=lrintf(fminf(fmaxf(a,0.f),1.f)*255.f)!=lrintf(fminf(fmaxf(b,0.f),1.f)*255.f);}}
+-  diff+=!eq;nfx+=!fx;nfy+=!fy;byte+=lsb;trace+=x.t.trace!=y.t.trace;
++  diff+=!eq;nfx+=!fx;nfy+=!fy;lost+=fx&&!fy;byte+=lsb;trace+=x.t.trace!=y.t.trace;
+   const Out*o[2]={&x,&y};for(int r=0;r<2;r++){for(int j=0;j<6;j++)L[r][j]+=o[r]->l[j];const Tally&t=o[r]->t;W[r][0]+=t.powers;W[r][1]+=t.sample;W[r][2]+=t.read;W[r][3]+=t.albedo;W[r][4]+=t.skyfrom;}
+  }
+- printf("{\"cases\":%ld,\"diff\":%ld,\"trace\":%ld,\"byte\":%ld,\"worst\":%g,\"nonfinite\":[%ld,%ld]",all,diff,trace,byte,worst,nfx,nfy);
++ printf("{\"cases\":%ld,\"diff\":%ld,\"trace\":%ld,\"byte\":%ld,\"worst\":%g,\"nonfinite\":[%ld,%ld],\"lost\":%ld,\"edge\":[%ld,%ld,%ld]",all,diff,trace,byte,worst,nfx,nfy,lost,edge[0],edge[1],edge[2]);
+  for(int r=0;r<2;r++)printf(",\"%s\":{\"leaf\":[%ld,%ld,%ld,%ld,%ld,%ld],\"pow\":%ld,\"sample\":%ld,\"read\":%ld,\"albedo\":%ld,\"sky_from\":%ld}",r?"X":"F",L[r][0],L[r][1],L[r][2],L[r][3],L[r][4],L[r][5],W[r][0],W[r][1],W[r][2],W[r][3],W[r][4]);
+  printf("}\n");
+ }

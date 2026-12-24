@@ -1,0 +1,308 @@
+--- a/graphics/src/apple/geometry.rs
++++ b/graphics/src/apple/geometry.rs
+@@ -89,7 +89,7 @@
+     pub above_water: MirrorFlags,
+     pub facade: bool,
+     #[cfg(all(test,target_os="macos"))]
+-    pub(super) packed231: (usize,usize,u32,u32),
++    pub(super) packed231: (usize,usize,u32,u32,u128,bool,usize,usize),
+     // Owned by the same immutable GPU upload. No detached or reusable cache.
+     generation219: u64,
+     witness219: Option<Buffer>,
+@@ -153,9 +153,12 @@
+                 assert!(!v.contents().is_null() && !i.contents().is_null());
+                 let vert=unsafe { std::slice::from_raw_parts(v.contents().cast::<u8>(),count*24) };
+                 let idx=unsafe {std::slice::from_raw_parts(i.contents().cast::<u8>(),nb*m.indices.len())};
++                let now=std::time::Instant::now();
++                let (mask,same,n37,nglass)=capability_mac(vert,idx,nb);
++                eprintln!("MAC_MAT,{count},{mask:x},{same},{n37},{nglass},{}",now.elapsed().as_nanos());
+                 (count,vert.chunks_exact(24).filter(|row|row[15]==31).count(),
+-                    super::gp219::crc(vert),super::gp219::crc(idx))
+-            }else{(0,0,0,0)},
++                    super::gp219::crc(vert),super::gp219::crc(idx),mask,same,n37,nglass)
++            }else{(0,0,0,0,0,false,0,0)},
+             gp219_input,
+             gp219_packed: [v.length(),gp_v as u64,i.length(),gp_i as u64,
+                 if index_type==MTLIndexType::UInt16 {2} else {4},facade as u64],
+@@ -575,3 +578,41 @@
+         });
+     }
+ }
++
++#[cfg(all(test,target_os="macos"))]
++fn capability_mac(v:&[u8],ix:&[u8],width:usize)->(u128,bool,usize,usize) {
++    if !matches!(width,2|4) || v.is_empty() || v.len()%24!=0 || ix.is_empty() || ix.len()%(3*width)!=0 {return (0,false,0,0)}
++    let (mut mask,mut n37,mut glass)=(0u128,0,0);
++    for a in v.chunks_exact(24) {
++        let k=a[15];
++        if k>=128 {return (0,false,0,0)}
++        mask|=1u128<<k;
++        n37+=usize::from(k==37);
++        glass+=usize::from(matches!(k,38..=45|64));
++    }
++    let key=|x:&[u8]| {
++        let id=if width==2 {u16::from_le_bytes(x.try_into().unwrap()) as usize}
++            else {u32::from_le_bytes(x.try_into().unwrap()) as usize};
++        v.get(id*24+15).copied()
++    };
++    let same=ix.chunks_exact(3*width).all(|row| {
++        let mut i=row.chunks_exact(width).map(key);
++        let k=i.next().unwrap();
++        k.is_some() && i.all(|n|n==k)
++    });
++    (mask,same,n37,glass)
++}
++#[cfg(all(test,target_os="macos"))]
++#[test]
++fn mac_capability_cases(){
++    for nb in [2usize,4]{
++        let mut v=[0u8;72];
++        v[15]=32; v[39]=32; v[63]=32;
++        let mut ix=vec![0u8;nb*3];ix[nb]=1;ix[2*nb]=2;
++        assert_eq!(capability_mac(&v,&ix,nb),(1u128<<32,true,0,0));
++        v[15]=0;assert!(!capability_mac(&v,&ix,nb).1);
++        v[15]=32;ix[0]=3;assert!(!capability_mac(&v,&ix,nb).1);
++        ix[0]=0;v[15]=128;assert!(!capability_mac(&v,&ix,nb).1);
++        assert!(!capability_mac(&v,&ix[..nb*2],nb).1);
++    }
++}
+--- a/graphics/src/apple/pipeline.rs
++++ b/graphics/src/apple/pipeline.rs
+@@ -467,25 +467,37 @@
+ fn extra231(d:&DeviceRef,base:&LibraryRef,src:&str,rt:bool)->Result<Option<Extra231>,String>{
+     use std::env::var_os;
+     let Some((mode,choice))=request5(var_os("SKYARC_LAB_GATE"), var_os("SKYARC_CONTROL"))? else{return Ok(None)};
+-    if !rt || src!=include_str!("bench219/F/daylight.metal") || mode=="F" {return Ok(None)}
+-    let (text,hex)=match choice.as_str(){
+-        "COPY"=>(include_str!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/B2/constants/out/daylight-COPY.metal"),"c7936985311d93a2e7b0225182dc19ceb8e8a92fd40e2dd53787f05858368120"),
+-        "TRUE"=>(include_str!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/B2/constants/out/daylight-TRUE.metal"),"cf33e9040ab6cea00651b1dd6be87f52008e363b8b34e84679cd2173ce4543ac"),
+-        "FC"=>(include_str!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/B2/constants/out/daylight-FC.metal"),"914437cd3538e7bb5aee2cc26c630b0fbe52f625ae43b7a99eaebb14aa9f671b"),
+-        _=>panic!("unexpected route")
++    if !rt || mode=="F" {return Ok(None)}
++    let period=std::env::var("SKYARC_PERIOD").unwrap();
++    let (base_src,profile)=match period.as_str(){
++      "0"=>(include_str!("bench219/F/daylight.metal"),2u8),
++      "1"=>(include_str!("bench219/F/clear_dusk.metal"),3u8),
++      _=>panic!("bad period")
+     };
+-    let fc=choice=="FC";
+-    let keeper=fc.then(||{
++    if src!=base_src {return Ok(None)}
++    let path=std::env::var("MAC_SOURCE").unwrap();
++    let txt=std::fs::read_to_string(path).map_err(|e|e.to_string())?;
++    let sha=source_digest::sha256_hex(txt.as_bytes());
++    assert_eq!(std::env::var("MAC_DIGEST").unwrap(),sha);
++    let hex:&'static str=Box::leak(sha.into_boxed_str());
++    let name=std::env::var("MAC_ENTRY").unwrap();
++    assert!(matches!(name.as_str(),"facade_fs"|"n01_facade_fs"));
++    let arg=std::env::var("MAC_FUNC").unwrap();
++    let keeper=match arg.as_str(){
++      "none"=>None,
++      "true"|"false"=>{
+         let values=FunctionConstantValues::new();
+-        let keep=true;
+-        values.set_constant_value_at_index((&keep as *const bool).cast(), MTLDataType::Bool,231);
+-        values
+-    });
+-    let name="n01_facade_fs";
+-    let lib=d.new_library_with_source(text,&CompileOptions::new())?;
+-    let ps=make231(&lib,keeper,d,base,"facade_vs",name,false,false)?;
+-    eprintln!("LAB_LINK,{mode},2,{hex},{name},{choice},{}",if fc {"231:bool:true"}else{"none"});
+-    Ok(Some(("NEUTRAL",2,hex,ps)))
++        let keep=arg=="true";
++        values.set_constant_value_at_index((&keep as *const bool).cast(),MTLDataType::Bool,231);
++        Some(values)
++      },
++      _=>panic!("invalid constant")
++    };
++    let begin=std::time::Instant::now();
++    let lib=d.new_library_with_source(&txt,&CompileOptions::new())?;
++    let ps=make231(&lib,keeper,d,base,"facade_vs",&name,false,false)?;
++    eprintln!("MAC_LINK,{mode},{profile},{hex},{name},{choice},{arg},{}",begin.elapsed().as_micros());
++    Ok(Some(("NEUTRAL",profile,hex,ps)))
+ }
+ 
+ #[cfg(all(test,target_os="macos"))]
+@@ -497,3 +509,70 @@
+     if !super::review::valid_pair4(&mode,&ctl){return Err("mismatched control".into())}
+     Ok(Some((mode,ctl)))
+ }
++
++#[cfg(all(test,target_os="macos"))]
++mod source_digest {
++const K: [u32; 64] = [
++    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
++    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
++    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
++    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
++    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
++    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
++    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
++    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
++];
++
++pub fn sha256_hex(data: &[u8]) -> String {
++    let mut h: [u32; 8] = [
++        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
++    ];
++    let mut msg = data.to_vec();
++    let bits = (data.len() as u64).wrapping_mul(8);
++    msg.push(0x80);
++    while msg.len() % 64 != 56 {
++        msg.push(0);
++    }
++    msg.extend_from_slice(&bits.to_be_bytes());
++    let mut w = [0u32; 64];
++    for block in msg.chunks_exact(64) {
++        for (i, c) in block.chunks_exact(4).enumerate() {
++            w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
++        }
++        for i in 16..64 {
++            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
++            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
++            w[i] = w[i - 16]
++                .wrapping_add(s0)
++                .wrapping_add(w[i - 7])
++                .wrapping_add(s1);
++        }
++        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
++        for i in 0..64 {
++            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
++            let ch = (e & f) ^ (!e & g);
++            let t1 = hh
++                .wrapping_add(s1)
++                .wrapping_add(ch)
++                .wrapping_add(K[i])
++                .wrapping_add(w[i]);
++            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
++            let maj = (a & b) ^ (a & c) ^ (b & c);
++            let t2 = s0.wrapping_add(maj);
++            hh = g;
++            g = f;
++            f = e;
++            e = d.wrapping_add(t1);
++            d = c;
++            c = b;
++            b = a;
++            a = t1.wrapping_add(t2);
++        }
++        for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
++            *x = x.wrapping_add(y);
++        }
++    }
++    h.iter().map(|x| format!("{x:08x}")).collect()
++}
++
++}
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -2562,9 +2562,12 @@
+                 e.set_render_pipeline_state(town);
+                 subset(m,e,&m.scenery,&select);continue
+             }
+-            let (nv,n31,vc,ic)=m.packed231;
++            let (nv,n31,vc,ic,mask,same,n37,nglass)=m.packed231;
+             assert!(nv>0);
+-            let alt=extra && n31==0;
++            let alt=extra && route_mac(mask,same,n37,nglass,nv);
++            if measured && r.capture {
++                eprintln!("MAC_PAGE,{page},{nv},{n31},{vc},{ic},{mask:x},{same},{n37},{nglass},{}",u8::from(alt));
++            }
+             if measured && r.capture {
+                 eprintln!("LAB_ROUTE,{page},{nv},{n31},{vc},{ic},{},{},{}",m.len,m.main_index_bytes219(),u8::from(alt));
+             }
+@@ -2578,7 +2581,7 @@
+                 assert!(ix.start%3==0 && ix.end%3==0 && ix.end<=m.len);
+                 m.draw(e,ix.clone());
+                 r.draw5(&mut last_draw,alt);
+-                if measured && r.capture { r.trace.push((page,ix.start,ix.end,m.main_index_bytes219(),alt)); }
++                if measured { r.trace.push((page,ix.start,ix.end,m.main_index_bytes219(),alt)); }
+             };
+             let mut ix=0..0;
+             for t in m.scenery.iter().filter(|t|select(t)) {
+@@ -2590,7 +2593,7 @@
+             emit(ix);
+         }
+         assert_eq!(r.pages,22);
+-        assert!(r.switches<=2);
++        assert!(r.switches<22);
+         assert!(r.drawn_switches<=r.switches);
+         if !measured {r.reset5();}
+         true
+@@ -2612,3 +2615,17 @@
+         self.uses+=usize::from(alt);
+     }
+ }
++
++#[cfg(all(test,target_os="macos"))]
++fn route_mac(mask:u128,same:bool,n37:usize,glass:usize,nv:usize)->bool {
++    static RULE:std::sync::OnceLock<(String,u128,u128)>=std::sync::OnceLock::new();
++    let (rule,allow,include)=RULE.get_or_init(||{
++        let get=|key|u128::from_str_radix(&std::env::var(key).unwrap(),16).unwrap();
++        (std::env::var("MAC_RULE").unwrap(),get("MAC_ALLOW"),get("MAC_ANY"))
++    });
++    if !same || mask==0 || (mask & !*allow)!=0 || (*include!=0 && (mask & *include)==0) {return false}
++    match rule.as_str(){
++       "set"=>true, "lowglass"=>glass*5<nv,"wall"=>n37>0,"noglass"=>glass==0,
++       _=>panic!("bad material rule")
++    }
++}
+--- a/graphics/src/apple/review.rs
++++ b/graphics/src/apple/review.rs
+@@ -824,16 +824,19 @@
+     assert!(!pts.is_empty() && pts.iter().all(|i|(1..=690).contains(i)) && pts.windows(2).all(|w|w[0]<w[1]));
+     let reps:usize=env::var("SKYARC_REPS").map(|x|x.parse::<usize>().unwrap()).unwrap_or(1);
+     let warm:usize=env::var("SKYARC_WARM").map(|x|x.parse::<usize>().unwrap()).unwrap_or(0);
+-    let capture=env::var("SKYARC_READ").map_or(true,|v|v=="1");
++    let capture=match env::var("SKYARC_READ").unwrap().as_str(){"0"=>false,"1"=>true,_=>panic!("read flag")};
++    assert!(!super::mobile_profile());
++    assert!(warm >= 1 || capture);
++    eprintln!("MAC_Q2 target={} desktop=true pid={} read={} warm={} reps={}",std::env::consts::OS,std::process::id(),capture,warm,reps);
+     let period:u8=env::var("SKYARC_PERIOD").map_or(0,|v|v.parse().unwrap());
+     assert!((1..=32).contains(&reps) && warm<=8 && period<=1);
+     let mut log=fs::File::create(dir.join("observed.csv")).unwrap();
+-    writeln!(log,"serial,t,rep,role,library,origin,sha,rt,planar,uploads,charged,eye_x,eye_y,eye_z,px,py,pz,cpu_ms,gpu_start,gpu_end,gpu_ms").unwrap();
++    writeln!(log,"serial,t,rep,role,library,origin,sha,rt,planar,uploads,charged,eye_x,eye_y,eye_z,px,py,pz,cpu_ms,gpu_start,gpu_end,gpu_ms,heat,allocated").unwrap();
+     let mode=env::var("SKYARC_LAB_GATE").expect("explicit host route");
+     let control=env::var("SKYARC_CONTROL").expect("explicit experiment name");
+     assert!(valid_pair4(&mode,&control));
+-    assert!(capture && period==0 && env::var("SKYARC_MOBILE_BUDGET").as_deref()==Ok("1"));
+-    fs::write(dir.join("EXPERIMENT.txt"),format!("macOS daytime only; host library F, route {mode}/{control}. Read routes.csv, draws.csv and log together.")).unwrap();
++    assert!(period<=1 && !super::mobile_profile());
++    fs::write(dir.join("EXPERIMENT.txt"),format!("macOS desktop period {period}; host library F, route {mode}/{control}. Read routes.csv, draws.csv and log together.")).unwrap();
+     let mut enc=std::io::BufWriter::new(fs::File::create(dir.join("draws.csv")).unwrap());
+     writeln!(enc,"serial,rep,page,first_index,end_index,index_bytes,alternate").unwrap();
+     let mut active=fs::File::create(dir.join("routes.csv")).unwrap();
+@@ -875,7 +878,7 @@
+                     assert_eq!((state.pages,state.bindings),(22,22));
+                     assert_eq!(state.profile!=0,control!="F");
+                     if state.profile!=0 {assert_eq!(state.profile,id);}
+-                    if rep>=warm {
++                    {
+                         assert_eq!(state.drawn_switches,state.trace.windows(2).filter(|w|w[0].4!=w[1].4).count());
+                         assert_eq!(state.uses,state.trace.iter().filter(|row|row.4).count());
+                     }
+@@ -888,8 +891,13 @@
+                     assert_eq!(lab::actual_for(id),"F");
+                     assert!(s.supports_rt()&&!s.streaming()&&!s.experiment218.hidden_sea);
+                     let (uploads,bytes)=s.uploaded();
++                    let heat:isize=unsafe{
++                        let info:*mut objc::runtime::Object=msg_send![objc::class!(NSProcessInfo), processInfo];
++                        msg_send![info, thermalState]
++                    };
++                    let alloc=d.current_allocated_size();
+                     let p=v.pose.p;
+-                    writeln!(log,"{serial},{t:.7},{rep},{role},{id},{},{},true,{},{uploads},{bytes},{},{},{},{},{},{},{elapsed:.6},{start:.9},{end:.9},{:.6}",lab::lib_origin(id),lab::lib_sha(id),s.planar_encoded,eye.x,eye.y,eye.z,p.x,p.y,p.z,1000.*(end-start)).unwrap();
++                    writeln!(log,"{serial},{t:.7},{rep},{role},{id},{},{},true,{},{uploads},{bytes},{},{},{},{},{},{},{elapsed:.6},{start:.9},{end:.9},{:.6},{heat},{alloc}",lab::lib_origin(id),lab::lib_sha(id),s.planar_encoded,eye.x,eye.y,eye.z,p.x,p.y,p.z,1000.*(end-start)).unwrap();
+                     if let Some(r)=read {r.save();}
+                 });
+             }
+@@ -898,7 +906,7 @@
+ }
+ 
+ pub(super) fn valid_pair4(mode:&str,control:&str)->bool {
+-    matches!((mode,control),("F","F")|("P1B","TRUE"|"COPY"|"FC"))
++    matches!((mode,control),("F","F")|("P1B","TRUE"|"COPY"|"FC"|"ALT"))
+ }
+ #[test]
+ fn strict_labels_5(){

@@ -1,0 +1,67 @@
+--- a/graphics/src/apple/mac_period.rs
++++ b/graphics/src/apple/mac_period.rs
+@@ -68,6 +68,11 @@
+     code.lines().map(str::trim).filter(|l| !l.is_empty()).collect()
+ }
+ 
++/// `number` as a whole literal, so not inside 10.24f.
++fn literal(line: &str, number: &str) -> bool {
++    let part = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
++    line.match_indices(number).any(|(i, _)| !line[..i].ends_with(part) && !line[i + number.len()..].starts_with(part))
++}
+ #[derive(Debug, PartialEq)]
+ pub struct Evidence {
+     /// Uses of each `LIVE` global in code.
+@@ -98,10 +103,12 @@
+                 return Err(format!("not daylight: frozen line {frozen}"));
+             }
+         }
+-        // Catches renamed lines too. Zero is too common for the same rule.
+-        let sun = |l: &&str| l.match_indices(LIVE[0].1).any(|(i, _)| !l[..i].ends_with(|c: char| c.is_ascii_digit()));
+-        if !day.iter().any(sun) {
+-            if let Some(l) = mine.iter().find(|l| sun(*l)) { return Err(format!("not daylight: clear dusk sun in {l}")); }
++        // Any name, any spacing. F spells its own numbers 0.24 and 0.0, only freezing adds the f.
++        for (_, fixed) in LIVE {
++            if day.iter().any(|l| literal(l, fixed)) { continue; }
++            if let Some(l) = mine.iter().find(|l| literal(l, fixed)) {
++                return Err(format!("not daylight: clear dusk {fixed} in {l}"));
++            }
+         }
+     }
+     let sites = own.difference(other).count();
+@@ -180,7 +187,7 @@
+     }
+     #[test]
+     fn both_periods_and_edited_candidates_pass() {
+-        let edited = DAY.replace("return a / b;", "return a * 0.0f + 0.25f; // was g.sun.w, 0.24f");
++        let edited = DAY.replace("return a / b;", "return a * 0.0 + 0.25f; // was g.sun.w, 0.24f, 0.0f");
+         for text in [DAY.to_owned(), edited] {
+             let list = [HEADER.to_owned(), line(0, &text), line(1, &dusk_of(&text))].join("\n");
+             for (p, t, live) in [(0, text.clone(), [1; 3]), (1, dusk_of(&text), [0; 3])] {
+@@ -206,9 +213,12 @@
+             let e = content(&format!("{DAY}float qh() {{\n    {line}\n}}\n"), 0, DAY, &dusk).unwrap_err();
+             assert!(e.contains("frozen line"), "{e}");
+         }
+-        // Renamed: the sun is still recognised, a plain zero is not.
+-        assert!(content(&format!("{DAY}float q = 0.24f;\n"), 0, DAY, &dusk).unwrap_err().contains("clear dusk sun"));
+-        assert!(content(&format!("{DAY}float q = 0.0f;\nfloat r = 10.24f;\n"), 0, DAY, &dusk).is_ok());
++        // Renamed, respaced or inline: the literal itself is recognised.
++        for line in ["float q = 0.24f;", "float a  = 0.24f;", "float q = 0.0f;", "float b  =  0.0f;", "return f(0.0f, x);"] {
++            let e = content(&format!("{DAY}{line}\n"), 0, DAY, &dusk).unwrap_err();
++            assert!(e.contains("not daylight: clear dusk 0."), "{e}");
++        }
++        assert!(content(&format!("{DAY}float q = 0.0;\nfloat r = 10.24f + 10.0f + 0.24;\n"), 0, DAY, &dusk).is_ok());
+         assert!(content(&format!("{dusk}float d = g.climate.x;\n"), 1, DAY, &dusk).is_err());
+         // Comments do not count as code, in either direction.
+         assert!(content(&format!("{dusk}/* g.sun.w */ // g.climate.x\n"), 1, DAY, &dusk).is_ok());
+--- a/graphics/src/apple/review.rs
++++ b/graphics/src/apple/review.rs
+@@ -837,6 +837,8 @@
+     let defer=super::pipeline::mac_period::flag("MAC_DEFER",env::var_os("MAC_DEFER")).unwrap_or_else(|e|panic!("{e}"));
+     // Refused here for timing, before a device exists.
+     let safe=super::pipeline::safe231();
++    // This host was built with the withdrawn B/r1 selector. Wc needs a reviewed host, see jobs/B/r3.
++    assert!(!env::var("MAC_RULE").is_ok_and(|r|r=="cleanfb"),"MAC_RULE=cleanfb is sealed in this host");
+     eprintln!("MAC_OPTIONS,{period},{},{}",u8::from(defer),u8::from(sequence));
+     assert!((1..=32).contains(&reps) && warm<=8 && period<=1);
+     let mut log=fs::File::create(dir.join("observed.csv")).unwrap();

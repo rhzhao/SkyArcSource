@@ -1,0 +1,5 @@
+{"X1":{"kind":"D","env":{"SKYARC_X_RESOLVE":"r1"},"entry":"x2_resolve60_r1","library":["xresolve_r1.metal","xresolve_r1_clear_dusk.metal"]},
+ "X2":{"kind":"D","env":{"SKYARC_X_RESOLVE":"r2"},"entry":"x2_resolve60_r2","library":["xresolve_r2.metal","xresolve_r2_clear_dusk.metal"]},
+ "XD":{"kind":"D","env":{"SKYARC_X_RESOLVE":"base"},"entry":"x2_resolve60","library":["pilot231.metal","pilot231_clear_dusk.metal"]},
+ "forward":{"binary":"native03","tags":"tags.py","entry":"facade_fs","XI":"forward/r1","XI2":"forward/r2","XI0":"forward/null"},
+ "periods":["daylight","clear_dusk"]}

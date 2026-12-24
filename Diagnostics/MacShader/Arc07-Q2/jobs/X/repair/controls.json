@@ -1,0 +1,1598 @@
+{
+ "checker": "56e01ca6fdde4c5b60d45849c46237df8cd2164e35db40f0617cff9dfc79095d",
+ "good": {
+  "q2x0": 8,
+  "q2x1": 8,
+  "q2xi0": 5,
+  "q2xi1": 5,
+  "t2x0up": 9,
+  "t2xi0up": 6,
+  "seqtime": 4,
+  "seqread": 4
+ },
+ "faults": [
+  {
+   "batch": "q2x1",
+   "fault": "dusk_log_says_daylight",
+   "expected": [
+    "PERIOD"
+   ],
+   "found": [
+    "PERIOD"
+   ],
+   "ok": true,
+   "first": [
+    "PERIOD",
+    "q2x1-06-X2",
+    "log period"
+   ]
+  },
+  {
+   "batch": "q2x1",
+   "fault": "dusk_log_without_period",
+   "expected": [
+    "PERIOD"
+   ],
+   "found": [
+    "PERIOD"
+   ],
+   "ok": true,
+   "first": [
+    "PERIOD",
+    "q2x1-06-X2",
+    "log period"
+   ]
+  },
+  {
+   "batch": "q2x1",
+   "fault": "day_resolve_at_dusk",
+   "expected": [
+    "SHADER"
+   ],
+   "found": [
+    "SHADER"
+   ],
+   "ok": true,
+   "first": [
+    "SHADER",
+    "q2x1-06-X2",
+    "switch.csv digest"
+   ]
+  },
+  {
+   "batch": "q2x1",
+   "fault": "day_store_at_dusk",
+   "expected": [
+    "SHADER"
+   ],
+   "found": [
+    "SHADER"
+   ],
+   "ok": true,
+   "first": [
+    "SHADER",
+    "q2x1-06-X2",
+    "switch.csv digest"
+   ]
+  },
+  {
+   "batch": "q2x1",
+   "fault": "day_pair_in_log_at_dusk",
+   "expected": [
+    "LINK"
+   ],
+   "found": [
+    "LINK"
+   ],
+   "ok": true,
+   "first": [
+    "LINK",
+    "q2x1-06-X2",
+    "kind, arm, sha or store"
+   ]
+  },
+  {
+   "batch": "q2x1",
+   "fault": "one_row_day_library",
+   "expected": [
+    "PERIOD"
+   ],
+   "found": [
+    "PERIOD"
+   ],
+   "ok": true,
+   "first": [
+    "PERIOD",
+    "q2x1-05-X1",
+    "library number"
+   ]
+  },
+  {
+   "batch": "q2x1",
+   "fault": "record_period_flipped",
+   "expected": [
+    "ENV",
+    "LINK",
+    "LIST",
+    "MIX",
+    "PERIOD",
+    "SHADER",
+    "XPROOF"
+   ],
+   "found": [
+    "ENV",
+    "LINK",
+    "LIST",
+    "MIX",
+    "PERIOD",
+    "SHADER",
+    "XPROOF"
+   ],
+   "ok": true,
+   "first": [
+    "ENV",
+    "q2x1-06-X2",
+    "arguments: SKYARC_PERIOD"
+   ]
+  },
+  {
+   "batch": "q2xi1",
+   "fault": "forward_log_period",
+   "expected": [
+    "PERIOD"
+   ],
+   "found": [
+    "PERIOD"
+   ],
+   "ok": true,
+   "first": [
+    "PERIOD",
+    "q2xi1-04-XI2",
+    "log period"
+   ]
+  },
+  {
+   "batch": "q2xi1",
+   "fault": "forward_day_library_at_dusk",
+   "expected": [
+    "LINK",
+    "PERIOD"
+   ],
+   "found": [
+    "LINK",
+    "PERIOD"
+   ],
+   "ok": true,
+   "first": [
+    "LINK",
+    "q2xi1-04-XI2",
+    "forward library"
+   ]
+  },
+  {
+   "batch": "q2xi0",
+   "fault": "forward_other_manifest",
+   "expected": [
+    "LINEAGE"
+   ],
+   "found": [
+    "LINEAGE"
+   ],
+   "ok": true,
+   "first": [
+    "LINEAGE",
+    "q2xi0-03-XI",
+    "the host read another manifest"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "X1_evidence_called_X2",
+   "expected": [
+    "ARM",
+    "LINK",
+    "SHADER"
+   ],
+   "found": [
+    "ARM",
+    "LINK",
+    "SHADER"
+   ],
+   "ok": true,
+   "first": [
+    "LINK",
+    "q2x0-06-X2",
+    "kind, arm, sha or store"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "X2_evidence_called_X1",
+   "expected": [
+    "ARM",
+    "LINK",
+    "SHADER"
+   ],
+   "found": [
+    "ARM",
+    "LINK",
+    "SHADER"
+   ],
+   "ok": true,
+   "first": [
+    "LINK",
+    "q2x0-05-X1",
+    "kind, arm, sha or store"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "XD_evidence_called_X2",
+   "expected": [
+    "ARM",
+    "LINK",
+    "SHADER"
+   ],
+   "found": [
+    "ARM",
+    "LINK",
+    "SHADER"
+   ],
+   "ok": true,
+   "first": [
+    "LINK",
+    "q2x0-06-X2",
+    "kind, arm, sha or store"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "XB_evidence_called_XC",
+   "expected": [
+    "ARM",
+    "LINK",
+    "SWITCH"
+   ],
+   "found": [
+    "ARM",
+    "LINK",
+    "SWITCH"
+   ],
+   "ok": true,
+   "first": [
+    "LINK",
+    "q2x0-03-XC",
+    "kind, arm, sha or store"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "F_evidence_called_XB",
+   "expected": [
+    "ARM",
+    "LINK",
+    "SHADER",
+    "SWITCH"
+   ],
+   "found": [
+    "ARM",
+    "LINK",
+    "SHADER",
+    "SWITCH"
+   ],
+   "ok": true,
+   "first": [
+    "LINK",
+    "q2x0-02-XB",
+    "0 library lines"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "one_row_other_arm",
+   "expected": [
+    "ARM"
+   ],
+   "found": [
+    "ARM"
+   ],
+   "ok": true,
+   "first": [
+    "ARM",
+    "q2x0-06-X2",
+    "switch.csv arm"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "one_row_other_digest",
+   "expected": [
+    "SHADER"
+   ],
+   "found": [
+    "SHADER"
+   ],
+   "ok": true,
+   "first": [
+    "SHADER",
+    "q2x0-06-X2",
+    "switch.csv digest"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "log_other_arm",
+   "expected": [
+    "LINK"
+   ],
+   "found": [
+    "LINK"
+   ],
+   "ok": true,
+   "first": [
+    "LINK",
+    "q2x0-06-X2",
+    "kind, arm, sha or store"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "log_two_libraries",
+   "expected": [
+    "LINK"
+   ],
+   "found": [
+    "LINK"
+   ],
+   "ok": true,
+   "first": [
+    "LINK",
+    "q2x0-06-X2",
+    "2 library lines"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "baseline_built_X",
+   "expected": [
+    "LINK"
+   ],
+   "found": [
+    "LINK"
+   ],
+   "ok": true,
+   "first": [
+    "LINK",
+    "q2x0-01-XF",
+    "forward baseline built an X library"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "mask_off",
+   "expected": [
+    "SWITCH"
+   ],
+   "found": [
+    "SWITCH"
+   ],
+   "ok": true,
+   "first": [
+    "SWITCH",
+    "q2x0-06-X2",
+    "flags"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "a_frame_skipped_X",
+   "expected": [
+    "SWITCH"
+   ],
+   "found": [
+    "SWITCH"
+   ],
+   "ok": true,
+   "first": [
+    "SWITCH",
+    "q2x0-06-X2",
+    "applied"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "env_other_arm",
+   "expected": [
+    "ENV"
+   ],
+   "found": [
+    "ENV"
+   ],
+   "ok": true,
+   "first": [
+    "ENV",
+    "q2x0-06-X2",
+    "arguments: SKYARC_X_RESOLVE"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "env_extra_switch",
+   "expected": [
+    "ENV"
+   ],
+   "found": [
+    "ENV"
+   ],
+   "ok": true,
+   "first": [
+    "ENV",
+    "q2x0-06-X2",
+    "arguments: MAC_SEQUENCE"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "env_missing_arm",
+   "expected": [
+    "ENV"
+   ],
+   "found": [
+    "ENV"
+   ],
+   "ok": true,
+   "first": [
+    "ENV",
+    "q2x0-06-X2",
+    "arguments: SKYARC_X_RESOLVE"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "tag_not_in_name",
+   "expected": [
+    "ARM",
+    "ENV",
+    "LINK",
+    "LIST",
+    "PLAN",
+    "SHADER",
+    "TAG",
+    "XPROOF"
+   ],
+   "found": [
+    "ARM",
+    "ENV",
+    "LINK",
+    "LIST",
+    "PLAN",
+    "SHADER",
+    "TAG",
+    "XPROOF"
+   ],
+   "ok": true,
+   "first": [
+    "TAG",
+    "q2x0-06-X2",
+    "name, record and tag disagree"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "wrong_binary",
+   "expected": [
+    "BINARY"
+   ],
+   "found": [
+    "BINARY"
+   ],
+   "ok": true,
+   "first": [
+    "BINARY",
+    "q2x0-06-X2",
+    "binary digest"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "wrong_directory",
+   "expected": [
+    "BINARY"
+   ],
+   "found": [
+    "BINARY"
+   ],
+   "ok": true,
+   "first": [
+    "BINARY",
+    "q2x0-06-X2",
+    "directory or command"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "binary_replaced_on_disk",
+   "expected": [
+    "BINARY"
+   ],
+   "found": [
+    "BINARY"
+   ],
+   "ok": true,
+   "first": [
+    "BINARY",
+    "q2x0-01-XF",
+    "binary digest"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "host_program",
+   "expected": [
+    "SHADER"
+   ],
+   "found": [
+    "SHADER"
+   ],
+   "ok": true,
+   "first": [
+    "SHADER",
+    "q2x0-06-X2",
+    "host program"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "route_program",
+   "expected": [
+    "SHADER"
+   ],
+   "found": [
+    "SHADER"
+   ],
+   "ok": true,
+   "first": [
+    "SHADER",
+    "q2x0-06-X2",
+    "routes.csv"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "forward_library_in_X",
+   "expected": [
+    "LINK"
+   ],
+   "found": [
+    "LINK"
+   ],
+   "ok": true,
+   "first": [
+    "LINK",
+    "q2x0-06-X2",
+    "forward library in an X run"
+   ]
+  },
+  {
+   "batch": "q2xi0",
+   "fault": "forward_wrong_library",
+   "expected": [
+    "SHADER"
+   ],
+   "found": [
+    "SHADER"
+   ],
+   "ok": true,
+   "first": [
+    "SHADER",
+    "q2xi0-04-XI2",
+    "routes.csv"
+   ]
+  },
+  {
+   "batch": "q2xi0",
+   "fault": "forward_page_fell_back",
+   "expected": [
+    "SHADER"
+   ],
+   "found": [
+    "SHADER"
+   ],
+   "ok": true,
+   "first": [
+    "SHADER",
+    "q2xi0-04-XI2",
+    "multi.csv"
+   ]
+  },
+  {
+   "batch": "q2xi0",
+   "fault": "forward_draw_fell_back",
+   "expected": [
+    "DRAWS",
+    "SHADER"
+   ],
+   "found": [
+    "DRAWS",
+    "SHADER"
+   ],
+   "ok": true,
+   "first": [
+    "DRAWS",
+    "q2xi0-04-XI2",
+    "alternate flag"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "one_run_without_taps",
+   "expected": [
+    "MIX",
+    "PICTURES",
+    "TAP"
+   ],
+   "found": [
+    "MIX",
+    "PICTURES",
+    "TAP"
+   ],
+   "ok": true,
+   "first": [
+    "TAP",
+    "q2x0-06-X2",
+    "read_blits"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "one_row_one_blit",
+   "expected": [
+    "TAP"
+   ],
+   "found": [
+    "TAP"
+   ],
+   "ok": true,
+   "first": [
+    "TAP",
+    "q2x0-06-X2",
+    "read_blits"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "tap_picture_lost",
+   "expected": [
+    "FILES",
+    "PICTURES"
+   ],
+   "found": [
+    "FILES",
+    "PICTURES"
+   ],
+   "ok": true,
+   "first": [
+    "PICTURES",
+    "q2x0-06-X2",
+    "set or size"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "picture_short",
+   "expected": [
+    "PICTURES"
+   ],
+   "found": [
+    "PICTURES"
+   ],
+   "ok": true,
+   "first": [
+    "PICTURES",
+    "q2x0-06-X2",
+    "set or size"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "picture_changed",
+   "expected": [
+    "FILES"
+   ],
+   "found": [
+    "FILES"
+   ],
+   "ok": true,
+   "first": [
+    "FILES",
+    "q2x0-06-X2",
+    "digest or set differs from the record"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "picture_added",
+   "expected": [
+    "FILES",
+    "PICTURES"
+   ],
+   "found": [
+    "FILES",
+    "PICTURES"
+   ],
+   "ok": true,
+   "first": [
+    "PICTURES",
+    "q2x0-06-X2",
+    "set or size"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "table_changed_later",
+   "expected": [
+    "FILES"
+   ],
+   "found": [
+    "FILES"
+   ],
+   "ok": true,
+   "first": [
+    "FILES",
+    "q2x0-06-X2",
+    "digest or set differs from the record"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "meta_differs",
+   "expected": [
+    "FILES"
+   ],
+   "found": [
+    "FILES"
+   ],
+   "ok": true,
+   "first": [
+    "FILES",
+    "q2x0-06-X2",
+    "run_meta.json is not this record"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "log_of_another_time",
+   "expected": [
+    "LOG"
+   ],
+   "found": [
+    "LOG"
+   ],
+   "ok": true,
+   "first": [
+    "LOG",
+    "q2x0-06-X2",
+    "log was not written during this run"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "log_failed_test",
+   "expected": [
+    "LOG"
+   ],
+   "found": [
+    "LOG"
+   ],
+   "ok": true,
+   "first": [
+    "LOG",
+    "q2x0-06-X2",
+    "test result"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "log_other_mode",
+   "expected": [
+    "LOG"
+   ],
+   "found": [
+    "LOG"
+   ],
+   "ok": true,
+   "first": [
+    "LOG",
+    "q2x0-06-X2",
+    "MAC_Q2 line"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "row_order",
+   "expected": [
+    "ROWS"
+   ],
+   "found": [
+    "ROWS"
+   ],
+   "ok": true,
+   "first": [
+    "ROWS",
+    "q2x0-06-X2",
+    "observed.csv order or count"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "route_row_order",
+   "expected": [
+    "ROWS"
+   ],
+   "found": [
+    "ROWS"
+   ],
+   "ok": true,
+   "first": [
+    "ROWS",
+    "q2x0-06-X2",
+    "routes.csv order or count"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "other_pose",
+   "expected": [
+    "PAIR"
+   ],
+   "found": [
+    "PAIR"
+   ],
+   "ok": true,
+   "first": [
+    "PAIR",
+    "q2x0-06-X2",
+    "pose differs from the first run"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "other_draw_range",
+   "expected": [
+    "PAIR"
+   ],
+   "found": [
+    "PAIR"
+   ],
+   "ok": true,
+   "first": [
+    "PAIR",
+    "q2x0-06-X2",
+    "draws differs from the first run"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "draw_marked_as_trial",
+   "expected": [
+    "DRAWS",
+    "SHADER"
+   ],
+   "found": [
+    "DRAWS",
+    "SHADER"
+   ],
+   "ok": true,
+   "first": [
+    "DRAWS",
+    "q2x0-06-X2",
+    "alternate flag"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "arm_missing",
+   "expected": [
+    "LIST",
+    "PLAN"
+   ],
+   "found": [
+    "LIST",
+    "PLAN"
+   ],
+   "ok": true,
+   "first": [
+    "LIST",
+    "*",
+    "numbers [1, 2, 3, 5, 6, 7, 8]"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "closing_baseline_missing",
+   "expected": [
+    "ORDER",
+    "PLAN"
+   ],
+   "found": [
+    "ORDER",
+    "PLAN"
+   ],
+   "ok": true,
+   "first": [
+    "ORDER",
+    "*",
+    "not between two baselines"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "other_batch_listed",
+   "expected": [
+    "LIST",
+    "TAG"
+   ],
+   "found": [
+    "LIST",
+    "TAG"
+   ],
+   "ok": true,
+   "first": [
+    "LIST",
+    "q2x9-06-X2",
+    "run of another batch"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "list_repeats_a_run",
+   "expected": [
+    "LIST"
+   ],
+   "found": [
+    "LIST"
+   ],
+   "ok": true,
+   "first": [
+    "LIST",
+    "*",
+    "repeated or missing run"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "list_wrong_tag",
+   "expected": [
+    "LIST"
+   ],
+   "found": [
+    "LIST"
+   ],
+   "ok": true,
+   "first": [
+    "LIST",
+    "q2x0-06-X2",
+    "list row differs from record"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "heat",
+   "expected": [
+    "HEAT"
+   ],
+   "found": [
+    "HEAT"
+   ],
+   "ok": true,
+   "first": [
+    "HEAT",
+    "q2x0-06-X2",
+    "row heat"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "compiler_overlap",
+   "expected": [
+    "STATE"
+   ],
+   "found": [
+    "STATE"
+   ],
+   "ok": true,
+   "first": [
+    "STATE",
+    "q2x0-06-X2",
+    "not an accepted run"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "other_driver",
+   "expected": [
+    "MIX"
+   ],
+   "found": [
+    "MIX"
+   ],
+   "ok": true,
+   "first": [
+    "MIX",
+    "q2x0-06-X2",
+    "driver differs from the first run"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "runs_overlap",
+   "expected": [
+    "ORDER"
+   ],
+   "found": [
+    "ORDER"
+   ],
+   "ok": true,
+   "first": [
+    "ORDER",
+    "*",
+    "runs overlap or are out of order"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "xproof_missing",
+   "expected": [
+    "XPROOF"
+   ],
+   "found": [
+    "XPROOF"
+   ],
+   "ok": true,
+   "first": [
+    "XPROOF",
+    "*",
+    "xproof receipt missing"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "xproof_other_digest",
+   "expected": [
+    "XPROOF"
+   ],
+   "found": [
+    "XPROOF"
+   ],
+   "ok": true,
+   "first": [
+    "XPROOF",
+    "*",
+    "xproof receipt differs"
+   ]
+  },
+  {
+   "batch": "t2x0up",
+   "fault": "one_warm_frame",
+   "expected": [
+    "LOG",
+    "ROWS",
+    "WARM"
+   ],
+   "found": [
+    "LOG",
+    "ROWS",
+    "WARM"
+   ],
+   "ok": true,
+   "first": [
+    "WARM",
+    "t2x0up-08-X2",
+    "timing without two warm frames"
+   ]
+  },
+  {
+   "batch": "t2x0up",
+   "fault": "upload_in_timed_frame",
+   "expected": [
+    "PAIR",
+    "WARM"
+   ],
+   "found": [
+    "PAIR",
+    "WARM"
+   ],
+   "ok": true,
+   "first": [
+    "WARM",
+    "t2x0up-08-X2",
+    "upload in a timed frame"
+   ]
+  },
+  {
+   "batch": "t2x0up",
+   "fault": "read_in_timing",
+   "expected": [
+    "TAP"
+   ],
+   "found": [
+    "TAP"
+   ],
+   "ok": true,
+   "first": [
+    "TAP",
+    "t2x0up-08-X2",
+    "read_blits"
+   ]
+  },
+  {
+   "batch": "t2x0up",
+   "fault": "gpu_ms_edited",
+   "expected": [
+    "ROWS"
+   ],
+   "found": [
+    "ROWS"
+   ],
+   "ok": true,
+   "first": [
+    "ROWS",
+    "t2x0up-08-X2",
+    "GPU span"
+   ]
+  },
+  {
+   "batch": "t2x0up",
+   "fault": "XN_in_timing",
+   "expected": [
+    "PLAN",
+    "XN"
+   ],
+   "found": [
+    "PLAN",
+    "XN"
+   ],
+   "ok": true,
+   "first": [
+    "XN",
+    "*",
+    "the stencil control is for fixed pictures only"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "XN_changed_nothing",
+   "expected": [
+    "XN"
+   ],
+   "found": [
+    "XN"
+   ],
+   "ok": true,
+   "first": [
+    "XN",
+    "*",
+    "the control changed no picture"
+   ]
+  },
+  {
+   "batch": "t2xi0up",
+   "fault": "rejected_original_listed",
+   "expected": [
+    "RECORD",
+    "RETRY",
+    "STATE"
+   ],
+   "found": [
+    "RECORD",
+    "RETRY",
+    "STATE"
+   ],
+   "ok": true,
+   "first": [
+    "RETRY",
+    "*",
+    "number 5: accepted ['t2xi0upr1-05-XI2'], listed ['t2xi0up-05-XI2']"
+   ]
+  },
+  {
+   "batch": "t2xi0up",
+   "fault": "both_tries_accepted",
+   "expected": [
+    "RETRY"
+   ],
+   "found": [
+    "RETRY"
+   ],
+   "ok": true,
+   "first": [
+    "RETRY",
+    "*",
+    "number 5: accepted ['t2xi0up-05-XI2', 't2xi0upr1-05-XI2'], listed ['t2xi0upr1-05-XI2']"
+   ]
+  },
+  {
+   "batch": "t2xi0up",
+   "fault": "retry_hidden",
+   "expected": [
+    "RETRY"
+   ],
+   "found": [
+    "RETRY"
+   ],
+   "ok": true,
+   "first": [
+    "RETRY",
+    "*",
+    "number 5: order of tries"
+   ]
+  },
+  {
+   "batch": "t2xi0up",
+   "fault": "rejected_without_reason",
+   "expected": [
+    "RETRY"
+   ],
+   "found": [
+    "RETRY"
+   ],
+   "ok": true,
+   "first": [
+    "RETRY",
+    "t2xi0up-05-XI2",
+    "rejected without a recorded overlap"
+   ]
+  },
+  {
+   "batch": "t2xi0up",
+   "fault": "rejected_after_accepted",
+   "expected": [
+    "RETRY"
+   ],
+   "found": [
+    "RETRY"
+   ],
+   "ok": true,
+   "first": [
+    "RETRY",
+    "t2xi0up-05-XI2",
+    "rejected run is newer than the accepted one"
+   ]
+  },
+  {
+   "batch": "t2xi0up",
+   "fault": "extra_number_unlisted",
+   "expected": [
+    "RETRY"
+   ],
+   "found": [
+    "RETRY"
+   ],
+   "ok": true,
+   "first": [
+    "RETRY",
+    "*",
+    "tried but not listed: [7]"
+   ]
+  },
+  {
+   "batch": "seqtime",
+   "fault": "gap",
+   "expected": [
+    "SEQ"
+   ],
+   "found": [
+    "SEQ"
+   ],
+   "ok": true,
+   "first": [
+    "SEQ",
+    "seqtime-01-XF",
+    "points, warm or reps"
+   ]
+  },
+  {
+   "batch": "seqtime",
+   "fault": "preheat_lost",
+   "expected": [
+    "SEQ"
+   ],
+   "found": [
+    "SEQ"
+   ],
+   "ok": true,
+   "first": [
+    "SEQ",
+    "seqtime-03-X2",
+    "preheat"
+   ]
+  },
+  {
+   "batch": "seqtime",
+   "fault": "preheat_other_arm",
+   "expected": [
+    "SEQ"
+   ],
+   "found": [
+    "SEQ"
+   ],
+   "ok": true,
+   "first": [
+    "SEQ",
+    "seqtime-03-X2",
+    "preheat identity"
+   ]
+  },
+  {
+   "batch": "seqtime",
+   "fault": "preheat_forward",
+   "expected": [
+    "SEQ"
+   ],
+   "found": [
+    "SEQ"
+   ],
+   "ok": true,
+   "first": [
+    "SEQ",
+    "seqtime-03-X2",
+    "preheat identity"
+   ]
+  },
+  {
+   "batch": "seqtime",
+   "fault": "pose_line_lost",
+   "expected": [
+    "PAIR",
+    "SEQ"
+   ],
+   "found": [
+    "PAIR",
+    "SEQ"
+   ],
+   "ok": true,
+   "first": [
+    "SEQ",
+    "seqtime-03-X2",
+    "pose lines"
+   ]
+  },
+  {
+   "batch": "seqtime",
+   "fault": "residency_differs",
+   "expected": [
+    "PAIR"
+   ],
+   "found": [
+    "PAIR"
+   ],
+   "ok": true,
+   "first": [
+    "PAIR",
+    "seqtime-03-X2",
+    "residency differs from the first run"
+   ]
+  },
+  {
+   "batch": "seqtime",
+   "fault": "jump",
+   "expected": [
+    "PAIR",
+    "SEQ"
+   ],
+   "found": [
+    "PAIR",
+    "SEQ"
+   ],
+   "ok": true,
+   "first": [
+    "SEQ",
+    "seqtime-03-X2",
+    "step length"
+   ]
+  },
+  {
+   "batch": "seqtime",
+   "fault": "flag_missing",
+   "expected": [
+    "ENV"
+   ],
+   "found": [
+    "ENV"
+   ],
+   "ok": true,
+   "first": [
+    "ENV",
+    "seqtime-03-X2",
+    "arguments: MAC_SEQUENCE"
+   ]
+  },
+  {
+   "batch": "seqtime",
+   "fault": "pair_receipt_missing",
+   "expected": [
+    "SEQPROOF"
+   ],
+   "found": [
+    "SEQPROOF"
+   ],
+   "ok": true,
+   "first": [
+    "SEQPROOF",
+    "*",
+    "pair receipt missing, incomplete or failed"
+   ]
+  },
+  {
+   "batch": "seqtime",
+   "fault": "pair_receipt_failed",
+   "expected": [
+    "SEQPROOF"
+   ],
+   "found": [
+    "SEQPROOF"
+   ],
+   "ok": true,
+   "first": [
+    "SEQPROOF",
+    "*",
+    "pair receipt missing, incomplete or failed"
+   ]
+  },
+  {
+   "batch": "seqtime",
+   "fault": "pair_receipt_partial",
+   "expected": [
+    "SEQPROOF"
+   ],
+   "found": [
+    "SEQPROOF"
+   ],
+   "ok": true,
+   "first": [
+    "SEQPROOF",
+    "*",
+    "pair receipt missing, incomplete or failed"
+   ]
+  },
+  {
+   "batch": "seqtime",
+   "fault": "fixed_run_mixed_in",
+   "expected": [
+    "LOG",
+    "ROWS"
+   ],
+   "found": [
+    "LOG",
+    "ROWS"
+   ],
+   "ok": true,
+   "first": [
+    "LOG",
+    "seqtime-03-X2",
+    "MAC_Q2 line"
+   ]
+  },
+  {
+   "batch": "seqtime",
+   "fault": "picture_run_mixed_in",
+   "expected": [
+    "LIST",
+    "MIX"
+   ],
+   "found": [
+    "LIST",
+    "MIX"
+   ],
+   "ok": true,
+   "first": [
+    "LIST",
+    "seqtime-03-X2",
+    "list row differs from record"
+   ]
+  },
+  {
+   "batch": "seqtime",
+   "fault": "arm_count_offset",
+   "expected": [
+    "SWITCH"
+   ],
+   "found": [
+    "SWITCH"
+   ],
+   "ok": true,
+   "first": [
+    "SWITCH",
+    "seqtime-03-X2",
+    "applied"
+   ]
+  },
+  {
+   "batch": "seqread",
+   "fault": "tap_picture_lost",
+   "expected": [
+    "FILES",
+    "PICTURES"
+   ],
+   "found": [
+    "FILES",
+    "PICTURES"
+   ],
+   "ok": true,
+   "first": [
+    "PICTURES",
+    "seqread-03-X2",
+    "set or size"
+   ]
+  },
+  {
+   "batch": "seqread",
+   "fault": "dusk_as_day",
+   "expected": [
+    "PERIOD"
+   ],
+   "found": [
+    "PERIOD"
+   ],
+   "ok": true,
+   "first": [
+    "PERIOD",
+    "seqread-02-X1",
+    "log period"
+   ]
+  },
+  {
+   "batch": "q2x0",
+   "fault": "continuous_lines_in_fixed",
+   "expected": [
+    "PAIR",
+    "SEQ"
+   ],
+   "found": [
+    "PAIR",
+    "SEQ"
+   ],
+   "ok": true,
+   "first": [
+    "SEQ",
+    "q2x0-06-X2",
+    "continuous lines in a fixed run"
+   ]
+  }
+ ],
+ "e1_pairs": 3,
+ "moved_sources": 8,
+ "codes_seen": [
+  "ARM",
+  "BINARY",
+  "DRAWS",
+  "ENV",
+  "FILES",
+  "HEAT",
+  "LINEAGE",
+  "LINK",
+  "LIST",
+  "LOG",
+  "MIX",
+  "ORDER",
+  "PAIR",
+  "PERIOD",
+  "PICTURES",
+  "PLAN",
+  "RECORD",
+  "RETRY",
+  "ROWS",
+  "SEQ",
+  "SEQPROOF",
+  "SHADER",
+  "STATE",
+  "SWITCH",
+  "TAG",
+  "TAP",
+  "WARM",
+  "XN",
+  "XPROOF"
+ ],
+ "codes_never_hit": [],
+ "ok": true
+}

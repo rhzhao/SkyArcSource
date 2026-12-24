@@ -1,0 +1,70 @@
+--- a/graphics/src/apple/review.rs
++++ b/graphics/src/apple/review.rs
+@@ -826,7 +826,12 @@
+     let warm:usize=env::var("SKYARC_WARM").map(|x|x.parse::<usize>().unwrap()).unwrap_or(0);
+     let capture=match env::var("SKYARC_READ").unwrap().as_str(){"0"=>false,"1"=>true,_=>panic!("read flag")};
+     assert!(!super::mobile_profile());
+-    assert!(warm >= 1 || capture);
++    let sequence=match env::var("MAC_SEQUENCE").as_deref() {
++        Err(env::VarError::NotPresent)|Ok("0")=>false,Ok("1")=>true,_=>panic!("sequence flag"),
++    };
++    assert!(!sequence || sequence_ok(&pts,warm,reps),"sequence: consecutive points, warm=0, reps=1");
++    assert!(warm >= 1 || capture || sequence);
++    let head=sequence.then(||pts[0]);
+     eprintln!("MAC_Q2 target={} desktop=true pid={} read={} warm={} reps={}",std::env::consts::OS,std::process::id(),capture,warm,reps);
+     let period:u8=env::var("SKYARC_PERIOD").map_or(0,|v|v.parse().unwrap());
+     assert!((1..=32).contains(&reps) && warm<=8 && period<=1);
+@@ -860,6 +865,21 @@
+             let pose=nora::fly(&mut flight,t);
+             let (eye,vp)=nora::camera(pose,2853./2007.);
+             let v=View{eye,vp,pose:flight.sample(),camera:0,period,quality:1,preview:false,map:false,rays:true};
++            // Sequence only: settle the first pose. Reported on stderr, never in the CSV files.
++            for pre in 0..(if head==Some(serial) {4} else {0}) {
++                objc::rc::autoreleasepool(||{
++                    super::scene::arm231(&mode,false);
++                    let cmd=q.new_command_buffer();
++                    s.encode(&d,cmd,&targets,&v,Some(&flight),true);
++                    cmd.commit();cmd.wait_until_completed();assert_eq!(cmd.status(),MTLCommandBufferStatus::Completed);
++                    let state=super::scene::retire231();
++                    assert_eq!((state.frames,state.pages,state.bindings),(1,22,22));
++                    assert!(!s.streaming());
++                    record(0,0,0.); // drain stage samples, a no-op unless counters are enabled
++                    let (uploads,bytes)=s.uploaded();
++                    eprintln!("MAC_SEQ_WARM,{serial},{pre},{uploads},{bytes}");
++                });
++            }
+             for rep in 0..(warm+reps) {
+                 objc::rc::autoreleasepool(||{
+                     super::scene::arm231(&mode,capture && rep>=warm);
+@@ -898,6 +918,15 @@
+                     let alloc=d.current_allocated_size();
+                     let p=v.pose.p;
+                     writeln!(log,"{serial},{t:.7},{rep},{role},{id},{},{},true,{},{uploads},{bytes},{},{},{},{},{},{},{elapsed:.6},{start:.9},{end:.9},{:.6},{heat},{alloc}",lab::lib_origin(id),lab::lib_sha(id),s.planar_encoded,eye.x,eye.y,eye.z,p.x,p.y,p.z,1000.*(end-start)).unwrap();
++                    if sequence {
++                        let tick=flight.cur().tick as usize;
++                        assert_eq!(tick,2+4*(serial-1),"Nora clock");
++                        assert!(v.pose.p.distance(pose.p)<0.001,"Nora pose");
++                        // Terrain residency has hysteresis, so it can depend on the starting point.
++                        let tiles=s.photo_tiles225();
++                        let key=tiles.iter().fold(0xcbf29ce484222325u64,|h,&i|(h^i as u64).wrapping_mul(0x100000001b3));
++                        eprintln!("MAC_SEQ,{serial},{tick},{},{key:016x}",tiles.len());
++                    }
+                     if let Some(r)=read {r.save();}
+                 });
+             }
+@@ -955,3 +984,15 @@
+         }
+     }
+ }
++
++fn sequence_ok(points:&[usize],warm:usize,reps:usize)->bool {
++    warm==0 && reps==1 && points.len()>=2 && points.windows(2).all(|w|w[0].checked_add(1)==Some(w[1]))
++}
++#[test]
++fn sequence_gate(){
++    assert!(sequence_ok(&[211,212,213],0,1) && sequence_ok(&(1..=690).collect::<Vec<_>>(),0,1));
++    for bad in [&[][..],&[211],&[211,213],&[212,211],&[211,211],&[211,212,214],&[usize::MAX,0]] {
++        assert!(!sequence_ok(bad,0,1),"{bad:?}");
++    }
++    for (warm,reps) in [(1,1),(4,1),(0,0),(0,2)] {assert!(!sequence_ok(&[211,212],warm,reps));}
++}

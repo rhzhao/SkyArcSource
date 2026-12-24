@@ -1,0 +1,12 @@
+--- F/daylight.metal
++++ hlp/daylight.metal
+@@ -2802,7 +2802,8 @@
+         }
+     }
+     metal::float3 _e165 = environment;
+-    metal::float3 _e166 = city_reflection(p_41, n_11, ray_9, fp_5, _e165, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
++    metal::float3 _e166 = _e165;
++    if (!metal::simd_is_helper_thread()) _e166 = city_reflection(p_41, n_11, ray_9, fp_5, _e165, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     float _e169 = sat(metal::abs(metal::dot(eyeRay, n_11)));
+     float fresnel = 0.055 + (0.945 * metal::pow(1.0 - _e169, 5.0));
+     metal::float4 _e180 = g.sun;

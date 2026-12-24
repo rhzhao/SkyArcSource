@@ -1,0 +1,102 @@
+--- F/clear_dusk.metal
++++ r1/clear_dusk.metal
+@@ -1791,7 +1791,12 @@
+             result = metal::mix(wall_1, finish_1 * (metal::float3(0.15, 0.167, 0.215) + ((0.95 * sun_4) * _e97)), 0.64);
+         }
+         float filtered = metal::mix(band_1.x * band_1.y, 0.35, metal::smoothstep(0.48, 2.7, fp * (1.0 + (hit_2.d / metal::max(12.0, dist_2)))));
+-        metal::float3 _e124 = sky_from(q_14, metal::reflect(ray_5, hit_2.face), g, noise_tex, repeat_samp, twilight_map);
++        // Below the horizon and away from the sun, day and clear dusk sky_from() is horizon() + 0.
++        metal::float3 q2c_ray = metal::reflect(ray_5, hit_2.face);
++        metal::float3 _e124 = horizon(g);
++        if ((filtered != 0.0) && !((q2c_ray.y <= 0.0) && (metal::dot(q2c_ray, g.sun.xyz) <= 0.0))) {
++            _e124 = sky_from(q_14, q2c_ray, g, noise_tex, repeat_samp, twilight_map);
++        }
+         metal::float3 glazing = metal::float3(0.022, 0.048, 0.072) + (_e124 * 0.19);
+         metal::float3 _e128 = result;
+         result = metal::mix(_e128, glazing, filtered * ((hit_2.color.w > 0.0) ? 0.91 : 0.51));
+@@ -1838,6 +1843,10 @@
+     metal::float3 shade = {};
+     metal::float3 h_4 = p_19 + (hi * r_2);
+     float _e7 = bed(h_4.xz, height_tex);
++    float urban = 1.0 - metal::smoothstep(0.71, 1.22, metal::length((h_4.xz - metal::float2(2160.0, -2430.0)) / metal::float2(1730.0, 3370.0)));
++    // Below 0.2 m the sea colour replaces shade. Where urban is exactly 1 the paving does.
++    bool q2c_paved = ((_e7 > 0.2) && (_e7 < 90.0)) && (urban == 1.0);
++    if (!(_e7 < 0.2)) {
+     metal::float2 step = metal::float2(16.0, 0.0);
+     float _e13 = bed(h_4.xz + step, height_tex);
+     float _e16 = bed(h_4.xz - step, height_tex);
+@@ -1846,13 +1855,6 @@
+     float _e25 = bed(h_4.xz - step.yx, height_tex);
+     float dz = _e21 - _e25;
+     metal::float3 n_30 = metal::normalize(metal::float3(-(dx), 32.0, -(dz)));
+-    float rock_1 = metal::smoothstep(0.1, 0.58, 1.0 - n_30.y);
+-    float _e41 = noise(h_4.xz * 0.0059, noise_tex, repeat_samp);
+-    float _e45 = noise(h_4.xz * 0.023, noise_tex, repeat_samp);
+-    float variation_1 = _e41 + (0.46 * _e45);
+-    float _e50 = snow_coverage(h_4.xz, _e7, noise_tex, repeat_samp);
+-    metal::float3 _e54 = slope_albedo(h_4.xz, metal::min(970.0, _e7), noise_tex, repeat_samp);
+-    metal::float3 albedo_3 = metal::mix(metal::mix(_e54, metal::float3(0.173, 0.162, 0.161), rock_1), metal::float3(0.73, 0.81, 0.87), _e50);
+     metal::float4 _e67 = g.sun;
+     float _e70 = sat(metal::dot(n_30, _e67.xyz));
+     bool _e72 = no_direct_sun(g);
+@@ -1866,15 +1868,24 @@
+         float _e114 = sun_2;
+         sun_2 = _e114 * (1.0 - (0.97 * _e108.x));
+     }
++    if (!(q2c_paved)) {
++    float rock_1 = metal::smoothstep(0.1, 0.58, 1.0 - n_30.y);
++    float _e41 = noise(h_4.xz * 0.0059, noise_tex, repeat_samp);
++    float _e45 = noise(h_4.xz * 0.023, noise_tex, repeat_samp);
++    float variation_1 = _e41 + (0.46 * _e45);
++    float _e50 = snow_coverage(h_4.xz, _e7, noise_tex, repeat_samp);
++    metal::float3 _e54 = slope_albedo(h_4.xz, metal::min(970.0, _e7), noise_tex, repeat_samp);
++    metal::float3 albedo_3 = metal::mix(metal::mix(_e54, metal::float3(0.173, 0.162, 0.161), rock_1), metal::float3(0.73, 0.81, 0.87), _e50);
+     metal::float3 _e120 = sunColor(g);
+     float _e121 = sun_2;
+     shade = (albedo_3 * (metal::float3(0.145, 0.194, 0.25) + (_e120 * _e121))) * (0.73 + (0.39 * variation_1));
++    }
++    }
+     if (_e7 < 0.2) {
+         metal::float3 _e137 = horizon(g);
+         float _e140 = sat(-(r_2.y));
+         shade = metal::mix(metal::float3(0.015, 0.079, 0.109), _e137, 0.29 * metal::pow(1.0 - _e140, 3.0));
+     }
+-    float urban = 1.0 - metal::smoothstep(0.71, 1.22, metal::length((h_4.xz - metal::float2(2160.0, -2430.0)) / metal::float2(1730.0, 3370.0)));
+     if (((_e7 > 0.2) && (_e7 < 90.0)) && (urban > 0.0)) {
+         float _e174 = noise(h_4.xz * 0.013, noise_tex, repeat_samp);
+         float _e178 = noise(h_4.xz * 0.09, noise_tex, repeat_samp);
+@@ -2752,8 +2763,12 @@
+     metal::float4 _e21 = g.sun;
+     float _e24 = sat(metal::dot(n_11, _e21.xyz));
+     float exposure_2 = _e18 ? 0.0 : (light * _e24);
+-    metal::float3 _e28 = window_sky(p_41, ray_9, exposure_2, g, noise_tex, repeat_samp, twilight_map);
+-    environment = _e28;
++    float blend_1 = metal::smoothstep(-0.04, 0.06, ray_9.y);
++    // The sky enters only through mix(ground, sky, blend_1) when the ray points down; the ridge path keeps it.
++    bool q2c_ridge = (g.optics.x >= 0.0) && ((g.optics.x < 0.5) || (g.origin.w > 0.5));
++    if ((q2c_ridge || !(ray_9.y < 0.0)) || (blend_1 != 0.0)) {
++        environment = window_sky(p_41, ray_9, exposure_2, g, noise_tex, repeat_samp, twilight_map);
++    }
+     float _e33 = g.optics.x;
+     bool _e40 = afterglow(g);
+     if (((_e33 > 0.5) && (ray_9.y > 0.025)) && !(_e40)) {
+@@ -2764,7 +2779,6 @@
+         float _e73 = 0.0f;
+         environment = metal::mix(_e54, metal::float3(0.69, 0.74, 0.79) * (0.44 + (0.56 * _e62)), 0.64 * metal::smoothstep(0.43, 0.68, _e53 + (0.035 * _e73)));
+     }
+-    float blend_1 = metal::smoothstep(-0.04, 0.06, ray_9.y);
+     float _e88 = g.optics.x;
+     float _e94 = g.optics.x;
+     float _e100 = g.origin.w;
+@@ -2807,7 +2821,10 @@
+     float fresnel = 0.055 + (0.945 * metal::pow(1.0 - _e169, 5.0));
+     metal::float4 _e180 = g.sun;
+     float _e183 = sat(metal::dot(ray_9, _e180.xyz));
+-    float gloss_1 = _e18 ? 0.0 : metal::pow(_e183, 1650.0 / (1.0 + (metal::min(fp_5, 3.0) * 2.0)));
++    float gloss_1 = 0.0;
++    if (!(_e18) && (blend_1 != 0.0)) {
++        gloss_1 = metal::pow(_e183, 1650.0 / (1.0 + (metal::min(fp_5, 3.0) * 2.0)));
++    }
+     float _e198 = 0.24f;
+     metal::float3 back = (tint_3 * (0.28 + (0.23 * _e198))) + metal::float3(0.009, 0.016, 0.021);
+     float clear_3 = 1.0 - metal::smoothstep(0.049, 0.084, tint_3.x);

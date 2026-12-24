@@ -1,0 +1,158 @@
+--- r2/semantics.py
++++ fix/semantics.py
+@@ -1,16 +1,24 @@
+ """CPU check of the whole private chain against the real F text, bit for bit.
+   python3 -B semantics.py H daylight        (class H|O|G|P|W, library daylight|clear_dusk)
++  python3 -B semantics.py --static          text checks of all ten fixtures, no compiler
+ 
++Fixture fix of jobs/A/r2/semantics.py. Reads the r2 generator, shim and libraries,
++writes only here. Cases, faults and pass conditions are those of r2.
++
+ Real text on both sides: f1_landscape, f1_forward, district_paving, district_road,
+ wall_finish, kovik_surface, district_normal and small helpers. Every other callee
+ is generated from its F signature and returns a hash of all its arguments, so a
+ changed argument, a missing call or a changed call order changes the result.
+ Not covered: Metal code generation, real textures, rays and derivatives."""
+-import json, re, subprocess, sys
++import json, os, re, signal, subprocess, sys
+ from pathlib import Path
++
++HERE = Path(__file__).resolve().parent; R2 = HERE.parent / "r2"; TMP = HERE / "tmp"; OUT = HERE / "out"
++sys.dont_write_bytecode = True; sys.path.insert(0, str(R2))
+ import gen
++assert Path(gen.__file__).resolve() == R2 / "gen.py"
+ 
+-HERE = Path(__file__).resolve().parent; TMP = HERE / "tmp"
++LIMIT = 900                                          # seconds for one build or one run
+ SHARED = ("sat", "curb_line", "architectural_surface", "at_night", "no_direct_sun", "district_normal", "kovik_pane")
+ 
+ 
+@@ -25,6 +33,33 @@
+     return re.sub(r"metal::((?:float|int|uint)[234])\(", r"metal::mk_\1(", t)
+ 
+ 
++def constants(s, text):
++    """Every file-scope constant of F that the fixture text reads, in F order. r2
++    copied only PERIOD_*, so f1_landscape failed to compile on SNOW_START."""
++    every = re.findall(r"(?m)^constant [\w:]+ (\w+) = [^\n]*;$", s)
++    assert len(every) == len(re.findall(r"(?m)^constant ", s)), "a file constant has an unknown form"
++    used = {n for n in every if re.search(rf"(?<![\w.]){n}(?!\w)", text)}
++    return "".join(re.search(rf"(?m)^constant [\w:]+ {n} = [^\n]*;$", s)[0] + "\n" for n in every if n in used)
++
++
++WORDS = set("""if else return const constant device thread inline struct true false for while break continue void
++    float bool int uint metal as_type Surface F1Surface Globals type_15 _mslBufferSizes""".split())
++
++
++def resolved(text, consts, functions, private):
++    """Static stand-in for the first compiler error: each free identifier of each
++    function must be a local, a parameter, a copied constant or a known function."""
++    text = re.sub(r"//.*", "", text); const = set(re.findall(r"(?m)^constant [\w:]+ (\w+)", consts)); n = 0
++    for b in re.findall(r"(?ms)^(?:inline )?[\w:]+ \w+\(\n.*?^\}\n", text):
++        name = re.match(r"(?:inline )?[\w:]+ (\w+)\(", b)[1]; n += 1
++        body = re.sub(r"(?<![\w.])(?:0x[\da-fA-F]+u?|\d+\.?\d*(?:[eE][-+]?\d+)?[uf]?)", "0", b)
++        body = re.sub(r"metal::[\w:]+(?:<[^<>]*>)?", "metal", body); body = re.sub(r"\.\s*[A-Za-z_]\w*", "", body)
++        local = set(re.findall(r"(?:metal|float|bool|uint|int|auto|Surface|F1Surface|Globals|type_15|_mslBufferSizes)(?: const)?\s*&?\s+([A-Za-z_]\w*)\s*(?=[=;,)\n{])", body))
++        free = set(re.findall(r"[A-Za-z_]\w*", body)) - local - const - functions - private - WORDS - {name}
++        assert not free, f"{name}: no declaration in the fixture for {sorted(free)}"
++    assert n == len(re.findall(r"(?m)^(?:inline )?[\w:]+ \w+\($", text)), "a function was not checked"
++
++
+ PRE = r'''#include "shim.h"
+ #include <random>
+ #include <vector>
+@@ -90,7 +125,7 @@
+ 
+ def source(cls, lib):
+     s = gen.load(lib); real = {n for n, _, _ in gen.CHAIN} | set(SHARED)
+-    base = gen.chain(s, "NULL", "z_"); file = (gen.R1 if cls == "W" else HERE / cls) / f"{lib}.metal"; text = file.read_text()
++    base = gen.chain(s, "NULL", "z_"); file = (gen.R1 if cls == "W" else R2 / cls) / f"{lib}.metal"; text = file.read_text()
+     if cls == "W": i = text.index("// Arc07-Q2 A r1 CUT"); cut, entry = text[i:text.index(gen.ENTRY)], "qa_landscape"
+     else: cut, entry = gen.chain(s, cls, f"q{cls.lower()}_"), f"q{cls.lower()}_landscape"; assert cut in text, "stale library"
+     ref = "\n".join(gen.block(s, h) for _, h, _ in gen.CHAIN)
+@@ -104,8 +139,9 @@
+     called = {x for x in re.findall(r"(?<![\w.:])([A-Za-z_]\w*)\(", every) if re.search(rf"(?m)^(?:inline )?[\w:]+ {x}\($", s)} - real - private
+     stubs = "".join(f"template<class...A>{head(s, x).split()[0]} {x}(A...a){{return call<{head(s, x).split()[0]}>({i + 100},a...);}}\n" for i, x in enumerate(sorted(called)))
+     fields = sorted(set(re.findall(r"(?<!\w)g\.(\w+)", every)) - {"pavement"})
++    consts = constants(s, every)
+     st = "".join(s[s.index(h):s.index("};", s.index(h)) + 3] for h in ("struct Surface {", "struct F1Surface {"))
+-    out = PRE.replace("GLOBALS", ",".join(fields)).replace("STRUCTS", port(st)) + "".join(l + "\n" for l in re.findall(r"(?m)^constant uint PERIOD_.*$", s)) + stubs + port(shared)
++    out = PRE.replace("GLOBALS", ",".join(fields)).replace("STRUCTS", port(st)) + port(consts) + stubs + port(shared)
+     # W and P still call some F functions. They go into the same namespace: a global
+     # copy would be ambiguous, because Globals also pulls in the global namespace.
+     def whole(t):
+@@ -117,30 +153,64 @@
+     for n, t, e in [("REF", ref, "f1_landscape")] + [(n, whole(t), e) for n, t, e in arms]: out += f"namespace {n}{{\n{port(t)}\n{GO % e}}}\n"
+     keys = gen.KEYS.get(cls, gen.KEEP if cls == "W" else tuple(range(128)))
+     m = MAIN.replace("{SET}", "{" + ",".join(map(str, keys)) + "}").replace("{ARMS}", "{" + ",".join(f'{{"{n}",{n}::go,0,0,0}}' for n, _, _ in arms) + "}")
+-    used = set(re.findall(r"metal::(\w+)\(", port(ref + shared))); shim = (HERE / "shim.h").read_text()
++    resolved(every, consts, called | real, private)
++    used = set(re.findall(r"metal::(\w+)\(", port(every + consts))); shim = (R2 / "shim.h").read_text()
+     miss = [x for x in used if not re.search(rf"\b{x}\(", shim) and not x.startswith("mk_") and f"M2({x}," not in shim and f"F1V({x}," not in shim]
+     assert not miss, miss
+     return out + m, called, keys, [n for n, _, _ in arms]
+ 
+ 
++LIVE = set()
++
++
++def reap():
++    """Kill and collect every child with its process group, compilers' helpers too."""
++    for p in list(LIVE):
++        try: os.killpg(p.pid, signal.SIGKILL)
++        except (ProcessLookupError, PermissionError): pass
++        p.wait(); LIVE.discard(p)
++
++
++def start(cmd, **k):
++    hold = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}; signal.pthread_sigmask(signal.SIG_BLOCK, hold)
++    try: p = subprocess.Popen(list(map(str, cmd)), start_new_session=True, **k); LIVE.add(p); return p
++    finally: signal.pthread_sigmask(signal.SIG_UNBLOCK, hold)                          # no gap between start and record
++
++
+ def execute(cls, lib):
+-    TMP.mkdir(exist_ok=True); text, called, keys, arms = source(cls, lib)
++    TMP.mkdir(exist_ok=True); OUT.mkdir(exist_ok=True); text, called, keys, arms = source(cls, lib)
+     c = TMP / f"sem_{cls}_{lib}.cpp"; c.write_text(text); got = {}
++    result = OUT / f"semantics-{cls}-{lib}.json"; result.unlink(missing_ok=True)      # no stale pass after a failure
+     jobs = {"strict": ("-O1", "-ffp-contract=off"), "fast": ("-O2", "-ffast-math", "-DSMOOTH")}
+-    run = {}
+-    for n, flags in jobs.items():
+-        run[n] = subprocess.Popen(["clang++", "-std=c++17", *flags, "-w", "-I", str(HERE), str(c), "-o", str(c.with_suffix("." + n))])
++    exe = {n: c.with_suffix("." + n) for n in jobs}
++    for e in exe.values(): e.unlink(missing_ok=True)
++    run = {n: start(["clang++", "-std=c++17", *f, "-w", "-I", R2, c, "-o", exe[n]]) for n, f in jobs.items()}
++    code = {n: p.wait(LIMIT) for n, p in run.items()}                                # wait for both before judging either
++    assert not any(code.values()), f"build failed: {code}"
++    run = {n: start([exe[n]], stdout=subprocess.PIPE, text=True) for n in jobs}
+     for n, p in run.items():
+-        assert p.wait() == 0, f"{n} build failed"
+-        got[n] = json.loads(re.sub(r"(?<=:)-?(?:nan|inf)", "null", subprocess.run([str(c.with_suffix("." + n))], check=True, capture_output=True, text=True).stdout))
++        said = p.communicate(timeout=LIMIT)[0]; assert p.returncode == 0, f"{n} exited with {p.returncode}"
++        got[n] = json.loads(re.sub(r"(?<=:)-?(?:nan|inf)", "null", said))
++    r = dict(cls=cls, library=lib, passed=False, keys=keys, hashed_callees=len(called), strict=got["strict"], fast_math_probe=dict(max_gap=got["fast"]["max_gap"], cut_cases_changed=got["fast"]["arms"]["CUT"]["color"], note="informational: clang on the CPU, not the Metal compiler"))
++    result.write_text(json.dumps(r, indent=1) + "\n")                                # numbers survive a failed check
+     a = got["strict"]["arms"]; assert got["strict"]["in_set_cases"] > 0
+     assert a["CUT"]["color"] == a["CUT"]["calls"] == 0, "cut differs from F inside its set"
+     assert a["COPY"]["color"] == a["COPY"]["calls"] == a["COPY"]["every_i8"] == 0, "copy differs from F"
+     if cls == "P": assert a["CUT"]["every_i8"] == 0
+     dead = [n for n in arms[2:] if a[n]["color"] == 0]; assert not dead, f"faults not noticed: {dead}"
+-    return dict(cls=cls, library=lib, keys=keys, hashed_callees=len(called), strict=got["strict"], fast_math_probe=dict(max_gap=got["fast"]["max_gap"], cut_cases_changed=got["fast"]["arms"]["CUT"]["color"], note="informational: clang on the CPU, not the Metal compiler"))
++    r["passed"] = True; result.write_text(json.dumps(r, indent=1) + "\n"); return r
+ 
+ 
++def stop(sig, _): raise SystemExit(128 + sig)
++
++
+ if __name__ == "__main__":
+-    r = execute(*sys.argv[1:3]); (HERE / "out").mkdir(exist_ok=True)
+-    (HERE / f"out/semantics-{r['cls']}-{r['library']}.json").write_text(json.dumps(r, indent=1) + "\n"); print(json.dumps(r))
++    for x in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(x, stop)
++    if sys.argv[1:] == ["--static"]:
++        for cls in "HOGPW":
++            for lib in gen.SHA:
++                t, called, _, arms = source(cls, lib); assert all(t.count(a) == t.count(b) for a, b in ("{}", "()"))
++                print(cls, lib, "constants", *re.findall(r"(?m)^constant [\w:]+ (\w+)", t), "arms", len(arms), "hashed callees", len(called))
++        sys.exit()
++    try: print(json.dumps(execute(*sys.argv[1:3])))
++    finally: reap()

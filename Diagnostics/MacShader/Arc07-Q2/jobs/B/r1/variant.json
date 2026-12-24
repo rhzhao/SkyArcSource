@@ -1,0 +1,16 @@
+{
+ "entry": "facade_fs",
+ "fc": null,
+ "route": "all",
+ "mixed": {
+  "route": "uploaded_clean_merge",
+  "selector": "route.rs:select",
+  "otherwise": "F",
+  "input": "uploaded FacadeVertex bytes and indices, once per upload"
+ },
+ "switch_null": {
+  "library": "null/daylight.metal",
+  "entry": "facade_fs",
+  "route": "same as mixed"
+ }
+}

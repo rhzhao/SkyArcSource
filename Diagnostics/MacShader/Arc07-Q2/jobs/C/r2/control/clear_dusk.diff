@@ -1,0 +1,122 @@
+--- F/clear_dusk.metal
++++ control/clear_dusk.metal
+@@ -1758,6 +1758,43 @@
+     return _e4;
+ }
+ 
++metal::float3 q2c_back_sky(
++    metal::float3 world,
++    metal::float3 rd_6,
++    constant Globals& g,
++    metal::texture2d<float, metal::access::sample> noise_tex,
++    metal::sampler repeat_samp,
++    metal::texture2d<float, metal::access::sample> twilight_map
++) {
++    // sky_from() of day and clear dusk. A term whose own factor is exactly 0 is left out. Any other period uses sky_from().
++    if ((at_night(g) || sunset(g)) || afterglow(g)) {
++        return sky_from(world, rd_6, g, noise_tex, repeat_samp, twilight_map);
++    }
++    metal::float3 _e153 = horizon(g);
++    metal::float3 c_13 = _e153;
++    if (!(rd_6.y <= -2.0)) {
++        float y_3 = metal::max(rd_6.y, 0.0);
++        float _e35 = 0.24f;
++        metal::float3 clear_1 = metal::mix(metal::float3(0.024, 0.096, 0.202), metal::float3(0.015, 0.094, 0.295), _e35);
++        float _e40 = 0.0f;
++        float _e43 = sat(_e40 * 0.5);
++        float _e49 = g.origin.y;
++        float _e53 = g.eye.y;
++        float above = metal::smoothstep(2300.0, 4200.0, _e49 + _e53);
++        metal::float3 zenith_1 = metal::mix(clear_1, metal::float3(0.136, 0.206, 0.303), _e43 * (1.0 - above));
++        c_13 = metal::mix(_e153, zenith_1, 1.0 - metal::exp(-(y_3) * metal::mix(6.2, 3.6, _e43)));
++    }
++    metal::float4 _e17 = g.sun;
++    float q2c_sun = metal::dot(rd_6, _e17.xyz);
++    if (!(q2c_sun <= -2.0)) {
++        float _e20 = sat(q2c_sun);
++        metal::float3 _e164 = sunColor(g);
++        metal::float3 _e185 = c_13;
++        c_13 = _e185 + (_e164 * ((((0.166 * metal::pow(_e20, 4.0)) + (0.454 * metal::pow(_e20, 23.0))) + (0.81 * metal::pow(_e20, 162.0))) + (1.02 * metal::pow(_e20, 920.0))));
++    }
++    return c_13;
++}
++
+ metal::float3 building_light(
+     metal::float3 o_1,
+     metal::float3 ray_5,
+@@ -1791,7 +1828,10 @@
+             result = metal::mix(wall_1, finish_1 * (metal::float3(0.15, 0.167, 0.215) + ((0.95 * sun_4) * _e97)), 0.64);
+         }
+         float filtered = metal::mix(band_1.x * band_1.y, 0.35, metal::smoothstep(0.48, 2.7, fp * (1.0 + (hit_2.d / metal::max(12.0, dist_2)))));
+-        metal::float3 _e124 = sky_from(q_14, metal::reflect(ray_5, hit_2.face), g, noise_tex, repeat_samp, twilight_map);
++        metal::float3 _e124 = horizon(g);
++        if (!(filtered <= -2.0)) {
++            _e124 = q2c_back_sky(q_14, metal::reflect(ray_5, hit_2.face), g, noise_tex, repeat_samp, twilight_map);
++        }
+         metal::float3 glazing = metal::float3(0.022, 0.048, 0.072) + (_e124 * 0.19);
+         metal::float3 _e128 = result;
+         result = metal::mix(_e128, glazing, filtered * ((hit_2.color.w > 0.0) ? 0.91 : 0.51));
+@@ -1838,6 +1878,10 @@
+     metal::float3 shade = {};
+     metal::float3 h_4 = p_19 + (hi * r_2);
+     float _e7 = bed(h_4.xz, height_tex);
++    // The sea colour below replaces shade under 0.2 m. The 0.01 m in between is still evaluated.
++    float urban = 0.0;
++    if (!(_e7 < -1000000.0)) {
++    urban = 1.0 - metal::smoothstep(0.71, 1.22, metal::length((h_4.xz - metal::float2(2160.0, -2430.0)) / metal::float2(1730.0, 3370.0)));
+     metal::float2 step = metal::float2(16.0, 0.0);
+     float _e13 = bed(h_4.xz + step, height_tex);
+     float _e16 = bed(h_4.xz - step, height_tex);
+@@ -1869,12 +1913,12 @@
+     metal::float3 _e120 = sunColor(g);
+     float _e121 = sun_2;
+     shade = (albedo_3 * (metal::float3(0.145, 0.194, 0.25) + (_e120 * _e121))) * (0.73 + (0.39 * variation_1));
++    }
+     if (_e7 < 0.2) {
+         metal::float3 _e137 = horizon(g);
+         float _e140 = sat(-(r_2.y));
+         shade = metal::mix(metal::float3(0.015, 0.079, 0.109), _e137, 0.29 * metal::pow(1.0 - _e140, 3.0));
+     }
+-    float urban = 1.0 - metal::smoothstep(0.71, 1.22, metal::length((h_4.xz - metal::float2(2160.0, -2430.0)) / metal::float2(1730.0, 3370.0)));
+     if (((_e7 > 0.2) && (_e7 < 90.0)) && (urban > 0.0)) {
+         float _e174 = noise(h_4.xz * 0.013, noise_tex, repeat_samp);
+         float _e178 = noise(h_4.xz * 0.09, noise_tex, repeat_samp);
+@@ -2752,8 +2796,12 @@
+     metal::float4 _e21 = g.sun;
+     float _e24 = sat(metal::dot(n_11, _e21.xyz));
+     float exposure_2 = _e18 ? 0.0 : (light * _e24);
+-    metal::float3 _e28 = window_sky(p_41, ray_9, exposure_2, g, noise_tex, repeat_samp, twilight_map);
+-    environment = _e28;
++    // At or below -0.04 the sky only enters as mix(ground, sky, 0). The ridge path always needs it.
++    bool q2c_ridge = (g.optics.x >= 0.0) && ((g.optics.x < 0.5) || (g.origin.w > 0.5));
++    if (q2c_ridge || !(ray_9.y <= -2.0)) {
++        metal::float3 _e28 = window_sky(p_41, ray_9, exposure_2, g, noise_tex, repeat_samp, twilight_map);
++        environment = _e28;
++    }
+     float _e33 = g.optics.x;
+     bool _e40 = afterglow(g);
+     if (((_e33 > 0.5) && (ray_9.y > 0.025)) && !(_e40)) {
+@@ -2807,7 +2855,11 @@
+     float fresnel = 0.055 + (0.945 * metal::pow(1.0 - _e169, 5.0));
+     metal::float4 _e180 = g.sun;
+     float _e183 = sat(metal::dot(ray_9, _e180.xyz));
+-    float gloss_1 = _e18 ? 0.0 : metal::pow(_e183, 1650.0 / (1.0 + (metal::min(fp_5, 3.0) * 2.0)));
++    // The product below also holds light, dot(n, sun) and blend_1. exposure_2 is 0 without direct sun.
++    float gloss_1 = 0.0;
++    if (!(exposure_2 <= -2.0) && !(ray_9.y <= -2.0)) {
++        gloss_1 = metal::pow(_e183, 1650.0 / (1.0 + (metal::min(fp_5, 3.0) * 2.0)));
++    }
+     float _e198 = 0.24f;
+     metal::float3 back = (tint_3 * (0.28 + (0.23 * _e198))) + metal::float3(0.009, 0.016, 0.021);
+     float clear_3 = 1.0 - metal::smoothstep(0.049, 0.084, tint_3.x);
+@@ -2822,6 +2874,10 @@
+         float _e279 = sq(1.0 - _e276);
+         float occupied = metal::smoothstep(0.103, 0.131, tint_3.x) * _e279;
+         return glass_2 + ((metal::float3(0.63, 0.34, 0.14) * occupied) * (1.0 - fresnel));
++    }
++    // From 0.56 m per pixel on, F fades the joints out completely.
++    if (fp_5 >= 1.0e30) {
++        return glass_2;
+     }
+     metal::float2 cells = metal::float2((metal::abs(n_11.x) > metal::abs(n_11.z)) ? p_41.z : p_41.x, p_41.y) / metal::float2(2.55, 3.35);
+     metal::float2 joint = metal::abs(metal::fract(cells) - metal::float2(0.5));

@@ -1,0 +1,17 @@
+--- F/clear_dusk.metal
++++ R2/clear_dusk.metal
+@@ -5016,13 +5016,7 @@
+             metal::float3 _e2387 = c_23;
+             metal::float3 _e2388 = n_27;
+             metal::float3 _e2389 = wall_finish((material_1 == 64.0) ? 39.0 : s_22.paint.w, _e2387, p_72, _e2388, footprint_1, noise_tex, repeat_samp);
+-            metal::float3 _e2390 = n_27;
+-            float _e2391 = vis_3;
+-            metal::float3 _e2394 = c_23;
+-            metal::float3 _e2395 = land_radiance(_e2389, p_72, _e2390, dist_16, light_5 * _e2391, s_22.part, _e2394, g, height_tex);
+-            metal::float3 _e2404 = fog(_e2395 * (1.0 - (0.18 * s_22.occlusion.y)), s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+-            metal::float4 _e2405 = tonemap(_e2404);
+-            return F1Surface { _e2405, true };
++            return F1Surface { metal::float4(_e2389, 0.0), false };
+         }
+         if ((material_1 >= 54.0) && (material_1 <= 60.0)) {
+             metal::float3 _e2343 = c_23;

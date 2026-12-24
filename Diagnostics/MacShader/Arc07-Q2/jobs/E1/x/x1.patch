@@ -1,0 +1,103 @@
+--- a/graphics/src/apple/review.rs
++++ b/graphics/src/apple/review.rs
+@@ -833,7 +833,12 @@
+     let warm:usize=env::var("SKYARC_WARM").map(|x|x.parse::<usize>().unwrap()).unwrap_or(0);
+     let capture=match env::var("SKYARC_READ").unwrap().as_str(){"0"=>false,"1"=>true,_=>panic!("read flag")};
+     assert!(!super::mobile_profile());
+-    assert!(capture || warm >= 2,"timing needs SKYARC_WARM of at least 2");
++    let sequence=match env::var("MAC_SEQUENCE").as_deref() {
++        Err(env::VarError::NotPresent)|Ok("0")=>false,Ok("1")=>true,_=>panic!("sequence flag"),
++    };
++    assert!(!sequence || sequence_ok(&pts,warm,reps),"sequence: consecutive points, warm=0, reps=1");
++    assert!(capture || sequence || warm >= 2,"timing needs SKYARC_WARM of at least 2");
++    let head=sequence.then(||pts[0]);
+     eprintln!("MAC_Q2 target={} desktop=true pid={} read={} warm={} reps={}",std::env::consts::OS,std::process::id(),capture,warm,reps);
+     let period:u8=env::var("SKYARC_PERIOD").map_or(0,|v|v.parse().unwrap());
+     assert!((1..=32).contains(&reps) && warm<=8 && period<=1);
+@@ -864,6 +869,7 @@
+         let mut targets=Targets::new(&d,[1536,1081]).unwrap();
+         targets.setup_full(&d,&s,&kind,arm);
+         let mut count=0u32;
++        let mut settled=0u32; // X frames of the sequence preheat, always 0 otherwise
+         assert_eq!(targets.size,[1536,1081]);
+         let mut flight=Session::new(10,true);
+         assert!(!flight.is_quad()&&!flight.is_arc49()&&flight.weather==0&&flight.visibility==0);
+@@ -874,6 +880,26 @@
+             let pose=nora::fly(&mut flight,t);
+             let (eye,vp)=nora::camera(pose,2853./2007.);
+             let v=View{eye,vp,pose:flight.sample(),camera:0,period,quality:1,preview:false,map:false,rays:true};
++            // Sequence only: settle the first pose. Reported on stderr, never in the CSV files.
++            for pre in 0..(if head==Some(serial) {4} else {0}) {
++                objc::rc::autoreleasepool(||{
++                    super::scene::arm231(&mode,false);
++                    let cmd=q.new_command_buffer();
++                    s.encode(&d,cmd,&targets,&v,Some(&flight),true);
++                    cmd.commit();cmd.wait_until_completed();assert_eq!(cmd.status(),MTLCommandBufferStatus::Completed);
++                    let state=super::scene::retire231();
++                    assert_eq!((state.frames,state.pages),(1,22));
++                    assert!(s.planar_encoded && !s.streaming());
++                    record(0,0,0.); // drain stage samples, a no-op unless counters are enabled
++                    let (uploads,bytes)=s.uploaded();
++                    eprintln!("MAC_SEQ_WARM,{serial},{pre},{uploads},{bytes}");
++                    // The X pass counts these frames too, so they need the same proof.
++                    let proof=targets.full_evidence(&kind,arm);
++                    if kind!="F"{count+=1;} assert_eq!(proof.applied,count);
++                    settled=count;
++                    eprintln!("MAC_SEQ_X,{serial},{pre},{kind},{count},{},{},{}",proof.arm,proof.store_sha,proof.resolve_sha);
++                });
++            }
+             for rep in 0..(warm+reps) {
+                 objc::rc::autoreleasepool(||{
+                     let heat_before=thermal231();
+@@ -897,13 +923,15 @@
+                     let proof=targets.full_evidence(&kind,arm);
+                     let applied=proof.applied;
+                     if kind!="F"{count+=1;} assert_eq!(applied,count);
++                    let applied=applied-settled; // frames in this file, as in a fixed run
+                     let source:&str=if kind=="F"{lab::lib_sha(id)}else{proof.store_sha};
+                     writeln!(actual,"{serial},{rep},{role},{kind},{},{},{},{applied},{source},{},{}",matches!(kind.as_str(),"C"|"D"|"N"),matches!(kind.as_str(),"D"|"N"),matches!(kind.as_str(),"C"|"D"),proof.arm,proof.resolve_sha).unwrap();
+                     assert_eq!(state.frames,1);
+                     if state.profile!=0 {assert_eq!(state.profile,id);}
+                     let key=if state.profile==0 {lab::lib_sha(id)} else {state.source};
+                     writeln!(active,"{serial},{rep},{role},{mode},{id},{key},{},{},{}",state.pages,state.uses,state.switches).unwrap();
+-                    assert!(!state.trace.is_empty());
++                    // A continuous route may look away from every facade page. A fixed point may not.
++                    assert!(sequence || !state.trace.is_empty());
+                     for (page,lo,hi,bytes,alt) in state.trace{
+                         writeln!(enc,"{serial},{rep},{page},{lo},{hi},{bytes},{}",u8::from(alt)).unwrap();
+                     }
+@@ -917,8 +945,17 @@
+                     writeln!(log,"{serial},{t:.7},{rep},{role},{id},{},{},true,{},{uploads},{bytes},{},{},{},{},{},{},{elapsed:.6},{start:.9},{end:.9},{:.6},{heat},{alloc},{heat_before},{blits}",lab::lib_origin(id),lab::lib_sha(id),s.planar_encoded,eye.x,eye.y,eye.z,p.x,p.y,p.z,1000.*(end-start)).unwrap();
+                     // The offending row is already on disk when this stops the run.
+                     if role=="time" {
+-                        assert!(uploads==0 && bytes==0 && blits==0,
++                        assert!((sequence || uploads==0 && bytes==0) && blits==0,
+                             "timed frame not steady: serial={serial} rep={rep} uploads={uploads} bytes={bytes} blits={blits}");
++                    }
++                    if sequence {
++                        let tick=flight.cur().tick as usize;
++                        assert_eq!(tick,2+4*(serial-1),"Nora clock");
++                        assert!(v.pose.p.distance(pose.p)<0.001,"Nora pose");
++                        // Terrain residency has hysteresis, so it can depend on the starting point.
++                        let tiles=s.photo_tiles225();
++                        let key=tiles.iter().fold(0xcbf29ce484222325u64,|h,&i|(h^i as u64).wrapping_mul(0x100000001b3));
++                        eprintln!("MAC_SEQ,{serial},{tick},{},{key:016x}",tiles.len());
+                     }
+                     if let Some(r)=read {r.save();}
+                     if let Some(values)=taps { for tap in values {tap.save();} }
+@@ -972,3 +1009,15 @@
+     }
+ 
+ }
++
++fn sequence_ok(points:&[usize],warm:usize,reps:usize)->bool {
++    warm==0 && reps==1 && points.len()>=2 && points.windows(2).all(|w|w[0].checked_add(1)==Some(w[1]))
++}
++#[test]
++fn sequence_gate(){
++    assert!(sequence_ok(&[211,212,213],0,1) && sequence_ok(&(1..=690).collect::<Vec<_>>(),0,1));
++    for bad in [&[][..],&[211],&[211,213],&[212,211],&[211,211],&[211,212,214],&[usize::MAX,0]] {
++        assert!(!sequence_ok(bad,0,1),"{bad:?}");
++    }
++    for (warm,reps) in [(1,1),(4,1),(0,0),(0,2)] {assert!(!sequence_ok(&[211,212],warm,reps));}
++}

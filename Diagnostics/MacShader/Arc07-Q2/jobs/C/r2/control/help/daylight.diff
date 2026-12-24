@@ -1,0 +1,13 @@
+--- F/daylight.metal
++++ control/help/daylight.metal
+@@ -2744,6 +2744,10 @@
+     metal::float3 environment = {};
+     float ridge = -2.0;
+     int i_11 = 0;
++    // All derivatives are taken in f1_landscape before this call, and a helper thread writes no colour.
++    if (metal::simd_is_helper_thread() && (fp_5 > 1.0e30)) {
++        return metal::float3(0.0);
++    }
+     metal::float4 _e8 = g.origin;
+     metal::float4 _e13 = g.eye;
+     metal::float3 eyeRay = metal::normalize((p_41 - _e8.xyz) - _e13.xyz);

@@ -1,0 +1,132 @@
+<section id="arc07-region" lang="zh-CN">
+  <header><strong>相对旧 F，每帧省下多少 GPU 时间</strong><span>Mac · Arc07 · 毫秒</span></header>
+  <div class="selection">
+    <div id="arc07-areas" role="group" aria-label="航段"></div>
+    <label><span>比较组</span><select id="arc07-group" class="cursor-interaction" aria-label="选择比较组"><option value="key">五组重点</option><option value="A">建筑分类</option><option value="X">延迟照明</option><option value="BCD">墙面、玻璃与背光</option></select></label>
+  </div>
+  <div class="descriptor"><span id="arc07-frame"></span><span>− 更慢　·　+ 更快</span></div>
+  <div id="arc07-plot" aria-label="两种光照的整帧平均节省量"></div>
+  <div class="legend">◆ 两序均过初筛　○ 未过　* 基准跳变，舍弃均值</div>
+  <div class="detail" aria-live="polite" id="arc07-info"></div>
+</section>
+<style>
+#arc07-region{--line:var(--border,color-mix(in srgb,currentColor 18%,transparent));--mut:var(--muted-foreground,color-mix(in srgb,currentColor 72%,transparent));--ink:var(--foreground,CanvasText);--pos:var(--success,#168565);--neg:var(--destructive,#c04633);--tick:color-mix(in srgb,currentColor 40%,transparent);--lbl:141px;--num:74px;--gap:15px;font:14px/1.55 var(--font-sans,system-ui),sans-serif;color:var(--ink);font-variant-numeric:tabular-nums;margin:0 auto;max-width:900px;container-type:inline-size}
+#arc07-region *{box-sizing:border-box}
+#arc07-region header,#arc07-region .selection,#arc07-region .descriptor,#arc07-region .datahead{display:flex;align-items:center;justify-content:space-between;gap:5px 10px;flex-wrap:wrap}
+#arc07-region header strong{font-weight:600;font-size:16px}
+#arc07-region header span,#arc07-region .descriptor,#arc07-region small,#arc07-region .legend,#arc07-region .axis,#arc07-region .selection label span{font-size:12px;color:var(--mut)}
+#arc07-region .selection{margin:13px 0 10px}
+#arc07-areas{display:flex;gap:2px;flex-wrap:wrap}
+#arc07-region button,#arc07-region select{font:inherit;color:inherit;background:transparent;border:0;text-align:inherit}
+#arc07-region select{border:1px solid var(--line);border-radius:7px;padding:4px 5px;max-width:100%;font-size:13px;color-scheme:light dark}
+#arc07-region label{display:flex;align-items:center;gap:8px}
+#arc07-areas button{min-height:32px;font-size:13px;border-radius:6px;padding:3px 11px}
+#arc07-areas button[aria-pressed=true]{background:var(--primary,CanvasText);color:var(--primary-foreground,Canvas);font-weight:600}
+#arc07-region .grid{display:grid;grid-template-columns:var(--lbl) 1fr 1fr;gap:var(--gap);align-items:center;width:100%}
+#arc07-region .col{display:grid;align-items:center;grid-template-columns:1fr var(--num);text-align:right;min-width:0}
+#arc07-region .line{display:block;position:relative;height:14px}
+#arc07-region .line:before{content:"";position:absolute;top:-10px;bottom:-10px;left:var(--zero);width:1px;background:var(--tick)}
+#arc07-region .bar{height:10px;position:absolute;top:2px;background:var(--pos);border-radius:1px;opacity:.95}
+#arc07-region .bar.minus{background:var(--neg)}
+#arc07-region .bar.weak{opacity:.48}
+#arc07-region .number{font-size:13px;white-space:nowrap}
+#arc07-region .number i{font-style:normal;font-size:10px;display:inline-block;text-align:right;width:15px}
+#arc07-region .hdr{margin:10px 0 0;border-top:1px solid var(--line);padding-top:8px;font-size:13px;font-weight:600}
+#arc07-region .axis{height:21px;font-size:11px}
+#arc07-region .ticks{height:19px;position:relative}
+#arc07-region .ticks span{position:absolute;transform:translateX(-50%);top:0}
+#arc07-region .ticks span:first-child{transform:none;left:0}
+#arc07-region .ticks span:last-child{transform:none;right:0}
+#arc07-region .item{min-height:37px;padding:0;border-top:1px solid color-mix(in srgb,currentColor 9%,transparent);border-radius:0}
+#arc07-region .item:hover,#arc07-areas button[aria-pressed=false]:hover{background:color-mix(in srgb,currentColor 4%,transparent)}
+#arc07-region .item[aria-pressed=true]{background:color-mix(in srgb,var(--chart-1,#3d829d) 11%,transparent)}
+#arc07-region .name{font-size:13px;display:flex;align-items:center;gap:5px;text-align:left;min-width:0}
+#arc07-region .name:before{content:"";width:3px;height:18px;flex:none;border-radius:3px}
+#arc07-region .item[aria-pressed=true] .name:before{background:currentColor}
+#arc07-region .item[aria-pressed=true] .name{font-weight:600}
+#arc07-region .legend{padding:8px 0 12px;border-top:1px solid var(--line)}
+#arc07-region .detail{padding:12px 0 0;border-top:1px solid var(--line)}
+#arc07-region .datahead{font-weight:600}
+#arc07-region .datahead small{font-weight:400}
+#arc07-region table{border-collapse:collapse;width:100%;font-size:13px;margin:5px 0}
+#arc07-region th,#arc07-region td{text-align:right;font-weight:400;padding:2px 0;white-space:nowrap}
+#arc07-region th:first-child,#arc07-region td:first-child{text-align:left}
+#arc07-region thead{font-size:12px;color:var(--mut)}
+#arc07-region .note{font-size:12px;color:var(--mut);margin-top:5px}
+@container(max-width:580px){
+#arc07-region .grid{--lbl:99px;--num:62px;--gap:8px}
+#arc07-region .name,#arc07-region .number{font-size:12px;gap:3px}
+#arc07-region .name small{display:none}
+#arc07-region .axis{font-size:11px}
+#arc07-region .number i{width:12px;font-size:9px}
+#arc07-region .ticks span:nth-child(2){display:none}
+#arc07-region .selection{margin:9px 0}
+#arc07-region .selection label{justify-content:space-between;width:100%}
+#arc07-region .item{min-height:44px}
+#arc07-region table,#arc07-region thead{font-size:12px}
+#arc07-areas{justify-content:space-between;width:100%}
+#arc07-areas button{padding:4px 10px;min-height:40px}
+}
+@container(max-width:420px){
+#arc07-region .plotrow{display:grid;grid-template-columns:1fr 1fr;row-gap:4px;padding:6px 0}
+#arc07-region .plotrow .name{grid-column:1/-1}
+#arc07-region .grid.hdr,#arc07-region .grid.axis{grid-template-columns:1fr 1fr}
+#arc07-region .hdr>span:first-child,#arc07-region .axis>span:first-child{display:none}
+#arc07-region .name small{display:inline;margin-left:4px;font-weight:400}
+#arc07-region .line:before{top:-3px;bottom:-3px}
+#arc07-region .descriptor{font-size:11px}
+#arc07-region .line{height:12px}
+#arc07-region .bar{height:8px}
+#arc07-region .headp99,#arc07-region .tailp99{display:none}
+}
+</style>
+<script type="application/json" id="arc07-series">__DATA__</script>
+<script>
+(()=>{
+ const root=document.getElementById('arc07-region'),el=x=>root.querySelector('#arc07-'+x);
+ const data=JSON.parse(document.getElementById('arc07-series').textContent),areas={all:['全程','211–610',400],old:['老城','211–348',138],lake:['湖区','349–523',175],east:['东岸','524–600',77],tail:['尾段','601–610',10]};
+ const members={key:[3,4,0,1,2,5,6,7],A:[8,9,10,11,12,3,4],X:[0,1,13,14,2,15,16],BCD:[5,17,18,6,19,20,7]};
+ let group='key',zone='all',pick=3;
+ const round=n=>(Math.round((n+Number.EPSILON)*1000)/1000).toFixed(3);
+ const num=n=>(n>0?'+':n<0?'−':'')+round(Math.abs(n));
+ const bar=(x,lo,hi)=>{
+   if(x.discard)return '<span class="col"><span class="line"></span><span class="number" aria-label="基准跳变，不采信均值">不采信 *</span></span>';
+   const w=Math.abs(x.saved)*100/(hi-lo),l=(Math.min(0,x.saved)-lo)*100/(hi-lo);
+   return '<span class="col"><span class="line"><span class="bar '+(x.saved<0?'minus':'')+(x.screen?'':' weak')+'" style="left:'+l+'%;width:'+w+'%"></span></span><span class="number">'+num(x.saved)+'<i aria-label="'+(x.screen?'通过均值初筛':'未通过均值初筛')+'">'+(x.screen?'◆':'○')+'</i></span></span>';
+ };
+ el('areas').innerHTML=Object.entries(areas).map(([id,a])=>'<button type="button" class="cursor-interaction" data-zone="'+id+'">'+a[0]+'</button>').join('');
+ function save(){
+   if(window.openai && typeof window.openai.setWidgetState==='function')window.openai.setWidgetState({modelContent:{zone,group,pick},privateContent:null}).catch(()=>{});
+ }
+ function details(){
+   el('plot').querySelectorAll('[data-row]').forEach(b=>b.setAttribute('aria-pressed',String(+b.dataset.row===pick)));
+   const r=data[pick],rows=r.z[zone];
+   const order=(e,k)=>num(e[k])+(e.discard===k?'*':'');
+   const values=rows.map((e,i)=>'<tr><td>'+(i?'晴黄昏':'白天')+'</td><td>'+(e.discard?'基准跳变':round(e.ref)+' → '+round(e.mean_gpu))+'</td><td>'+order(e,'up')+'</td><td>'+order(e,'down')+'</td><td>'+round(e.noise)+'</td><td class="tailp99">'+(e.discard?'—':num(e.P99_saved))+'</td></tr>').join('');
+   el('info').innerHTML='<div class="datahead"><span>'+r.label+' · '+r.tag+'</span><small>'+r.key+'0 / '+r.key+'1　'+areas[zone][0]+'</small></div><table><thead><tr><th>光照</th><th>旧 F → 实验版</th><th>正序</th><th>反序</th><th>均值线</th><th class="headp99">P99 节省</th></tr></thead><tbody>'+values+'</tbody></table><div class="note">逐帧波动复核　'+rows.map((e,i)=>(i?'晴黄昏 ':'白天 ')+(e.abs_screen?'通过':'未过')+'（'+round(e.strict_noise)+'）').join(' · ')+'</div><div class="note">'+r.note+'</div>';
+ }
+ function draw(){
+   const [lo,hi]={all:[-.25,1],old:[-.5,2],lake:[-.25,1],east:[-.4,.4],tail:[-.75,.25]}[zone],zero=(-lo*100/(hi-lo))+'%';
+   el('group').value=group;
+   el('areas').querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.zone===zone)));
+   el('frame').textContent='第 '+areas[zone][1]+' 帧 · '+areas[zone][2]+' 个位置';
+   const ruler='<span class="col"><span class="ticks"><span>−'+(-lo)+'</span><span style="left:'+zero+'">0</span><span>+'+hi+'</span></span></span>';
+   el('plot').style.setProperty('--zero',zero);
+   el('plot').innerHTML='<div class="grid hdr"><span>实验版</span><span>白天</span><span>晴黄昏</span></div><div class="grid axis"><span></span>'+ruler+ruler+'</div>'+members[group].map(k=>{
+     const r=data[k];return '<button type="button" class="item grid plotrow cursor-interaction" data-row="'+k+'" aria-controls="arc07-info"><span class="name">'+r.label+'<small>'+r.tag+'</small></span>'+r.z[zone].map(e=>bar(e,lo,hi)).join('')+'</button>';
+   }).join('');
+   details();
+ }
+ el('plot').addEventListener('click',e=>{const row=e.target.closest('[data-row]');if(row){pick=+row.dataset.row;details();save()}});
+ el('areas').addEventListener('click',e=>{if(e.target.dataset.zone){zone=e.target.dataset.zone;draw();save()}});
+ el('group').addEventListener('change',e=>{group=e.target.value;pick=members[group][0];draw();save()});
+ function restore(s){
+   const v=s?.modelContent||s||{};
+   if(Object.hasOwn(members,v.group))group=v.group;
+   if(Object.hasOwn(areas,v.zone))zone=v.zone;
+   pick=members[group].includes(v.pick)?v.pick:members[group][0];draw();
+ }
+ window.addEventListener('openai:set_globals',e=>restore(e.detail?.globals?.widgetState));
+ restore(window.openai?.widgetState);
+})();
+</script>

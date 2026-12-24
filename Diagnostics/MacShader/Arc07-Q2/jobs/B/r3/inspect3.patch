@@ -1,0 +1,15 @@
+--- a/tools/inspect3.py
++++ b/tools/inspect3.py
+@@ -52,10 +52,9 @@
+   if n:c['alt']+=int(x['indices'])
+  if compared:
+   assert len(compared)==22
+-  which='r1' if compat=='native03' else 'r2'
+-  rows0=rows(M/('jobs/B/'+which+'/route.csv'))
++  rows0=rows(runpy.run_path(str(M/'jobs/B/r3/guard.py'))['replay'](ds['exe_sha'],ds['log']))
+   assert set(compared)=={int(f['page']) for f in rows0}
+-  for f in rows0:assert compared[int(f['page'])]==int(f['fb' if which=='r1' else 'r2'])
++  for f in rows0:assert compared[int(f['page'])]==int(f['r2'])
+  if ds['tag'] in ('a_R2C','a_R2N','a_R2W','a_R2P','a_R2K','a_R2E','a_R2D'):
+   assert {p for p,n in alts.items() if n}=={5,7,8,9,13,14,15,16,17}
+  frames=len(ds['formal'])

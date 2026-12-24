@@ -1,0 +1,47 @@
+--- F/clear_dusk
++++ D-r2/ray/clear_dusk
+@@ -4907,6 +4907,7 @@
+ 
+ inline F1Surface f1_forward(
+     Surface s_22,
++    float material_1,
+     metal::float3 p_72, metal::float3 n_27, float dist_16, float footprint_1,
+     float light_5, float vis_3, metal::float3 c_23,
+     constant Globals& g,
+@@ -4965,7 +4966,6 @@
+             return F1Surface { _e2334, true };
+         }
+     }
+-    float material_1 = metal::rint(s_22.paint.w);
+     if (material_1 >= 32.0) {
+         if (((s_22.paint.w == 33.0) || (s_22.paint.w == 34.0)) || (s_22.paint.w == 35.0)) {
+             bool metal_ = s_22.paint.w == 33.0;
+@@ -5129,6 +5129,10 @@
+     float _e115 = g.controls.w;
+     float _e122 = g.power.w;
+     bool landing_1 = (((airport_2 && (base_5 || ((s_22.part == 1.0) && (_e99 > 0.9)))) && (_e108 < 0.5)) && (_e115 > 0.9)) && (_e122 < 12.0);
++    // Q2-D r2: back-lit glass multiplies town shadow and cloud light by zero.
++    float q2d_tag = metal::rint(s_22.paint.w);
++    bool q2d_glass = (s_22.part == 3.5) && (((q2d_tag == 32.0) || (q2d_tag == 37.0)) || ((q2d_tag == 59.0) || (q2d_tag == 63.0)));
++    bool q2d_idle = q2d_glass && (metal::dot(n_27, g.sun.xyz) < -1.0e-5);
+     if (!(_e90)) {
+         float _e128 = flight_sun(s_22.p, g, shadow_tex, shadow_sampler);
+         if (landing_1) {
+@@ -5148,7 +5152,7 @@
+             vis_3 = _e168 * _e167;
+         } else {
+             float _e173 = g.origin.w;
+-            if (_e173 < 0.5) {
++            if ((_e173 < 0.5) && !(q2d_idle)) {
+                 float _e176 = town_sun(p_72, dist_16, g, nativeScene, surfaceColors, blocks, _buffer_sizes);
+                 float _e177 = vis_3;
+                 vis_3 = _e177 * _e176;
+@@ -5582,7 +5586,7 @@
+                                 }
+                             } else {
+                                 if (s_22.part == 3.5) {
+-                                    const F1Surface valueF1 = f1_forward(s_22, p_72, n_27, dist_16, footprint_1, light_5, vis_3, c_23, g, noise_tex, repeat_samp, height_tex, twilight_map, sky_volume, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, _buffer_sizes);
++                                    const F1Surface valueF1 = f1_forward(s_22, q2d_tag, p_72, n_27, dist_16, footprint_1, light_5, vis_3, c_23, g, noise_tex, repeat_samp, height_tex, twilight_map, sky_volume, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, blocks, _buffer_sizes);
+                                     if (valueF1.complete) { return valueF1.color; }
+                                     c_23 = valueF1.color.xyz;
+                                 } else {

@@ -1,0 +1,303 @@
+--- a/graphics/src/apple/mac_period.rs
++++ b/graphics/src/apple/mac_period.rs
+@@ -78,14 +78,20 @@
+     if period != 0 && live != [0; 3] {
+         return Err(format!("not clear dusk: live globals {live:?}"));
+     }
+-    // Daylight with single lines frozen. Merely containing a line such as
+-    // `float _e6 = 0.0f;` is fine, so the live original must also be gone.
++    // Daylight with single lines frozen, anywhere in the file. A candidate may keep
++    // all of F as dead code beside a private copy, so a surviving live original
++    // proves nothing. No frozen form of an F line is an ordinary line of day F.
+     if period == 0 {
+-        for line in day.difference(&dusk).filter(|l| !mine.contains(**l)) {
++        for line in day.difference(&dusk) {
+             let frozen = dusk_of(line);
+             if !day.contains(frozen.as_str()) && mine.contains(frozen.as_str()) {
+                 return Err(format!("not daylight: frozen line {frozen}"));
+             }
++        }
++        // Catches renamed lines too. Zero is too common for the same rule.
++        let sun = |l: &&str| l.match_indices(LIVE[0].1).any(|(i, _)| !l[..i].ends_with(|c: char| c.is_ascii_digit()));
++        if !day.iter().any(sun) {
++            if let Some(l) = mine.iter().find(|l| sun(*l)) { return Err(format!("not daylight: clear dusk sun in {l}")); }
+         }
+     }
+     let sites = own.difference(other).count();
+@@ -154,7 +160,7 @@
+     }
+     #[test]
+     fn both_periods_and_edited_candidates_pass() {
+-        let edited = DAY.replace("return a / b;", "return a * 0.0f + 0.24f; // was g.sun.w");
++        let edited = DAY.replace("return a / b;", "return a * 0.0f + 0.25f; // was g.sun.w, 0.24f");
+         for text in [DAY.to_owned(), edited] {
+             let list = [HEADER.to_owned(), line(0, &text), line(1, &dusk_of(&text))].join("\n");
+             for (p, t, live) in [(0, text.clone(), [1; 3]), (1, dusk_of(&text), [0; 3])] {
+@@ -175,8 +181,14 @@
+         // One frozen line among live ones, and one live line among frozen ones.
+         let half = DAY.replace("float a = g.sun.w;", "float a = 0.24f;\nfloat d = g.sun.w;");
+         assert!(content(&half, 0, DAY, &dusk).unwrap_err().contains("frozen line"));
+-        // The same generic line beside its live original is ordinary code.
+-        assert!(content(&format!("{DAY}float a = 0.24f;\n"), 0, DAY, &dusk).is_ok());
++        // A private copy frozen beside the live original, for each global.
++        for line in ["float a = 0.24f;", "float b = 0.0f;", "float c = 0.0f;"] {
++            let e = content(&format!("{DAY}float qh() {{\n    {line}\n}}\n"), 0, DAY, &dusk).unwrap_err();
++            assert!(e.contains("frozen line"), "{e}");
++        }
++        // Renamed: the sun is still recognised, a plain zero is not.
++        assert!(content(&format!("{DAY}float q = 0.24f;\n"), 0, DAY, &dusk).unwrap_err().contains("clear dusk sun"));
++        assert!(content(&format!("{DAY}float q = 0.0f;\nfloat r = 10.24f;\n"), 0, DAY, &dusk).is_ok());
+         assert!(content(&format!("{dusk}float d = g.climate.x;\n"), 1, DAY, &dusk).is_err());
+         // Comments do not count as code, in either direction.
+         assert!(content(&format!("{dusk}/* g.sun.w */ // g.climate.x\n"), 1, DAY, &dusk).is_ok());
+--- a/graphics/src/apple/pipeline.rs
++++ b/graphics/src/apple/pipeline.rs
+@@ -515,6 +515,14 @@
+     let site=day.lines().map(str::trim).find(|l|l.ends_with("= g.sun.w;")).expect("site");
+     let half=day.replace(site,&mac_period::dusk_of(site));
+     assert!(half!=day && go(&half,0,&[line(0,&half)]).unwrap_err().contains("frozen line"));
++    // The original stays, only a private copy of any one site is frozen.
++    let mut sites=0;
++    for live in day.lines().map(str::trim).filter(|l|!l.starts_with("//") && mac_period::dusk_of(l)!=**l) {
++        let copy=format!("{day}\nfloat qh_private() {{\n{}\n}}\n",mac_period::dusk_of(live));
++        assert!(go(&copy,0,&[line(0,&copy)]).unwrap_err().contains("frozen line"),"{live}");
++        sites+=1;
++    }
++    assert!(sites>=77,"{sites}");
+     let half=format!("{dusk}\n{site}\n");
+     assert!(go(&half,1,&[line(1,&half)]).unwrap_err().contains("live globals"));
+ }
+@@ -541,6 +549,35 @@
+     }
+     assert!(seen[0]>0 && seen[1]>0);
+     eprintln!("MAC_LINEAGE_OK,{},{}",seen[0],seen[1]);
++}
++/// Every daylight library in MAC_LINEAGE, with each live line frozen alone. No GPU.
++#[cfg(all(test,target_os="macos"))]
++#[test]
++#[ignore = "reads the files listed in MAC_LINEAGE"]
++fn mac_chain_files(){
++    let hex=source_digest::sha256_hex;
++    let list=std::fs::read_to_string(std::env::var("MAC_LINEAGE").unwrap()).unwrap();
++    let (mut files,mut cases,mut hidden)=(0,0,0);
++    for row in list.lines().skip(1).filter(|r|r.starts_with("0\t")){
++        let path=row.split('\t').nth(4).unwrap();
++        let text=std::fs::read_to_string(path).unwrap();
++        let lines:Vec<&str>=text.lines().collect();
++        for (i,live) in lines.iter().enumerate(){
++            let frozen=mac_period::dusk_of(live);
++            if frozen==**live || live.trim().starts_with("//") {continue}
++            let mut bad=lines.clone();
++            bad[i]=&frozen;
++            hidden+=usize::from(bad.iter().any(|l|l.trim()==live.trim()));
++            let bad=bad.join("\n");
++            let own=format!("{}\n0\t{}\t{}\t{}\t/x.metal",mac_period::HEADER,hex(F231[0].as_bytes()),hex(bad.as_bytes()),hex(mac_period::dusk_of(&bad).as_bytes()));
++            let e=mac_period::admit(&bad,&hex(bad.as_bytes()),0,F231[0],F231[1],&own,hex).expect_err(path);
++            assert!(e.contains("frozen line"),"{path}: {e}");
++            cases+=1;
++        }
++        files+=1;
++    }
++    assert!(files>0 && cases>files && hidden>0);
++    eprintln!("MAC_CHAIN_OK,{files},{cases},{hidden}");
+ }
+ #[cfg(all(test,target_os="macos"))]
+ type Extra231=(&'static str,u8,&'static str,Pipe);
+--- a/graphics/src/apple/review.rs
++++ b/graphics/src/apple/review.rs
+@@ -847,7 +847,7 @@
+     let mut enc=std::io::BufWriter::new(fs::File::create(dir.join("draws.csv")).unwrap());
+     writeln!(enc,"serial,rep,page,first_index,end_index,index_bytes,alternate,role").unwrap();
+     let mut active=fs::File::create(dir.join("routes.csv")).unwrap();
+-    writeln!(active,"serial,rep,role,mode,library,shader,pages,active_draws,page_switches,drawn_switches,control,facade_binds").unwrap();
++    writeln!(active,"serial,rep,role,mode,library,shader,pages,active_draws,page_switches,drawn_switches,control,facade_binds,slot_switches,slot_drawn_switches").unwrap();
+     let mut multi=std::io::BufWriter::new(fs::File::create(dir.join("multi.csv")).unwrap());
+     writeln!(multi,"serial,rep,page,slot,name,digest,mask,draws,indices,role,reason,uniform,bind_switch,draw_switch,clean,clean_ns,bound").unwrap();
+     let args=vec!["--experiment219".to_string(),"F".to_string()];
+@@ -905,22 +905,25 @@
+                     assert_eq!(state.profile!=0,control!="F");
+                     if state.profile!=0 {assert_eq!(state.profile,id);}
+                     {
+-                        assert_eq!(state.drawn_switches,state.trace.windows(2).filter(|w|w[0].4!=w[1].4).count());
+-                        assert_eq!(state.uses,state.trace.iter().filter(|row|row.4).count());
++                        assert_eq!(state.drawn_switches,state.trace.windows(2).filter(|w|(w[0].4!=0)!=(w[1].4!=0)).count());
++                        assert_eq!(state.slot_drawn,state.trace.windows(2).filter(|w|w[0].4!=w[1].4).count());
++                        assert_eq!(state.uses,state.trace.iter().filter(|row|row.4!=0).count());
+                     }
+                     let key=if state.profile==0 {lab::lib_sha(id)} else {state.source};
+-                    writeln!(active,"{serial},{rep},{role},{mode},{id},{key},{},{},{},{},{control},{}",state.pages,state.uses,state.switches,state.drawn_switches,state.bindings).unwrap();
++                    writeln!(active,"{serial},{rep},{role},{mode},{id},{key},{},{},{},{},{control},{},{},{}",state.pages,state.uses,state.switches,state.drawn_switches,state.bindings,state.slot_switches,state.slot_drawn).unwrap();
+                     // Per page: the bound library agrees with every recorded draw.
+                     assert_eq!(state.rows.len(),22);
+                     for r in &state.rows {
+                         let mine=state.trace.iter().filter(|t|t.0==r.page);
+-                        assert!(mine.clone().all(|t|t.4==(r.slot!=0)));
++                        assert!(mine.clone().all(|t|t.4==r.slot));
+                         assert_eq!(mine.count(),r.draws);
+                         assert_eq!(r.bound,!defer || r.draws>0);
+                     }
++                    // For every layout, also with two candidates side by side.
++                    assert_eq!(state.rows.iter().filter(|r|r.bind_switch).count(),state.slot_switches);
++                    assert_eq!(state.rows.iter().filter(|r|r.draw_switch).count(),state.slot_drawn);
+                     if state.plan.is_empty() {
+-                        assert_eq!(state.rows.iter().filter(|r|r.bind_switch).count(),state.switches);
+-                        assert_eq!(state.rows.iter().filter(|r|r.draw_switch).count(),state.drawn_switches);
++                        assert_eq!((state.switches,state.drawn_switches),(state.slot_switches,state.slot_drawn));
+                     } else if !dir.join("multi-plan.tsv").exists() {
+                         fs::write(dir.join("multi-plan.tsv"),state.plan).unwrap();
+                     }
+@@ -929,8 +932,8 @@
+                         writeln!(multi,"{serial},{rep},{},{},{},{digest},{:x},{},{},{role},{},{},{},{},{},{},{}",r.page,r.slot,r.name,r.mask,r.draws,r.indices,
+                             r.reason,u8::from(r.uniform),u8::from(r.bind_switch),u8::from(r.draw_switch),r.clean,r.clean_ns,u8::from(r.bound)).unwrap();
+                     }
+-                    for (page,lo,hi,bytes,alt) in state.trace{
+-                        writeln!(enc,"{serial},{rep},{page},{lo},{hi},{bytes},{},{role}",u8::from(alt)).unwrap();
++                    for (page,lo,hi,bytes,slot) in state.trace{
++                        writeln!(enc,"{serial},{rep},{page},{lo},{hi},{bytes},{},{role}",u8::from(slot!=0)).unwrap();
+                     }
+                     assert_eq!(id,2+period);
+                     assert_eq!(lab::actual_for(id),"F");
+@@ -1014,13 +1017,13 @@
+             let mut binds=None;let mut draws=None;let mut total=0;let mut hits19=0;
+             for page in 1..=22 {
+                 let route=extra && ("P1B"=="GLASS" || page!=19);
+-                state.binding5(&mut binds,route);
++                state.binding5(&mut binds,u8::from(route));
+                 for line in csv.lines().skip(1){
+                     let cols:Vec<_>=line.split(',').collect();
+                     if cols[0].parse::<i32>().unwrap()!=s || cols[2].parse::<i32>().unwrap()!=page{continue}
+                     if extra{assert_eq!(cols[6],if route{"1"}else{"0"})}
+                     if page==19{hits19+=1;}
+-                    state.draw5(&mut draws,route);total+=1;
++                    state.draw5(&mut draws,u8::from(route));total+=1;
+                 }
+             }
+             assert_eq!(total,n);
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -2518,10 +2518,14 @@
+     pub uses: usize,
+     pub switches: usize,
+     pub drawn_switches: usize,
++    /// The two above only see F or not F. These two see every change of library.
++    pub slot_switches: usize,
++    pub slot_drawn: usize,
+     pub bindings: usize,
+     pub pages: usize,
+     pub frames: usize,
+-    pub trace: Vec<(usize,u32,u32,u32,bool)>,
++    /// Page, first and end index, index bytes, slot.
++    pub trace: Vec<(usize,u32,u32,u32,u8)>,
+     pub source: &'static str,
+     pub profile: u8,
+     /// Exact MAC_MULTI text, empty for F and the single alternative.
+@@ -2538,7 +2542,7 @@
+     LAB.with(|a|{
+         assert!(a.borrow().is_none());
+         *a.borrow_mut()=Some(Lab231{mode:mode.to_string(),capture,
+-            defer:super::pipeline::mac_period::flag("MAC_DEFER",std::env::var_os("MAC_DEFER")).unwrap_or_else(|e|panic!("{e}")),uses:0,bindings:0,switches:0,drawn_switches:0,pages:0,
++            defer:super::pipeline::mac_period::flag("MAC_DEFER",std::env::var_os("MAC_DEFER")).unwrap_or_else(|e|panic!("{e}")),uses:0,bindings:0,switches:0,drawn_switches:0,slot_switches:0,slot_drawn:0,pages:0,
+             frames:0,trace:Vec::with_capacity(1024),source:"",profile:0,plan:"",rows:Vec::with_capacity(22)});
+     });
+ }
+@@ -2566,7 +2570,7 @@
+             r.source=src;r.profile=*lib;
+         }
+         let mut prev=None;
+-        let mut last_draw:Option<bool>=None;
++        let mut last_draw=None;
+         // Slot changes, including one dedicated library to another.
+         let (mut bound,mut drawn)=(None::<u8>,None::<u8>);
+         for (page,m) in city.iter().enumerate() {
+@@ -2600,7 +2604,7 @@
+             let mut bound_here=!r.defer;
+             if bound_here {
+                 e.set_render_pipeline_state(chosen);
+-                r.binding5(&mut prev,alt);
++                r.binding5(&mut prev,slot);
+             }
+             let split=false;
+             let (mut draws,mut indices)=(0usize,0u64);
+@@ -2609,13 +2613,13 @@
+                 assert!(ix.start%3==0 && ix.end%3==0 && ix.end<=m.len);
+                 if !bound_here {
+                     e.set_render_pipeline_state(chosen);
+-                    r.binding5(&mut prev,alt);
++                    r.binding5(&mut prev,slot);
+                     bound_here=true;
+                 }
+                 m.draw(e,ix.clone());
+                 draws+=1;indices+=ix.len() as u64;
+-                r.draw5(&mut last_draw,alt);
+-                if measured { r.trace.push((page,ix.start,ix.end,m.main_index_bytes219(),alt)); }
++                r.draw5(&mut last_draw,slot);
++                if measured { r.trace.push((page,ix.start,ix.end,m.main_index_bytes219(),slot)); }
+             };
+             let mut ix=0..0;
+             for t in m.scenery.iter().filter(|t|select(t)) {
+@@ -2635,6 +2639,7 @@
+         assert_eq!(r.pages,22);
+         assert!(r.switches<22);
+         assert!(r.drawn_switches<=r.switches);
++        assert!(r.slot_drawn<=r.slot_switches && r.switches<=r.slot_switches && r.slot_switches<22);
+         if !measured {r.reset5();}
+         true
+     })
+@@ -2648,16 +2653,51 @@
+     }
+     pub(super) fn reset5(&mut self){
+         self.uses=0; self.bindings=0; self.switches=0; self.drawn_switches=0;
++        self.slot_switches=0; self.slot_drawn=0;
+         self.pages=0; self.profile=0; self.source=""; self.trace.clear();
+         self.plan=""; self.rows.clear();
+     }
+-    pub(super) fn binding5(&mut self,prev:&mut Option<bool>,alt:bool){
++    pub(super) fn binding5(&mut self,prev:&mut Option<u8>,slot:u8){
+         self.bindings+=1;
+-        if prev.replace(alt).is_some_and(|p| p!=alt){self.switches+=1;}
+-    }
+-    pub(super) fn draw5(&mut self,prev:&mut Option<bool>,alt:bool){
+-        if prev.replace(alt).is_some_and(|p| p!=alt){self.drawn_switches+=1;}
+-        self.uses+=usize::from(alt);
++        let (any,alt)=flip231(prev.replace(slot),slot);
++        self.slot_switches+=any;self.switches+=alt;
++    }
++    pub(super) fn draw5(&mut self,prev:&mut Option<u8>,slot:u8){
++        let (any,alt)=flip231(prev.replace(slot),slot);
++        self.slot_drawn+=any;self.drawn_switches+=alt;
++        self.uses+=usize::from(slot!=0);
++    }
++}
++/// Another library, and a change between F and any candidate.
++#[cfg(all(test,target_os="macos"))]
++fn flip231(old:Option<u8>,slot:u8)->(usize,usize){
++    old.map_or((0,0),|p|(usize::from(p!=slot),usize::from((p!=0)!=(slot!=0))))
++}
++#[cfg(all(test,target_os="macos"))]
++#[test]
++fn mac_slot_switches(){
++    let count=|slots:&[u8]|{
++        arm231("P1B",true);
++        let mut s=retire231();
++        let (mut bind,mut draw)=(None,None);
++        for &x in slots {s.binding5(&mut bind,x);s.draw5(&mut draw,x);s.draw5(&mut draw,x);}
++        assert_eq!((s.bindings,s.uses),(slots.len(),2*slots.iter().filter(|&&x|x!=0).count()));
++        assert_eq!((s.slot_drawn,s.drawn_switches),(s.slot_switches,s.switches));
++        let out=(s.slot_switches,s.switches);
++        s.reset5();
++        assert_eq!((s.slot_switches,s.slot_drawn),(0,0));
++        out
++    };
++    // Page 5 is one library and page 6 another: the old count sees one change, there are two.
++    assert_eq!(count(&[0,0,0,0,1,2,2]),(2,1));
++    assert_eq!(count(&[1,2,3,1]),(3,0));
++    assert_eq!(count(&[0,1,0,2,0]),(4,4));
++    assert_eq!((count(&[]),count(&[3]),count(&[2,2])),((0,0),(0,0),(0,0)));
++    for n in 0..1024u32 {
++        let v:Vec<u8>=(0..5u32).map(|i|(n>>(2*i)&3) as u8).collect();
++        let any=(1..5).filter(|&i|v[i]!=v[i-1]).count();
++        let alt=(1..5).filter(|&i|v[i].min(1)!=v[i-1].min(1)).count();
++        assert_eq!(count(&v),(any,alt),"{v:?}");
+     }
+ }
+ 

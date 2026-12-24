@@ -1,0 +1,544 @@
+--- a/graphics/src/apple/mac_b_route.rs
++++ b/graphics/src/apple/mac_b_route.rs
+@@ -1,187 +1,159 @@
+-//! B/r1 page selector for the FB facade shader. Std only, no GPU, no page id,
+-//! no place name, camera, time or frame input. Feed it the bytes that were
+-//! actually uploaded: 24-byte FacadeVertex rows and the index buffer.
++//! B/r2 page selector for the shared wall exit. Std only. Input is the exact
++//! bytes of one upload: 24-byte FacadeVertex rows and its index buffer. It takes
++//! no page id, place, camera, time or frame.
+ //!
+-//! Model. A SIMD group is 32 fragments = 8 quads. Quads are filled in index
+-//! order. In F every material family owns its own light and fog call, so one
+-//! mixed group executes several. FB executes one light and one fog call.
+-//! `clean` counts calls saved between families that keep nothing across the
+-//! light call. `held` counts the remaining savings: those that need material 33
+-//! or 54..58, whose finishing terms still read values after the light call.
+-//! FB is selected only when clean > held at every spacing and is not trivial.
+-//! The packing order is a model, not documented hardware behaviour. The choice
+-//! affects speed only: F and FB implement the same material rules.
++//! R2 can save work only when a wall fragment shares a SIMD group with a
++//! fragment that already uses the ordinary tail. This counts index windows that
++//! hold both. Metal, glass, panes, lamps and 1..=5 get no credit in either
++//! direction, since R2 leaves their code path alone. Index order is a stand-in
++//! for neighbourhood, not a model of the hardware. SHARE is an assumption that
++//! no timing supports yet. F and R2 follow the same material rules, so a poor
++//! choice costs time, not correctness.
+ 
+ pub const STRIDE: usize = 24;
+-pub const SPACING_M: [f64; 3] = [0.5, 1.0, 2.0];
+-const QUADS: u64 = 8;
+-/// clean savings must also exceed this share of F's light and fog calls.
+-pub const FLOOR: f64 = 0.05;
++/// Eight quads fill one 32-wide group, so eight small triangles can share one.
++pub const WINDOW: usize = 8;
++/// R2 is chosen when at least one window in SHARE holds both kinds.
++pub const SHARE: u64 = 20;
+ 
+-/// (light site in F, fog site in F, keeps values across the light call)
+-fn family(m: i8) -> Option<(u16, u16, bool)> {
+-    const T: (u16, u16, bool) = (1, 1, false); // shared landscape tail
++const WALL: u8 = 1;
++const TAIL: u8 = 2;
++
++/// None: this material byte is not known to F's facade upload.
++fn kind(m: u8) -> Option<u8> {
+     Some(match m {
+-        47 | 53 => (0, 2, false),
+-        49 => (0, 4, false),
+-        51 => (0, 8, false),
+-        52 => (0, 16, false),
+-        33 => (2, 32, true),
+-        34 | 35 => (2, 32, false),
+-        38..=45 | 64 => (4, 64, false),
+-        60 => (8, 128, false),
+-        54..=58 => (16, 128, true),
+-        59 => (0, 128, false),
+-        32 | 37 | 63 => (0, 256, false),
+-        // 1..=5 depends on the interpolated normal. Vertical is the usual case.
+-        1..=5 | 31 => (0, 512, false),
+-        0..=67 => T,
++        38..=45 | 64 => WALL,
++        // Own exit in F: lamps and water, trims, glass, panes, 31.
++        31..=35 | 37 | 47 | 49 | 51..=60 | 63 => 0,
++        // Own exit when vertical, ordinary tail when level: not credited.
++        1..=5 => 0,
++        0 | 6..=30 | 36 | 46 | 48 | 50 | 61 | 62 | 65..=67 => TAIL,
+         _ => return None,
+     })
+ }
+ 
+-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+-pub struct Calls {
+-    pub groups: u64,
+-    /// light + fog executions, counted once per family present in a group
+-    pub f: u64,
+-    pub fb: u64,
+-    pub clean: u64,
+-    pub held: u64,
+-}
+-impl Calls {
+-    fn add(&mut self, all: (u16, u16), still: (u16, u16), n: u64) {
+-        let saved = |(l, g): (u16, u16)| {
+-            u64::from(l.count_ones().saturating_sub(1) + g.count_ones().saturating_sub(1))
+-        };
+-        let (a, c) = (saved(all), saved(still));
+-        self.groups += n;
+-        self.f += n * u64::from(all.0.count_ones() + all.1.count_ones());
+-        self.fb += n * u64::from(u32::from(all.0 != 0) + u32::from(all.1 != 0));
+-        self.clean += n * c;
+-        self.held += n * (a - c);
+-    }
+-    pub fn takes_fb(&self) -> bool {
+-        self.clean > self.held && self.clean as f64 >= FLOOR * self.f as f64
+-    }
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Decision {
++    /// Use the R2 library. The name keeps the existing host call unchanged.
++    pub fb: bool,
++    pub windows: u64,
++    pub both: u64,
++    pub walls: u64,
+ }
+ 
+-#[derive(Clone, Debug, PartialEq)]
+-pub struct Decision {
+-    pub fb: bool,
+-    pub calls: [Calls; 3],
++fn scan(vertices: &[u8], count: usize, mut index: impl FnMut(usize) -> usize) -> Option<Decision> {
++    if vertices.is_empty() || vertices.len() % STRIDE != 0 || count == 0 || count % 3 != 0 { return None; }
++    let rows = vertices.len() / STRIDE;
++    let mut tag = |k: usize| { let i = index(k); (i < rows).then(|| vertices[i * STRIDE + 15]) };
++    let (mut d, mut seen) = (Decision::default(), 0u8);
++    let triangles = count / 3;
++    for t in 0..triangles {
++        let m = tag(3 * t)?;
++        if tag(3 * t + 1)? != m || tag(3 * t + 2)? != m { return None; }
++        let k = kind(m)?;
++        d.walls += u64::from(k == WALL);
++        seen |= k;
++        if t % WINDOW == WINDOW - 1 || t + 1 == triangles {
++            d.windows += 1;
++            d.both += u64::from(seen == WALL | TAIL);
++            seen = 0;
++        }
++    }
++    d.fb = d.both > 0 && d.both * SHARE >= d.windows;
++    Some(d)
+ }
+ 
+-/// None means the upload is not understood. The caller must then draw with F.
++/// Widened indices, as the current host passes them. None means draw with F.
+ pub fn select(vertices: &[u8], indices: &[u32]) -> Option<Decision> {
+-    if vertices.is_empty() || vertices.len() % STRIDE != 0 { return None; }
+-    if indices.is_empty() || indices.len() % 3 != 0 { return None; }
+-    let row = |i: u32| {
+-        let at = (i as usize).checked_mul(STRIDE)?;
+-        let v = vertices.get(at..at + STRIDE)?;
+-        let f = |k: usize| f64::from(f32::from_le_bytes(v[k..k + 4].try_into().unwrap()));
+-        let p = [f(0), f(4), f(8)];
+-        p.iter().all(|x| x.is_finite()).then_some((p, v[15] as i8))
+-    };
+-    let mut calls = [Calls::default(); 3];
+-    let mut fill = [0u64; 3];
+-    let mut all = [(0u16, 0u16); 3];
+-    let mut still = [(0u16, 0u16); 3];
+-    for t in indices.chunks_exact(3) {
+-        let (a, b, c) = (row(t[0])?, row(t[1])?, row(t[2])?);
+-        if a.1 != b.1 || a.1 != c.1 { return None; }
+-        let (l, g, keeps) = family(a.1)?;
+-        let (own, calm) = ((l, g), if keeps { (0, 0) } else { (l, g) });
+-        let e = |q: [f64; 3]| [q[0] - a.0[0], q[1] - a.0[1], q[2] - a.0[2]];
+-        let (u, v) = (e(b.0), e(c.0));
+-        let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+-        let area = 0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+-        for k in 0..3 {
+-            let mut left = (area / (4.0 * SPACING_M[k] * SPACING_M[k])).round().max(1.0) as u64;
+-            while left > 0 {
+-                if fill[k] == 0 && left >= QUADS {
+-                    calls[k].add(own, calm, left / QUADS);
+-                    left %= QUADS;
+-                    continue;
+-                }
+-                let n = left.min(QUADS - fill[k]);
+-                all[k] = (all[k].0 | own.0, all[k].1 | own.1);
+-                still[k] = (still[k].0 | calm.0, still[k].1 | calm.1);
+-                fill[k] += n;
+-                left -= n;
+-                if fill[k] == QUADS {
+-                    calls[k].add(all[k], still[k], 1);
+-                    (fill[k], all[k], still[k]) = (0, (0, 0), (0, 0));
+-                }
+-            }
+-        }
+-    }
+-    for k in 0..3 {
+-        if fill[k] > 0 { calls[k].add(all[k], still[k], 1); }
+-    }
+-    Some(Decision { fb: calls.iter().all(Calls::takes_fb), calls })
++    scan(vertices, indices.len(), |k| indices[k] as usize)
+ }
+ 
+-/// Same rule for a 16-bit index upload.
+-pub fn select16(vertices: &[u8], indices: &[u16]) -> Option<Decision> {
+-    select(vertices, &indices.iter().map(|&i| u32::from(i)).collect::<Vec<_>>())
++/// Uploaded little-endian u16 or u32 index bytes, read in place without a copy.
++pub fn select_raw(vertices: &[u8], indices: &[u8], width: usize) -> Option<Decision> {
++    if !matches!(width, 2 | 4) || indices.len() % width != 0 { return None; }
++    scan(vertices, indices.len() / width, |k| {
++        let b = &indices[k * width..(k + 1) * width];
++        b.iter().rev().fold(0usize, |a, &x| a << 8 | usize::from(x))
++    })
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    /// Separate right triangles with the given material and area.
+-    fn mesh(parts: &[(i8, f32)]) -> (Vec<u8>, Vec<u32>) {
+-        let (mut v, mut i) = (vec![], vec![]);
+-        for (k, &(m, area)) in parts.iter().enumerate() {
+-            for p in [[0., 0., 0.], [2.0 * area, 0., 0.], [0., 1., 0.]] {
+-                let mut r = [0u8; STRIDE];
+-                for j in 0..3 { r[4 * j..4 * j + 4].copy_from_slice(&f32::to_le_bytes(p[j])); }
+-                r[15] = m as u8;
+-                v.extend(r);
++    fn mesh(tags: &[u8]) -> (Vec<u8>, Vec<u32>) {
++        let mut v = vec![0u8; tags.len() * 3 * STRIDE];
++        for (k, row) in v.chunks_exact_mut(STRIDE).enumerate() { row[15] = tags[k / 3]; }
++        (v, (0..tags.len() as u32 * 3).collect())
++    }
++    fn alternate(a: u8, b: u8) -> Vec<u8> { (0..800).map(|k| if k % 2 == 0 { a } else { b }).collect() }
++    fn bytes(i: &[u32], width: usize) -> Vec<u8> { i.iter().flat_map(|x| x.to_le_bytes()[..width].to_vec()).collect() }
++
++    #[test]
++    fn only_wall_and_tail_earn_credit() {
++        for wall in (38..=45).chain([64]) {
++            let (v, i) = mesh(&alternate(0, wall));
++            let d = select(&v, &i).unwrap();
++            assert_eq!((d.fb, d.windows, d.both, d.walls), (true, 100, 100, 400));
++        }
++        for other in [31, 32, 33, 34, 35, 37, 47, 54, 58, 59, 60, 63, 3] {
++            for base in [0, 40] {
++                let (v, i) = mesh(&alternate(base, other));
++                assert_eq!(select(&v, &i).unwrap().both, 0, "{base} {other}");
+             }
+-            i.extend([3 * k as u32, 3 * k as u32 + 1, 3 * k as u32 + 2]);
+         }
+-        (v, i)
+     }
+-    fn run(parts: &[(i8, f32)]) -> Decision { let (v, i) = mesh(parts); select(&v, &i).unwrap() }
+-    fn alt(a: i8, b: i8) -> Vec<(i8, f32)> { (0..800).map(|k| (if k % 2 == 0 { a } else { b }, 0.1)).collect() }
+-
+-    #[test] fn wall_and_plain_select_fb() {
+-        let d = run(&alt(0, 40));
+-        assert!(d.fb && d.calls[0] == Calls { groups: 100, f: 400, fb: 200, clean: 200, held: 0 });
++    #[test]
++    fn separated_materials_stay_on_f() {
++        let mut t = alternate(0, 40);
++        t.sort();
++        let (v, i) = mesh(&t);
++        let d = select(&v, &i).unwrap();
++        assert_eq!((d.fb, d.both, d.walls), (false, 0, 400));
+     }
+-    #[test] fn metal_or_panes_keep_f() {
+-        for m in [33, 54, 58] { let d = run(&alt(0, m)); assert!(!d.fb && d.calls[1].held == 200 && d.calls[1].clean == 0); }
++    #[test]
++    fn share_boundary_and_short_last_window() {
++        let mut t = vec![0u8; 160]; // 20 windows
++        t[159] = 40;
++        let (v, i) = mesh(&t);
++        assert!(select(&v, &i).unwrap().fb);
++        t.push(0); // the 21st, partial window drops the share below 1 in 20
++        let (v, i) = mesh(&t);
++        let d = select(&v, &i).unwrap();
++        assert_eq!((d.fb, d.windows, d.both), (false, 21, 1));
+     }
+-    #[test] fn pure_material_keeps_f() { for m in 0..=67 { assert!(!run(&alt(m, m)).fb, "{m}"); } }
+-    #[test] fn same_site_is_no_saving() { let d = run(&alt(0, 48)); assert_eq!((d.calls[0].clean, d.fb), (0, false)); }
+-    #[test] fn large_faces_dilute_mixing() {
+-        let p: Vec<_> = (0..800).map(|k| (if k % 2 == 0 { 0 } else { 40 }, 9000.)).collect();
+-        assert!(!run(&p).fb);
++    #[test]
++    fn both_index_widths_agree() {
++        let (v, i) = mesh(&alternate(0, 40));
++        for w in [2, 4] { assert_eq!(select_raw(&v, &bytes(&i, w), w), select(&v, &i)); }
+     }
+-    #[test] fn curtain_shares_fog_site_with_panes() { let d = run(&alt(59, 57)); assert_eq!(d.calls[0].f, 200); }
+-    #[test] fn every_call_is_accounted() {
+-        let p: Vec<_> = (0..5000).map(|k| ((k * 37 % 68) as i8, 0.05 + (k % 91) as f32)).collect();
+-        for c in run(&p).calls { assert_eq!(c.f - c.fb, c.clean + c.held); }
++    #[test]
++    fn unknown_uploads_are_f() {
++        let (v, i) = mesh(&alternate(0, 40));
++        let raw = bytes(&i, 4);
++        assert_eq!(select(&[], &i), None);
++        assert_eq!(select(&v[1..], &i), None);
++        assert_eq!(select(&v, &[]), None);
++        assert_eq!(select(&v, &i[1..]), None);
++        assert_eq!(select_raw(&v, &raw[1..], 4), None);
++        assert_eq!(select_raw(&v, &raw, 3), None);
++        assert_eq!(select_raw(&v, &raw, 0), None);
++        let mut far = i.clone();
++        far[5] = u32::MAX;
++        assert_eq!(select(&v, &far), None);
++        let mut mixed = v.clone();
++        mixed[15] = 32;
++        assert_eq!(select(&mixed, &i), None);
++        for bad in [68, 127, 128, 255] {
++            let (v, i) = mesh(&alternate(0, bad));
++            assert_eq!(select(&v, &i), None, "{bad}");
++        }
+     }
+-    #[test] fn material_edit_changes_choice() {
+-        let mut p = alt(0, 40);
+-        assert!(run(&p).fb);
+-        p.iter_mut().filter(|x| x.0 == 40).for_each(|x| x.0 = 33);
+-        assert!(!run(&p).fb);
+-    }
+-    #[test] fn width16_matches() {
+-        let (v, i) = mesh(&alt(0, 40));
+-        assert_eq!(select(&v, &i), select16(&v, &i.iter().map(|&x| x as u16).collect::<Vec<_>>()));
+-    }
+-    #[test] fn bad_uploads_fall_back() {
+-        let (v, i) = mesh(&alt(0, 40));
+-        assert!(select(&[], &i).is_none() && select(&v, &[]).is_none());
+-        assert!(select(&v[1..], &i).is_none() && select(&v, &i[1..]).is_none());
+-        assert!(select(&v, &[0, 1, u32::MAX]).is_none());
+-        let mut w = v.clone(); w[15] = 33; assert!(select(&w, &i).is_none()); // mixed triangle
+-        for m in [68u8, 0xff] { let mut w = v.clone(); for k in 0..3 { w[24 * k + 15] = m; } assert!(select(&w, &i).is_none()); }
+-        let mut w = v; w[..4].copy_from_slice(&f32::NAN.to_le_bytes()); assert!(select(&w, &i).is_none());
++    #[test]
++    fn edit_and_undo_follow_the_bytes() {
++        let (old, i) = mesh(&alternate(0, 40));
++        let (new, _) = mesh(&alternate(0, 33));
++        let first = select(&old, &i);
++        assert!(first.unwrap().fb && !select(&new, &i).unwrap().fb);
++        assert_eq!(select(&old, &i), first);
+     }
+ }
+--- a/graphics/src/apple/mac_clean.rs
++++ b/graphics/src/apple/mac_clean.rs
+@@ -1,6 +1,6 @@
+-//! Mac offline test host only. Runs the unmodified B/r1 `select` once per
+-//! immutable facade upload, on the uploaded vertex and index bytes.
+-//! A failed selection is F. Std only.
++//! Mac offline test host only. Runs the B/r2 selector once per immutable facade
++//! upload. It reads the uploaded vertex and index bytes in place, without a
++//! temporary index array. A failed selection is F. Std only.
+ #[path = "mac_b_route.rs"]
+ #[allow(dead_code)]
+ mod route;
+@@ -9,7 +9,7 @@
+ pub struct Choice {
+     /// None: B does not understand the upload.
+     pub fb: Option<bool>,
+-    /// Index widening plus selection.
++    /// The whole selection. Nothing is copied before it.
+     pub ns: u64,
+ }
+ impl Choice {
+@@ -22,19 +22,9 @@
+     }
+ }
+ 
+-/// Little-endian u16 or u32 indices, in upload order.
+-fn widen(raw: &[u8], width: usize) -> Option<Vec<u32>> {
+-    if !matches!(width, 2 | 4) || raw.len() % width != 0 { return None; }
+-    Some(raw.chunks_exact(width).map(|b| match *b {
+-        [a, b] => u32::from(u16::from_le_bytes([a, b])),
+-        [a, b, c, d] => u32::from_le_bytes([a, b, c, d]),
+-        _ => unreachable!(),
+-    }).collect())
+-}
+-
+ pub fn choose(vertices: &[u8], indices: &[u8], width: usize) -> Choice {
+     let t = std::time::Instant::now();
+-    let fb = widen(indices, width).and_then(|i| route::select(vertices, &i)).map(|d| d.fb);
++    let fb = route::select_raw(vertices, indices, width).map(|d| d.fb);
+     Choice { fb, ns: t.elapsed().as_nanos() as u64 }
+ }
+ 
+@@ -47,57 +37,145 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    /// Alternating small triangles of two materials, unshared corners.
+-    fn mesh(a: u8, b: u8) -> (Vec<u8>, Vec<u32>) {
++    /// One material per row, everything else zero.
++    fn rows(tags: impl IntoIterator<Item = u8>) -> Vec<u8> {
+         let mut v = vec![];
+-        for k in 0..800 {
+-            for p in [[0f32, 0., 0.], [0.2, 0., 0.], [0., 1., 0.]] {
+-                let mut r = [0u8; 24];
+-                for j in 0..3 { r[4 * j..4 * j + 4].copy_from_slice(&p[j].to_le_bytes()); }
+-                r[15] = if k % 2 == 0 { a } else { b };
+-                v.extend(r);
+-            }
++        for t in tags {
++            let mut r = [0u8; 24];
++            r[15] = t;
++            v.extend(r);
+         }
+-        (v, (0..2400).collect())
++        v
+     }
+-    fn wide(i: &[u32]) -> Vec<u8> { i.iter().flat_map(|x| x.to_le_bytes()).collect() }
+-    fn short(i: &[u32]) -> Vec<u8> { i.iter().flat_map(|&x| (x as u16).to_le_bytes()).collect() }
++    /// One material per triangle, unshared corners.
++    fn mesh(tags: &[u8]) -> (Vec<u8>, Vec<u32>) {
++        (rows(tags.iter().flat_map(|&t| [t; 3])), (0..tags.len() as u32 * 3).collect())
++    }
++    fn alternate(a: u8, b: u8) -> Vec<u8> { (0..800).map(|k| if k % 2 == 0 { a } else { b }).collect() }
++    fn pack(i: &[u32], width: usize) -> Vec<u8> {
++        i.iter().flat_map(|x| {
++            assert!(width == 4 || *x < 65536);
++            x.to_le_bytes().into_iter().take(width)
++        }).collect()
++    }
++    fn refused(c: Choice) -> bool {
++        (c.fb, Choice::takes(Some(c)), Choice::label(Some(c)).0) == (None, false, "none")
++    }
+ 
+     #[test]
++    fn host_api_is_unchanged() {
++        let _: fn(&[u8], &[u8], usize) -> Choice = choose;
++        let _: fn() -> bool = requested;
++        let c = |fb| Some(Choice { fb, ns: 7 });
++        assert_eq!([None, c(None), c(Some(false)), c(Some(true))].map(Choice::takes), [false, false, false, true]);
++        assert_eq!([None, c(None), c(Some(false)), c(Some(true))].map(Choice::label), [("-", 0), ("none", 7), ("0", 7), ("1", 7)]);
++    }
++    #[test]
+     fn both_widths_reach_the_real_selector() {
+-        for (b, want) in [(40, true), (33, false), (54, false), (0, false)] {
+-            let (v, i) = mesh(0, b);
++        for (b, want) in [(40, true), (64, true), (33, false), (54, false), (32, false), (0, false)] {
++            let (v, i) = mesh(&alternate(0, b));
+             assert_eq!(route::select(&v, &i).unwrap().fb, want);
+-            for (raw, w) in [(short(&i), 2), (wide(&i), 4)] {
+-                let c = choose(&v, &raw, w);
++            for w in [2, 4] {
++                let c = choose(&v, &pack(&i, w), w);
+                 assert_eq!((c.fb, Choice::takes(Some(c))), (Some(want), want), "{b} {w}");
+             }
+         }
+     }
++    /// One wall triangle beside one paving triangle. A swapped, cut or sign
++    /// extended index would leave the only wall row.
+     #[test]
+-    fn index_order_is_kept() {
+-        let i = [65535u32, 0, 7, 258, 3, 1];
+-        assert_eq!(widen(&short(&i), 2).unwrap(), i);
+-        let i = [u32::MAX, 65536, 0, 0x01020304, 2, 1];
+-        assert_eq!(widen(&wide(&i), 4).unwrap(), i);
+-        // Grouping equal materials removes the mixing, so order must matter.
+-        let (v, i) = mesh(0, 40);
+-        let sorted: Vec<u32> = (0..2).flat_map(|p| i.chunks(3).skip(p).step_by(2).flatten().copied().collect::<Vec<_>>()).collect();
+-        assert_eq!(choose(&v, &wide(&sorted), 4).fb, Some(false));
++    fn index_bytes_are_little_endian() {
++        for (w, wall) in [(2, 1u32), (2, 258), (2, 32768), (2, 65535), (4, 258), (4, 65535), (4, 65536), (4, 65794)] {
++            let mut v = rows(std::iter::repeat(0).take(65795));
++            v[wall as usize * 24 + 15] = 40;
++            let raw = pack(&[wall, wall, wall, 0, 0, 0], w);
++            assert_eq!(choose(&v, &raw, w).fb, Some(true), "{w} {wall}");
++            v[wall as usize * 24 + 15] = 0;
++            assert_eq!(choose(&v, &raw, w).fb, Some(false), "{w} {wall}");
++        }
+     }
+     #[test]
+-    fn failures_are_f() {
+-        let (v, i) = mesh(0, 40);
+-        let raw = wide(&i);
+-        let mut mixed = v.clone(); mixed[15] = 32;
+-        let mut foreign = v.clone(); for k in 0..3 { foreign[24 * k + 15] = 68; }
+-        let mut far = raw.clone(); far[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+-        for c in [choose(&[], &raw, 4), choose(&v, &[], 4), choose(&v[1..], &raw, 4), choose(&v, &raw[1..], 4),
+-            choose(&v, &raw[..8], 4), choose(&v, &raw, 3), choose(&v, &raw, 0), choose(&v, &raw, 2),
+-            choose(&mixed, &raw, 4), choose(&foreign, &raw, 4), choose(&v, &far, 4)] {
+-            assert_eq!((c.fb, Choice::takes(Some(c)), Choice::label(Some(c)).0), (None, false, "none"));
++    fn unaligned_slices_read_the_same() {
++        let (v, i) = mesh(&alternate(0, 40));
++        for w in [2, 4] {
++            for pad in 1..4 {
++                let shift = |b: Vec<u8>| [vec![255; pad], b].concat();
++                assert_eq!(choose(&shift(v.clone())[pad..], &shift(pack(&i, w))[pad..], w).fb, Some(true));
++            }
+         }
+-        assert!(!Choice::takes(None));
+-        assert_eq!(Choice::label(None), ("-", 0));
++    }
++    /// Same vertices, same triangles, another order. Order and sharing count.
++    #[test]
++    fn index_order_matters() {
++        let (v, i) = mesh(&alternate(0, 40));
++        let sorted: Vec<u32> = (0..2)
++            .flat_map(|p| i.chunks(3).skip(p).step_by(2).flatten().copied().collect::<Vec<_>>()).collect();
++        assert!(sorted != i && sorted.len() == i.len());
++        for w in [2, 4] {
++            assert_eq!(choose(&v, &pack(&i, w), w).fb, Some(true));
++            assert_eq!(choose(&v, &pack(&sorted, w), w).fb, Some(false));
++        }
++        // Two shared rows give the same answer as unshared corners.
++        let v = rows([0, 40]);
++        let shared: Vec<u32> = (0..800).flat_map(|k| [k % 2; 3]).collect();
++        for w in [2, 4] { assert_eq!(choose(&v, &pack(&shared, w), w).fb, Some(true)); }
++    }
++    #[test]
++    fn share_is_one_window_in_twenty() {
++        for (n, want) in [(160, true), (161, false)] {
++            let mut t = vec![0u8; n];
++            t[159] = 40;
++            let (v, i) = mesh(&t);
++            for w in [2, 4] { assert_eq!(choose(&v, &pack(&i, w), w).fb, Some(want), "{n} {w}"); }
++        }
++    }
++    #[test]
++    fn bad_buffers_are_f() {
++        let (v, i) = mesh(&alternate(0, 40));
++        for w in [2, 4] {
++            let raw = pack(&i, w);
++            assert!(refused(choose(&[], &raw, w)));
++            assert!(refused(choose(&v[1..], &raw, w)));
++            assert!(refused(choose(&v, &[], w)));
++            assert!(refused(choose(&v, &raw[1..], w)));             // half an index
++            assert!(refused(choose(&v, &raw[..raw.len() - w], w))); // half a triangle
++            for wrong in [0, 1, 3, 8] { assert!(refused(choose(&v, &raw, wrong)), "{wrong}"); }
++            // First row past the end and the largest value, at the first and last corner.
++            for far in [2400u32, if w == 2 { 65535 } else { u32::MAX }] {
++                for at in [0, i.len() - 1] {
++                    let mut raw = raw.clone();
++                    raw[at * w..(at + 1) * w].copy_from_slice(&far.to_le_bytes()[..w]);
++                    assert!(refused(choose(&v, &raw, w)), "{w} {far} {at}");
++                }
++            }
++        }
++        assert!(refused(choose(&v, &pack(&i, 4), 2))); // the wrong width of the two
++    }
++    #[test]
++    fn mixed_or_unknown_material_is_f() {
++        let (v, i) = mesh(&alternate(0, 40));
++        for w in [2, 4] {
++            let raw = pack(&i, w);
++            for corner in [0, 1, 2, 2397, 2398, 2399] {
++                let mut mixed = v.clone();
++                mixed[corner * 24 + 15] = 32;
++                assert!(refused(choose(&mixed, &raw, w)), "{corner}");
++            }
++            for tag in [68, 127, 128, 255] {
++                let mut foreign = v.clone();
++                for k in 2397..2400 { foreign[k * 24 + 15] = tag; }
++                assert!(refused(choose(&foreign, &raw, w)), "{tag}");
++            }
++        }
++    }
++    #[test]
++    fn edit_and_undo_follow_the_bytes() {
++        let (v, i) = mesh(&alternate(0, 40));
++        let mut edited = v.clone();
++        for r in edited.chunks_exact_mut(24).filter(|r| r[15] == 40) { r[15] = 33; }
++        for w in [2, 4] {
++            let raw = pack(&i, w);
++            assert_eq!([&v, &edited, &v].map(|b| choose(b, &raw, w).fb), [Some(true), Some(false), Some(true)]);
++        }
+     }
+ }

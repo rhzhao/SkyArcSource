@@ -1,0 +1,114 @@
+--- ../r2/check/cpu.py	2026-12-22 15:55:13
++++ cpu.py	2026-12-22 16:10:49
+@@ -1,13 +1,16 @@
+-"""CPU comparison of real shader source, F against every r2 arm, its null control and mutants. Needs only frozen F and this folder.
++"""CPU comparison of real shader source, F against every r2 arm, its null control and mutants. Reads frozen F and r2/gen.py, writes here only.
+ Textures and hits are mocked, so this says nothing about hardware traversal, Metal rounding or speed.
+ cpu.py [cases per tag]     cpu.py --port   writes the C++ text only and compiles nothing"""
+-import json, re, subprocess, sys
++import hashlib, json, re, subprocess, sys
+ from concurrent.futures import ThreadPoolExecutor
+ from pathlib import Path
+ sys.dont_write_bytecode = True
+-H = Path(__file__).resolve().parent; R = H.parent; sys.path.insert(0, str(R))
+-import gen
+-T = R / 'tmp/cpu'
++H = Path(__file__).resolve().parent; R = H.parent / 'r2'
++GEN = 'b9af203670dff48e8ad5e35f68d8d36370b9d62109c8b4853fefb19e0bd30d60'
++if hashlib.sha256((R / 'gen.py').read_bytes()).hexdigest() != GEN: raise SystemExit('r2/gen.py is not the frozen one')
++sys.path.insert(0, str(R))
++import gen, cross
++T = H / 'tmp/cpu'
+ LEAF = ('airHit', 'nativeAny', 'nativeHit', 'reflectedHit', 'reliefHit', 'reliefAny'); REFLECT, SHADOW = (0, 3, 4), (1, 2, 5)
+ FN = re.compile(r'(?m)^(?:__attribute__\(\(noinline\)\) |inline )?[\w:]+\s+(\w+)\s*\([^{};]*\)\s*\{')
+ ROOTS = ('f1_landscape', 'building_light', 'terrainReturn', 'facade_glass')
+@@ -75,9 +78,9 @@
+ 
+ 
+ GLASS, PANE, REST = (32, 37, 59, 63), (32, 63), (0, 1, 2, 3, 4, 5, 31, 33, 40, 43, 46, 48, 49, 54, 58, 60, 65, 66)
+-SETS = {k: GLASS for k in ('glass', 'glint', 'wide', 'ridge', 'sentinel', 'period')} | {'fp': PANE, 'rest': REST} | {k: (32,) * 8 for k in ('glass_y', 'wall', 'wall_edge', 'wall_period', 'sea')}
++SETS = {k: GLASS for k in ('glass', 'glint', 'wide', 'ridge', 'sentinel', 'period')} | {'fp': PANE, 'rest': REST} | {k: (32,) * 8 for k in ('glass_y', 'glass_ulp', 'wall', 'wall_edge', 'wall_period', 'sea')}
+ ALL, PERIOD = [k for k in SETS if 'period' not in k], ['period', 'wall_period']
+-SEEN = {'': ALL + PERIOD, 'sky': ['glass', 'ridge', 'glass_y', 'period'], 'trim': ['glint', 'fp', 'glass_y', 'period'], 'wall': ['glass', 'wall', 'wall_edge', 'wall_period'],
++SEEN = {'': ALL + PERIOD, 'sky': ['glass', 'ridge', 'glass_y', 'glass_ulp', 'period'], 'trim': ['glint', 'fp', 'glass_y', 'glass_ulp', 'period'], 'wall': ['glass', 'wall', 'wall_edge', 'wall_period'],
+         'sea': ['wide', 'rest', 'sea', 'period'], 'pave': ['glass', 'wide', 'sea'], 'lobe': ['glass', 'wall', 'wall_edge', 'wall_period'], 'help': ['glass', 'rest', 'glass_y']}
+ # name: steps, limits, text edit, set, what must show up
+ GUARD = 'if ((at_night(g) || sunset(g)) || afterglow(g)) {'; HELPER = 'if (metal::simd_is_helper_thread() &&'
+@@ -107,12 +110,15 @@
+ 
+ def judge(k, st, r, helper):
+     """Empty string if the result is what this kind of run must give."""
++    if 'error' in r: return r['error']                      # a run that broke is never a pass, for a mutant either
+     F, X = r['F'], r['X']; bad = []; kind, name = k.split('-', 1) if '-' in k else (k, '')
+     worse = r['nonfinite'][1] > r['nonfinite'][0]           # F and the candidate are both tested
++    if r['nonfinite'][0] == r['cases']: bad.append('F never finite')
++    if st == 'glass_ulp' and not all(r['edge']): bad.append('limit not hit on both sides')
+     if kind == 'm':
+         want = MUT[name][4]; hit = {'diff': r['diff'], 'trace': r['trace'], 'large': r['worst'] > 1e-3, 'nan': worse}[want]
+         return ' '.join(bad + ([] if hit else [f'{want} not detected']))
+-    if worse: bad.append('candidate not finite')
++    if worse or r['lost']: bad.append('candidate not finite')
+     work = ('pow', 'sample', 'read', 'albedo')
+     if helper:
+         if any(F['leaf'][i] != X['leaf'][i] for i in SHADOW): bad.append('shadow rays')
+@@ -131,12 +137,8 @@
+ SAVES = {'sky': ('glass_y', 'sky_from'), 'trim': ('glass_y', 'pow'), 'wall': ('wall', 'pow'), 'sea': ('sea', 'read'), 'pave': ('sea', 'sample'), 'lobe': ('wall', 'pow')}
+ 
+ 
+-def main(n):
+-    T.mkdir(parents=True, exist_ok=True); src = texts(); cc = ['clang++', '-std=c++17', '-O1', '-w', '-I', str(H)]
+-    jobs = [(lib, k, '') for lib, k in src] + [(lib, k, 'fma') for lib in gen.PIN for k in ('F', 'x-', 'x-lobe')]
+-    def compile_(j):
+-        lib, k, fl = j; p = T / f'{lib}_{k}{fl}.cpp'; p.write_text(unit(src[lib, k], 'F' if k == 'F' else 'X', 'ref' if k == 'F' else 'alt'))
+-        subprocess.run(cc + [FLAGS[fl], '-c', str(p), '-o', str(p.with_suffix('.o'))], check=True)
++def plan():
++    """(library, unit, flags, set, helper). Runs with flags are for information only."""
+     runs = []
+     for lib in gen.PIN:
+         for a in gen.ARMS:
+@@ -145,23 +147,42 @@
+         for k, m in MUT.items(): runs.append((lib, 'm-' + k, '', m[3], 0))
+         for a in ('', 'lobe'):
+             for s in ('glass', 'glass_y', 'wall', 'wall_edge'): runs.append((lib, 'x-' + a, 'fma', s, 0))
++    return runs
++
++
++def main(n):
++    cross.check(sys.modules[__name__], (H / 'driver.cpp').read_text(), (H / 'host.h').read_text(), True)   # before any compiler starts
++    T.mkdir(parents=True, exist_ok=True); src = texts(); cc = ['clang++', '-std=c++17', '-O1', '-w', '-I', str(H)]
++    jobs = [(lib, k, '') for lib, k in src] + [(lib, k, 'fma') for lib in gen.PIN for k in ('F', 'x-', 'x-lobe')]
++    def compile_(j):
++        lib, k, fl = j; p = T / f'{lib}_{k}{fl}.cpp'; p.write_text(unit(src[lib, k], 'F' if k == 'F' else 'X', 'ref' if k == 'F' else 'alt'))
++        subprocess.run(cc + [FLAGS[fl], '-c', str(p), '-o', str(p.with_suffix('.o'))], check=True)
++    runs = plan()
+     def go(r):
+         lib, k, fl, s, helper = r
+         a = [str(T / f'{lib}_{k}{fl}'), str(int(lib == 'clear_dusk')), str(n), s, str(helper), *map(str, SETS[s])]
+-        return r, json.loads(subprocess.run(a, check=True, capture_output=True, text=True).stdout)
++        q = subprocess.run(a, capture_output=True, text=True)
++        if q.returncode: return r, {'error': f'exit {q.returncode}: {q.stderr.strip()[-200:]}'}
++        out = json.loads(q.stdout); want = n * len(SETS[s])
++        return r, out if out['cases'] == want else {'error': f"{out['cases']} cases, not {want}"}
+     with ThreadPoolExecutor(6) as p:
+         subprocess.run(cc + [FLAGS[''], '-c', str(H / 'driver.cpp'), '-o', str(T / 'driver.o')], check=True); list(p.map(compile_, jobs))
+         link = [j for j in jobs if j[1] != 'F']
+         list(p.map(lambda j: subprocess.run(['clang++', str(T / 'driver.o'), str(T / f'{j[0]}_F{j[2]}.o'), str(T / f'{j[0]}_{j[1]}{j[2]}.o'), '-o', str(T / f'{j[0]}_{j[1]}{j[2]}')], check=True), link))
+         out = list(p.map(go, runs))
+     fails, book = 0, {}
++    q = subprocess.run([str(T / 'daylight_x-'), '0', '1', 'no_such_set', '0', '32'], capture_output=True, text=True)
++    ok = q.returncode == 2 and 'unknown set' in q.stderr; fails += not ok; print('PASS' if ok else 'FAIL', 'driver refuses an unknown set')
+     for (lib, k, fl, s, helper), r in out:
+         why = '' if fl else judge(k, s, r, helper)            # fma runs only show how much contraction moves; they decide nothing
+         name = f"{lib}/{k}{'/' + fl if fl else ''}/{s}{'/helper' if helper else ''}"; book[name] = r | {'verdict': why or 'PASS'}; fails += bool(why)
+-        print('INFO' if fl else 'FAIL' if why else 'PASS', name, 'cases', r['cases'], 'diff', r['diff'], 'trace', r['trace'], 'byte', r['byte'], 'worst', r['worst'], 'nonfinite', r['nonfinite'], why)
++        if 'error' in r: print('FAIL', name, r['error']); fails += bool(fl); continue      # judged runs are already counted
++        print('INFO' if fl else 'FAIL' if why else 'PASS', name, 'cases', r['cases'], 'diff', r['diff'], 'trace', r['trace'], 'byte', r['byte'], 'worst', r['worst'], 'nonfinite', r['nonfinite'], 'lost', r['lost'], *(['edge', r['edge']] if s == 'glass_ulp' else []), why)
+     for lib in gen.PIN:                                   # a step that skips nothing would pass everything above
+         for a, (s, w) in SAVES.items():
+-            new = book[f'{lib}/x-{a}/{s}']['X'][w]; old = book[f'{lib}/x-/{s}']['X' if a in gen.NEEDS else 'F'][w]; ok = new < old; fails += not ok
++            pair = book[f'{lib}/x-{a}/{s}'], book[f'{lib}/x-/{s}']
++            if any('error' in x for x in pair): fails += 1; print('FAIL', f'{lib}/{a} saves {w}: run broke'); continue
++            new = pair[0]['X'][w]; old = pair[1]['X' if a in gen.NEEDS else 'F'][w]; ok = new < old; fails += not ok
+             print('PASS' if ok else 'FAIL', f'{lib}/{a} saves {w}:', old, '->', new)
+     (H / 'cpu.json').write_text(json.dumps(book, indent=1) + '\n'); print('CPU ALL PASS' if not fails else f'CPU {fails} FAILED'); return fails
+ 

@@ -1,0 +1,21 @@
+--- a/graphics/src/apple/review.rs
++++ b/graphics/src/apple/review.rs
+@@ -889,7 +889,7 @@
+                     cmd.commit();cmd.wait_until_completed();assert_eq!(cmd.status(),MTLCommandBufferStatus::Completed);
+                     let state=super::scene::retire231();
+                     assert_eq!((state.frames,state.pages),(1,22));
+-                    assert!(s.planar_encoded && !s.streaming());
++                    assert!(!s.streaming());
+                     record(0,0,0.); // drain stage samples, a no-op unless counters are enabled
+                     let (uploads,bytes)=s.uploaded();
+                     eprintln!("MAC_SEQ_WARM,{serial},{pre},{uploads},{bytes}");
+@@ -910,7 +910,8 @@
+                     let elapsed=begin.elapsed().as_secs_f64()*1000.;
+                     let read=(capture && rep>=warm).then(||SampledFrame::take(&d,cmd,&targets,&dir,serial as u32,rep as u32));
+                     assert_eq!(mode,"F");
+-                    assert!(s.planar_encoded);
++                    // A route may show no sea. The tap of the planar texture would then be an old frame.
++                    assert!(s.planar_encoded || sequence && !taps);
+                     let taps=(taps && rep>=warm).then(|| targets.inputs231().map(|(tag,t)| SampledFrame::pre231(&d,cmd,t,tag,&dir,serial as u32,rep as u32)));
+                     let role=if rep<warm {"warm"} else if capture {"read"} else {"time"};
+                     let blits=usize::from(read.is_some())+taps.as_ref().map_or(0,|v|v.len());

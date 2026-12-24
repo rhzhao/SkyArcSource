@@ -1,0 +1,914 @@
+[
+ {
+  "batch": "q1b",
+  "tag": "F",
+  "pose": 325,
+  "pixels": 0,
+  "peak": 0,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q1b-01-F/325-0001.bgra",
+   "sha": "6e0b9e9d91825457fa748e750a6e6dd3265e5cad40a594a268daa1a4812d0edd",
+   "t": "8.8000002",
+   "libs": "2"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q1b-16-F/325-0001.bgra",
+   "sha": "6e0b9e9d91825457fa748e750a6e6dd3265e5cad40a594a268daa1a4812d0edd",
+   "t": "8.8000002",
+   "libs": "2"
+  },
+  "no": "01",
+  "swap": 1,
+  "group": "",
+  "trial_side": "L"
+ },
+ {
+  "batch": "q1b",
+  "tag": "B1",
+  "pose": 590,
+  "pixels": 242,
+  "peak": 25,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q1b-01-F/590-0001.bgra",
+   "sha": "8d61830f8ce9c7038dca3423ee5b52de00e9c86abd4c240d4fcac301fdf66310",
+   "t": "17.6333332",
+   "libs": "2"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q1b-10-B1/590-0001.bgra",
+   "sha": "4b9cc1cd101dc4a629a2be28f5577bd6f7e1cda8253497a1340bff82dfbaed8b",
+   "t": "17.6333332",
+   "libs": "2"
+  },
+  "no": "02",
+  "swap": 0,
+  "group": "",
+  "trial_side": "R"
+ },
+ {
+  "batch": "q1b",
+  "tag": "B1",
+  "pose": 575,
+  "pixels": 166,
+  "peak": 37,
+  "n32": 1,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q1b-01-F/575-0001.bgra",
+   "sha": "4540da852bbf3af49c37f971bcb6c45701aff072f4c93b0a572408e70849de7a",
+   "t": "17.1333332",
+   "libs": "2"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q1b-10-B1/575-0001.bgra",
+   "sha": "7732908a6ad07575fb6f26cbc11fea73a399ecd67a32d7c506ee1bfa7334be0c",
+   "t": "17.1333332",
+   "libs": "2"
+  },
+  "no": "03",
+  "swap": 0,
+  "group": "",
+  "trial_side": "R"
+ },
+ {
+  "batch": "q1b",
+  "tag": "Bm",
+  "pose": 300,
+  "pixels": 10,
+  "peak": 4,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q1b-01-F/300-0001.bgra",
+   "sha": "b4624e9b31756e4e63db9abaf4da0244651ca7439b85eef2d111cc59ab996615",
+   "t": "7.9666667",
+   "libs": "2"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q1b-11-Bm/300-0001.bgra",
+   "sha": "be2115f7fd451c70c8395f23a1912fcfc443cb626ada8f21045cdf72994d8074",
+   "t": "7.9666667",
+   "libs": "2"
+  },
+  "no": "04",
+  "swap": 1,
+  "group": "",
+  "trial_side": "L"
+ },
+ {
+  "batch": "q1b",
+  "tag": "AP",
+  "pose": 325,
+  "pixels": 94342,
+  "peak": 236,
+  "n32": 62862,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q1b-01-F/325-0001.bgra",
+   "sha": "6e0b9e9d91825457fa748e750a6e6dd3265e5cad40a594a268daa1a4812d0edd",
+   "t": "8.8000002",
+   "libs": "2"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q1b-06-AP/325-0001.bgra",
+   "sha": "a78a3231e30562e36934bbdc5ac8616bb8769deb72ece4b4caa6d6cc9e61bacb",
+   "t": "8.8000002",
+   "libs": "2"
+  },
+  "no": "05",
+  "swap": 1,
+  "group": "",
+  "trial_side": "L"
+ },
+ {
+  "batch": "q1b",
+  "tag": "P1B",
+  "pose": 344,
+  "pixels": 8,
+  "peak": 2,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q1b-01-F/344-0001.bgra",
+   "sha": "3804a6c3338dab353ebcba3b03f8901b534b3fbaaba7b1da4793aee23b564563",
+   "t": "9.4333334",
+   "libs": "2"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q1b-04-P1B/344-0001.bgra",
+   "sha": "0668f126979ce237664539871a49367d7fdc9b1ae7b64c2a6bdcf0b329b01404",
+   "t": "9.4333334",
+   "libs": "2"
+  },
+  "no": "06",
+  "swap": 0,
+  "group": "",
+  "trial_side": "R"
+ },
+ {
+  "batch": "q1x",
+  "tag": "X1",
+  "pose": 550,
+  "pixels": 0,
+  "peak": 0,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q1x-01-XF/550-0001.bgra",
+   "sha": "37249fdfc86a978d28c64f2223d1f2479c9559b3cee0e3b5388d77a3f010b2cf",
+   "t": "16.2999992",
+   "libs": "2"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q1x-05-X1/550-0001.bgra",
+   "sha": "37249fdfc86a978d28c64f2223d1f2479c9559b3cee0e3b5388d77a3f010b2cf",
+   "t": "16.2999992",
+   "libs": "2"
+  },
+  "no": "07",
+  "swap": 1,
+  "group": "",
+  "trial_side": "L"
+ },
+ {
+  "batch": "q1x",
+  "tag": "XN",
+  "pose": 325,
+  "pixels": 897362,
+  "peak": 236,
+  "n32": 876125,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q1x-01-XF/325-0001.bgra",
+   "sha": "6e0b9e9d91825457fa748e750a6e6dd3265e5cad40a594a268daa1a4812d0edd",
+   "t": "8.8000002",
+   "libs": "2"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q1x-06-XN/325-0001.bgra",
+   "sha": "46cba2e1a018ebbd84e057519058581d9a2a833bdf726c05f35f084be94ab550",
+   "t": "8.8000002",
+   "libs": "2"
+  },
+  "no": "08",
+  "swap": 0,
+  "group": "",
+  "trial_side": "R"
+ },
+ {
+  "batch": "q2a0",
+  "tag": "a_R2C",
+  "pose": 325,
+  "pixels": 0,
+  "peak": 0,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2a0-01-F/325-0001.bgra",
+   "sha": "6e0b9e9d91825457fa748e750a6e6dd3265e5cad40a594a268daa1a4812d0edd",
+   "t": "8.8000002",
+   "libs": "2"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2a0-04-a_R2C/325-0001.bgra",
+   "sha": "6e0b9e9d91825457fa748e750a6e6dd3265e5cad40a594a268daa1a4812d0edd",
+   "t": "8.8000002",
+   "libs": "2"
+  },
+  "no": "09",
+  "swap": 0,
+  "group": "",
+  "trial_side": "R"
+ },
+ {
+  "batch": "q2a1",
+  "tag": "a_R2C",
+  "pose": 325,
+  "pixels": 0,
+  "peak": 0,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2a1-01-F/325-0001.bgra",
+   "sha": "1e7b78f6cd4cf380d6be1d09e2ec3fda7cdfe113169bfc296508ce3ea3fb9ea0",
+   "t": "8.8000002",
+   "libs": "3"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2a1-04-a_R2C/325-0001.bgra",
+   "sha": "1e7b78f6cd4cf380d6be1d09e2ec3fda7cdfe113169bfc296508ce3ea3fb9ea0",
+   "t": "8.8000002",
+   "libs": "3"
+  },
+  "no": "10",
+  "swap": 1,
+  "group": "",
+  "trial_side": "L"
+ },
+ {
+  "batch": "q2b0",
+  "tag": "W1",
+  "pose": 300,
+  "pixels": 0,
+  "peak": 0,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2b0-01-F/300-0001.bgra",
+   "sha": "b4624e9b31756e4e63db9abaf4da0244651ca7439b85eef2d111cc59ab996615",
+   "t": "7.9666667",
+   "libs": "2"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2b0-03-W1/300-0001.bgra",
+   "sha": "b4624e9b31756e4e63db9abaf4da0244651ca7439b85eef2d111cc59ab996615",
+   "t": "7.9666667",
+   "libs": "2"
+  },
+  "no": "11",
+  "swap": 0,
+  "group": "",
+  "trial_side": "R"
+ },
+ {
+  "batch": "q2b1",
+  "tag": "W1",
+  "pose": 300,
+  "pixels": 0,
+  "peak": 0,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2b1-01-F/300-0001.bgra",
+   "sha": "c079ece0acfc64ba26fecab5a4d829fcccad09cb3003a66532199ee9f497e76d",
+   "t": "7.9666667",
+   "libs": "3"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2b1-03-W1/300-0001.bgra",
+   "sha": "c079ece0acfc64ba26fecab5a4d829fcccad09cb3003a66532199ee9f497e76d",
+   "t": "7.9666667",
+   "libs": "3"
+  },
+  "no": "12",
+  "swap": 0,
+  "group": "",
+  "trial_side": "R"
+ },
+ {
+  "batch": "q2c0",
+  "tag": "C2",
+  "pose": 550,
+  "pixels": 0,
+  "peak": 0,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2c0-01-F/550-0001.bgra",
+   "sha": "37249fdfc86a978d28c64f2223d1f2479c9559b3cee0e3b5388d77a3f010b2cf",
+   "t": "16.2999992",
+   "libs": "2"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2c0-03-C2/550-0001.bgra",
+   "sha": "37249fdfc86a978d28c64f2223d1f2479c9559b3cee0e3b5388d77a3f010b2cf",
+   "t": "16.2999992",
+   "libs": "2"
+  },
+  "no": "13",
+  "swap": 1,
+  "group": "",
+  "trial_side": "L"
+ },
+ {
+  "batch": "q2c1",
+  "tag": "C2",
+  "pose": 550,
+  "pixels": 0,
+  "peak": 0,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2c1-01-F/550-0001.bgra",
+   "sha": "7161002b3c4e553d4430c6450e25a015a5acab9f27f5d46a268af8eb0ede505c",
+   "t": "16.2999992",
+   "libs": "3"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2c1-03-C2/550-0001.bgra",
+   "sha": "7161002b3c4e553d4430c6450e25a015a5acab9f27f5d46a268af8eb0ede505c",
+   "t": "16.2999992",
+   "libs": "3"
+  },
+  "no": "14",
+  "swap": 0,
+  "group": "",
+  "trial_side": "R"
+ },
+ {
+  "batch": "q2d0",
+  "tag": "DB",
+  "pose": 565,
+  "pixels": 0,
+  "peak": 0,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2d0-01-F/565-0001.bgra",
+   "sha": "46d21da94c13c71a6a52c8757f0b66e82f9627240914b704a33cc7645dfa9178",
+   "t": "16.7999992",
+   "libs": "2"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2d0-03-DB/565-0001.bgra",
+   "sha": "46d21da94c13c71a6a52c8757f0b66e82f9627240914b704a33cc7645dfa9178",
+   "t": "16.7999992",
+   "libs": "2"
+  },
+  "no": "15",
+  "swap": 0,
+  "group": "",
+  "trial_side": "R"
+ },
+ {
+  "batch": "q2d1",
+  "tag": "DB",
+  "pose": 565,
+  "pixels": 0,
+  "peak": 0,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2d1-01-F/565-0001.bgra",
+   "sha": "cd3ba6471232406404329cd1dbaaa75370496088066d9183b84e360e146540b9",
+   "t": "16.7999992",
+   "libs": "3"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2d1-03-DB/565-0001.bgra",
+   "sha": "cd3ba6471232406404329cd1dbaaa75370496088066d9183b84e360e146540b9",
+   "t": "16.7999992",
+   "libs": "3"
+  },
+  "no": "16",
+  "swap": 1,
+  "group": "",
+  "trial_side": "L"
+ },
+ {
+  "batch": "q2xi0",
+  "tag": "XI",
+  "pose": 314,
+  "pixels": 0,
+  "peak": 0,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2xi0-01-F/314-0001.bgra",
+   "sha": "8b7101227c8fcea207ae740fcd144f5e9c7695a81b842dc73f5842a16ed38630",
+   "t": "8.4333334",
+   "libs": "2"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2xi0-03-XI/314-0001.bgra",
+   "sha": "8b7101227c8fcea207ae740fcd144f5e9c7695a81b842dc73f5842a16ed38630",
+   "t": "8.4333334",
+   "libs": "2"
+  },
+  "no": "17",
+  "swap": 0,
+  "group": "",
+  "trial_side": "R"
+ },
+ {
+  "batch": "q2xi1",
+  "tag": "XI",
+  "pose": 314,
+  "pixels": 0,
+  "peak": 0,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2xi1-01-F/314-0001.bgra",
+   "sha": "bf6f00a44dc57c4234d731e8572b9ef1be0addfbd796c59ac4de32344526339f",
+   "t": "8.4333334",
+   "libs": "3"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2xi1-03-XI/314-0001.bgra",
+   "sha": "bf6f00a44dc57c4234d731e8572b9ef1be0addfbd796c59ac4de32344526339f",
+   "t": "8.4333334",
+   "libs": "3"
+  },
+  "no": "18",
+  "swap": 0,
+  "group": "",
+  "trial_side": "R"
+ },
+ {
+  "batch": "q2x0",
+  "tag": "X2",
+  "pose": 490,
+  "pixels": 0,
+  "peak": 0,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2x0-01-XF/490-0001.bgra",
+   "sha": "3212a556cf256ce0029c9c52dbecb29377a74ba8d2d75556d85c8d5e184e3ae9",
+   "t": "14.3000002",
+   "libs": "2"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2x0-06-X2/490-0001.bgra",
+   "sha": "3212a556cf256ce0029c9c52dbecb29377a74ba8d2d75556d85c8d5e184e3ae9",
+   "t": "14.3000002",
+   "libs": "2"
+  },
+  "no": "19",
+  "swap": 0,
+  "group": "",
+  "trial_side": "R"
+ },
+ {
+  "batch": "q2x1",
+  "tag": "X2",
+  "pose": 490,
+  "pixels": 0,
+  "peak": 0,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2x1-01-XF/490-0001.bgra",
+   "sha": "634944a6758fc793e4168158fe00062e36953c47ec6e3c9442c7b309aa24a240",
+   "t": "14.3000002",
+   "libs": "3"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2x1-06-X2/490-0001.bgra",
+   "sha": "634944a6758fc793e4168158fe00062e36953c47ec6e3c9442c7b309aa24a240",
+   "t": "14.3000002",
+   "libs": "3"
+  },
+  "no": "20",
+  "swap": 1,
+  "group": "",
+  "trial_side": "L"
+ },
+ {
+  "batch": "q2x1",
+  "tag": "XF",
+  "pose": 565,
+  "pixels": 0,
+  "peak": 0,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2x1-01-XF/565-0001.bgra",
+   "sha": "cd3ba6471232406404329cd1dbaaa75370496088066d9183b84e360e146540b9",
+   "t": "16.7999992",
+   "libs": "3"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2x1-08-XF/565-0001.bgra",
+   "sha": "cd3ba6471232406404329cd1dbaaa75370496088066d9183b84e360e146540b9",
+   "t": "16.7999992",
+   "libs": "3"
+  },
+  "no": "21",
+  "swap": 1,
+  "group": "",
+  "trial_side": "L"
+ },
+ {
+  "batch": "q2b1",
+  "tag": "B1",
+  "pose": 523,
+  "pixels": 21,
+  "peak": 26,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2b1-01-F/523-0001.bgra",
+   "sha": "e72132e2ae496e89c004691a5a5b686a24af8bcb476f5a8c1c84eb8d1367080e",
+   "t": "15.3999996",
+   "libs": "3"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2b1-10-B1/523-0001.bgra",
+   "sha": "5382079a31ce410e29f929a632f7317a6c106567064fa7259062a398d9770d61",
+   "t": "15.3999996",
+   "libs": "3"
+  },
+  "no": "22",
+  "swap": 1,
+  "group": "",
+  "trial_side": "L"
+ },
+ {
+  "batch": "q2b1",
+  "tag": "Bm",
+  "pose": 300,
+  "pixels": 9,
+  "peak": 13,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2b1-01-F/300-0001.bgra",
+   "sha": "c079ece0acfc64ba26fecab5a4d829fcccad09cb3003a66532199ee9f497e76d",
+   "t": "7.9666667",
+   "libs": "3"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2b1-09-Bm/300-0001.bgra",
+   "sha": "97c2c29e074a59ada7d83041dea9581d7325333f3c4c54ba45f09d67e7a1c64d",
+   "t": "7.9666667",
+   "libs": "3"
+  },
+  "no": "23",
+  "swap": 1,
+  "group": "",
+  "trial_side": "L"
+ },
+ {
+  "batch": "q2a1",
+  "tag": "a_R2Eneg",
+  "pose": 300,
+  "pixels": 347001,
+  "peak": 238,
+  "n32": 313051,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2a1-01-F/300-0001.bgra",
+   "sha": "c079ece0acfc64ba26fecab5a4d829fcccad09cb3003a66532199ee9f497e76d",
+   "t": "7.9666667",
+   "libs": "3"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2a1-14-a_R2Eneg/300-0001.bgra",
+   "sha": "c8371fe185035b2a112943ab5e4cd1e9fa3a1d1b00be360c88ca008fe513ed98",
+   "t": "7.9666667",
+   "libs": "3"
+  },
+  "no": "24",
+  "swap": 1,
+  "group": "",
+  "trial_side": "L"
+ },
+ {
+  "batch": "q2x1",
+  "tag": "X1",
+  "pose": 575,
+  "pixels": 0,
+  "peak": 0,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2x1-01-XF/575-0001.bgra",
+   "sha": "2f1c00ebae2c2544725d523f504efda24299532486af5a654591853eaa30f449",
+   "t": "17.1333332",
+   "libs": "3"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2x1-05-X1/575-0001.bgra",
+   "sha": "2f1c00ebae2c2544725d523f504efda24299532486af5a654591853eaa30f449",
+   "t": "17.1333332",
+   "libs": "3"
+  },
+  "no": "25",
+  "swap": 1,
+  "group": "",
+  "trial_side": "L"
+ },
+ {
+  "batch": "q2a1",
+  "tag": "a_W1",
+  "pose": 425,
+  "pixels": 0,
+  "peak": 0,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2a1-01-F/425-0001.bgra",
+   "sha": "58d58015092f26cdcf249e3be9f5a3b82213e269df2d4f0c4fb46af90c1c3ecf",
+   "t": "12.1333332",
+   "libs": "3"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/q2a1-08-a_W1/425-0001.bgra",
+   "sha": "58d58015092f26cdcf249e3be9f5a3b82213e269df2d4f0c4fb46af90c1c3ecf",
+   "t": "12.1333332",
+   "libs": "3"
+  },
+  "no": "26",
+  "swap": 0,
+  "group": "",
+  "trial_side": "R"
+ },
+ {
+  "batch": "motionb0",
+  "tag": "B1",
+  "pose": 572,
+  "pixels": 105,
+  "peak": 39,
+  "n32": 2,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionb0-01-F/572-0000.bgra",
+   "sha": "4c8bc438a3ec2ebffbc8ca538bf6ac385c3ecf7a700e527b86b8f4e8a6ab1c90",
+   "t": "17.0333328",
+   "libs": "2"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionb0-02-B1/572-0000.bgra",
+   "sha": "c996461e25a32da7ddd67cab695d8a224283c026e4a3244400cb5f73b4f3aacf",
+   "t": "17.0333328",
+   "libs": "2"
+  },
+  "no": "27",
+  "swap": 0,
+  "group": "甲",
+  "trial_side": "R"
+ },
+ {
+  "batch": "motionb0",
+  "tag": "B1",
+  "pose": 573,
+  "pixels": 165,
+  "peak": 36,
+  "n32": 1,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionb0-01-F/573-0000.bgra",
+   "sha": "61b209ca865b2e50134a867c9799a994abc28bcedc926aa88075257a3fe442cc",
+   "t": "17.0666676",
+   "libs": "2"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionb0-02-B1/573-0000.bgra",
+   "sha": "ce50a53b844055cdcf0971d949398432b7e8c9cabb0082d58cd577a9c8356b06",
+   "t": "17.0666676",
+   "libs": "2"
+  },
+  "no": "28",
+  "swap": 0,
+  "group": "甲",
+  "trial_side": "R"
+ },
+ {
+  "batch": "motionb0",
+  "tag": "B1",
+  "pose": 574,
+  "pixels": 237,
+  "peak": 37,
+  "n32": 2,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionb0-01-F/574-0000.bgra",
+   "sha": "93476f1070b798aabd340285ed623842050499556dfef495e5597a773f07bc33",
+   "t": "17.1000004",
+   "libs": "2"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionb0-02-B1/574-0000.bgra",
+   "sha": "1d12a7e0b448e896aead679b6b058e45069de6b2e68fa1bcbfde9183473931c8",
+   "t": "17.1000004",
+   "libs": "2"
+  },
+  "no": "29",
+  "swap": 0,
+  "group": "甲",
+  "trial_side": "R"
+ },
+ {
+  "batch": "motionb0",
+  "tag": "B1",
+  "pose": 575,
+  "pixels": 166,
+  "peak": 37,
+  "n32": 1,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionb0-01-F/575-0000.bgra",
+   "sha": "4540da852bbf3af49c37f971bcb6c45701aff072f4c93b0a572408e70849de7a",
+   "t": "17.1333332",
+   "libs": "2"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionb0-02-B1/575-0000.bgra",
+   "sha": "7732908a6ad07575fb6f26cbc11fea73a399ecd67a32d7c506ee1bfa7334be0c",
+   "t": "17.1333332",
+   "libs": "2"
+  },
+  "no": "30",
+  "swap": 0,
+  "group": "甲",
+  "trial_side": "R"
+ },
+ {
+  "batch": "motionb0",
+  "tag": "B1",
+  "pose": 576,
+  "pixels": 151,
+  "peak": 34,
+  "n32": 1,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionb0-01-F/576-0000.bgra",
+   "sha": "63a4524254a2b719ab9c396aa275d9bcc1b8dd1e05dc28879ca132afe927d1ad",
+   "t": "17.1666660",
+   "libs": "2"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionb0-02-B1/576-0000.bgra",
+   "sha": "e07657346e43f00f29863e1f05ac370f425cacf19ac27203b16cdf75acbc109c",
+   "t": "17.1666660",
+   "libs": "2"
+  },
+  "no": "31",
+  "swap": 0,
+  "group": "甲",
+  "trial_side": "R"
+ },
+ {
+  "batch": "motionb0",
+  "tag": "B1",
+  "pose": 577,
+  "pixels": 180,
+  "peak": 28,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionb0-01-F/577-0000.bgra",
+   "sha": "f833cce464a4ff66883d1fa54b42afe29514c5c1648b8a1f128bdf1c079d47b5",
+   "t": "17.2000008",
+   "libs": "2"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionb0-02-B1/577-0000.bgra",
+   "sha": "7b4341bc0048a6d486df26107688487ca0ca454edbf8b5db7ef3f751dd9ea7d1",
+   "t": "17.2000008",
+   "libs": "2"
+  },
+  "no": "32",
+  "swap": 0,
+  "group": "甲",
+  "trial_side": "R"
+ },
+ {
+  "batch": "motionx1",
+  "tag": "X2",
+  "pose": 322,
+  "pixels": 0,
+  "peak": 0,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionx1-01-XF/322-0000.bgra",
+   "sha": "e04f021706259baa096b7185ed98673ebf126718fa1d17de357d5b373386708e",
+   "t": "8.6999998",
+   "libs": "3"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionx1-03-X2/322-0000.bgra",
+   "sha": "e04f021706259baa096b7185ed98673ebf126718fa1d17de357d5b373386708e",
+   "t": "8.6999998",
+   "libs": "3"
+  },
+  "no": "33",
+  "swap": 0,
+  "group": "乙",
+  "trial_side": "R"
+ },
+ {
+  "batch": "motionx1",
+  "tag": "X2",
+  "pose": 323,
+  "pixels": 0,
+  "peak": 0,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionx1-01-XF/323-0000.bgra",
+   "sha": "6c61d648275a531e9c5ab625a0f77573615f51c008778ff1b9797b4e5921c14b",
+   "t": "8.7333336",
+   "libs": "3"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionx1-03-X2/323-0000.bgra",
+   "sha": "6c61d648275a531e9c5ab625a0f77573615f51c008778ff1b9797b4e5921c14b",
+   "t": "8.7333336",
+   "libs": "3"
+  },
+  "no": "34",
+  "swap": 0,
+  "group": "乙",
+  "trial_side": "R"
+ },
+ {
+  "batch": "motionx1",
+  "tag": "X2",
+  "pose": 324,
+  "pixels": 0,
+  "peak": 0,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionx1-01-XF/324-0000.bgra",
+   "sha": "2ec8edb4612f9056eb156de634e3f4e40991793e515dd5a3195450f60d7d75b3",
+   "t": "8.7666664",
+   "libs": "3"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionx1-03-X2/324-0000.bgra",
+   "sha": "2ec8edb4612f9056eb156de634e3f4e40991793e515dd5a3195450f60d7d75b3",
+   "t": "8.7666664",
+   "libs": "3"
+  },
+  "no": "35",
+  "swap": 0,
+  "group": "乙",
+  "trial_side": "R"
+ },
+ {
+  "batch": "motionx1",
+  "tag": "X2",
+  "pose": 325,
+  "pixels": 0,
+  "peak": 0,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionx1-01-XF/325-0000.bgra",
+   "sha": "1e7b78f6cd4cf380d6be1d09e2ec3fda7cdfe113169bfc296508ce3ea3fb9ea0",
+   "t": "8.8000002",
+   "libs": "3"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionx1-03-X2/325-0000.bgra",
+   "sha": "1e7b78f6cd4cf380d6be1d09e2ec3fda7cdfe113169bfc296508ce3ea3fb9ea0",
+   "t": "8.8000002",
+   "libs": "3"
+  },
+  "no": "36",
+  "swap": 0,
+  "group": "乙",
+  "trial_side": "R"
+ },
+ {
+  "batch": "motionx1",
+  "tag": "X2",
+  "pose": 326,
+  "pixels": 0,
+  "peak": 0,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionx1-01-XF/326-0000.bgra",
+   "sha": "bc223524fb1a8d560b6ea608acccc0e1440a48da2732e4ac01e432c448c12985",
+   "t": "8.8333330",
+   "libs": "3"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionx1-03-X2/326-0000.bgra",
+   "sha": "bc223524fb1a8d560b6ea608acccc0e1440a48da2732e4ac01e432c448c12985",
+   "t": "8.8333330",
+   "libs": "3"
+  },
+  "no": "37",
+  "swap": 0,
+  "group": "乙",
+  "trial_side": "R"
+ },
+ {
+  "batch": "motionx1",
+  "tag": "X2",
+  "pose": 327,
+  "pixels": 0,
+  "peak": 0,
+  "n32": 0,
+  "base": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionx1-01-XF/327-0000.bgra",
+   "sha": "bb9c3f602443e1b372905f4e25abbb2ef1f3e329cb58c36038eac48061b44ad1",
+   "t": "8.8666668",
+   "libs": "3"
+  },
+  "trial": {
+   "path": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/runs/motionx1-03-X2/327-0000.bgra",
+   "sha": "bb9c3f602443e1b372905f4e25abbb2ef1f3e329cb58c36038eac48061b44ad1",
+   "t": "8.8666668",
+   "libs": "3"
+  },
+  "no": "38",
+  "swap": 0,
+  "group": "乙",
+  "trial_side": "R"
+ }
+]

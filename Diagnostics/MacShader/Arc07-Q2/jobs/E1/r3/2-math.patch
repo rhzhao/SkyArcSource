@@ -1,0 +1,203 @@
+--- a/graphics/src/apple/mac_period.rs
++++ b/graphics/src/apple/mac_period.rs
+@@ -24,6 +24,16 @@
+         None | Some(Some("0")) => Ok(false),
+         Some(Some("1")) => Ok(true),
+         _ => Err(format!("{name} must be 0 or 1, not {v:?}")),
++    }
++}
++
++/// MAC_MATH: unset keeps every compile as it was, "safe" is for images only.
++pub fn math(v: Option<OsString>, read: Option<OsString>) -> Result<bool, String> {
++    match v.as_deref().map(|s| s.to_str()) {
++        None => Ok(false),
++        Some(Some("safe")) if read.as_deref().and_then(|s| s.to_str()) == Some("1") => Ok(true),
++        Some(Some("safe")) => Err(format!("MAC_MATH=safe needs SKYARC_READ=1, not {read:?}")),
++        _ => Err(format!("MAC_MATH must be unset or safe, not {v:?}")),
+     }
+ }
+ 
+@@ -159,6 +169,16 @@
+         for bad in ["", "2", "true", "on", " 1"] { assert!(flag("X", Some(bad.into())).is_err(), "{bad}"); }
+     }
+     #[test]
++    fn safe_math_is_for_images() {
++        let go = |v: Option<&str>, r: Option<&str>| math(v.map(OsString::from), r.map(OsString::from));
++        for r in [None, Some("0"), Some("1")] { assert_eq!(go(None, r), Ok(false)); }
++        assert_eq!(go(Some("safe"), Some("1")), Ok(true));
++        for r in [None, Some("0"), Some(""), Some("yes")] { assert!(go(Some("safe"), r).unwrap_err().contains("SKYARC_READ=1")); }
++        for v in ["", "0", "1", "fast", "relaxed", "SAFE", "safe "] {
++            assert!(go(Some(v), Some("1")).unwrap_err().contains("unset or safe"), "{v:?}");
++        }
++    }
++    #[test]
+     fn both_periods_and_edited_candidates_pass() {
+         let edited = DAY.replace("return a / b;", "return a * 0.0f + 0.25f; // was g.sun.w, 0.24f");
+         for text in [DAY.to_owned(), edited] {
+--- a/graphics/src/apple/pipeline.rs
++++ b/graphics/src/apple/pipeline.rs
+@@ -138,6 +138,9 @@
+     pub(super) option231: Option<Extra231>,
+     #[cfg(all(test,target_os="macos"))]
+     pub(super) multi231: Option<Multi231>,
++    /// F for the main view under MAC_MATH=safe. `facade` also draws the mirror and stays as it was.
++    #[cfg(all(test,target_os="macos"))]
++    pub(super) safe231: Option<Pipe>,
+     pub air: Pipe,
+     pub skin: Pipe,
+     pub covered: Pipe,
+@@ -305,6 +308,8 @@
+             option231: extra231(d,&shader,src,rt)?,
+             #[cfg(all(test,target_os="macos"))]
+             multi231: multi231(d,&shader,src,rt)?,
++            #[cfg(all(test,target_os="macos"))]
++            safe231: base231(d,&shader,src,rt)?,
+             air: pipe("air_vs", "air_fs")?,
+             skin: pipe("air_vs", "skin_fs")?,
+             covered: pipe("covered_vs", "covered_fs")?,
+@@ -428,10 +433,50 @@
+ }
+ 
+ #[cfg(all(test,target_os="macos"))]
+-fn make231(other:&LibraryRef, fc:Option<FunctionConstantValues>, d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool, probe: bool)
++pub(super) const SAFE231:&str=" [safe]";
++#[cfg(all(test,target_os="macos"))]
++pub(super) fn safe231()->bool {
++    use std::env::var_os;
++    mac_period::math(var_os("MAC_MATH"),var_os("SKYARC_READ")).unwrap_or_else(|e|panic!("{e}"))
++}
++/// mathMode (0 safe, 1 relaxed, 2 fast) and mathFloatingPointFunctions (0 fast, 1 precise), read back
++/// from the options. metal 0.31 has no wrapper. Needs macOS 15, older systems stop here.
++#[cfg(all(test,target_os="macos"))]
++fn record231(name:&str,want:&str,sha:&str,o:&CompileOptionsRef)->(isize,isize){
++    use objc::{msg_send,sel,sel_impl};
++    let has:[objc::runtime::BOOL;2]=unsafe{[msg_send![o,respondsToSelector:sel!(setMathMode:)],
++        msg_send![o,respondsToSelector:sel!(setMathFloatingPointFunctions:)]]};
++    assert!(has.iter().all(|&b|b!=objc::runtime::NO),"MAC_MATH: this Metal has no mathMode");
++    if want=="safe" {
++        let _:()=unsafe{msg_send![o,setMathMode:0isize]};
++        let _:()=unsafe{msg_send![o,setMathFloatingPointFunctions:1isize]};
++    }
++    let got:(isize,isize)=unsafe{(msg_send![o,mathMode],msg_send![o,mathFloatingPointFunctions])};
++    eprintln!("MAC_MATH,{name},{want},{sha},{},{}",got.0,got.1);
++    got
++}
++/// Unchanged default options, unless safe math was requested.
++#[cfg(all(test,target_os="macos"))]
++fn options231(safe:bool,name:&str,sha:&str)->CompileOptions {
++    let o=CompileOptions::new();
++    if safe {assert_eq!(record231(name,"safe",sha,&o),(0,1),"MAC_MATH: options were not accepted");}
++    o
++}
++/// The F fragment again, compiled safe, with the vertex function of the original library.
++#[cfg(all(test,target_os="macos"))]
++fn base231(d:&DeviceRef,base:&LibraryRef,src:&str,rt:bool)->Result<Option<Pipe>,String>{
++    if !safe231() || !rt || src!=F231[usize::from(period231())] {return Ok(None)}
++    let sha=source_digest::sha256_hex(src.as_bytes());
++    // What the original library was compiled with: the same untouched options.
++    record231("original","default",&sha,&CompileOptions::new());
++    let lib=d.new_library_with_source(src,&options231(true,"F",&sha))?;
++    Ok(Some(make231(&lib,None,d,base,"facade_vs","facade_fs",false,false,true)?))
++}
++#[cfg(all(test,target_os="macos"))]
++fn make231(other:&LibraryRef, fc:Option<FunctionConstantValues>, d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool, probe: bool, safe: bool)
+     -> Result<Pipe, String> {
+     let p = RenderPipelineDescriptor::new();
+-    p.set_label(&format!("{vs} + {fs}"));
++    p.set_label(&format!("{vs} + {fs}{}",if safe {SAFE231} else {""}));
+     p.set_vertex_function(Some(&*lib.get_function(vs, None)?));
+     p.set_vertex_descriptor(descriptors(vs));
+     if !matches!(fs, "cloud_fs" | "shock_fs" | "fs" | "compose_fs") {
+@@ -613,8 +658,9 @@
+       _=>panic!("invalid constant")
+     };
+     let begin=std::time::Instant::now();
+-    let lib=d.new_library_with_source(&txt,&CompileOptions::new())?;
+-    let ps=make231(&lib,keeper,d,base,"facade_vs",&name,false,false)?;
++    let safe=safe231();
++    let lib=d.new_library_with_source(&txt,&options231(safe,"single",hex))?;
++    let ps=make231(&lib,keeper,d,base,"facade_vs",&name,false,false,safe)?;
+     eprintln!("MAC_LINK,{mode},{profile},{hex},{name},{choice},{arg},{}",begin.elapsed().as_micros());
+     Ok(Some(("NEUTRAL",profile,hex,ps)))
+ }
+@@ -649,13 +695,15 @@
+         let r=plan.rules.iter().find(|r|r.library==i).unwrap();
+         admit231(r.name,text,r.sha,period);
+     }
++    let safe=safe231();
++    let first=|i:usize|plan.rules.iter().find(|r|r.library==i).unwrap();
+     let libraries:Vec<Library>=plan.libraries.iter().enumerate().map(|(i,text)|
+-        d.new_library_with_source(text,&CompileOptions::new())
++        d.new_library_with_source(text,&options231(safe,first(i).name,first(i).sha))
+             .unwrap_or_else(|e|panic!("MAC_MULTI library {i}: {e}"))).collect();
+     let mut pipes=Vec::with_capacity(plan.rules.len());
+     for (i,r) in plan.rules.iter().enumerate(){
+         let begin=std::time::Instant::now();
+-        pipes.push(make231(&libraries[r.library],None,d,base,"facade_vs",mac_multi::ENTRY,false,false)
++        pipes.push(make231(&libraries[r.library],None,d,base,"facade_vs",mac_multi::ENTRY,false,false,safe)
+             .unwrap_or_else(|e|panic!("MAC_MULTI {}: {e}",r.name)));
+         eprintln!("MAC_MULTI_LINK,{},{},{profile},{},{},{:x},{:x},{}",i+1,r.name,r.sha,r.library,r.allow,r.any,begin.elapsed().as_micros());
+     }
+--- a/graphics/src/apple/review.rs
++++ b/graphics/src/apple/review.rs
+@@ -835,6 +835,8 @@
+     eprintln!("MAC_Q2 target={} desktop=true pid={} read={} warm={} reps={}",std::env::consts::OS,std::process::id(),capture,warm,reps);
+     let period=super::pipeline::period231();
+     let defer=super::pipeline::mac_period::flag("MAC_DEFER",env::var_os("MAC_DEFER")).unwrap_or_else(|e|panic!("{e}"));
++    // Refused here for timing, before a device exists.
++    let safe=super::pipeline::safe231();
+     eprintln!("MAC_OPTIONS,{period},{},{}",u8::from(defer),u8::from(sequence));
+     assert!((1..=32).contains(&reps) && warm<=8 && period<=1);
+     let mut log=fs::File::create(dir.join("observed.csv")).unwrap();
+@@ -843,7 +845,8 @@
+     let control=env::var("SKYARC_CONTROL").expect("explicit experiment name");
+     assert!(valid_pair4(&mode,&control));
+     assert!(period<=1 && !super::mobile_profile());
+-    fs::write(dir.join("EXPERIMENT.txt"),format!("macOS desktop period {period}; host library F, route {mode}/{control}. Read routes.csv, draws.csv and log together.")).unwrap();
++    fs::write(dir.join("EXPERIMENT.txt"),format!("macOS desktop period {period}; host library F, route {mode}/{control}. Read routes.csv, draws.csv and log together.{}",
++        if safe {" Facade compiled with MAC_MATH=safe: compare only with other safe runs."} else {""})).unwrap();
+     let mut enc=std::io::BufWriter::new(fs::File::create(dir.join("draws.csv")).unwrap());
+     writeln!(enc,"serial,rep,page,first_index,end_index,index_bytes,alternate,role").unwrap();
+     let mut active=fs::File::create(dir.join("routes.csv")).unwrap();
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -2515,6 +2515,8 @@
+     capture: bool,
+     /// MAC_DEFER=1: a facade page binds at its first real draw, not before.
+     pub defer: bool,
++    /// MAC_MATH=safe: every facade page must use a pipeline that was compiled safe.
++    safe: bool,
+     pub uses: usize,
+     pub switches: usize,
+     pub drawn_switches: usize,
+@@ -2542,7 +2544,8 @@
+     LAB.with(|a|{
+         assert!(a.borrow().is_none());
+         *a.borrow_mut()=Some(Lab231{mode:mode.to_string(),capture,
+-            defer:super::pipeline::mac_period::flag("MAC_DEFER",std::env::var_os("MAC_DEFER")).unwrap_or_else(|e|panic!("{e}")),uses:0,bindings:0,switches:0,drawn_switches:0,slot_switches:0,slot_drawn:0,pages:0,
++            defer:super::pipeline::mac_period::flag("MAC_DEFER",std::env::var_os("MAC_DEFER")).unwrap_or_else(|e|panic!("{e}")),
++            safe:super::pipeline::safe231(),uses:0,bindings:0,switches:0,drawn_switches:0,slot_switches:0,slot_drawn:0,pages:0,
+             frames:0,trace:Vec::with_capacity(1024),source:"",profile:0,plan:"",rows:Vec::with_capacity(22)});
+     });
+ }
+@@ -2562,6 +2565,7 @@
+         let multi=pipes.multi231.as_ref();
+         assert!(multi.is_none() || pipes.option231.is_none());
+         assert_eq!(extra,pipes.option231.is_some() || multi.is_some());
++        assert_eq!(r.safe,pipes.safe231.is_some(),"MAC_MATH");
+         if let Some(p)=multi {
+             r.source=p.digest;r.profile=p.profile;r.plan=p.text;
+         }
+@@ -2597,10 +2601,11 @@
+             }
+             r.pages+=1;
+             let (chosen,name,digest)=match (slot,multi) {
+-                (0,_)=>(&pipes.facade,"F",""),
++                (0,_)=>(pipes.safe231.as_ref().unwrap_or(&pipes.facade),"F",""),
+                 (n,Some(p))=>{let n=usize::from(n)-1;(&p.pipes[n],p.rules[n].name,p.rules[n].sha)},
+                 (_,None)=>{let o=pipes.option231.as_ref().unwrap();(&o.3,"single",o.2)},
+             };
++            if r.safe {assert!(chosen.label().ends_with(super::pipeline::SAFE231),"MAC_MATH: page {page} {name}");}
+             let mut bound_here=!r.defer;
+             if bound_here {
+                 e.set_render_pipeline_state(chosen);

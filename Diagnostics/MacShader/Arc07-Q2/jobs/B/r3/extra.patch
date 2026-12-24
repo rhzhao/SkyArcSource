@@ -1,0 +1,11 @@
+--- a/tools/extra.py
++++ b/tools/extra.py
+@@ -7,7 +7,7 @@
+   return runpy.run_path(str(J/'A/r2/arms.py'))['config'](tag[2:],period,binary)
+  if tag.startswith('W'):
+   if tag in ('Wc','Wcn'):
+-   assert binary=='native04' and (M/'work/host4/graphics/src/apple/mac_b_route.rs').read_bytes()==(J/'B/r2/route.rs').read_bytes()
++   return runpy.run_path(str(J/'B/r3/guard.py'))['config'](tag,period,binary)
+   return runpy.run_path(str(J/'B/r2/tags.py'))['config'](tag,period,binary)
+  if tag in ('a1n',):
+   import run3

@@ -1,0 +1,26 @@
+--- a/graphics/src/apple/mac_clean.rs
++++ b/graphics/src/apple/mac_clean.rs
+@@ -4,6 +4,9 @@
+ #[path = "mac_b_route.rs"]
+ #[allow(dead_code)]
+ mod route;
++/// The exact selector text compiled above. It is hashed and logged at run time,
++/// and jobs/B/r3/guard.py looks for it inside the executable.
++pub const SELECTOR: &[u8] = include_bytes!("mac_b_route.rs");
+ 
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub struct Choice {
+--- a/graphics/src/apple/pipeline.rs
++++ b/graphics/src/apple/pipeline.rs
+@@ -556,6 +556,11 @@
+     // Here, not at the first page, so a run without any candidate page fails too.
+     let rule=std::env::var("MAC_RULE").unwrap();
+     assert!(super::scene::material_rule(&rule,false).is_some(),"MAC_RULE must be set or cleanfb, not {rule:?}");
++    if rule=="cleanfb" {
++        let own=source_digest::sha256_hex(super::geometry::mac_clean::SELECTOR);
++        eprintln!("MAC_SELECTOR,{own}");
++        assert_eq!(std::env::var("MAC_SELECTOR").ok(),Some(own),"cleanfb needs the caller to name this selector");
++    }
+     let path=std::env::var("MAC_SOURCE").unwrap();
+     let txt=std::fs::read_to_string(path).map_err(|e|e.to_string())?;
+     let sha=source_digest::sha256_hex(txt.as_bytes());

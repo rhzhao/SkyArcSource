@@ -1,0 +1,27 @@
+--- F/daylight.metal
++++ split/sea/daylight.metal
+@@ -1838,6 +1838,10 @@
+     metal::float3 shade = {};
+     metal::float3 h_4 = p_19 + (hi * r_2);
+     float _e7 = bed(h_4.xz, height_tex);
++    // The sea colour below replaces shade under 0.2 m. The 0.01 m in between is still evaluated.
++    float urban = 0.0;
++    if (!(_e7 < 0.19)) {
++    urban = 1.0 - metal::smoothstep(0.71, 1.22, metal::length((h_4.xz - metal::float2(2160.0, -2430.0)) / metal::float2(1730.0, 3370.0)));
+     metal::float2 step = metal::float2(16.0, 0.0);
+     float _e13 = bed(h_4.xz + step, height_tex);
+     float _e16 = bed(h_4.xz - step, height_tex);
+@@ -1869,12 +1873,12 @@
+     metal::float3 _e120 = sunColor(g);
+     float _e121 = sun_2;
+     shade = (albedo_3 * (metal::float3(0.145, 0.194, 0.25) + (_e120 * _e121))) * (0.73 + (0.39 * variation_1));
++    }
+     if (_e7 < 0.2) {
+         metal::float3 _e137 = horizon(g);
+         float _e140 = sat(-(r_2.y));
+         shade = metal::mix(metal::float3(0.015, 0.079, 0.109), _e137, 0.29 * metal::pow(1.0 - _e140, 3.0));
+     }
+-    float urban = 1.0 - metal::smoothstep(0.71, 1.22, metal::length((h_4.xz - metal::float2(2160.0, -2430.0)) / metal::float2(1730.0, 3370.0)));
+     if (((_e7 > 0.2) && (_e7 < 90.0)) && (urban > 0.0)) {
+         float _e174 = noise(h_4.xz * 0.013, noise_tex, repeat_samp);
+         float _e178 = noise(h_4.xz * 0.09, noise_tex, repeat_samp);

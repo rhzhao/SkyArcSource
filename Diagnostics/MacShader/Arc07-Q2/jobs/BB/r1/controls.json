@@ -1,0 +1,23 @@
+{
+  "raw_values": 411,
+  "ny_values": 9,
+  "cases": 3699,
+  "class_counts": {
+    "emission": 45,
+    "glass": 198,
+    "wall": 450,
+    "trim": 27,
+    "tile": 63,
+    "pane": 279,
+    "paving": 2637
+  },
+  "mutations_detected": {
+    "round_everything": 882,
+    "drop_curtain_gain": 45,
+    "lose_64_alias": 63,
+    "widen_normal": 58,
+    "round_31_exit": 36,
+    "double_occlusion": 450,
+    "relight": 1216
+  }
+}

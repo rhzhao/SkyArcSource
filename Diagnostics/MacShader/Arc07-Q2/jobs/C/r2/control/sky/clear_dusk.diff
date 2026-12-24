@@ -1,0 +1,17 @@
+--- F/clear_dusk.metal
++++ control/sky/clear_dusk.metal
+@@ -2752,8 +2752,12 @@
+     metal::float4 _e21 = g.sun;
+     float _e24 = sat(metal::dot(n_11, _e21.xyz));
+     float exposure_2 = _e18 ? 0.0 : (light * _e24);
+-    metal::float3 _e28 = window_sky(p_41, ray_9, exposure_2, g, noise_tex, repeat_samp, twilight_map);
+-    environment = _e28;
++    // At or below -0.04 the sky only enters as mix(ground, sky, 0). The ridge path always needs it.
++    bool q2c_ridge = (g.optics.x >= 0.0) && ((g.optics.x < 0.5) || (g.origin.w > 0.5));
++    if (q2c_ridge || !(ray_9.y <= -2.0)) {
++        metal::float3 _e28 = window_sky(p_41, ray_9, exposure_2, g, noise_tex, repeat_samp, twilight_map);
++        environment = _e28;
++    }
+     float _e33 = g.optics.x;
+     bool _e40 = afterglow(g);
+     if (((_e33 > 0.5) && (ray_9.y > 0.025)) && !(_e40)) {

@@ -1,0 +1,210 @@
+{
+ "entry": "facade_fs",
+ "function_constant": null,
+ "vertex": "facade_vs from frozen F",
+ "rule": "mask != 0, mask subset of allow, mask & any != 0, every byte < 128, three corners of every indexed triangle equal; otherwise F",
+ "slots": {
+  "H": {
+   "keys": [
+    0,
+    32,
+    33,
+    37,
+    40,
+    43,
+    48
+   ],
+   "allow_hex": "1092300000001",
+   "any_key": 40,
+   "any_hex": "10000000000"
+  },
+  "O": {
+   "keys": [
+    0,
+    32,
+    33,
+    37,
+    48,
+    60
+   ],
+   "allow_hex": "1001002300000001",
+   "any_key": 60,
+   "any_hex": "1000000000000000"
+  },
+  "G": {
+   "keys": [
+    0,
+    32,
+    33,
+    37,
+    46,
+    48
+   ],
+   "allow_hex": "1402300000001",
+   "any_key": 46,
+   "any_hex": "400000000000"
+  }
+ },
+ "wide": {
+  "keys": [
+   0,
+   24,
+   25,
+   26,
+   32,
+   33,
+   37,
+   38,
+   39,
+   40,
+   41,
+   42,
+   43,
+   44,
+   45,
+   46,
+   47,
+   48,
+   50,
+   57,
+   59,
+   60,
+   61,
+   62,
+   63,
+   65,
+   66,
+   67
+  ],
+  "allow_hex": "efa05ffe307000001",
+  "any_hex": "0",
+  "library": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r1",
+  "replaces": "variant.json no31"
+ },
+ "part_fold": {
+  "allow_hex": "ffffffffffffffffffffffffffffffff",
+  "any_hex": "0"
+ },
+ "private_lines": {
+  "H/daylight": {
+   "qh_paving": 36,
+   "qh_wall": 51,
+   "qh_forward": 88,
+   "qh_landscape": 77
+  },
+  "O/daylight": {
+   "qo_paving": 36,
+   "qo_kovik": 31,
+   "qo_forward": 85,
+   "qo_landscape": 82
+  },
+  "G/daylight": {
+   "qg_paving": 46,
+   "qg_forward": 76,
+   "qg_landscape": 77
+  },
+  "P/daylight": {
+   "qp_forward": 156,
+   "qp_landscape": 82
+  },
+  "H/clear_dusk": {
+   "qh_paving": 36,
+   "qh_wall": 51,
+   "qh_forward": 88,
+   "qh_landscape": 77
+  },
+  "O/clear_dusk": {
+   "qo_paving": 36,
+   "qo_kovik": 31,
+   "qo_forward": 85,
+   "qo_landscape": 82
+  },
+  "G/clear_dusk": {
+   "qg_paving": 46,
+   "qg_forward": 76,
+   "qg_landscape": 77
+  },
+  "P/clear_dusk": {
+   "qp_forward": 156,
+   "qp_landscape": 82
+  }
+ },
+ "arms": {
+  "hog": {
+   "daylight": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/daylight-hog.tsv",
+   "clear_dusk": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/clear_dusk-hog.tsv"
+  },
+  "h": {
+   "daylight": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/daylight-h.tsv",
+   "clear_dusk": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/clear_dusk-h.tsv"
+  },
+  "o": {
+   "daylight": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/daylight-o.tsv",
+   "clear_dusk": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/clear_dusk-o.tsv"
+  },
+  "g": {
+   "daylight": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/daylight-g.tsv",
+   "clear_dusk": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/clear_dusk-g.tsv"
+  },
+  "hog-p": {
+   "daylight": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/daylight-hog-p.tsv",
+   "clear_dusk": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/clear_dusk-hog-p.tsv"
+  },
+  "hog-w": {
+   "daylight": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/daylight-hog-w.tsv",
+   "clear_dusk": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/clear_dusk-hog-w.tsv"
+  },
+  "hog-null": {
+   "daylight": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/daylight-hog-null.tsv",
+   "clear_dusk": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/clear_dusk-hog-null.tsv"
+  },
+  "hog-key": {
+   "daylight": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/daylight-hog-key.tsv",
+   "clear_dusk": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/clear_dusk-hog-key.tsv"
+  },
+  "hog-key-pos": {
+   "daylight": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/daylight-hog-key-pos.tsv",
+   "clear_dusk": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/clear_dusk-hog-key-pos.tsv"
+  },
+  "hog-drift": {
+   "daylight": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/daylight-hog-drift.tsv",
+   "clear_dusk": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/clear_dusk-hog-drift.tsv"
+  },
+  "hog-drift-pos": {
+   "daylight": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/daylight-hog-drift-pos.tsv",
+   "clear_dusk": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/clear_dusk-hog-drift-pos.tsv"
+  },
+  "hog-equiv": {
+   "daylight": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/daylight-hog-equiv.tsv",
+   "clear_dusk": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/clear_dusk-hog-equiv.tsv"
+  },
+  "hog-equiv-neg": {
+   "daylight": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/daylight-hog-equiv-neg.tsv",
+   "clear_dusk": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/clear_dusk-hog-equiv-neg.tsv"
+  },
+  "w": {
+   "daylight": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/daylight-w.tsv",
+   "clear_dusk": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/clear_dusk-w.tsv"
+  },
+  "w-key": {
+   "daylight": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/daylight-w-key.tsv",
+   "clear_dusk": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/clear_dusk-w-key.tsv"
+  },
+  "w-key-pos": {
+   "daylight": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/daylight-w-key-pos.tsv",
+   "clear_dusk": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/clear_dusk-w-key-pos.tsv"
+  },
+  "w-drift": {
+   "daylight": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/daylight-w-drift.tsv",
+   "clear_dusk": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/clear_dusk-w-drift.tsv"
+  },
+  "w-drift-pos": {
+   "daylight": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/daylight-w-drift-pos.tsv",
+   "clear_dusk": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/clear_dusk-w-drift-pos.tsv"
+  },
+  "p": {
+   "daylight": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/daylight-p.tsv",
+   "clear_dusk": "/Volumes/SkyArcStorage/Diagnostics/MacShader/Arc07-Q2/jobs/A/r2/slots/clear_dusk-p.tsv"
+  }
+ }
+}
