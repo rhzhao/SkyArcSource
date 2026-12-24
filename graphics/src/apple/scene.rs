@@ -138,7 +138,10 @@ fn pass<'a>(
         c.set_texture(Some(t));
         c.set_load_action(MTLLoadAction::Clear);
         c.set_store_action(MTLStoreAction::Store);
-        c.set_clear_color(MTLClearColor::new(0., 0., 0., 1.));
+        // Off-screen samples outside a scissored, premultiplied shock
+        // layer must have no opacity. Preserve the mirror's clear alpha.
+        let alpha = if name == "Condensation" { 0. } else { 1. };
+        c.set_clear_color(MTLClearColor::new(0., 0., 0., alpha));
     }
     if let Some(t) = depth {
         let z = pass.depth_attachment().unwrap();
@@ -257,7 +260,7 @@ impl Scene {
         let (terrain, heights) = world::terrain_for(bake);
         if let Some(b) = builder.as_mut() {
             b.add(&terrain, true);
-            b.sunset_bounds(&mut blocks, TimeOfDay::Sunset.sun());
+            b.sun_bounds(&mut blocks);
         }
         let land = Geometry::upload(d, terrain)?;
         let outfit = world::outfit();
@@ -559,17 +562,33 @@ impl Scene {
         // Separate the rapidly changing shock volume from the opaque
         // pass. Use the direct path for wings and allocation failure.
         // The w flag is set only after foliage bookkeeping (xyz is its origin).
+        let mist = if u.pulse[0].max(u.pulse[1]).max(u.aero[0]) > 0.007 {
+            mist_crop(
+                v.vp * Mat4::from_quat(s.q),
+                t.size,
+                u.pulse[0] + u.pulse[1] <= 0.005,
+            )
+        } else {
+            None
+        };
         let shock = t.shock.as_ref().filter(|_| {
             self.mist_test == MistTest::Normal
                 && u.aero[0] <= 0.006
                 && eye.length() >= 24.
                 && u.pulse[0] + u.pulse[1] > 0.005
-                && u.pulse[0].max(u.pulse[1]).max(u.aero[0]) > 0.007
+                && mist.is_some()
         });
-        if let Some(layer) = shock {
+        if let (Some(layer), Some(bounds)) = (shock, mist) {
             let e = pass(cmd, "Condensation", Some(layer), None);
             send(e, &u);
             self.inputs.bind(e);
+            let [x, y, w, h] = layer_crop(bounds, t.size);
+            e.set_scissor_rect(MTLScissorRect {
+                x: x.into(),
+                y: y.into(),
+                width: w.into(),
+                height: h.into(),
+            });
             triangle(e, &pipes.shock, 3);
             e.end_encoding();
         }
@@ -856,30 +875,24 @@ impl Scene {
             }
         }
         self.effects.eddies(e, &pipes.eddy);
-        if u.pulse[0].max(u.pulse[1]).max(u.aero[0]) > 0.007 {
-            if let Some([x, y, w, h]) = mist_crop(
-                v.vp * Mat4::from_quat(s.q),
-                t.size,
-                u.pulse[0] + u.pulse[1] <= 0.005,
-            ) {
-                e.set_scissor_rect(MTLScissorRect {
-                    x: x.into(),
-                    y: y.into(),
-                    width: w.into(),
-                    height: h.into(),
-                });
-                if shock.is_some() {
-                    u.leaf_center[3] = 1.;
-                    send(e, &u);
-                }
-                triangle(e, &pipes.mist, 3);
-                e.set_scissor_rect(MTLScissorRect {
-                    x: 0,
-                    y: 0,
-                    width: t.size[0].into(),
-                    height: t.size[1].into(),
-                });
+        if let Some([x, y, w, h]) = mist {
+            e.set_scissor_rect(MTLScissorRect {
+                x: x.into(),
+                y: y.into(),
+                width: w.into(),
+                height: h.into(),
+            });
+            if shock.is_some() {
+                u.leaf_center[3] = 1.;
+                send(e, &u);
             }
+            triangle(e, &pipes.mist, 3);
+            e.set_scissor_rect(MTLScissorRect {
+                x: 0,
+                y: 0,
+                width: t.size[0].into(),
+                height: t.size[1].into(),
+            });
         }
         if cabin {
             triangle(e, &pipes.windscreen, 6 * 56 * 20);
@@ -891,6 +904,37 @@ impl Scene {
         e.set_fragment_sampler_state(0, Some(&self.linear));
         triangle(e, &pipes.post, 3);
         e.end_encoding();
+    }
+}
+// Map the main scissor to ceil-half dimensions, rounding outward even
+// for odd input heights (1081 -> 541). Reserve two texels for filtering.
+fn layer_crop([x, y, w, h]: [u32; 4], size: [u32; 2]) -> [u32; 4] {
+    let axis = |i: u32, n: u32, length: u32| {
+        let extent = length.div_ceil(2);
+        let low = (i * extent / length).saturating_sub(2);
+        let high = (((i + n) * extent).div_ceil(length) + 2).min(extent);
+        (low, high - low)
+    };
+    let (x, w) = axis(x, w, size[0]);
+    let (y, h) = axis(y, h, size[1]);
+    [x, y, w, h]
+}
+
+#[test]
+fn cropped_layer_contains_the_full_filter_footprint() {
+    for len in [1u32, 3, 1536, 1081, 2007, 2853] {
+        let target = len.div_ceil(2);
+        for start in 0..len {
+            for run in [1, (len - start).min(317), len - start] {
+                let [lo, _, w, _] = layer_crop([start, start, run, run], [len, len]);
+                assert!(w > 0 && lo + w <= target);
+                for pixel in [start, start + run - 1] {
+                    let sample = (pixel as f64 + 0.5) * target as f64 / len as f64 - 0.5;
+                    assert!(lo <= sample.floor().max(0.) as u32);
+                    assert!(lo + w > (sample.ceil() as u32).min(target - 1));
+                }
+            }
+        }
     }
 }
 // A positive-w convex box is conservatively bounded by its projected

@@ -133,7 +133,7 @@ fn scene(rt: bool) -> String {
     let p=select(rect.xy,rect.zw,corner(i)>vec2f(0.));
     return vec4f(p,1.,1.);
  }
- @fragment fn covered_fs()->@location(0) vec4f{return vec4f(1.,0.,1.,1.);}
+ @fragment fn covered_fs()->@location(0) vec4f{return vec4f(0.,0.,0.,0.);}
  "#);
     // All three fixed sun positions are available to water vertices.
     let water = section(&source, "fn water_shadow(", "// Short crests").to_owned();
@@ -170,7 +170,7 @@ fn scene(rt: bool) -> String {
  // comes from the far side of the lake and can still show a bright facade.
  ("let shade_lake=mix(select(.26,.115,period_has(PERIOD_LIT_WATER)),1.,light*vis);","let shade_lake=mix(select(.46,.24,period_has(PERIOD_LIT_WATER)),1.,sat(light*vis));"),
  ("let shore=water_radiance(p,mirror_ray,dist)*exposure;", "let shore=water_radiance(p,mirror_ray,dist)*mix(1.,exposure,.14+.6*rapid);"),
- ("if p.y>=f32(packed)-8.", "if p.y>=f32(select(packed&4095u,packed>>12u,sunset()))-8."),
+ ("let packed=u32(blocks[cell.x+768u*cell.y].w);", "let bounds=blocks[cell.x+768u*cell.y].zw;let limits=u32(bounds.x);let packed=select(select(limits>>12u,limits&4095u,g.sun.w>.5),u32(bounds.y)>>12u,sunset());"),
  ("let reflectedSky=city_reflection(p,n,paneRay,footprint,window_sky(paneRay,light*vis*sat(dot(n,g.sun.xyz))));", "var reflectedSky=vec3f(0.); if window>0. {reflectedSky=city_reflection(p,n,paneRay,footprint,window_sky(paneRay,light*vis*sat(dot(n,g.sun.xyz))));}"),
  ("parallel_field:vec4f,", "parallel_field:vec4f, leaf_center:vec4f,"),
  ("arrayLength(&blocks)", "u32(g.canopy_origin.x)"),

@@ -221,10 +221,11 @@ impl TraceBuilder {
         }
     }
 
-    // Build a conservative sunset corridor from the actual opaque BLAS
-    // triangles, including cliffs, not just from the district proxy boxes.
-    // Both 12-bit ceilings fit exactly in the f32 header's integer range.
-    pub fn sunset_bounds(&self, blocks: &mut [[f32; 4]], sun: Vec3) {
+    // Project the exact hardware blockers onto the receiving cells for
+    // each sun. Additional classes removed later by the memory budget
+    // can only make the upper bounds more conservative.
+    pub fn sun_bounds(&self, blocks: &mut [[f32; 4]]) {
+        use crate::period::TimeOfDay;
         const N: i32 = 768;
         const CELL: f32 = 64.;
         let idx = |x: i32, z: i32| (x + z * N) as usize;
@@ -243,30 +244,36 @@ impl TraceBuilder {
                 }
             }
         }
-        let mut bounds = vec![0u16; tops.len()];
-        for (i, top) in tops.into_iter().enumerate() {
-            if top <= -8. {
-                continue;
-            }
-            // Nearest sample on [0,1150] is within 32 m, and rounding
-            // the horizontal offset moves it by at most another 32 m.
-            for step in 0..=18 {
-                let offset = sun * (step as f32);
-                let h = top + 8. - sun.y * ((step as f32 - 0.5) * CELL).max(0.);
-                if h <= 0. {
-                    break;
+        let project = |sun: Vec3| {
+            let mut bounds = vec![0u16; tops.len()];
+            for (i, top) in tops.iter().copied().enumerate() {
+                if top <= -8. {
+                    continue;
                 }
-                let h = h.ceil().min(4095.) as u16;
-                let x = i as i32 % N - offset.x.round() as i32;
-                let z = i as i32 / N - offset.z.round() as i32;
-                for j in (z - 1).max(0)..=(z + 1).min(N - 1) {
-                    for k in (x - 1).max(0)..=(x + 1).min(N - 1) {
-                        let b = &mut bounds[idx(k, j)];
-                        *b = (*b).max(h);
+                // Nearest sample on [0,1150] is within 32 m, and rounding
+                // the horizontal offset moves it by at most another 32 m.
+                for step in 0..=18 {
+                    let offset = sun * (step as f32);
+                    let h = top + 8. - sun.y * ((step as f32 - 0.5) * CELL).max(0.);
+                    if h <= 0. {
+                        break;
+                    }
+                    let h = h.ceil().min(4095.) as u16;
+                    let x = i as i32 % N - offset.x.round() as i32;
+                    let z = i as i32 / N - offset.z.round() as i32;
+                    for j in (z - 1).max(0)..=(z + 1).min(N - 1) {
+                        for k in (x - 1).max(0)..=(x + 1).min(N - 1) {
+                            let b = &mut bounds[idx(k, j)];
+                            *b = (*b).max(h);
+                        }
                     }
                 }
             }
-        }
+            bounds
+        };
+        let day = project(TimeOfDay::Day.sun());
+        let dusk = project(TimeOfDay::Dusk.sun());
+        let bounds = project(TimeOfDay::Sunset.sun());
         for (i, (block, high)) in blocks.iter_mut().zip(bounds).enumerate() {
             let x = i as i32 % N;
             let z = i as i32 / N;
@@ -276,6 +283,19 @@ impl TraceBuilder {
             } else {
                 high
             };
+            // The native backend has no oriented-box traversal. Header.z
+            // is free after reflection_grid finishes. Keep x/y (lamp and
+            // contact ranges), and both 12-bit values in w, unchanged.
+            let original = block[3] as u32;
+            let guard = x.min(z).min(N - 1 - x).min(N - 1 - z) < 20;
+            let cap = |h: u16| {
+                if guard {
+                    original
+                } else {
+                    original.min(h as u32)
+                }
+            };
+            block[2] = (cap(day[i]) | (cap(dusk[i]) << 12)) as f32;
             debug_assert!((0.0..=4095.).contains(&block[3]) && block[3].fract() == 0.);
             block[3] += high as f32 * 4096.;
         }
@@ -691,7 +711,7 @@ fn octahedral_normals_preserve_plane_and_finish() {
 }
 
 #[test]
-fn sunset_corridor_covers_opaque_hits_and_preserves_other_periods() {
+fn sun_corridors_preserve_edge_cells_and_real_hits() {
     let mut b = TraceBuilder {
         classes: Default::default(),
         terrain: vec![],
@@ -699,17 +719,33 @@ fn sunset_corridor_covers_opaque_hits_and_preserves_other_periods() {
         open: CLASSES,
         cap: MOBILE_CAP,
     };
-    let sun = crate::period::TimeOfDay::Sunset.sun();
+    use crate::period::TimeOfDay;
     let target = Vec3::new(127.95, 183., -3200.03);
     b.classes[1].push([target, target + Vec3::X, target + Vec3::Z], [0.; 4]);
     let mut headers = vec![[0., 0., 0., 345.]; 768 * 768];
-    b.sunset_bounds(&mut headers, sun);
-    for n in 0..=11500 {
-        let p = target - sun * (n as f32 * 0.1);
-        let cell = |v: f32| ((v + 24576.) / 64.) as usize;
-        let packed = headers[cell(p.x) + 768 * cell(p.z)][3] as u32;
-        assert_eq!(packed & 4095, 345);
-        assert!(p.y < (packed >> 12) as f32 - 8.);
+    b.sun_bounds(&mut headers);
+    for time in [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset] {
+        let sun = time.sun();
+        for n in 0..=11500 {
+            let p = target - sun * (n as f32 * 0.1);
+            let cell = |v: f32| ((v + 24576.) / 64.) as usize;
+            let h = headers[cell(p.x) + 768 * cell(p.z)];
+            let packed = h[3] as u32;
+            let separate = h[2] as u32;
+            let ceiling = match time {
+                TimeOfDay::Day => separate & 4095,
+                TimeOfDay::Dusk => separate >> 12,
+                _ => packed >> 12,
+            };
+            assert_eq!(packed & 4095, 345);
+            if p.y >= -8. {
+                assert!(p.y < ceiling as f32 - 8.);
+            }
+        }
+    }
+    assert_eq!(headers[0][2] as u32, 345 * 4097);
+    for header in &headers {
+        assert!(header[2] as u32 & 4095 <= 345 && header[2] as u32 >> 12 <= 345);
     }
     assert_eq!(headers[384 * 768 + 384][3], 345.);
     assert_eq!(headers[0][3], (4095 * 4096 + 345) as f32);

@@ -66,6 +66,7 @@ impl Cover {
     fn covered(&self, lo: Vec2, hi: Vec2) -> bool {
         if !lo.is_finite()
             || !hi.is_finite()
+            || lo.cmpgt(hi).any()
             || lo.min_element() <= -HALF
             || hi.max_element() >= HALF
         {
@@ -73,6 +74,11 @@ impl Cover {
         }
         let a = ((lo + HALF) / 32.).as_uvec2();
         let b = ((hi + HALF) / 32.).as_uvec2() + glam::UVec2::ONE;
+        // The last representable position inside HALF can round up
+        // when translated by HALF. Never let a prefix lookup wrap a row.
+        if b.max_element() > SIZE as u32 {
+            return false;
+        }
         let at = |x: u32, z: u32| self.wet[z as usize * (SIZE + 1) + x as usize];
         at(a.x, a.y) + at(b.x, b.y) == at(a.x, b.y) + at(b.x, a.y)
     }
@@ -99,7 +105,14 @@ impl Cover {
         out: &mut Vec<[f32; 4]>,
     ) {
         out.clear();
-        if !self.above(eye) || dim[0] < 256 || dim[1] < 192 {
+        // Below 334 px a horizontal bilinear footprint after smudging can
+        // wrap to the opposite edge. Keep the full mirror in small windows.
+        if !eye.is_finite()
+            || !self.above(eye)
+            || dim[0] < 384
+            || dim[1] < 192
+            || local.length_squared() > 256. * 256.
+        {
             return;
         }
         // Camera-relative coordinates avoid subtracting the entire world
@@ -230,6 +243,47 @@ fn rectangles(rows: &[u64; H], out: &mut Vec<[f32; 4]>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn dry() -> Cover {
+        Cover {
+            wet: vec![0; (SIZE + 1).pow(2)],
+            peak: vec![6.; SIZE * SIZE],
+        }
+    }
+    #[test]
+    fn rounded_last_post_is_uncertain() {
+        let edge = f32::from_bits(HALF.to_bits() - 1);
+        let cover = dry();
+        assert_eq!(edge + HALF, HALF * 2.);
+        for hi in [Vec2::splat(edge), Vec2::new(0., edge), Vec2::new(edge, 0.)] {
+            assert!(!cover.covered(hi - 32., hi));
+        }
+        assert!(cover.covered(Vec2::ZERO, Vec2::splat(HALF - 1.)));
+    }
+    #[test]
+    fn narrow_or_distant_cameras_leave_no_stale_rectangles() {
+        let cover = dry();
+        let mut rects = Vec::new();
+        let vp = Mat4::perspective_infinite_reverse_rh(1., 1.5, 0.55);
+        for (dim, local, full) in [
+            ([768, 541], Vec3::ZERO, false),
+            ([256, 192], Vec3::ZERO, true),
+            ([333, 300], Vec3::ZERO, true),
+            ([768, 541], Vec3::X * 512., true),
+        ] {
+            rects.push([1.; 4]);
+            cover.mask(
+                vp,
+                local,
+                Vec3::Y * 120.,
+                false,
+                true,
+                dim,
+                7000.,
+                &mut rects,
+            );
+            assert_eq!(rects.is_empty(), full);
+        }
+    }
     #[test]
     fn mask_respects_taps() {
         let mut rows = [0u64; H];
