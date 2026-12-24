@@ -45,6 +45,30 @@ fn use_clear_dusk(daylight: bool, time: TimeOfDay, u: &Uniforms) -> bool {
     daylight && time == TimeOfDay::Dusk && u.climate[0] == 0. && u.atmosphere[0] == 0.
 }
 
+/// Same-frame gate for M4 static city mirror tile culling: only clear day/dusk (0/1)
+/// on Arc07 exterior chase view with hardware RT enabled and all distances intact.
+/// Every other runtime case automatically stays on the original A submission path.
+#[allow(clippy::too_many_arguments)]
+fn use_mirror_taps(
+    time: TimeOfDay,
+    v: &View,
+    flight: bool,
+    hw: bool,
+    arc49: bool,
+    quad: bool,
+    full_mirror: bool,
+    u: &Uniforms,
+) -> bool {
+    use_daylight(time, v, flight, hw, u)
+        && !arc49
+        && !quad
+        && !full_mirror
+        && v.camera == 0
+        && !time.look().strong_waves
+        && u.climate[0] == 0.
+        && u.atmosphere[0] == 0.
+}
+
 #[test]
 fn daylight_matches_only_validated_periods_and_frames() {
     use bytemuck::Zeroable;
@@ -82,6 +106,51 @@ fn daylight_matches_only_validated_periods_and_frames() {
         u.canopy_origin[3] = 0.;
         u.sun[3] = f32::EPSILON;
         assert!(!check(&v, &u));
+    }
+}
+
+#[test]
+fn mirror_taps_only_on_clear_day_or_dusk_arc07_with_rt() {
+    use bytemuck::Zeroable;
+    let mut u = Uniforms::zeroed();
+    let mut v = View {
+        pose: crate::session::Sample::map(Vec3::ZERO, 1.),
+        eye: Vec3::ZERO,
+        vp: Mat4::IDENTITY,
+        quality: 1,
+        period: 0,
+        preview: false,
+        rays: true,
+        map: false,
+        camera: 0,
+    };
+    u.optics[0] = 1.;
+    for t in [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset, TimeOfDay::Night] {
+        u.sun = t.sun().extend(t.look().intensity).to_array();
+        u.canopy_origin[3] = t.look().bits() as f32;
+        let ok = matches!(t, TimeOfDay::Day | TimeOfDay::Dusk);
+        assert_eq!(use_mirror_taps(t, &v, true, true, false, false, false, &u), ok);
+        assert!(!use_mirror_taps(t, &v, true, true, true, false, false, &u));
+        assert!(!use_mirror_taps(t, &v, true, true, false, true, false, &u));
+        assert!(!use_mirror_taps(t, &v, true, true, false, false, true, &u));
+        assert!(!use_mirror_taps(t, &v, false, true, false, false, false, &u));
+        assert!(!use_mirror_taps(t, &v, true, false, false, false, false, &u));
+        assert!(!use_mirror_taps(t, &v, true, true, false, false, false, &u.mirror()));
+        for (weather, range) in [(1., 0.), (2., 0.), (0., 16000.), (0., f32::NAN)] {
+            let mut wet = u;
+            wet.climate[0] = weather;
+            wet.atmosphere[0] = range;
+            assert!(!use_mirror_taps(t, &v, true, true, false, false, false, &wet));
+        }
+        v.rays = false;
+        assert!(!use_mirror_taps(t, &v, true, true, false, false, false, &u));
+        v.rays = true;
+        v.camera = 7;
+        assert!(!use_mirror_taps(t, &v, true, true, false, false, false, &u));
+        v.camera = 0;
+        v.quality = 0;
+        assert!(!use_mirror_taps(t, &v, true, true, false, false, false, &u));
+        v.quality = 1;
     }
 }
 
@@ -1213,13 +1282,9 @@ impl Scene {
             );
             self.bind(e, &rev, t);
             e.set_depth_stencil_state(&self.opaque);
-            // 239: None keeps build 236's survey, mask and draws.
-            let banks = self
-                .banks
-                .as_ref()
-                .filter(|_| super::rt240::mirror() && !map && !v.map && !v.preview);
+            // M4: mirror pre-mask always uses original A's cover.mask verbatim.
             if !self.full_mirror && !map && absolute.y >= 64. {
-                banks.unwrap_or(&self.cover).mask(
+                self.cover.mask(
                     v.vp,
                     eye,
                     absolute,
@@ -1236,21 +1301,38 @@ impl Scene {
                     e.draw_primitives_instanced(TRI, 0, 6, group.len() as u64);
                 }
             }
-            // 239: skip static city tiles that no visible sea pixel can read in
-            // this frame. The mask above, all states and the order stay.
-            let mut taps = banks.filter(|_| !self.full_mirror && super::rt240::taps()).and_then(|c| {
-                c.taps(
-                    v.vp,
-                    eye,
-                    absolute,
-                    Mat4::from_cols_array(&rev.vp),
-                    s.p,
-                    night,
-                    time.look().strong_waves,
-                    mirror_size(t.size),
-                    cutoff,
-                )
-            });
+            // M4: decide static city tile submission from same-frame evidence only,
+            // gated to clear day/dusk (0/1) Arc07 hardware-RT test routes. Every
+            // other case falls back to the original submission path automatically.
+            let mut taps = self
+                .banks
+                .as_ref()
+                .filter(|_| {
+                    super::rt240::mirror()
+                        && use_mirror_taps(
+                            time,
+                            v,
+                            !map,
+                            hardware.is_some(),
+                            arc49,
+                            quad,
+                            self.full_mirror,
+                            &u,
+                        )
+                })
+                .and_then(|c| {
+                    c.taps(
+                        v.vp,
+                        eye,
+                        absolute,
+                        Mat4::from_cols_array(&rev.vp),
+                        s.p,
+                        night,
+                        time.look().strong_waves,
+                        mirror_size(t.size),
+                        cutoff,
+                    )
+                });
             // In daylight the ray hit already supplies the articulated reflection.
             // Night still needs the planar pass for the navigation lights.
             if !map && (hardware.is_none() || night) && sides.iter().all(|p| p.w >= -15.) {

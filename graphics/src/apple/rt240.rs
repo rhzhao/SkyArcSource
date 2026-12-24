@@ -2,16 +2,15 @@
 use super::{phase242, pick240::Pick};
 use std::{cell::Cell, sync::{OnceLock, atomic::{AtomicBool, Ordering}}};
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Arm { A, S, M, SM, SR, SB }
+enum Arm { A, S, M, SM, SR }
 #[derive(Clone, Copy, Debug)]
-struct Config { name: &'static str, arm: Arm, library: Pick, phase: Option<u8>, route: u8, burst: u8 }
-const OFF: Config = Config {name:"A", arm:Arm::A, library:Pick::A, phase:None, route:0, burst:0};
+struct Config { name: &'static str, arm: Arm, library: Pick, phase: Option<u8>, route: u8, burst: u8, nora: bool }
+const OFF: Config = Config {name:"A", arm:Arm::A, library:Pick::A, phase:None, route:0, burst:0, nora:false};
 // Launch name, what the arm does to shadows and mirrors, material library. S is the held tree shadow.
-// SB is SM without the tile test: S with the larger mirror mask only.
+// FM pairs facade split F with M4 mirror tile culling while keeping original tree shadows and no phase switch.
 const ARMS: [(&str, Arm, Pick); 12] = [
-    ("SB",Arm::SB,Pick::A),
     ("A",Arm::A,Pick::A), ("S",Arm::S,Pick::A), ("M",Arm::M,Pick::A), ("SM",Arm::SM,Pick::A), ("SR",Arm::SR,Pick::A),
-    ("F",Arm::A,Pick::F), ("D",Arm::A,Pick::D), ("FD",Arm::A,Pick::Fd),
+    ("F",Arm::A,Pick::F), ("FM",Arm::M,Pick::F), ("D",Arm::A,Pick::D), ("FD",Arm::A,Pick::Fd),
     ("SF",Arm::S,Pick::F), ("SD",Arm::S,Pick::D), ("SFD",Arm::S,Pick::Fd),
 ];
 impl Config {
@@ -47,7 +46,7 @@ fn parse(args:&[String], trial:bool)->Option<Config>{
         if mode!="nora-fixed" || arm!=Arm::S {return None}
         match value("--phase242")? {"0"=>Some(0),"1"=>Some(1),_=>return None}
     } else {None};
-    Some(Config{name,arm,library,phase,route,burst})
+    Some(Config{name,arm,library,phase,route,burst,nora:mode.starts_with("nora")})
 }
 pub(super) fn init(args:&[String], trial:bool)->bool {
     if !args.iter().any(|s|s.starts_with("--") && (s.contains("240") || s.contains("242"))) {return true}
@@ -79,11 +78,10 @@ pub(super) fn frame(n:usize){
 pub(super) fn candidate()->bool{cfg().drawn(SIDE.load(Ordering::Relaxed))}
 /// The library this frame should use.
 pub(super) fn asked()->Pick{if candidate() {library()} else {Pick::A}}
-pub(super) fn shadow()->bool{matches!(cfg().arm,Arm::S|Arm::SR|Arm::SM|Arm::SB)}
+pub(super) fn shadow()->bool{matches!(cfg().arm,Arm::S|Arm::SR|Arm::SM)}
 pub(super) fn force()->bool{cfg().arm==Arm::SR}
-pub(super) fn mirror()->bool{matches!(cfg().arm,Arm::M|Arm::SM|Arm::SB)}
-/// The tile test. Always false without `mirror`.
-pub(super) fn taps()->bool{matches!(cfg().arm,Arm::M|Arm::SM)}
+/// M4 tile culling is enabled only on the 4 Nora/Stress240 Arc07 test routes.
+pub(super) fn mirror()->bool{cfg().nora && matches!(cfg().arm,Arm::M|Arm::SM)}
 pub(super) fn route()->u8{cfg().route}
 pub(super) fn burst()->usize{cfg().burst as usize}
 pub(super) fn label(i:usize)->&'static str{
@@ -125,20 +123,49 @@ mod tests {
             let own=library!=Pick::A;
             assert_eq!(c.second(),own.then_some(library));
             assert_eq!((c.drawn(false),c.drawn(true)),(own,own));
-            assert_eq!(name.starts_with('S'),matches!(arm,Arm::S|Arm::SM|Arm::SR|Arm::SB));
-            assert_eq!(name.trim_start_matches('S')==library.name(),library!=Pick::A || name=="A");
+            assert_eq!(name.starts_with('S'),matches!(arm,Arm::S|Arm::SM|Arm::SR));
+            assert_eq!(name.ends_with('M'),matches!(arm,Arm::M|Arm::SM));
+            assert_eq!(name.trim_start_matches('S').trim_end_matches('M')==library.name(),library!=Pick::A || name=="A");
             assert_eq!(ARMS.iter().filter(|a|a.0==name).count(),1);
         }
-        for a in ["","a","f","Fd","DF","FS","SA","SDF","SFM","MF","SRF","SFDS"] {assert!(run(a).is_none(),"{a}");}
+        for a in ["","a","f","Fd","DF","FS","SA","SB","SDF","SFM","MF","SRF","SFDS"] {assert!(run(a).is_none(),"{a}");}
         // Ordinary launches build nothing, and `stop` leaves no side behind.
-        assert_eq!((OFF.name,OFF.library,OFF.second(),OFF.drawn(false),OFF.drawn(true)),("A",Pick::A,None,false,false));
+        assert_eq!((OFF.name,OFF.library,OFF.nora,OFF.second(),OFF.drawn(false),OFF.drawn(true)),("A",Pick::A,false,None,false,false));
     }
     #[test]fn libraries_work_in_photo_and_live_runs(){
         for mode in ["nora","nora-photos","nora-fixed","nora-stages"] {
-            for (a,p) in [("F",Pick::F),("SF",Pick::F),("SD",Pick::D),("SFD",Pick::Fd)] {
+            for (a,p) in [("F",Pick::F),("FM",Pick::F),("SF",Pick::F),("SD",Pick::D),("SFD",Pick::Fd)] {
                 assert_eq!(get(&format!("--duo {mode} --arm240 {a} --route240 1"),true).unwrap().second(),Some(p));
             }
         }
+    }
+    #[test]fn m4_arms_keep_shadow_off_reject_sb_and_forbid_phase_switch(){
+        for mode in ["nora","nora-fixed","nora-photos","nora-stages"] {
+            assert!(get(&format!("--duo {mode} --arm240 SB --route240 0"),true).is_none());
+            for route in 0..4 {
+                for (name,arm,library,want_mirror) in [
+                    ("A",Arm::A,Pick::A,false),
+                    ("M",Arm::M,Pick::A,true),
+                    ("F",Arm::A,Pick::F,false),
+                    ("FM",Arm::M,Pick::F,true),
+                ] {
+                    let c=get(&format!("--duo {mode} --arm240 {name} --route240 {route}"),true).unwrap();
+                    assert_eq!((c.arm,c.library,c.phase,c.nora),(arm,library,None,true));
+                    assert!(!matches!(c.arm,Arm::S|Arm::SR|Arm::SM));
+                    assert_eq!(c.nora && matches!(c.arm,Arm::M|Arm::SM),want_mirror);
+                }
+            }
+        }
+        for arm in ["M","FM"] {
+            for bad in ["--phase242 0","--phase242 1","--rt-off","--arc49","--drone"] {
+                assert!(get(&format!("--duo nora-fixed --arm240 {arm} --route240 0 {bad}"),true).is_none(),"{arm} {bad}");
+            }
+            for mode in ["timing","photos","stages"] {
+                let c=get(&format!("--duo {mode} --arm240 {arm} --route240 0"),true).unwrap();
+                assert!(!c.nora);
+            }
+        }
+        assert!(get("--duo timing --arm240 SB --route240 0",true).is_none());
     }
     #[test]fn phase_is_closed(){
         let s="--duo nora-fixed --arm240 SF --route240 1 --phase242 0";

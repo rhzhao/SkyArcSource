@@ -868,10 +868,10 @@ fn lab240(){
                 let u=rec.use242;
                 assert!(!u.refused, "wrong library frame {n} {u:?}");
                 assert_eq!(u.asked,rec.library);
-                let cand=phase.map_or(matches!(arm.as_str(),"F"|"SF"|"D"|"SD"|"FD"|"SFD"),|j|((n/8)%2)^usize::from(j)==1);
+                let cand=phase.map_or(matches!(arm.as_str(),"F"|"FM"|"SF"|"D"|"SD"|"FD"|"SFD"),|j|((n/8)%2)^usize::from(j)==1);
                 assert_eq!(cand,u.candidate);
-                let extra=if cand{match arm.as_str(){"F"|"SF"=>10,"D"|"SD"=>20,"FD"|"SFD"=>30,_=>0}}else{0};
-                assert_eq!(rec.library,[2,3,1,4][period as usize]+extra);
+                let extra=if cand{match arm.as_str(){"F"|"FM"|"SF"=>10,"D"|"SD"=>20,"FD"|"SFD"=>30,_=>0}}else{0};
+                assert_eq!(rec.library,2+period+extra);
                 writeln!(file,"{n},{k},{time:.6},{period},{arm},{id},{x},{y},{z},{cx},{cy},{cz},{cpu:.5},{:.5},{},{},{},{},{},{count},{bytes},{},{},{}",
                     (b-a)*1000.,d.current_allocated_size(),data.redraw,data.reflected,data.skipped,data.main,rec.library,u.candidate as u8,u.asked).unwrap();
             });

@@ -483,9 +483,17 @@ impl Cover {
         {
             return None;
         }
-        // Infinite reverse Z, and this very camera mirrored in the sea plane.
-        // A matrix of another frame would invert the wrong lookup.
+        // Counterexample 3a: `eye` must agree with `origin + local` (1 cm covers
+        // worst-case f32 ulp at +/-12.3 km while staying 300x below the 3 m margin).
+        let eye_gap = (eye - (origin + local)).abs().max_element();
+        if !eye_gap.is_finite() || eye_gap > 1e-2 {
+            return None;
+        }
+        // Infinite reverse Z on both `vp` and `reflected`, and this very camera
+        // mirrored in the sea plane. Any mismatch falls back conservatively to None.
+        let vp_depth = vp.row(2);
         let depth = reflected.row(2);
+        let near = vp_depth.w;
         let want = vp
             * Mat4::from_translation(Vec3::Y * (-2. * origin.y))
             * Mat4::from_scale(Vec3::new(1., -1., 1.));
@@ -494,13 +502,20 @@ impl Cover {
             .iter()
             .zip(reflected.to_cols_array())
             .all(|(a, b)| (a - b).abs() <= 1e-4 * (1. + a.abs()));
-        if depth.truncate() != Vec3::ZERO || depth.w.is_nan() || depth.w <= 0. || !same {
+        if vp_depth.truncate() != Vec3::ZERO
+            || !near.is_finite()
+            || near <= 0.
+            || depth.truncate() != Vec3::ZERO
+            || !depth.w.is_finite()
+            || !((depth.w - near).abs() <= 1e-5 * (1. + near))
+            || !same
+        {
             return None;
         }
-        // The inverse divides the rounding of `local` by the near distance.
+        // Counterexample 2: the inverse divides the rounding of `local` by `near`.
         // 128 m at 0.55 m keep all rays within a fifth of the horizon margin.
-        let reach = 128. * (depth.w / 0.55).min(1.);
-        if local.length_squared() > reach * reach {
+        let reach = 128. * (near / 0.55).min(1.);
+        if !reach.is_finite() || local.length_squared() > reach * reach {
             return None;
         }
         let inv = vp.inverse();
@@ -532,13 +547,24 @@ impl Cover {
             return None;
         }
         let (right, up) = (dx / ax, dy / ay);
-        // Distances below assume that no ray is shorter than the centre ray.
-        if right
+        // Counterexample 3b & projection guard: `local` must be the true optical
+        // centre of a right-handed `vp` (ray shift <= 1e-4 rad) and `vp.row(3)`
+        // must agree with `ahead`.
+        let center = vp * local.extend(1.);
+        let center_offset = Vec3::new(center.x * ax, center.y * ay, center.w);
+        let w_axis = vp.row(3).truncate();
+        if !(right
             .dot(up)
             .abs()
             .max(right.dot(ahead).abs())
             .max(up.dot(ahead).abs())
-            > 0.005
+            <= 0.005)
+            || !(right.cross(up).dot(ahead) < -0.99)
+            || !center.is_finite()
+            || !center_offset.is_finite()
+            || !(center_offset.length() <= 2e-4 * near)
+            || !((center.z - near).abs() <= 1e-5 * (1. + near))
+            || !((w_axis - ahead).length() <= 0.01)
         {
             return None;
         }
@@ -1349,6 +1375,207 @@ mod taps_tests {
         };
         assert!(ready(0.55, 30.5) && ready(0.55, 127.) && ready(0.025, 5.));
         assert!(!ready(0.55, 129.) && !ready(0.15, 36.) && !ready(0.025, 6.));
+    }
+
+    /// M4 / Counterexample 3a: `eye` must agree with `origin + local`.
+    #[test]
+    fn counterexample_3a_rejects_mismatched_eye_and_origin_plus_local() {
+        let sea = cover(water);
+        let origin = Vec3::new(-1000., 200., 0.);
+        let local = Vec3::ZERO;
+        let look = Vec3::new(0., -0.2, -1.);
+        let vp = Mat4::perspective_infinite_reverse_rh(1.05, 1.42, 0.55)
+            * Mat4::look_at_rh(local, local + look, Vec3::Y);
+        let mirror = vp
+            * Mat4::from_translation(Vec3::Y * (-2. * origin.y))
+            * Mat4::from_scale(Vec3::new(1., -1., 1.));
+        // Matching eye over sea succeeds.
+        assert!(sea
+            .taps(
+                vp,
+                local,
+                origin + local,
+                mirror,
+                origin,
+                false,
+                false,
+                DIM,
+                f32::INFINITY,
+            )
+            .is_some());
+        // Counterexample 3a: dry-land eye (+1000, 200, 0) with sea origin (-1000, 200, 0).
+        for bad_eye in [
+            Vec3::new(1000., 200., 0.),
+            origin + local + Vec3::X * 0.05,
+            origin + local + Vec3::Y * 0.02,
+            Vec3::splat(f32::NAN),
+            Vec3::splat(f32::INFINITY),
+        ] {
+            assert!(
+                sea.taps(
+                    vp,
+                    local,
+                    bad_eye,
+                    mirror,
+                    origin,
+                    false,
+                    false,
+                    DIM,
+                    f32::INFINITY,
+                )
+                .is_none(),
+                "{bad_eye}"
+            );
+        }
+        // Large world coordinates with `origin = eye - local` stay within f32 ulp (<= 1 cm).
+        let dry = cover(|_, _| false);
+        let far_eye = Vec3::new(12000., 200., -12000.);
+        let far_local = Vec3::new(3., 6., -20.);
+        let far_origin = far_eye - far_local;
+        let far_vp = Mat4::perspective_infinite_reverse_rh(1.05, 1.42, 0.55)
+            * Mat4::look_at_rh(far_local, far_local + look, Vec3::Y);
+        let far_mirror = far_vp
+            * Mat4::from_translation(Vec3::Y * (-2. * far_origin.y))
+            * Mat4::from_scale(Vec3::new(1., -1., 1.));
+        assert!(dry
+            .taps(
+                far_vp,
+                far_local,
+                far_eye,
+                far_mirror,
+                far_origin,
+                false,
+                false,
+                DIM,
+                f32::INFINITY,
+            )
+            .is_some());
+    }
+
+    /// M4 / Counterexample 3b: `local` must be the true optical centre of `vp`.
+    #[test]
+    fn counterexample_3b_rejects_mismatched_optical_center() {
+        let dry = cover(|_, _| false);
+        let near = 0.55f32;
+        let eye = Vec3::new(-1000., 200., 0.);
+        let local = Vec3::new(3., 6., -20.);
+        let origin = eye - local;
+        let d_true = Vec3::new(0., -0.2, -1.).normalize();
+        let make = |center: Vec3| {
+            let vp = Mat4::perspective_infinite_reverse_rh(1.05, 1.42, near)
+                * Mat4::look_at_rh(center, center + d_true, Vec3::Y);
+            let mirror = vp
+                * Mat4::from_translation(Vec3::Y * (-2. * origin.y))
+                * Mat4::from_scale(Vec3::new(1., -1., 1.));
+            dry.taps(
+                vp,
+                local,
+                eye,
+                mirror,
+                origin,
+                false,
+                false,
+                DIM,
+                f32::INFINITY,
+            )
+            .is_some()
+        };
+        assert!(make(local));
+        // Exact flip: `local' = local - 4 * near * d_true` previously flipped `ahead` to `-d_true`.
+        assert!(!make(local - d_true * (4. * near)));
+        // 5.5 mm vertical shift (5e-3 rad turn) and 0.5 mm forward shift must both fall back.
+        assert!(!make(local + Vec3::Y * 0.0055));
+        assert!(!make(local + d_true * 0.0005));
+    }
+
+    /// M4 / Counterexample 2: projection, near-plane, offset and conservative fallback guards.
+    #[test]
+    fn counterexample_2_projection_near_plane_and_conservative_fallback() {
+        let dry = cover(|_, _| false);
+        let eye = Vec3::new(0., 200., 0.);
+        let look = Vec3::new(0., -0.2, -1.);
+        let reflect = |origin_y: f32| {
+            Mat4::from_translation(Vec3::Y * (-2. * origin_y))
+                * Mat4::from_scale(Vec3::new(1., -1., 1.))
+        };
+        // Short near plane / large offset pairs from mirror3n Counterexample 2.
+        for (near, dist) in [(0.025, 100.), (0.15, 200.), (0.55, 200.)] {
+            let local = Vec3::Z * dist;
+            let origin = eye - local;
+            let vp = Mat4::perspective_infinite_reverse_rh(1.05, 1.42, near)
+                * Mat4::look_at_rh(local, local + look, Vec3::Y);
+            assert!(
+                dry.taps(
+                    vp,
+                    local,
+                    eye,
+                    vp * reflect(origin.y),
+                    origin,
+                    false,
+                    false,
+                    DIM,
+                    f32::INFINITY,
+                )
+                .is_none(),
+                "near={near} dist={dist}"
+            );
+        }
+        // Invalid projections (finite-far, orthographic, left-handed, off-centre, scaled, zero near).
+        let local = Vec3::new(3., 6., -20.);
+        let origin = eye - local;
+        let view = Mat4::look_at_rh(local, local + look, Vec3::Y);
+        let good_vp = Mat4::perspective_infinite_reverse_rh(1.05, 1.42, 0.55) * view;
+        let mut off_center = Mat4::perspective_infinite_reverse_rh(1.05, 1.42, 0.55);
+        off_center.z_axis.x = 0.2;
+        let mut zero_near = Mat4::perspective_infinite_reverse_rh(1.05, 1.42, 0.55);
+        zero_near.w_axis.z = 0.;
+        let mut neg_near = Mat4::perspective_infinite_reverse_rh(1.05, 1.42, 0.55);
+        neg_near.w_axis.z = -0.55;
+        for bad_vp in [
+            Mat4::perspective_rh(1.05, 1.42, 0.55, 10_000.) * view,
+            Mat4::orthographic_rh(-100., 100., -100., 100., 0.55, 1000.) * view,
+            Mat4::from_scale(Vec3::new(-1., 1., 1.)) * good_vp,
+            off_center * view,
+            good_vp * 2.,
+            zero_near * view,
+            neg_near * view,
+        ] {
+            assert!(dry
+                .taps(
+                    bad_vp,
+                    local,
+                    eye,
+                    bad_vp * reflect(origin.y),
+                    origin,
+                    false,
+                    false,
+                    DIM,
+                    f32::INFINITY,
+                )
+                .is_none());
+        }
+    }
+
+    /// M4 / FM contract: lock the F facade-split Metal libraries used by `FM`.
+    #[test]
+    fn fm_metal_libraries_match_the_mirror_contract() {
+        for (name, text) in [
+            ("daylight_f", include_str!(concat!(env!("OUT_DIR"), "/daylight_f.metal"))),
+            ("clear_dusk_f", include_str!(concat!(env!("OUT_DIR"), "/clear_dusk_f.metal"))),
+        ] {
+            let sea = text.split_once("fragment sea_fsOutput sea_fs(\n").unwrap().1;
+            let sea = sea.split_once("\n}\n").unwrap().0;
+            for part in [text, sea] {
+                assert_eq!(part.matches("reflected.sample(").count(), 4, "{name}");
+                assert_eq!(part.matches("reflected.sample(repeat_samp, ").count(), 4, "{name}");
+            }
+            assert_eq!(sea.matches("metal::float2(0.079, 0.134)").count(), 1, "{name}");
+            assert_eq!(
+                sea.matches("metal::float2(0.002), metal::float2(0.998)").count(),
+                2,
+                "{name}"
+            );
+        }
     }
 }
 
