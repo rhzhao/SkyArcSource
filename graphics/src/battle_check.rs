@@ -111,7 +111,7 @@ impl Check {
     }
 }
 
-struct Camera {
+pub(super) struct Camera {
     cap: Capture,
     hud: hud::Hud,
     target: w::Texture,
@@ -119,7 +119,7 @@ struct Camera {
     stride: u32,
 }
 impl Camera {
-    fn new(period: gpu::TimeOfDay) -> Self {
+    pub(super) fn new(period: gpu::TimeOfDay) -> Self {
         let cap = Capture::for_period(DIM, 4, period);
         let stride = (DIM[0] * 4).div_ceil(256) * 256;
         let buffer = cap.gpu.device.create_buffer(&w::BufferDescriptor {
@@ -144,15 +144,19 @@ impl Camera {
         }
     }
     /// The complete frame with the tactical display. Returns its brightness spread.
-    fn shot(&self, game: &Game, path: &Path) -> u8 {
+    pub(super) fn shot(&self, game: &Game, path: &Path) -> u8 {
         let g = &self.cap.gpu;
-        self.cap.renderer.prime_view(g, &game.s, game.opt.camera);
+        let camera = super::priming(&game.s, game.opt.camera);
+        self.cap.renderer.prime_view(g, &game.s, camera);
         self.hud.notice.set(game.message());
+        self.hud.order.set(game.order);
         let view = self.target.create_view(&Default::default());
         // Settle tiles and cached shadow maps before the picture is read back.
         for last in [false, false, true] {
             let mut e = g.device.create_command_encoder(&Default::default());
-            let overlay = Some(self.hud.prepare(g, &game.s, game.opt, (DIM, 0)));
+            let overlay = game
+                .hud
+                .then(|| self.hud.prepare(g, &game.s, game.opt, (DIM, 0)));
             self.cap
                 .renderer
                 .draw(g, &mut e, &view, &game.s, game.opt, overlay);
@@ -430,7 +434,7 @@ pub fn run(dir: &Path, args: &[String]) -> bool {
     let text = format!("player at the end: {:?}, hull {:.2}", me.status, me.hp);
     c.note(text);
 
-    // 6. Restart, then leave to solo flight.
+    // 6. Restart.
     if c.game.s.paused {
         c.game.s.paused = false;
     }
@@ -438,6 +442,34 @@ pub fn run(dir: &Path, args: &[String]) -> bool {
     let p = *c.snap().player();
     let fresh = c.time() < 0.1 && p.status == Status::Flying && p.hp == 1.;
     c.report("restart", fresh, format!("battle clock {:.2} s", c.time()));
+
+    // 7. Ground weapons leave the racks. The shots themselves are the evidence.
+    let away = |c: &Check, kind: Kind| {
+        let s = c.snap();
+        s.shots.iter().any(|p| p.owner == PLAYER && p.kind == kind)
+    };
+    let had = *c.snap().player();
+    c.tap(&[Key::AltLeft, Key::Digit4]);
+    c.run_for(0.3);
+    let left = c.snap().player().bombs;
+    let falling = away(&c, Kind::Bomb);
+    c.report(
+        "bomb",
+        left + 1 == had.bombs && falling,
+        format!("{} to {left}, falling {falling}", had.bombs),
+    );
+    c.run_for(1.);
+    c.tap(&[Key::AltLeft, Key::Digit3]);
+    c.run_for(0.3);
+    let left = c.snap().player().ag;
+    let flying = away(&c, Kind::Ground);
+    c.report(
+        "ground missile",
+        left + 1 == had.ag && flying,
+        format!("{} to {left}, in flight {flying}", had.ag),
+    );
+
+    // 8. Leave to solo flight.
     c.tap(&[Key::AltLeft, Key::KeyB]);
     let asked = c.game.s.battle.is_some();
     c.tap(&[Key::AltLeft, Key::KeyB]);

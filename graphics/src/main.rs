@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 use sky_arc::{capture, gpu, hud, session};
-use sky_battle::{Command, Kind};
+use sky_battle::{strike, Command, Kind};
 mod battle_check;
+mod battle_demo;
 mod window_test;
 use gpu::{Gpu, Renderer, Settings};
 use session::Session;
@@ -16,7 +17,8 @@ use winit::{
     window::{Fullscreen, Window, WindowId},
 };
 
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::time::Duration;
 use winit::event_loop::EventLoopProxy;
 
 // The OS window and the input callbacks stay on the event thread.
@@ -32,11 +34,22 @@ struct Host {
     window: Option<Arc<Window>>,
     output: EventLoopProxy<Notice>,
     input: Option<Sender<WindowEvent>>,
+    /// The flight thread has saved the battle, or has ended without one.
+    saved: Option<Receiver<()>>,
     visible: bool,
+    closing: bool,
+}
+/// Longest wait for that save when the system ends the app.
+const SAVE_WAIT: Duration = Duration::from_secs(3);
+/// False when the flight thread gave no sign in time.
+fn wait_saved(saved: &Receiver<()>, limit: Duration) -> bool {
+    !matches!(saved.recv_timeout(limit), Err(RecvTimeoutError::Timeout))
 }
 struct Display {
     dirty: bool,
     destination: Option<(usize, u8)>,
+    /// Where the demo's director stood in the last frame.
+    filmed: Option<glam::Vec3>,
     hidden: bool,
     wanted: [u32; 2],
     #[cfg(not(target_os = "macos"))]
@@ -70,6 +83,11 @@ struct Game {
     intervals: Vec<u128>,
     /// Message on the tactical display, until this battle time.
     notice: Option<(&'static str, f32)>,
+    /// Keep ruins and burnt ground between sessions. Only the window turns this
+    /// on: tests, checks, timed runs and the demo never touch the player's file.
+    persistent: bool,
+    /// Name of the last point given to Blue 2. The battle knows if it still counts.
+    order: Option<hud::tactical::Order>,
     /// Key that asked to leave the battle, waiting for a second press.
     leaving: Option<(Key, f32)>,
     /// Option was let go a moment ago without completing a chord.
@@ -78,6 +96,8 @@ struct Game {
 }
 /// The scenario over the bay, heading north. Same start as CLOUDS.
 const BATTLE: usize = 10;
+/// The runway start of the three minute demo.
+const DEPARTURE: usize = 1;
 /// Keys that replace the flight. During a battle they ask once first.
 fn replaces_flight(k: Key) -> bool {
     use Key::*;
@@ -88,9 +108,35 @@ fn replaces_flight(k: Key) -> bool {
             | Digit9 | KeyO | KeyY | KeyP
     )
 }
+/// World position of the demo's director camera, None while there is none.
+/// Such a view is the same for every camera number.
+fn filming(s: &Session) -> Option<glam::Vec3> {
+    if !s.sortie_active() && !s.sortie_done() {
+        return None;
+    }
+    let v = s.sample();
+    let eye = v.camera(0, 0., 1.).0;
+    (eye == v.camera(8, 0., 1.).0).then_some(v.p + eye)
+}
+/// Camera number for `Renderer::prime_view`. It loads the ground around the
+/// aircraft below 8, and around the camera itself from 8.
+fn priming(s: &Session, camera: u8) -> u8 {
+    if filming(s).is_some() {
+        8
+    } else {
+        camera
+    }
+}
+/// A cut this long shows ground that has not been loaded yet.
+const CUT: f32 = 300.;
 /// One displayed frame of simulation, shared by the window and the check.
 /// Edges stay queued until a step has run: a 120 Hz display has empty frames.
 fn advance(s: &mut Session, elapsed: std::time::Duration, input: PilotInput, gun: bool) {
+    // The demo flies itself. Nothing held on the keyboard may reach it.
+    if s.sortie_active() || s.sortie_done() {
+        s.update(elapsed, PilotInput::default());
+        return;
+    }
     let before = s.battle.as_mut().map(|b| {
         b.input.gun = gun;
         b.snap.time
@@ -112,7 +158,8 @@ impl Game {
             .iter()
             .position(|a| a == "--soak")
             .map(|i| window_test::WindowTest::new(args.get(i + 1).expect("--soak PATH")));
-        let battle = flags("--battle") && soak.is_none();
+        let demo = flags("--battle-demo") && soak.is_none();
+        let battle = flags("--battle") && soak.is_none() && !demo;
         let index = args
             .windows(2)
             .find(|a| a[0] == "--preset")
@@ -122,7 +169,9 @@ impl Game {
             - 1;
         let live = (flags("--live") || battle) && soak.is_none();
         let drone = flags("--drone") && soak.is_none();
-        let mut s = if drone {
+        let mut s = if demo {
+            Session::new(DEPARTURE, true)
+        } else if drone {
             Session::quadcopter(index)
         } else {
             let mode = if live || index == 2 {
@@ -136,6 +185,9 @@ impl Game {
         if battle {
             s.start_battle();
         }
+        if demo {
+            s.start_sortie();
+        }
         Self {
             d: None,
             s,
@@ -146,10 +198,12 @@ impl Game {
                 } else if flags("--sunset") || flags("--twilight") {
                     gpu::TimeOfDay::Sunset
                 } else {
-                    (flags("--day") || battle && !flags("--dusk")).into()
+                    (flags("--day") || (battle || demo) && !flags("--dusk")).into()
                 },
                 look: if flags("--studio") { 0.32 } else { 0. },
-                camera: if drone || flags("--studio") || flags("--follow") {
+                camera: if demo {
+                    0
+                } else if drone || flags("--studio") || flags("--follow") {
                     1
                 } else if (flags("--chase") || battle) && !flags("--cockpit") {
                     0
@@ -170,6 +224,8 @@ impl Game {
             frames: 0,
             intervals: Vec::new(),
             notice: None,
+            persistent: false,
+            order: None,
             leaving: None,
             option_up: None,
             chorded: false,
@@ -195,11 +251,62 @@ impl Game {
             .filter(|v| self.battle_time() < v.1)
             .map(|v| v.0)
     }
-    /// Start a battle from the present position. Live Arc 07 only.
-    fn engage(&mut self) {
+    /// The three minute demo is on screen, running or at its last frame.
+    fn demo(&self) -> bool {
+        self.s.sortie_active() || self.s.sortie_done()
+    }
+    /// The window keeps what the player destroys. Call once, before flying.
+    fn persist(&mut self) {
+        self.persistent = true;
+        if self.s.battle.is_some() && !self.demo() {
+            self.s.persistent_battle();
+        }
+    }
+    /// Every battle that the player flies starts here. When it replaces another
+    /// one, load the new Session first, so that the old battle has been saved.
+    fn begin_battle(&mut self) {
         self.s.start_battle();
+        if self.persistent && self.s.battle.is_some() {
+            self.s.persistent_battle();
+        }
         self.notice = None;
         self.leaving = None;
+        self.order = None;
+    }
+    /// Swap in a flight with standard weather, not the settings of the last one.
+    fn load(&mut self, next: Session) {
+        self.s = next;
+        self.settle();
+        self.previous_jet = None;
+        self.notice = None;
+        self.leaving = None;
+        self.order = None;
+        self.opt.camera = 0;
+        self.opt.center();
+    }
+    fn start_demo(&mut self) {
+        let mut next = Session::new(DEPARTURE, true);
+        next.start_sortie();
+        self.load(next);
+    }
+    /// From the demo to the same 4v4 that opens with the app.
+    fn leave_demo(&mut self) {
+        self.load(Session::new(BATTLE, true));
+        self.begin_battle();
+    }
+    fn demo_key(&mut self, k: Key) {
+        match k {
+            Key::Space if self.s.sortie_active() => self.s.paused = !self.s.paused,
+            Key::KeyR => self.start_demo(),
+            Key::Enter => self.leave_demo(),
+            Key::KeyL => self.opt.time_of_day = self.opt.time_of_day.next(),
+            Key::KeyH => self.hud = !self.hud,
+            _ => {}
+        }
+    }
+    /// Start a battle from the present position. Live Arc 07 only.
+    fn engage(&mut self) {
+        self.begin_battle();
         if self.s.battle.is_some() && self.opt.camera >= 8 {
             self.opt.camera = 0;
         }
@@ -225,11 +332,51 @@ impl Game {
             self.say(msg);
             return;
         }
+        // A bomb only falls. A point left from an earlier key is not its business.
+        b.input.aim = None;
+        let mut straight = false;
         if kind == Kind::Ground {
             let me = b.snap.player().pose;
-            b.input.aim = hud::tactical::ground_aim(me.p, me.forward());
+            b.input.aim = strike::designate(me, &b.snap.wards).map(|v| v.0);
+            straight = b.input.aim.is_none();
         }
         b.input.launch = Some(kind);
+        if straight {
+            self.say("NO GROUND POINT   /   UNGUIDED");
+        }
+    }
+    /// Send Blue 2 to whatever lies under the nose.
+    fn send_wingman(&mut self) {
+        let Some(b) = self.s.battle.as_mut() else {
+            return;
+        };
+        if let Some(msg) = hud::tactical::wingman_refusal(b) {
+            self.say(msg);
+            return;
+        }
+        let Some((at, building)) = strike::designate(b.snap.player().pose, &b.snap.wards) else {
+            self.say("POINT THE NOSE AT A TARGET");
+            return;
+        };
+        b.assign_strike(Some(at));
+        if b.strike_target().is_none() {
+            self.say("BLUE 2   CANNOT ATTACK THERE");
+            return;
+        }
+        self.order = Some(hud::tactical::Order { at, building });
+        self.say("BLUE 2   ATTACKING");
+    }
+    fn recall_wingman(&mut self) {
+        let Some(b) = self.s.battle.as_mut() else {
+            return;
+        };
+        let had = b.strike_target().is_some();
+        b.assign_strike(None);
+        self.say(if had {
+            "BLUE 2   REJOINING"
+        } else {
+            "BLUE 2   NO GROUND TARGET"
+        });
     }
     /// Combat keys. Plain flight keys are never claimed: the additions are
     /// Tab, Enter and Delete, unused in live flight, and an Option layer.
@@ -243,6 +390,13 @@ impl Game {
             || self
                 .option_up
                 .is_some_and(|t| t.elapsed().as_millis() < 180);
+        // Held, not just released: a plain D is the roll control.
+        if option && k == KeyD {
+            if self.s.battle.is_none() || self.confirm(k) {
+                self.start_demo();
+            }
+            return true;
+        }
         let Some(b) = self.s.battle.as_mut() else {
             if option && k == KeyB && self.s.live && !self.s.crashed() {
                 self.engage();
@@ -254,11 +408,13 @@ impl Game {
         let flying = !lost && !self.s.paused;
         match k {
             KeyR => {
-                let mut next = Session::for_jet(self.s.demo, true, self.s.profile(), false);
-                next.start_battle();
-                self.reload(next);
-                self.notice = None;
-                self.leaving = None;
+                self.reload(Session::for_jet(
+                    self.s.demo,
+                    true,
+                    self.s.profile(),
+                    false,
+                ));
+                self.begin_battle();
             }
             KeyB if option => {
                 if self.confirm(k) {
@@ -272,6 +428,7 @@ impl Game {
                         ));
                     }
                     self.s.exit_battle();
+                    self.order = None;
                     // Nothing held for the fight may carry on afterwards.
                     self.keys.remove(&Enter);
                 }
@@ -299,7 +456,7 @@ impl Game {
                     }
                 }
             }
-            Digit1 | Digit2 | Digit3 | KeyT if chord => {
+            Digit1 | Digit2 | Digit3 | Digit4 | Digit5 | Digit6 | KeyT if chord => {
                 self.chorded = true;
                 self.option_up = None;
                 if flying {
@@ -307,6 +464,9 @@ impl Game {
                         Digit1 => self.launch(Kind::Radar),
                         Digit2 => self.launch(Kind::Infrared),
                         Digit3 => self.launch(Kind::Ground),
+                        Digit4 => self.launch(Kind::Bomb),
+                        Digit5 => self.send_wingman(),
+                        Digit6 => self.recall_wingman(),
                         _ => b.input.toggle_radar = true,
                     }
                 }
@@ -323,8 +483,8 @@ impl Game {
             self.option_up = None;
         }
         self.keys.insert(k);
-        // Option B is not the wheel brake.
-        let chord = k == Key::KeyB && self.option_down();
+        // Option B is not the wheel brake, Option D is not a roll.
+        let chord = matches!(k, Key::KeyB | Key::KeyD) && self.option_down();
         self.key(k);
         if chord {
             self.chorded = true;
@@ -380,8 +540,12 @@ impl Game {
     }
     fn reload(&mut self, next: Session) {
         self.s.reload(next);
+        self.settle();
+    }
+    fn settle(&mut self) {
         self.keys.clear();
         self.drag = false;
+        self.option_up = None;
         // A new vehicle can have a different spawn even at the same preset.
         // Prime that view before advancing the new simulation.
         if let Some(d) = self.d.as_mut() {
@@ -410,6 +574,10 @@ impl Game {
     }
     fn key(&mut self, k: Key) {
         use Key::*;
+        if self.demo() {
+            self.demo_key(k);
+            return;
+        }
         if self.combat(k) {
             return;
         }
@@ -595,7 +763,7 @@ impl Game {
         let destination = (self.s.demo, if self.opt.camera >= 8 { self.opt.camera } else { 0 });
         let loading = d.destination != Some(destination);
         if loading {
-            d.renderer.as_ref().unwrap().prime_view(&d.gpu, &self.s, self.opt.camera);
+            d.renderer.as_ref().unwrap().prime_view(&d.gpu, &self.s, priming(&self.s, self.opt.camera));
         }
         let frame = match frame {
             Ok(v) => v,
@@ -618,9 +786,20 @@ impl Game {
         }
         d.destination = Some(destination);
         d.last = now;
+        // A cut of the demo's director. Load its ground before drawing it, and
+        // keep the time that takes out of the flight.
+        let filmed = filming(&self.s);
+        if let Some(eye) = filmed {
+            if d.filmed.map_or(true, |v| v.distance(eye) > CUT) {
+                d.renderer.as_ref().unwrap().prime_view(&d.gpu, &self.s, 8);
+                d.last = Instant::now();
+            }
+        }
+        d.filmed = filmed;
         let view = frame.texture.create_view(&Default::default());
         let mut e = d.gpu.device.create_command_encoder(&Default::default());
         d.hud.notice.set(notice);
+        d.hud.order.set(self.order);
         let overlay = self
             .hud
             .then(|| d.hud.prepare(&d.gpu, &self.s, self.opt, (d.dim, d.fps)));
@@ -721,6 +900,7 @@ impl Game {
         self.d = Some(Display {
             dirty: true,
             destination: Some((self.s.demo, if self.opt.camera >= 8 { self.opt.camera } else { 0 })),
+            filmed: None,
             hidden: false,
             wanted: dim,
             #[cfg(not(target_os = "macos"))]
@@ -764,6 +944,7 @@ impl Game {
         }
     }
     fn handle(&mut self, e: WindowEvent) {
+        let demo = self.demo();
         let Some(d) = self.d.as_mut() else { return };
         if matches!(
             &e,
@@ -826,7 +1007,7 @@ impl Game {
                 state: ElementState::Pressed,
                 button: MouseButton::Right,
                 ..
-            } if self.s.battle.is_some() && !self.s.paused => {
+            } if self.s.battle.is_some() && !self.s.paused && !demo => {
                 match self.s.battle.as_ref().and_then(hud::tactical::best_missile) {
                     Some(kind) => self.launch(kind),
                     None => self.say("NO TARGET IN RANGE"),
@@ -838,7 +1019,8 @@ impl Game {
                 ..
             } => {
                 if state == ElementState::Pressed {
-                    self.drag = true;
+                    // The demo has its own camera.
+                    self.drag = !demo;
                     self.press = [self.x, self.y];
                 } else {
                     if self.drag && (self.x - self.press[0]).hypot(self.y - self.press[1]) < 5. {
@@ -918,6 +1100,8 @@ impl ApplicationHandler<Notice> for Host {
         // Accept input only once the hidden window has warmed up.
         let (tx, rx) = channel();
         self.input = Some(tx);
+        let (done, saved) = channel();
+        self.saved = Some(saved);
         let args = std::mem::take(&mut self.args);
         let output = self.output.clone();
         std::thread::Builder::new()
@@ -925,10 +1109,19 @@ impl ApplicationHandler<Notice> for Host {
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut game = Game::new(&args);
+                    if !game.smoke && game.soak.is_none() {
+                        game.persist();
+                    }
                     frame_scope(|| game.open(window, gpu, dim, start));
                     if output.send_event(Notice::Show).is_ok() {
                         game.run(&rx, &output);
                     }
+                    // Save first, and say so before the slower GPU teardown.
+                    // After a panic, dropping the battle saves and `done` closes.
+                    if let Some(b) = game.s.battle.as_mut() {
+                        b.checkpoint();
+                    }
+                    let _ = done.send(());
                 }));
                 let _ = output.send_event(Notice::Finished(result));
             })
@@ -958,7 +1151,16 @@ impl ApplicationHandler<Notice> for Host {
             if event.state == ElementState::Pressed && !event.repeat {
                 if let PhysicalKey::Code(key) = event.physical_key {
                     if key == Key::Escape {
-                        el.exit();
+                        // The same way out as the close button: the flight
+                        // thread saves, then Finished ends the loop. A second
+                        // press does not wait for a thread that is stuck.
+                        match &self.input {
+                            Some(tx) if self.visible && !self.closing => {
+                                self.closing = true;
+                                let _ = tx.send(WindowEvent::CloseRequested);
+                            }
+                            _ => el.exit(),
+                        }
                         return;
                     }
                     if key == Key::F11 {
@@ -986,6 +1188,13 @@ impl ApplicationHandler<Notice> for Host {
         if let Some(tx) = self.input.take() {
             let _ = tx.send(WindowEvent::CloseRequested);
         }
+        // Command Q ends the process as soon as this returns. The flight thread
+        // needs nothing from this one to finish its frame and save.
+        if let Some(saved) = self.saved.take().filter(|_| self.visible) {
+            if !wait_saved(&saved, SAVE_WAIT) {
+                eprintln!("SkyArc: closed before the battle damage was saved");
+            }
+        }
     }
 }
 fn launch_args(mut args: Vec<String>) -> Result<Vec<String>, &'static str> {
@@ -994,7 +1203,13 @@ fn launch_args(mut args: Vec<String>) -> Result<Vec<String>, &'static str> {
         args.push("--battle".into());
     }
     let has = |name: &str| args.iter().any(|v| v == name);
-    if has("--battle") || has("--battle-check") {
+    let fight = [
+        "--battle",
+        "--battle-check",
+        "--battle-demo",
+        "--battle-demo-check",
+    ];
+    if fight.into_iter().any(has) {
         if has("--arc49") || has("--drone") || has("--solo") {
             return Err("a battle flies Arc 07 only, without --arc49, --drone or --solo");
         }
@@ -1059,19 +1274,29 @@ fn main() {
         capture::run(&args);
         return;
     }
-    if let Some(i) = args.iter().position(|v| v == "--battle-check") {
+    type Check = fn(&std::path::Path, &[String]) -> bool;
+    let checks: [(&str, Check); 2] = [
+        ("--battle-check", battle_check::run),
+        ("--battle-demo-check", battle_demo::run),
+    ];
+    for (name, check) in checks {
+        let Some(i) = args.iter().position(|v| v == name) else {
+            continue;
+        };
         let Some(dir) = args.get(i + 1).filter(|v| !v.starts_with("--")) else {
-            eprintln!("SkyArc: --battle-check needs an output directory");
+            eprintln!("SkyArc: {name} needs an output directory");
             std::process::exit(2)
         };
-        std::process::exit(i32::from(!battle_check::run(dir.as_ref(), &args)));
+        std::process::exit(i32::from(!check(dir.as_ref(), &args)));
     }
 
     let events = EventLoop::<Notice>::with_user_event().build().unwrap();
     let mut app = Host {
         window: None,
         input: None,
+        saved: None,
         visible: false,
+        closing: false,
         output: events.create_proxy(),
         args,
     };
@@ -1113,7 +1338,121 @@ mod tests {
         assert!(app.s.battle.is_none() && !app.s.live);
         assert_eq!((app.s.demo, app.opt.camera), (0, 7));
         for bad in ["--arc49", "--drone", "--solo"] {
-            assert!(launch_args(["--battle", bad].map(String::from).to_vec()).is_err());
+            for mode in ["--battle", "--battle-demo", "--battle-demo-check"] {
+                assert!(launch_args([mode, bad].map(String::from).to_vec()).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn the_demo_is_one_chord_away_and_hands_back_a_fresh_battle() {
+        for (light, time) in [
+            ("--day", gpu::TimeOfDay::Day),
+            ("--dusk", gpu::TimeOfDay::Dusk),
+            ("--night", gpu::TimeOfDay::Night),
+        ] {
+            let app = Game::new(&["--battle-demo", light].map(String::from));
+            assert!(app.demo() && app.s.sortie_active() && !app.persistent);
+            assert_eq!((app.s.demo, app.opt.camera), (DEPARTURE, 0));
+            assert_eq!(app.opt.time_of_day, time);
+        }
+        // Leaving a battle asks first. The chord never rolls the aircraft.
+        let mut app = Game::new(&["--battle".into()]);
+        app.s.set_weather(2);
+        app.press(Key::AltLeft);
+        app.press(Key::KeyD);
+        assert!(!app.demo() && app.message().is_some() && app.input().keys == [0; 3]);
+        app.press(Key::KeyD);
+        assert!(app.demo() && app.keys.is_empty());
+        assert_eq!((app.s.demo, app.s.weather), (DEPARTURE, 0));
+        // Keys, buttons and flight controls stay out of the show.
+        let (tick, queued) = (app.s.cur().tick, app.s.events.len());
+        for k in [Key::KeyW, Key::KeyD, Key::Tab, Key::Digit2, Key::F1, Key::KeyP, Key::KeyC] {
+            app.press(k);
+        }
+        assert!(app.demo() && app.s.cur().tick == tick && app.s.events.len() == queued);
+        app.press(Key::Space);
+        assert!(app.s.paused);
+        app.press(Key::Space);
+        for _ in 0..30 {
+            advance(&mut app.s, std::time::Duration::from_millis(10), app.input(), true);
+        }
+        assert!(app.s.cur().tick > tick + 20 && !app.s.paused);
+        app.press(Key::KeyR);
+        assert!(app.demo() && app.s.cur().tick <= tick);
+        app.press(Key::Enter);
+        assert!(!app.demo() && app.s.battle.is_some() && app.s.live && !app.gun());
+        assert_eq!((app.s.demo, app.opt.camera), (BATTLE, 0));
+        assert!(!app.persistent);
+        // A plain D right after Option is still the roll control.
+        app.press(Key::AltLeft);
+        app.release(Key::AltLeft);
+        app.press(Key::KeyD);
+        assert!(!app.demo() && app.input().keys == [0, 1, 0]);
+    }
+
+    #[test]
+    fn closing_waits_for_the_save_but_not_for_ever() {
+        let limit = Duration::from_millis(20);
+        let (done, saved) = channel();
+        assert!(!wait_saved(&saved, limit), "still flying");
+        done.send(()).unwrap();
+        assert!(wait_saved(&saved, limit));
+        // The thread ended, by itself or in a panic.
+        drop(done);
+        assert!(wait_saved(&saved, limit));
+    }
+
+    #[test]
+    fn the_directors_ground_is_loaded_and_nobody_elses() {
+        let mut app = Game::new(&["--battle-demo".into()]);
+        assert!(filming(&app.s).is_none() && priming(&app.s, 0) == 0, "takeoff");
+        // 14 s: the first cut, to the AWACS.
+        app.s.seek(14 * 120);
+        let (eye, me) = (filming(&app.s).unwrap(), app.s.sample().p);
+        assert!(eye.distance(me) > CUT && priming(&app.s, 0) == 8);
+        let battle = Game::new(&["--battle".into()]);
+        assert!(filming(&battle.s).is_none() && priming(&battle.s, 7) == 7);
+    }
+
+    #[test]
+    fn ground_weapons_and_the_wingman_follow_the_nose() {
+        let mut app = Game::new(&["--battle".into()]);
+        let sent = |app: &Game| app.s.battle.as_ref().unwrap().input;
+        let chord = |app: &mut Game, k: Key| {
+            app.press(Key::AltLeft);
+            app.press(k);
+            app.release(k);
+            app.release(Key::AltLeft);
+        };
+        // Nose down over the bay, so that there is a point below it.
+        let b = app.s.battle.as_mut().unwrap();
+        let me = b.snap.planes.iter_mut().find(|p| p.id == sky_battle::PLAYER).unwrap();
+        me.pose.q *= glam::Quat::from_rotation_x(-0.9);
+        chord(&mut app, Key::Digit4);
+        assert_eq!(sent(&app).launch, Some(Kind::Bomb));
+        assert!(sent(&app).aim.is_none() && app.s.demo == BATTLE);
+        chord(&mut app, Key::Digit3);
+        assert_eq!(sent(&app).launch, Some(Kind::Ground));
+        assert!(sent(&app).aim.is_some_and(|p| p.is_finite()));
+        chord(&mut app, Key::Digit5);
+        let target = |app: &Game| app.s.battle.as_ref().unwrap().strike_target();
+        assert!(target(&app).is_some() && app.order.map(|o| o.at) == target(&app));
+        chord(&mut app, Key::Digit6);
+        assert!(target(&app).is_none() && app.message() == Some("BLUE 2   REJOINING"));
+        chord(&mut app, Key::Digit6);
+        assert_eq!(app.message(), Some("BLUE 2   NO GROUND TARGET"));
+        // Empty racks and a lost wingman are refused with a reason.
+        let b = app.s.battle.as_mut().unwrap();
+        b.input = Command::default();
+        for p in b.snap.planes.iter_mut().take(2) {
+            (p.ag, p.bombs) = (0, 0);
+        }
+        for k in [Key::Digit3, Key::Digit4, Key::Digit5] {
+            app.notice = None;
+            chord(&mut app, k);
+            assert!(sent(&app).launch.is_none() && target(&app).is_none());
+            assert!(app.message().is_some());
         }
     }
 

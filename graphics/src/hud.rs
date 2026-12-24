@@ -57,6 +57,7 @@ impl Draw {
         dim: [u32; 2],
         fps: u32,
         notice: Option<&str>,
+        order: Option<tactical::Order>,
     ) -> Self {
         let w = 1440.;
         let h = w * dim[1] as f32 / dim[0] as f32;
@@ -66,8 +67,12 @@ impl Draw {
             items: Vec::with_capacity(400),
             ink: strokes::Ink::new(w, h),
         };
+        if s.sortie_active() || s.sortie_done() {
+            tactical::demo(&mut d, s, settings, fps);
+            return d;
+        }
         if let Some(battle) = &s.battle {
-            tactical::build(&mut d, s, battle, settings, fps, notice);
+            tactical::build(&mut d, s, battle, settings, fps, notice, order);
             return d;
         }
         let f = s.cur();
@@ -283,6 +288,15 @@ impl Draw {
             WHITE,
             &format!("FUEL {:.0} KG   /   ASL {:.0} M", state[54], state[1]),
         );
+        // Only the Mac window opens battles and the demo from here.
+        if cfg!(target_os = "macos") {
+            let msg = if s.live && !s.is_arc49() {
+                "OPT B  4V4 BATTLE     OPT D  3 MIN BATTLE DEMO"
+            } else {
+                "OPT D  3 MIN BATTLE DEMO"
+            };
+            d.label(w - 482., h - 97., SEA, msg);
+        }
         d.label(
             w - 482.,
             h - 68.,
@@ -345,6 +359,8 @@ pub struct Hud {
     strokes: strokes::Layer,
     /// Short message from the input layer, shown only in a battle.
     pub notice: std::cell::Cell<Option<&'static str>>,
+    /// Blue 2's ground target, shown until the input layer clears it.
+    pub order: std::cell::Cell<Option<tactical::Order>>,
 }
 impl Hud {
     pub fn new(gpu: &Gpu) -> Self {
@@ -420,6 +436,7 @@ impl Hud {
             items,
             strokes: strokes::Layer::new(gpu),
             notice: Default::default(),
+            order: Default::default(),
         }
     }
     pub fn prepare(
@@ -429,7 +446,14 @@ impl Hud {
         settings: Settings,
         info: ([u32; 2], u32),
     ) -> (&Self, u32) {
-        let draw = Draw::build(s, settings, info.0, info.1, self.notice.get());
+        let draw = Draw::build(
+            s,
+            settings,
+            info.0,
+            info.1,
+            self.notice.get(),
+            self.order.get(),
+        );
         let glyphs = &draw.items[..draw.items.len().min(GLYPHS)];
         gpu.queue
             .write_buffer(&self.items, 0, bytemuck::cast_slice(glyphs));
