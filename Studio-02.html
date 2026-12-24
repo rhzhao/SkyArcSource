@@ -1,0 +1,19 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>群山与海湾 · SkyArc Studio 02</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#08161c;color:#e5f0f0;font:16px/1.75 system-ui,sans-serif}main{margin:auto;max-width:1150px;padding:4vw}nav,figcaption,footer{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}nav,footer{padding:16px 0;border-block:1px solid #29434c}b,small,a{color:#63ebce}b,small{font:600 13px ui-monospace,monospace;letter-spacing:1.5px}a{text-underline-offset:4px}p{color:#b6ced1;max-width:48em}h1{font-size:clamp(38px,6vw,82px);line-height:1.08;margin:48px 0 18px;font-weight:620}h2{margin:0;font-size:clamp(19px,2.5vw,28px);font-weight:520}figure{margin:56px 0}img{width:100%;display:block;border-radius:9px}figcaption{margin:0 0 14px}section{border-left:3px solid #5fdbc1;margin:30px 0;padding:0 20px}footer{margin:32px 0 15px}summary{cursor:pointer}
+</style><main>
+<nav><b>SKYARC　/　STUDIO 02</b><small>MAC　 ·　 METAL　 /　 49.152 KM × 49.152 KM</small></nav>
+<h1>群山与海湾</h1><p>在西湾岛的缓坡和北湾的沙滩之间，比较同一套规划规则生成的两片街区。下方均为本机实拍的编辑器界面与游戏帧，点击图片查看原图。</p>
+<section>在编辑器里点「北湾沿岸」，保持「密」和「滨海小镇」，点「自动规划并整合地形」，再点「进入游戏试飞」。试飞加载当前方案的独立副本，关掉游戏窗口可返回编辑器。<p>也可用「打开」直接载入已规划的 <a href="WestBay-02.json" download>西湾岛方案</a> 或 <a href="NorthBay-02.json" download>北湾沿岸方案</a>。</p></section>
+<figure><figcaption><h2><b>855　/　</b>全图</h2><a href="855-world.png" download>下载 855 PNG</a></figcaption><a href="855-world.png"><img loading="lazy" src="855-world.png" alt="855 全图"></a><p>双击地面进入近景。远处使用简化网格，近处显示 16 米高程网格。</p></figure>
+<figure><figcaption><h2><b>856　/　</b>滨海城区</h2><a href="856-city.png" download>下载 856 PNG</a></figcaption><a href="856-city.png"><img loading="lazy" src="856-city.png" alt="856 滨海城区"></a><p>原地图的双塔、观景塔与河岸街区。编辑器使用简化光照，试飞时由游戏渲染材质、植被和水面。</p></figure>
+<figure><figcaption><h2><b>857　/　</b>西湾岛 · 山坡规划</h2><a href="857-plan.png" download>下载 857 PNG</a></figcaption><a href="857-plan.png"><img loading="lazy" src="857-plan.png" alt="857 西湾岛 · 山坡规划"></a><p>97 公顷内生成 21 栋住宅和 5 条道路。陡坡保留原状，开发集中在能连成一片的缓坡。</p></figure>
+<figure><figcaption><h2><b>858　/　</b>西湾岛 · 住宅近景</h2><a href="858-houses.png" download>下载 858 PNG</a></figcaption><a href="858-houses.png"><img loading="lazy" src="858-houses.png" alt="858 西湾岛 · 住宅近景"></a><p>木屋与小公寓共享游戏建模，建筑正面随道路方向旋转。</p></figure>
+<figure><figcaption><h2><b>859　/　</b>西湾岛 · 游戏试飞</h2><a href="859-flight.png" download>下载 859 PNG</a></figcaption><a href="859-flight.png"><img loading="lazy" src="859-flight.png" alt="859 西湾岛 · 游戏试飞"></a><p>从刚才的方案启动游戏，飞越坡地街区。</p></figure>
+<figure><figcaption><h2><b>860　/　</b>北湾 · 沿岸规划</h2><a href="860-coast.png" download>下载 860 PNG</a></figcaption><a href="860-coast.png"><img loading="lazy" src="860-coast.png" alt="860 北湾 · 沿岸规划"></a><p>圈选面跨过陆地与海水。55 栋住宅沿 5 条道路分布，滨海道路顺着海岸转弯。</p></figure>
+<figure><figcaption><h2><b>861　/　</b>北湾 · 游戏试飞</h2><a href="861-coast-flight.png" download>下载 861 PNG</a></figcaption><a href="861-coast-flight.png"><img loading="lazy" src="861-coast-flight.png" alt="861 北湾 · 游戏试飞"></a><p>滨海道路左侧保留了林地，右侧是沙滩。</p></figure>
+<details><summary>测试范围与已知限制</summary>
+<p>Mac 实窗短测 150 帧。两次试飞分别输出第 507 个物理步的画面。模拟器只回归了共享游戏资产与操作，未移植 Mac 编辑器。79 项 Rust 检查通过，另两项离线地图导出与森林普查按默认配置跳过。</p>
+<p>同一圈选内生成的道路相连，暂不会自动接入每条原有市政道路。一次规划最多生成 420 栋住宅或 64 栋高层，大片区域建议分区处理。保存 JSON 以便下次继续，试飞不会覆盖原始地图。</p>
+<p>1,830 个原有住宅点位复用 40 套局部坐标网格，按原地块尺寸、朝向及墙面和屋顶颜色组合。住宅部分压缩数据估算由 3,863,947 字节降至 118,113 字节。原有的部分细节会重复，渲染时仍展开几何，不能由此推算显存或帧率。</p></details>
+<footer><a href="SkyArcStudio-Mac-02.zip">下载 Mac 编辑器与游戏</a><a href="checks-02.log">Rust 检查</a><a href="result02.log">Metal 试飞</a><a href="sim-02.log">模拟器回归</a></footer></main></html>

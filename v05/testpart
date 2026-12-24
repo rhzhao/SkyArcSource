@@ -1,0 +1,50 @@
+    if CommandLine.arguments.contains("--buildings") {
+      precondition(s.renderingAPI == .metal)
+      let old = try! s.decode(Data(contentsOf:Bundle.main.url(forResource:"Regions04",withExtension:"json")!))
+      precondition(old.regions?.count==5)
+      s.restore(Draft())
+      s.focus(2237,-2520,360)
+      s.elev=1.54;s.cameraPose()
+      RunLoop.current.run(until:Date().addingTimeInterval(0.4))
+      s.mode=11
+      simulate(.leftMouseDown,0,0);simulate(.leftMouseUp,0,0)
+      print("picked",s.chosen,s.msg)
+      precondition(s.chosen.contains(3784),"tower hit")
+      s.d.poly=[2110,-2660,2380,-2660,2380,-2400,2110,-2400]
+      s.captureRegion();s.path();s.category=3;s.selectArea()
+      let saved=s.chosen
+      print("tower area",saved.count)
+      precondition(saved.count>=2 && saved.contains(3784))
+      s.applyBuildings("高度"){_,e in e.scale=0.75;e.finish=1}
+      precondition(s.d.changes?.count==saved.count)
+      s.adjustDensity(50)
+      precondition(s.chosen.count==saved.count/2)
+      let edited=try! JSONEncoder().encode(s.current())
+      let restored=try! s.decode(edited)
+      precondition(restored.changes==s.d.changes)
+      s.undo();precondition(s.d.changes!.values.allSatisfy{$0.finish==1})
+      s.restore(restored);s.selectArea()
+      precondition(s.chosen.count==saved.count/2)
+      s.showRemoved=true;s.selectArea();precondition(s.chosen==saved)
+      s.showRemoved=false;s.selectArea()
+      s.elev=0.94;s.cameraPose()
+      try! edited.write(to:URL(fileURLWithPath:"街区调整示例.json"))
+      snap("01-街区选楼")
+      try! s.testFlight(["--studio-shot",URL(fileURLWithPath:"02-街区试飞.png").path])
+      s.process!.waitUntilExit()
+      precondition(s.process!.terminationStatus==0)
+      s.restore(Draft())
+      s.sample();s.plan()
+      precondition(!s.lots.isEmpty)
+      s.category=5;s.selectArea()
+      let n=s.chosen.count
+      precondition(n>0)
+      s.applyBuildings("旋转"){_,e in e.angle=0.2}
+      let reload=try! s.decode(JSONEncoder().encode(s.current()))
+      precondition(reload.changes?.count==n)
+      let layer=s.flightLayer()
+      precondition(valid(layer,layer.count))
+      print("STUDIO 05 METAL OK",Building.all.count,"sites",n,"new lots")
+      app.terminate(nil)
+      return
+    }

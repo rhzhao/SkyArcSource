@@ -1,0 +1,1 @@
+fn main(){for z in (1200..4300).step_by(100){print!("{} ",z);for x in (-2400..0).step_by(50){let y=sky_world::relief::surface(x as f64,z as f64);print!("{}",if y<0.{" "}else if y<10.{"."}else if y<35.{"+"}else if y<65.{"o"}else if y<110.{"A"}else{"#"});}println!();}}
