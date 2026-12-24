@@ -81,6 +81,50 @@ fn use_mirror_taps(
         && u.atmosphere[0] == 0.
 }
 
+/// Per-frame clear-day RT Arc07 gate for ZHFM (Z scissor + M4 mirror + existing HFM library 52).
+/// Outside clear sunny day RT Arc07, or if library 52 / M4 banks are unavailable or S/K hold
+/// is active, atomically falls back to Original A (never library 53, never partial Z/M/HF).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ZhfmGate {
+    use_rival: bool,
+    allow_mirror: bool,
+    allow_scissor: bool,
+    refused: bool,
+}
+
+fn zhfm_gate(
+    clear_day: bool,
+    mirror_eligible: bool,
+    specialized: bool,
+    clear_dusk: bool,
+    rival_ready: bool,
+    banks_ready: bool,
+    hold_none: bool,
+) -> ZhfmGate {
+    if clear_day
+        && mirror_eligible
+        && specialized
+        && !clear_dusk
+        && rival_ready
+        && banks_ready
+        && hold_none
+    {
+        ZhfmGate {
+            use_rival: true,
+            allow_mirror: true,
+            allow_scissor: true,
+            refused: false,
+        }
+    } else {
+        ZhfmGate {
+            use_rival: false,
+            allow_mirror: false,
+            allow_scissor: false,
+            refused: true,
+        }
+    }
+}
+
 #[test]
 fn daylight_matches_only_validated_periods_and_frames() {
     use bytemuck::Zeroable;
@@ -163,6 +207,88 @@ fn mirror_taps_only_on_clear_day_or_dusk_arc07_with_rt() {
         v.quality = 0;
         assert!(!use_mirror_taps(t, &v, true, true, false, false, false, &u));
         v.quality = 1;
+    }
+}
+
+#[test]
+fn zhfm_gate_only_allows_clear_day_rt_arc07_with_library_52_and_atomic_fallback() {
+    use bytemuck::Zeroable;
+    let mut u = Uniforms::zeroed();
+    let mut v = View {
+        pose: crate::session::Sample::map(Vec3::ZERO, 1.),
+        eye: Vec3::ZERO,
+        vp: Mat4::IDENTITY,
+        quality: 1,
+        period: 0,
+        preview: false,
+        rays: true,
+        map: false,
+        camera: 0,
+    };
+    u.optics[0] = 1.;
+    let active = ZhfmGate { use_rival: true, allow_mirror: true, allow_scissor: true, refused: false };
+    let fallback = ZhfmGate { use_rival: false, allow_mirror: false, allow_scissor: false, refused: true };
+    assert_eq!(super::phase242::number(super::pick240::Pick::Hf, false), 52);
+    for t in [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset, TimeOfDay::Night] {
+        u.sun = t.sun().extend(t.look().intensity).to_array();
+        u.canopy_origin[3] = t.look().bits() as f32;
+        let spec = use_daylight(t, &v, true, true, &u);
+        let dusk = use_clear_dusk(spec, t, &u);
+        let cday = use_shared_low(t, &v, true, true, &u);
+        let melig = use_mirror_taps(t, &v, true, true, false, false, false, &u);
+        let got = zhfm_gate(cday, melig, spec, dusk, true, true, true);
+        assert_eq!(got, if t == TimeOfDay::Day { active } else { fallback });
+    }
+    // Reject arc49, drone, full_mirror, map, no-hw, preview, rain/fog, cockpit, eco on Day.
+    let t = TimeOfDay::Day;
+    u.sun = t.sun().extend(t.look().intensity).to_array();
+    u.canopy_origin[3] = t.look().bits() as f32;
+    let eval = |v: &View, u: &Uniforms, flight: bool, hw: bool, arc49: bool, quad: bool, full_m: bool| {
+        let spec = use_daylight(t, v, flight, hw, u);
+        let dusk = use_clear_dusk(spec, t, u);
+        let cday = use_shared_low(t, v, flight, hw, u);
+        let melig = use_mirror_taps(t, v, flight, hw, arc49, quad, full_m, u);
+        zhfm_gate(cday, melig, spec, dusk, true, true, true)
+    };
+    assert_eq!(eval(&v, &u, true, true, false, false, false), active);
+    for (flight, hw, arc49, quad, full_m) in [
+        (false, true, false, false, false),
+        (true, false, false, false, false),
+        (true, true, true, false, false),
+        (true, true, false, true, false),
+        (true, true, false, false, true),
+    ] {
+        assert_eq!(eval(&v, &u, flight, hw, arc49, quad, full_m), fallback);
+    }
+    assert_eq!(eval(&v, &u.mirror(), true, true, false, false, false), fallback);
+    for (weather, range) in [(1., 0.), (2., 0.), (0., 16000.), (0., f32::NAN)] {
+        let mut wet = u;
+        wet.climate[0] = weather;
+        wet.atmosphere[0] = range;
+        assert_eq!(eval(&v, &wet, true, true, false, false, false), fallback);
+    }
+    v.rays = false;
+    assert_eq!(eval(&v, &u, true, true, false, false, false), fallback);
+    v.rays = true;
+    v.camera = 7;
+    assert_eq!(eval(&v, &u, true, true, false, false, false), fallback);
+    v.camera = 0;
+    v.preview = true;
+    assert_eq!(eval(&v, &u, true, true, false, false, false), fallback);
+    v.preview = false;
+    v.map = true;
+    assert_eq!(eval(&v, &u, true, true, false, false, false), fallback);
+    v.map = false;
+    for q in [0, 2] {
+        v.quality = q;
+        assert_eq!(eval(&v, &u, true, true, false, false, false), fallback);
+    }
+    // Exhaustive 128-state table: only exact valid clear-day state activates; all others atomically fall back.
+    for mask in 0u8..128 {
+        let b = |k: u8| (mask >> k) & 1 == 1;
+        let got = zhfm_gate(b(0), b(1), b(2), b(3), b(4), b(5), b(6));
+        let ok = b(0) && b(1) && b(2) && !b(3) && b(4) && b(5) && b(6);
+        assert_eq!(got, if ok { active } else { fallback }, "mask {mask:07b}");
     }
 }
 
@@ -1174,10 +1300,27 @@ impl Scene {
             f_rival_ready: self.rival.is_some(),
             m_banks_ready: self.banks.is_some(),
         });
-        let pipes = self.rival.as_ref().filter(|_| blend.use_rival)
-            .map_or(pipes, |r| r.pipes(clear));
-        let asked242 = matches!(time, TimeOfDay::Day | TimeOfDay::Dusk).then(||
-            super::phase242::number(super::rt240::asked(), use_clear_dusk(true, time, &u)));
+        let zhfm = super::rt240::scissor_day_only().then(|| {
+            zhfm_gate(
+                clear_day,
+                mirror_eligible,
+                specialized,
+                clear,
+                self.rival.is_some(),
+                self.banks.is_some(),
+                blend.foliage == leaf_shared::FoliageMode::OriginalA,
+            )
+        });
+        let use_rival = zhfm.map_or(blend.use_rival, |g| g.use_rival);
+        let allow_mirror = zhfm.map_or(blend.allow_mirror, |g| g.allow_mirror);
+        let pipes = self.rival.as_ref().filter(|_| use_rival)
+            .map_or(pipes, |r| r.pipes(if zhfm.is_some() { false } else { clear }));
+        let asked242 = if zhfm.is_some() {
+            (time == TimeOfDay::Day).then(|| super::phase242::number(super::rt240::asked(), false))
+        } else {
+            matches!(time, TimeOfDay::Day | TimeOfDay::Dusk).then(||
+                super::phase242::number(super::rt240::asked(), use_clear_dusk(true, time, &u)))
+        };
         if clear {
             // Still 1 m per texel. Even on the snap boundary all receivers
             // plus a filter margin fit in the light plane (60+1240+2 < 1536).
@@ -1393,7 +1536,7 @@ impl Scene {
                     }
                 }
             }
-            let scissor_active = z_want && hold.is_none();
+            let scissor_active = z_want && hold.is_none() && zhfm.is_none_or(|g| g.allow_scissor);
             if !scissor_active && self.leaf_scissor.valid.is_some() {
                 if self.leaf_scissor.valid != Some(leaf_scissor::Rect::FULL) {
                     self.leaves = None;
@@ -1491,7 +1634,12 @@ impl Scene {
                 super::rt240::scissor_receipt(used, mode, area, bad);
             }
         } else if measured && z_want && super::rt240::enabled() {
-            super::rt240::scissor_receipt(false, super::rt240::ZMode::NoUpdate, 0, false);
+            super::rt240::scissor_receipt(
+                false,
+                super::rt240::ZMode::NoUpdate,
+                0,
+                zhfm.is_some_and(|g| g.refused),
+            );
         }
         let mut sea =
             world::water::visible(&self.water, Vec3::new(eye.x, -s.p.y, eye.z), &clip, cutoff)
@@ -1507,7 +1655,7 @@ impl Scene {
         if let Some(n) = rival242 { self.experiment218.library = n; }
         self.experiment218.use242 = super::phase242::Use::new(
             asked242, self.experiment218.library, wanted242, rival242.is_some());
-        if blend.refused {
+        if blend.refused || zhfm.is_some_and(|g| g.refused) {
             self.experiment218.use242.refused = true;
         }
         self.experiment218.hidden_sea = self.proof218.is_some()
@@ -1554,7 +1702,7 @@ impl Scene {
                 .banks
                 .as_ref()
                 .filter(|_| {
-                    blend.allow_mirror
+                    allow_mirror
                         // Never leave M active after an unavailable F/K or a library mismatch.
                         && !self.experiment218.use242.refused
                 })

@@ -1,5 +1,6 @@
 //! Rust presentation on CAMetalLayer. All scene passes go directly to Metal.
 use super::{
+    cover::Cover,
     fx::Scaler,
     pipeline::{self, COLOR},
     scene::{Scene, Targets},
@@ -210,9 +211,17 @@ fn hud_pick(slots: &[([u32; 2], bool)], current: usize, want: [u32; 2]) -> HudPi
         .find(|&i| slots[i].1)
         .map_or(HudPick::Defer, HudPick::Replace)
 }
+/// Control run from the same binary: every upload is the whole image.
+fn hud_full() -> bool {
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FULL.get_or_init(|| std::env::var_os("SKYARC_HUD_FULL").is_some())
+}
 struct HudSlot {
     tex: Texture,
     size: [u32; 2],
+    /// Tiles of `tex` that may not be zero: all of a new texture, then those
+    /// of the last image written here. Never the state of another slot.
+    cover: Cover,
     /// Committed command buffers that sample `tex` and have not finished.
     users: Vec<CommandBuffer>,
 }
@@ -226,15 +235,26 @@ impl HudSlot {
         });
         self.users.is_empty()
     }
-    fn write(&self, data: &[u8]) {
-        let [w, h] = self.size.map(u64::from);
+    fn write(&mut self, data: &[u8], cover: &Cover, full: bool) {
+        let w = self.size[0] as usize;
+        assert_eq!(data.len(), w * self.size[1] as usize * 4);
+        // Old ink has to go as well. Elsewhere image and texture are both zero.
+        let todo = if full {
+            Cover::new(self.size, true)
+        } else {
+            self.cover.union(cover)
+        };
         // Only called on idle slots: no committed GPU work reads `tex`.
-        self.tex.replace_region(
-            MTLRegion::new_2d(0, 0, w, h),
-            0,
-            data.as_ptr().cast(),
-            4 * w,
-        );
+        for [x, y, rw, rh] in todo.rects() {
+            let at = (y as usize * w + x as usize) * 4;
+            self.tex.replace_region(
+                MTLRegion::new_2d(x.into(), y.into(), rw.into(), rh.into()),
+                0,
+                data[at..].as_ptr().cast(),
+                4 * w as u64,
+            );
+        }
+        self.cover = cover.clone();
     }
 }
 /// Bounded HUD texture pool. A texture is written by the CPU only when no
@@ -244,7 +264,7 @@ struct Hud {
     current: usize,
     /// Latest HUD that could not be uploaded yet (all slots busy or
     /// allocation failed). Only the newest image is kept.
-    pending: Option<([u32; 2], Vec<u8>)>,
+    pending: Option<([u32; 2], Vec<u8>, Cover)>,
 }
 impl Hud {
     fn texture(&self) -> &TextureRef {
@@ -258,7 +278,7 @@ impl Hud {
         slot.users.push(cmd.to_owned());
         debug_assert!(slot.users.len() < HUD_SLOTS);
     }
-    fn upload(&mut self, d: &DeviceRef, size: [u32; 2], data: &[u8]) -> bool {
+    fn upload(&mut self, d: &DeviceRef, size: [u32; 2], data: &[u8], cover: &Cover) -> bool {
         let state: Vec<_> = self.slots.iter_mut().map(|s| (s.size, s.idle())).collect();
         let new = |size| texture(d, size, MTLPixelFormat::BGRA8Unorm, true);
         let i = match hud_pick(&state, self.current, size) {
@@ -268,6 +288,7 @@ impl Hud {
                 self.slots.push(HudSlot {
                     tex,
                     size,
+                    cover: Cover::new(size, true),
                     users: Vec::new(),
                 });
                 self.slots.len() - 1
@@ -277,25 +298,26 @@ impl Hud {
                 self.slots[i] = HudSlot {
                     tex,
                     size,
+                    cover: Cover::new(size, true),
                     users: Vec::new(),
                 };
                 i
             }
             HudPick::Defer => return false,
         };
-        self.slots[i].write(data);
+        self.slots[i].write(data, cover, hud_full());
         self.current = i;
         true
     }
     /// Retries a deferred HUD. Returns true when the visible HUD changed.
     fn retry(&mut self, d: &DeviceRef) -> bool {
-        let Some((size, data)) = self.pending.take() else {
+        let Some((size, data, cover)) = self.pending.take() else {
             return false;
         };
-        if self.upload(d, size, &data) {
+        if self.upload(d, size, &data, &cover) {
             return true;
         }
-        self.pending = Some((size, data));
+        self.pending = Some((size, data, cover));
         false
     }
 }
@@ -373,6 +395,7 @@ impl Renderer {
                 slots: vec![HudSlot {
                     tex: ui,
                     size: [1, 1],
+                    cover: Cover::new([1, 1], true),
                     users: Vec::new(),
                 }],
                 current: 0,
@@ -462,10 +485,10 @@ impl Renderer {
     /// Uploads the HUD. If every bounded texture is still read by in-flight
     /// frames, or allocation fails, the previous HUD stays visible and the
     /// newest image is retried from `poll`.
-    pub fn overlay(&mut self, size: [u32; 2], data: &[u8]) {
+    pub fn overlay(&mut self, size: [u32; 2], data: &[u8], cover: &Cover) {
         let [w, h] = size.map(u64::from);
         assert_eq!(data.len(), (w * h * 4) as usize);
-        if self.ui.upload(&self.d, size, data) {
+        if self.ui.upload(&self.d, size, data, cover) {
             self.ui.pending = None;
             return;
         }
@@ -476,7 +499,7 @@ impl Renderer {
         let mut buf = self.ui.pending.take().map(|p| p.1).unwrap_or_default();
         buf.clear();
         buf.extend_from_slice(data);
-        self.ui.pending = Some((size, buf));
+        self.ui.pending = Some((size, buf, cover.clone()));
     }
     pub fn draw(
         &mut self,
@@ -696,6 +719,52 @@ fn hud_pool_reuses_idle_and_never_writes_busy_slots() {
     // An idle current slot is reallocated only as a last resort.
     let full = [(a, true), (b, false), (b, false), (b, false)];
     assert_eq!(hud_pick(&full, 0, [1, 1]), Replace(0));
+}
+
+/// One slot goes through every pair of HUD states and is read back.
+#[test]
+#[ignore = "uses an actual Metal device"]
+fn a_tiled_hud_upload_equals_the_whole_image() {
+    objc::rc::autoreleasepool(|| {
+        let d = Device::system_default().unwrap();
+        let size = [1902u32, 1338];
+        let [w, h] = size.map(|n| n as usize);
+        let images: Vec<_> = super::ui::cover_states()
+            .iter()
+            .map(|s| super::ui::paint_covered(s, w, h, 2.))
+            .collect();
+        let mut slot = HudSlot {
+            tex: texture(&d, size, MTLPixelFormat::BGRA8Unorm, true).unwrap(),
+            size,
+            cover: Cover::new(size, true),
+            users: Vec::new(),
+        };
+        let mut back = vec![0u8; w * h * 4];
+        for a in 0..images.len() {
+            for b in [0, (a * 7 + 3) % images.len()] {
+                for i in [a, b] {
+                    let (data, _, cover) = &images[i];
+                    slot.write(data, cover, false);
+                    slot.tex.get_bytes(
+                        back.as_mut_ptr().cast(),
+                        4 * w as u64,
+                        MTLRegion::new_2d(0, 0, w as u64, h as u64),
+                        0,
+                    );
+                    assert!(back == *data, "state {i} in the pair {a}, {b}");
+                }
+            }
+        }
+        // Time of the same alternating telemetry update, both ways.
+        for full in [true, false, true, false] {
+            let start = std::time::Instant::now();
+            for _ in 0..50 {
+                let (data, _, cover) = &images[0];
+                slot.write(data, cover, full);
+            }
+            eprintln!("full {full}: {:.3} ms", start.elapsed().as_secs_f64() * 20.);
+        }
+    });
 }
 
 #[test]

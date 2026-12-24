@@ -6,7 +6,7 @@
 
 #![allow(non_upper_case_globals, clippy::too_many_arguments)]
 
-use super::{Action, Hit, Ui};
+use super::{cover::Cover, Action, Hit, Ui};
 use glam::Vec2;
 use std::ffi::c_void;
 
@@ -225,9 +225,37 @@ struct Canvas {
     k: f32,
     hits: Vec<Hit>,
     fonts: std::cell::RefCell<std::collections::HashMap<(u8, u64), Ref>>,
+    /// Pixels per point of the bitmap, and its tiles that may hold ink.
+    scale: f32,
+    cover: std::cell::RefCell<Cover>,
 }
 
 impl Canvas {
+    /// Every drawing call marks its box first, `pad` points wider than the
+    /// shape and two more for antialiasing. Clips are ignored: they only
+    /// remove ink.
+    fn mark(&self, r: R, pad: f32) {
+        let pad = pad.abs() + 2.;
+        let (x0, x1) = (r.x.min(r.right()) - pad, r.x.max(r.right()) + pad);
+        let (y0, y1) = (r.y.min(r.bottom()) - pad, r.y.max(r.bottom()) + pad);
+        self.cover.borrow_mut().mark(
+            [x0 * self.scale, y0 * self.scale],
+            [x1 * self.scale, y1 * self.scale],
+        );
+    }
+    fn mark_points(&self, pts: &[(f32, f32)], pad: f32) {
+        // `min` and `max` would skip a NaN.
+        if pts.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
+            self.cover.borrow_mut().fill();
+            return;
+        }
+        let (mut lo, mut hi) = (pts[0], pts[0]);
+        for p in pts {
+            lo = (lo.0.min(p.0), lo.1.min(p.1));
+            hi = (hi.0.max(p.0), hi.1.max(p.1));
+        }
+        self.mark(R::new(lo.0, lo.1, hi.0 - lo.0, hi.1 - lo.1), pad);
+    }
     fn fill_color(&self, c: Rgba) {
         unsafe {
             CGContextSetRGBFillColor(self.c, c[0] as f64, c[1] as f64, c[2] as f64, c[3] as f64)
@@ -244,6 +272,7 @@ impl Canvas {
         if !(r.w > 0. && r.h > 0.) {
             return;
         }
+        self.mark(r, stroke.map_or(0., |s| s.1));
         let rad = rad.min(r.w * 0.5).min(r.h * 0.5).max(0.0) as f64;
         unsafe {
             let p = CGPathCreateWithRoundedRect(r.cg(), rad, rad, std::ptr::null());
@@ -277,11 +306,13 @@ impl Canvas {
     }
 
     fn rect(&self, r: R, c: Rgba) {
+        self.mark(r, 0.);
         self.fill_color(c);
         unsafe { CGContextFillRect(self.c, r.cg()) }
     }
 
     fn circle(&self, x: f32, y: f32, rad: f32, fill: Option<Rgba>, stroke: Option<(Rgba, f32)>) {
+        self.mark(R::new(x - rad, y - rad, 2. * rad, 2. * rad), stroke.map_or(0., |s| s.1));
         unsafe {
             if let Some(f) = fill {
                 self.fill_color(f);
@@ -318,6 +349,7 @@ impl Canvas {
         if pts.len() < 2 {
             return;
         }
+        self.mark_points(pts, w);
         unsafe {
             self.stroke_color(c, w);
             CGContextSetLineCap(self.c, 1);
@@ -332,6 +364,7 @@ impl Canvas {
     }
 
     fn poly(&self, pts: &[(f32, f32)], c: Rgba) {
+        self.mark_points(pts, 0.);
         unsafe {
             self.fill_color(c);
             CGContextBeginPath(self.c);
@@ -346,6 +379,8 @@ impl Canvas {
 
     /// Vertical or horizontal scrim: `stops` are (location, alpha) of black.
     fn gradient(&self, a: (f32, f32), b: (f32, f32), stops: &[(f32, f32)]) {
+        // Drawn past both ends, so it reaches the whole bitmap.
+        self.cover.borrow_mut().fill();
         let mut comps = Vec::with_capacity(stops.len() * 4);
         let mut locs = Vec::with_capacity(stops.len());
         for &(l, al) in stops {
@@ -477,6 +512,9 @@ impl Canvas {
             };
             // Optical centre: cap-height sits a little above the box centre.
             let base = cy + ((a - d) as f32) * 0.5;
+            // Ink may leave the typographic box. Allow half a line around it.
+            let (up, tall) = (a as f32, (a + d) as f32);
+            self.mark(R::new(x0, base - up, w, tall), tall * 0.5);
             self.fill_color(c);
             CGContextSetTextMatrix(
                 self.c,
@@ -659,10 +697,23 @@ fn icon_back(c: &Canvas, x: f32, y: f32, s: f32, col: Rgba) {
 
 // ----------------------------------------------------------------- entry ----
 
+#[cfg(test)]
 pub(super) fn paint(s: &Ui, width: usize, height: usize, scale: f32) -> (Vec<u8>, Vec<Hit>) {
+    let (px, hits, _) = paint_covered(s, width, height, scale);
+    (px, hits)
+}
+
+/// Also returns the tiles that may hold ink. All other pixels are zero.
+pub(super) fn paint_covered(
+    s: &Ui,
+    width: usize,
+    height: usize,
+    scale: f32,
+) -> (Vec<u8>, Vec<Hit>, Cover) {
     let mut px = vec![0u8; width * height * 4];
+    let blank = Cover::new([width as u32, height as u32], false);
     if width == 0 || height == 0 {
-        return (px, Vec::new());
+        return (px, Vec::new(), blank);
     }
     let scale = if scale > 0.0 { scale } else { 1.0 };
     let (w, h) = (width as f32 / scale, height as f32 / scale);
@@ -680,7 +731,7 @@ pub(super) fn paint(s: &Ui, width: usize, height: usize, scale: f32) -> (Vec<u8>
         );
         CGColorSpaceRelease(cs);
         if ctx.is_null() {
-            return (px, Vec::new());
+            return (px, Vec::new(), blank);
         }
         CGContextTranslateCTM(ctx, 0.0, height as f64);
         CGContextScaleCTM(ctx, scale as f64, -(scale as f64));
@@ -697,6 +748,8 @@ pub(super) fn paint(s: &Ui, width: usize, height: usize, scale: f32) -> (Vec<u8>
             k,
             hits: Vec::new(),
             fonts: Default::default(),
+            scale,
+            cover: blank.into(),
         };
         let ins = insets(w, h);
         match s.mode {
@@ -711,7 +764,7 @@ pub(super) fn paint(s: &Ui, width: usize, height: usize, scale: f32) -> (Vec<u8>
                 CFRelease(font)
             }
         }
-        (px, c.hits)
+        (px, c.hits, c.cover.into_inner())
     }
 }
 
@@ -1527,6 +1580,7 @@ enum Glyph {
 }
 
 fn arc(c: &Canvas, x: f32, y: f32, r: f32, a0: f32, a1: f32, col: Rgba, lw: f32) {
+    c.mark(R::new(x - r, y - r, 2. * r, 2. * r), lw);
     c.stroke_color(col, lw);
     unsafe {
         CGContextSetLineCap(c.c, 1);
@@ -3431,6 +3485,60 @@ fn replay_and_cockpit_toolbar() {
             assert!(has(View) && has(Flyout(1)) && has(Flyout(2)));
         }
     }
+}
+
+/// HUD states for the cover tests: every page, control and message.
+#[cfg(test)]
+pub(super) fn cover_states() -> Vec<Ui> {
+    let fly = || Ui {
+        mode: 2, quality: 1, rt: true, mps: 208., mach: 0.62, throttle: 91, agl: 395., fps: 45,
+        live: true, ..Ui::default()
+    };
+    let mut all = vec![
+        fly(),
+        Ui { stick: Some([700., 500., 40., -30.]), yaw: -0.8, rudder: true, braking: true, lever: Some(0.3), ..fly() },
+        Ui { drone: true, quad: [[0.9, -0.9], [-0.7, 0.8]], climb: -12.5, ..fly() },
+        Ui { left: true, large: true, debug: true, paused: true, ..fly() },
+        Ui { finished: true, live: false, message: "已保存 · 地图标记 Ålgjpqy 起动".into(), ..fly() },
+        Ui { route: 16, tick: 300, power: 47., gear: true, ..fly() },
+        Ui { route: 14, view: 7, ..fly() },
+        Ui { route: 14, view: 30, live: false, ..fly() },
+        Ui { loading: true, ..fly() },
+        Ui { clean: true, ..fly() },
+        Ui { mode: 0, ..Ui::default() },
+        Ui { mode: 0, loading: true, ..Ui::default() },
+        Ui {
+            mode: 1, count: 2,
+            marks: vec![(200., 150., "01".into()), (-40., 3000., "02".into())],
+            lines: vec![(true, vec![(20., 30.), (300., 200.), (-500., 90.)]), (false, vec![(5., 5.), (9., 300.)])],
+            ..Ui::default()
+        },
+    ];
+    for flyout in 1..=9 {
+        for (route, view, scroll) in [(1, 1, 0.), (14, 7, 40.)] {
+            all.push(Ui { flyout, route, view, scroll, ..fly() });
+        }
+    }
+    all
+}
+
+#[cfg(test)]
+#[test]
+fn no_ink_outside_the_cover() {
+    for (w, h, regions) in duo_regions() {
+        for (i, s) in cover_states().into_iter().enumerate() {
+            let s = Ui { regions: regions.clone(), ..s };
+            for scale in [1.0f32, 2.] {
+                let [pw, ph] = [w, h].map(|x| (x * scale).round() as usize);
+                let (px, _, cover) = paint_covered(&s, pw, ph, scale);
+                assert!(cover.holds(&px), "{w}x{h} @{scale} state {i}: ink outside the cover");
+            }
+        }
+    }
+    // The case this exists for: ordinary flight on the inner display.
+    let (_, _, cover) = paint_covered(&cover_states()[0], 1902, 1338, 2.);
+    eprintln!("flight cover {:.3} in {} rects", cover.share(), cover.rects().len());
+    assert!(cover.share() < 0.5);
 }
 
 /// Render the real touch overlay independently of MetalFX, with stable hit metadata.

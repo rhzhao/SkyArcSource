@@ -809,6 +809,56 @@ include!("../../../bench/render024/roll_review.rs");
 
 include!("../../../bench/render024/edges.rs");
 
+fn lab240_args(arm: &str, id: u8, period: u8, phase: Option<u8>) -> Vec<String> {
+    let mut args = vec![
+        "--duo".to_string(),
+        "nora-fixed".into(),
+        "--arm240".into(),
+        arm.to_string(),
+        "--route240".into(),
+        id.to_string(),
+    ];
+    if arm == "ZHFM" {
+        args.extend(["--only-period".to_string(), period.to_string()]);
+    }
+    if let Some(j) = phase {
+        args.extend(["--phase242".to_string(), j.to_string()]);
+    }
+    args
+}
+
+fn lab240_expect(arm: &str, period: u8, n: usize, phase: Option<u8>) -> (bool, u8, bool, bool, bool) {
+    let cand = phase.map_or(
+        matches!(
+            arm,
+            "F" | "FM" | "KFM" | "KFRM" | "SF" | "D" | "SD" | "FD" | "SFD"
+                | "H" | "HF" | "HFM" | "G" | "GFM" | "ZFM" | "ZHFM"
+        ),
+        |j| ((n / 8) % 2) ^ usize::from(j) == 1,
+    );
+    let extra = if cand {
+        match arm {
+            "F" | "FM" | "KFM" | "KFRM" | "SF" | "ZFM" => 10,
+            "D" | "SD" => 20,
+            "FD" | "SFD" => 30,
+            "H" => 40,
+            "HF" | "HFM" | "ZHFM" => 50,
+            "G" => 60,
+            "GFM" => 70,
+            _ => 0,
+        }
+    } else {
+        0
+    };
+    let want_k = period == 0 && matches!(arm, "K" | "KR" | "KM" | "KFM" | "KFRM");
+    let want_z = matches!(arm, "Z" | "ZR" | "ZFM" | "ZHFM");
+    let want_m = matches!(
+        arm,
+        "M" | "SM" | "FM" | "KM" | "KFM" | "KFRM" | "HFM" | "GFM" | "ZFM" | "ZHFM"
+    );
+    (cand, 2 + period + extra, want_k, want_z, want_m)
+}
+
 // Mac-only preflight in the test crate. All scene encoders are shared with the app.
 #[test]
 #[ignore = "Arc07 fixed camera time grid, real Metal, no display or UI"]
@@ -822,9 +872,8 @@ fn lab240(){
     let step=read("L_STEP").parse::<usize>().unwrap();
     let burst=read("L_BURST").parse::<usize>().unwrap();
     let folder=std::path::PathBuf::from(read("L_PATH"));
-    let mut args=vec!["--duo".to_string(),"nora-fixed".into(),"--arm240".into(),arm.clone(),"--route240".into(),id.to_string()];
     let phase=env::var("L_PHASE").ok().map(|s|s.parse::<u8>().unwrap());
-    if let Some(j)=phase{args.extend(["--phase242".to_string(),j.to_string()]);}
+    let args=lab240_args(&arm,id,period,phase);
     assert!(rt240::init(&args,true));
     assert_eq!(rt240::route(),id);
     assert_eq!(stress240::selected(),id);
@@ -869,14 +918,12 @@ fn lab240(){
                 let u=rec.use242;
                 assert!(!u.refused, "refused frame {n} {u:?}");
                 assert_eq!(u.asked,rec.library);
-                let cand=phase.map_or(matches!(arm.as_str(),"F"|"FM"|"KFM"|"KFRM"|"SF"|"D"|"SD"|"FD"|"SFD"|"H"|"HF"|"HFM"|"G"|"GFM"|"ZFM"),|j|((n/8)%2)^usize::from(j)==1);
+                let (cand,want_lib,want_k,want_z,want_m)=lab240_expect(&arm,period,n,phase);
                 assert_eq!(cand,u.candidate);
-                let extra=if cand{match arm.as_str(){"F"|"FM"|"KFM"|"KFRM"|"SF"|"ZFM"=>10,"D"|"SD"=>20,"FD"|"SFD"=>30,"H"=>40,"HF"|"HFM"=>50,"G"=>60,"GFM"=>70,_=>0}}else{0};
-                assert_eq!(rec.library,2+period+extra);
-                let want_k=period==0 && matches!(arm.as_str(),"K"|"KR"|"KM"|"KFM"|"KFRM");
+                assert_eq!(rec.library,want_lib);
+                if arm=="ZHFM" {assert_eq!((period,rec.library),(0,52),"ZHFM period/library mismatch frame {n}");}
                 assert_eq!(data.shared_k,want_k,"shared K mismatch frame {n}");
                 if want_k && matches!(arm.as_str(),"KR"|"KFRM") {assert_eq!(data.redraw,1,"forced redraw missed frame {n}");}
-                let want_z=matches!(arm.as_str(),"Z"|"ZR"|"ZFM");
                 let full_area=super::scene::leaf_scissor::SIDE*super::scene::leaf_scissor::SIDE;
                 assert!(!data.z_bad,"scissor receipt anomaly frame {n}");
                 if want_z {
@@ -906,7 +953,6 @@ fn lab240(){
                 z_area_sum+=u64::from(data.z_area);
                 z_area_max=z_area_max.max(data.z_area);
                 z_bad+=usize::from(data.z_bad);
-                let want_m=matches!(arm.as_str(),"M"|"SM"|"FM"|"KM"|"KFM"|"KFRM"|"HFM"|"GFM"|"ZFM");
                 assert!(data.skipped<=data.reflected && (!data.mirror_m || want_m) && (data.mirror_m || data.skipped==0),"mirror mismatch frame {n}");
                 if let Some(im)=picture{im.save();}
                 writeln!(file,"{n},{k},{time:.6},{period},{arm},{id},{x},{y},{z},{cx},{cy},{cz},{cpu:.5},{:.5},{},{},{},{},{},{count},{bytes},{},{},{},{},{},{},{},{},{}",
@@ -916,8 +962,39 @@ fn lab240(){
     });
     file.flush().unwrap();
     rt240::stop();
-    assert!(!rt240::mirror()&&!rt240::shadow()&&!rt240::shared_low()&&!rt240::force()&&!rt240::scissor()&&!rt240::scissor_force()&&rt240::route()==0);
+    assert!(!rt240::mirror()&&!rt240::shadow()&&!rt240::shared_low()&&!rt240::force()&&!rt240::scissor()&&!rt240::scissor_day_only()&&!rt240::scissor_force()&&rt240::route()==0);
     let z_status=if z_bad==0 {"OK"} else {"REJECTED"};
     eprintln!("Duo248Z arm={arm} rows={z_rows} used={z_used} noop={z_noop} hit={z_hit} clip={z_clip} full={z_full} area_sum={z_area_sum} area_max={z_area_max} bad={z_bad} refused=0 status={z_status}");
     eprintln!("Lab240 done Arc07 {arm} {id} {period}");
+}
+
+#[test]
+fn lab240_accepts_zhfm_clear_day_52_and_rejects_dusk_phase_or_wrong_route() {
+    use super::rt240;
+    for route in 0..4u8 {
+        let args = lab240_args("ZHFM", route, 0, None);
+        assert!(rt240::accepts(&args, true), "ZHFM route {route} day should be accepted");
+        assert!(!rt240::accepts(&args, false), "ZHFM must refuse non-trial launch");
+        assert_eq!(lab240_expect("ZHFM", 0, 0, None), (true, 52, false, true, true));
+        assert_eq!(lab240_expect("ZHFM", 0, 689, None), (true, 52, false, true, true));
+    }
+    // Dusk / sunset / night, phase mixing, and out-of-range route must all be refused.
+    for period in 1..4u8 {
+        assert!(!rt240::accepts(&lab240_args("ZHFM", 0, period, None), true), "period {period}");
+    }
+    for p in [0u8, 1] {
+        assert!(!rt240::accepts(&lab240_args("ZHFM", 0, 0, Some(p)), true), "phase {p}");
+    }
+    assert!(!rt240::accepts(&lab240_args("ZHFM", 4, 0, None), true));
+    // Existing control arms keep exact library and Z/M expectations (no cross-library drift).
+    assert_eq!(lab240_expect("A", 0, 0, None), (false, 2, false, false, false));
+    assert_eq!(lab240_expect("FM", 0, 0, None), (true, 12, false, false, true));
+    assert_eq!(lab240_expect("HFM", 0, 0, None), (true, 52, false, false, true));
+    assert_eq!(lab240_expect("HFM", 1, 0, None), (true, 53, false, false, true));
+    assert_eq!(lab240_expect("Z", 0, 0, None), (false, 2, false, true, false));
+    assert_eq!(lab240_expect("ZR", 0, 0, None), (false, 2, false, true, false));
+    assert_eq!(lab240_expect("ZFM", 0, 0, None), (true, 12, false, true, true));
+    assert_eq!(lab240_expect("ZFM", 1, 0, None), (true, 13, false, true, true));
+    assert!(rt240::accepts(&lab240_args("ZFM", 0, 1, None), true));
+    assert!(rt240::accepts(&lab240_args("HFM", 0, 1, None), true));
 }

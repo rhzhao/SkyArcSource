@@ -2,7 +2,7 @@
 use super::{phase242, pick240::Pick};
 use std::{cell::Cell, sync::{OnceLock, atomic::{AtomicBool, Ordering}}};
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Arm { A, S, M, SM, SR, K, KR, KM, KRM, Z, ZR, ZM }
+enum Arm { A, S, M, SM, SR, K, KR, KM, KRM, Z, ZR, ZM, ZHM }
 #[derive(Clone, Copy, Debug)]
 struct Config { name: &'static str, arm: Arm, library: Pick, phase: Option<u8>, route: u8, burst: u8, nora: bool }
 const OFF: Config = Config {name:"A", arm:Arm::A, library:Pick::A, phase:None, route:0, burst:0, nora:false};
@@ -25,8 +25,9 @@ const TERRAIN_ARMS: [(&str, Arm, Pick); 2] = [
     ("G",Arm::A,Pick::G), ("GFM",Arm::M,Pick::Gf),
 ];
 // 247: conservative sun-space scissor on Original A LeafKey (pure Rust; no phase242).
-const SCISSOR_ARMS: [(&str, Arm, Pick); 3] = [
-    ("Z",Arm::Z,Pick::A), ("ZR",Arm::ZR,Pick::A), ("ZFM",Arm::ZM,Pick::F),
+// 250: ZHFM adds clear-day-only RT Arc07 Nora 0..3 arm (Z scissor + M4 mirror + existing HFM library 52).
+const SCISSOR_ARMS: [(&str, Arm, Pick); 4] = [
+    ("Z",Arm::Z,Pick::A), ("ZR",Arm::ZR,Pick::A), ("ZFM",Arm::ZM,Pick::F), ("ZHFM",Arm::ZHM,Pick::Hf),
 ];
 impl Config {
     /// The set to build beside A. None for ordinary launches and for A S M SM SR without a phase.
@@ -72,7 +73,7 @@ fn parse(args:&[String], trial:bool)->Option<Config>{
         return Some(Config{name,arm,library,phase:None,route,burst,nora:mode.starts_with("nora")});
     }
     if let Some(&(name,arm,library))=SCISSOR_ARMS.iter().find(|a|a.0==wanted) {
-        if arm==Arm::ZM && !mode.starts_with("nora"){return None}
+        if matches!(arm,Arm::ZM|Arm::ZHM) && !mode.starts_with("nora"){return None}
         let route=match value("--route240")? {"0"=>0,"1"=>1,"2"=>2,"3"=>3,_=>return None};
         if route!=0 && !mode.starts_with("nora"){return None}
         let burst=if args.iter().any(|s|s=="--burst240") {
@@ -80,6 +81,14 @@ fn parse(args:&[String], trial:bool)->Option<Config>{
             match value("--burst240")? {"4"=>4,"8"=>8,_=>return None}
         } else {0};
         if args.iter().any(|s|s=="--phase242") {return None}
+        if arm==Arm::ZHM {
+            // ZHFM is strictly clear-day RT Arc07 Nora 0..3: require explicit --only-period 0
+            // (Trial::new defaults omitted --only-period to dusk=1) and reject degraded overrides.
+            if value("--only-period")!=Some("0") {return None}
+            if args.iter().any(|s|matches!(s.as_str(),"--only-shot"|"--photo-weather"|"--mist-test"|"--full-mirror")) {return None}
+            if args.iter().any(|s|s=="--quality") && value("--quality")!=Some("1") {return None}
+            if args.iter().any(|s|s=="--period") && value("--period")!=Some("0") {return None}
+        }
         return Some(Config{name,arm,library,phase:None,route,burst,nora:mode.starts_with("nora")});
     }
     let &(name,arm,library)=ARMS.iter().find(|a|a.0==wanted)?;
@@ -133,10 +142,14 @@ pub(super) fn shared_low()->bool{matches!(cfg().arm,Arm::K|Arm::KR|Arm::KM|Arm::
 pub(super) fn shadow()->bool{matches!(cfg().arm,Arm::S|Arm::SR|Arm::SM)}
 pub(super) fn force()->bool{matches!(cfg().arm,Arm::SR|Arm::KR|Arm::KRM)}
 /// M4 tile culling is enabled only on the 4 Nora/Stress240 Arc07 test routes.
-/// Z / ZR / ZFM: conservative sun-space scissor on Original A's LeafKey (disjoint from S/K).
-pub(super) fn scissor()->bool{matches!(cfg().arm,Arm::Z|Arm::ZR|Arm::ZM)}
+/// Z / ZR / ZFM / ZHFM: conservative sun-space scissor on Original A's LeafKey (disjoint from S/K).
+pub(super) fn scissor()->bool{matches!(cfg().arm,Arm::Z|Arm::ZR|Arm::ZM|Arm::ZHM)}
+/// ZHFM only: clear-day-only RT Arc07 gate using existing HFM library 52 (`Pick::Hf`).
+pub(super) fn scissor_day_only()->bool{matches!(cfg().arm,Arm::ZHM)}
 pub(super) fn scissor_force()->bool{matches!(cfg().arm,Arm::ZR)}
-pub(super) fn mirror()->bool{cfg().nora && matches!(cfg().arm,Arm::M|Arm::SM|Arm::KM|Arm::KRM|Arm::ZM)}
+pub(super) fn mirror()->bool{cfg().nora && matches!(cfg().arm,Arm::M|Arm::SM|Arm::KM|Arm::KRM|Arm::ZM|Arm::ZHM)}
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn accepts(args:&[String], trial:bool)->bool{parse(args,trial).is_some()}
 pub(super) fn route()->u8{cfg().route}
 pub(super) fn burst()->usize{cfg().burst as usize}
 pub(super) fn label(i:usize)->&'static str{
@@ -400,7 +413,7 @@ mod tests {
         assert_eq!([ZMode::Off as u8,ZMode::NoUpdate as u8,ZMode::CacheHit as u8,ZMode::Clipped as u8,ZMode::FullFallback as u8],[0,1,2,3,4]);
         let sig=|name:&str|{
             let c=get(&format!("--duo nora-fixed --arm240 {name} --route240 0"),true).unwrap();
-            (c.arm,c.library,matches!(c.arm,Arm::Z|Arm::ZR|Arm::ZM),matches!(c.arm,Arm::ZR),c.nora && matches!(c.arm,Arm::M|Arm::SM|Arm::KM|Arm::KRM|Arm::ZM))
+            (c.arm,c.library,matches!(c.arm,Arm::Z|Arm::ZR|Arm::ZM|Arm::ZHM),matches!(c.arm,Arm::ZR),c.nora && matches!(c.arm,Arm::M|Arm::SM|Arm::KM|Arm::KRM|Arm::ZM|Arm::ZHM))
         };
         let (sz,szr,szfm)=(sig("Z"),sig("ZR"),sig("ZFM"));
         assert_eq!(sz,(Arm::Z,Pick::A,true,false,false));
@@ -411,5 +424,56 @@ mod tests {
             let (_,_,is_z,is_zr,_)=sig(name);
             assert!(!is_z && !is_zr,"non-Z arm {name} leaked into scissor");
         }
+    }
+    #[test]fn zhfm_clear_day_only_entries_isolation_and_library_52(){
+        for mode in ["nora","nora-fixed","nora-photos","nora-stages"] {
+            for route in 0..4u8 {
+                let c=get(&format!("--quality 1 --duo {mode} --only-period 0 --arm240 ZHFM --route240 {route}"),true).unwrap();
+                assert_eq!((c.name,c.arm,c.library,c.phase,c.route,c.burst,c.nora),("ZHFM",Arm::ZHM,Pick::Hf,None,route,0,true));
+                assert_eq!(c.second(),Some(Pick::Hf));
+                assert_eq!((c.drawn(false),c.drawn(true)),(true,true));
+                assert_eq!(phase242::number(c.library,false),52);
+                assert!(matches!(c.arm,Arm::Z|Arm::ZR|Arm::ZM|Arm::ZHM));
+                assert!(c.arm==Arm::ZHM);
+                assert!(!matches!(c.arm,Arm::ZR|Arm::S|Arm::SR|Arm::SM|Arm::K|Arm::KR|Arm::KM|Arm::KRM));
+                assert!(c.nora && matches!(c.arm,Arm::M|Arm::SM|Arm::KM|Arm::KRM|Arm::ZM|Arm::ZHM));
+            }
+        }
+        assert_eq!(get("--duo nora-photos --only-period 0 --arm240 ZHFM --route240 2 --burst240 4",true).unwrap().burst,4);
+        assert_eq!(get("--duo nora-photos --only-period 0 --arm240 ZHFM --route240 3 --burst240 8",true).unwrap().burst,8);
+        assert!(get("--duo nora-fixed --only-period 0 --arm240 ZHFM --route240 0 --burst240 4",true).is_none());
+        assert!(get("--duo nora-photos --only-period 0 --arm240 ZHFM --route240 0 --burst240 2",true).is_none());
+        // Non-trial / ordinary launch must be rejected.
+        assert!(get("--duo nora-fixed --only-period 0 --arm240 ZHFM --route240 0",false).is_none());
+        // Missing --only-period (Trial::new defaults to dusk=1) and non-day periods must be rejected.
+        assert!(get("--duo nora-fixed --arm240 ZHFM --route240 0",true).is_none());
+        for bad_period in ["--only-period 1","--only-period 2","--only-period 3","--only-period 00","--only-period -1","--only-period=0","--only-period 0 --only-period 0","--only-period 0 --only-period 1"] {
+            assert!(get(&format!("--duo nora-fixed --arm240 ZHFM --route240 0 {bad_period}"),true).is_none(),"{bad_period}");
+        }
+        // Non-nora modes and out-of-range routes must be rejected.
+        for mode in ["timing","photos","stages","city","check","shock","airframe"] {
+            assert!(get(&format!("--duo {mode} --only-period 0 --arm240 ZHFM --route240 0"),true).is_none(),"{mode}");
+        }
+        for bad_route in ["4","-1","00"] {
+            assert!(get(&format!("--duo nora-fixed --only-period 0 --arm240 ZHFM --route240 {bad_route}"),true).is_none(),"{bad_route}");
+        }
+        // Phase mixing, non-RT, non-Arc07, and degraded overrides must be rejected.
+        for bad in ["--phase242 0","--phase242 1","--rt-off","--arc49","--drone","--experiment218 C","--verify","--verify-tour","--quality 0","--quality 2","--quality 1 --quality 1","--period 1","--period 2","--period 3","--only-shot 1","--photo-weather 1","--mist-test clear","--full-mirror","--ghost240 x","--lib242 HF"] {
+            assert!(get(&format!("--duo nora-fixed --only-period 0 --arm240 ZHFM --route240 0 {bad}"),true).is_none(),"{bad}");
+        }
+        // Wrong-case, wrong-generation, or cross-library arm names must be rejected.
+        for bad in ["zhfm","Zhfm","ZHF","ZHR","ZH","ZHM","ZHRM","ZHFMR","ZRHF","ZRHFM","ZFHM","HZFM","HZM","ZGFM","ZG","ZKFM","KZHFM","SZHFM","ZHFM2","ZFMH"] {
+            assert!(get(&format!("--duo nora-fixed --only-period 0 --arm240 {bad} --route240 0"),true).is_none(),"{bad}");
+        }
+        // All 4 Z-family arms stay pairwise distinct and existing control arms stay intact.
+        let szhfm=get("--duo nora-fixed --only-period 0 --arm240 ZHFM --route240 0",true).unwrap();
+        let szfm=get("--duo nora-fixed --arm240 ZFM --route240 0",true).unwrap();
+        let shfm=get("--duo nora-fixed --arm240 HFM --route240 0",true).unwrap();
+        assert_eq!((szfm.arm,szfm.library),(Arm::ZM,Pick::F));
+        assert_eq!((shfm.arm,shfm.library),(Arm::M,Pick::Hf));
+        assert_ne!(szhfm.arm,szfm.arm);
+        assert_ne!(szhfm.library,szfm.library);
+        assert_ne!(szhfm.arm,shfm.arm);
+        assert_eq!(szhfm.library,shfm.library);
     }
 }

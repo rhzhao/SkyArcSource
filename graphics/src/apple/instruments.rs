@@ -1,7 +1,7 @@
 //! Rasterize periodic instrument updates off the event thread. At most one
 //! job outstanding, no queue of stale telemetry. Navigation, layout changes,
 //! pauses and any controls affecting hit testing are still synchronous.
-use super::{ui, Hit, Ui};
+use super::{cover::Cover, ui, Hit, Ui};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError};
 
 struct Request {
@@ -12,6 +12,7 @@ struct Request {
 pub struct Bitmap {
     pub size: [u32; 2],
     pub data: Vec<u8>,
+    pub cover: Cover,
     pub hits: Vec<Hit>,
 }
 #[derive(Default)]
@@ -30,13 +31,14 @@ impl Painter {
                 while let Ok(req) = tasks.recv() {
                     let [w, h] = req.size;
                     // Each worker owns its CoreGraphics context and fonts.
-                    let (data, hits) = objc::rc::autoreleasepool(|| {
-                        ui::paint(&req.state, w as usize, h as usize, req.scale)
+                    let (data, hits, cover) = objc::rc::autoreleasepool(|| {
+                        ui::paint_covered(&req.state, w as usize, h as usize, req.scale)
                     });
                     if reply
                         .send(Bitmap {
                             size: req.size,
                             data,
+                            cover,
                             hits,
                         })
                         .is_err()
