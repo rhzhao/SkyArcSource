@@ -1,0 +1,336 @@
+//! A fixed-step simulation with no browser, platform or GPU dependencies.
+#![forbid(unsafe_code)]
+mod assist;
+mod input;
+pub mod sea;
+use assist::{length, smooth, unit, Quat, Turn, Vec3};
+pub use input::{Event, PilotInput};
+use input::{Keyboard, Throttle};
+use sky_aero::{Aircraft, Command, Result};
+pub use sky_aero::{Launch, Snapshot, DT, HZ};
+
+pub const FUEL: [f32; 3] = [0.25, 4500. / 8200., 1.];
+pub const WIDTH: usize = 96;
+#[derive(Clone, Copy)]
+pub struct Start {
+    pub launch: Launch,
+    pub lever: f64,
+    pub assisted: bool,
+    pub approach: bool,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum End {
+    Flying = 0,
+    Water = 1,
+    Outside = 2,
+    Ground = 3,
+    HardLanding = 4,
+    Landed = 5,
+}
+#[derive(Clone, Copy)]
+pub struct Frame {
+    pub tick: u32,
+    pub state: Snapshot,
+    pub extra: [f64; 20],
+    pub end: End,
+}
+impl Frame {
+    pub fn channels(&self) -> [f64; WIDTH] {
+        std::array::from_fn(|i| {
+            if i < 76 {
+                self.state[i] as f64
+            } else {
+                self.extra[i - 76]
+            }
+        })
+    }
+}
+fn velocities(s: &Snapshot) -> Vec3 {
+    [s[3] as f64, s[4] as f64, s[5] as f64]
+}
+fn orientation(s: &Snapshot) -> Quat {
+    unit(std::array::from_fn(|i| s[9 + i] as f64))
+}
+fn flag(v: bool) -> f64 {
+    u8::from(v).into()
+}
+
+pub struct Flight {
+    plane: Aircraft,
+    state: Snapshot,
+    tick: u32,
+    assisted: bool,
+    sas: bool,
+    gear: bool,
+    gear_auto: bool,
+    grounded: bool,
+    hold: bool,
+    lever: Throttle,
+    keys: Keyboard,
+    turn: Turn,
+    bank: f64,
+    heading: f64,
+    end: End,
+    touchdown: bool,
+    rollout: f64,
+    air_time: f64,
+    took_off: bool,
+}
+impl Flight {
+    pub fn new(start: Start) -> Result<Self> {
+        let l = start.launch;
+        if !(0.0..=1.2).contains(&start.lever) {
+            return Err("invalid throttle");
+        }
+        let mut plane = Aircraft::with_ground(l, Some(sky_world::query))?;
+        let mut state = plane.snapshot()?;
+        if start.approach {
+            state[4] = -2.6;
+            state[9] = 0.019_f64.sin() as f32;
+            state[12] = 0.019_f64.cos() as f32;
+            state[13] = 1.;
+            state[14] = 0.155;
+            plane.set_body(&state)?;
+        }
+        let mut lever = Throttle::default();
+        lever.set(start.lever);
+        Ok(Self {
+            plane,
+            state,
+            tick: 0,
+            assisted: start.assisted,
+            sas: true,
+            grounded: l.grounded,
+            hold: false,
+            gear: l.grounded || start.approach,
+            gear_auto: false,
+            lever,
+            keys: Keyboard::default(),
+            turn: Turn::default(),
+            bank: 0.,
+            heading: (l.heading_deg as f64).to_radians(),
+            end: End::Flying,
+            touchdown: false,
+            rollout: 0.,
+            air_time: 0.,
+            took_off: !l.grounded,
+        })
+    }
+    fn set_hold(&mut self, on: bool) {
+        if on && (self.grounded || self.state[59] != 0. || self.state[60] != 0.) {
+            return;
+        }
+        self.plane.hold(on);
+        self.hold = on;
+        self.lever.set(self.lever.lever);
+    }
+    fn pilot_event(&mut self, e: Event, agl: f64) -> Result<()> {
+        match e {
+            Event::GearUp if !self.grounded && agl >= 4. => {
+                self.gear = false;
+                self.gear_auto = false;
+            }
+            Event::GearDown => {
+                self.gear = true;
+                self.gear_auto = false;
+            }
+            Event::GearAuto => self.gear_auto = true,
+            Event::ToggleHold => self.set_hold(!self.hold),
+            Event::ToggleBoost => {
+                if self.hold {
+                    self.set_hold(false);
+                }
+                self.lever.set(if self.lever.lever > 1. { 1. } else { 1.2 });
+            }
+            Event::ToggleSas => self.sas = !self.sas,
+            Event::Fuel(i) => {
+                self.plane
+                    .fuel(*FUEL.get(i as usize).ok_or("unknown fuel preset")?)?;
+            }
+            Event::Temperature(t) => self.plane.temperature(t.into())?,
+            _ => {}
+        }
+        Ok(())
+    }
+    pub fn step(&mut self, input: PilotInput) -> Result<Frame> {
+        if self.end != End::Flying {
+            return Err("simulation already ended");
+        }
+        if !input.axes.iter().all(|v| (-1.0..=1.0).contains(v))
+            || !input.keys.iter().all(|v| (-1..=1).contains(v))
+            || !input.throttle_rate.is_finite()
+        {
+            return Err("invalid pilot input");
+        }
+        let above =
+            self.state[1] as f64 - sky_world::floor(self.state[0] as f64, self.state[2] as f64);
+        self.pilot_event(input.event, above)?;
+        let [pitch, roll, yaw] = self.keys.sample(input);
+        if input.throttle_rate != 0. && self.hold {
+            self.set_hold(false);
+        }
+        self.lever.advance(input.throttle_rate);
+        let speed = length(velocities(&self.state));
+        if self.gear_auto {
+            if above > 85. {
+                self.gear = false;
+            }
+            if above < 65. && (speed < 135. || runway(&self.state)) {
+                self.gear = true;
+            }
+        }
+        let was_ground = self.grounded;
+        let prev_vy = self.state[4];
+        let near = 8. + 52. * self.state[13] as f64;
+        let air = if was_ground || !self.assisted {
+            0.
+        } else {
+            smooth(near, near + 24., above)
+        };
+        let density = if pitch != 0. && air > 0. {
+            self.plane.density(self.state[1]) as f64
+        } else {
+            0.
+        };
+        let (cmd, extra) = assist::pitch_command(pitch, speed, density, air, self.sas);
+        let mut state = self.plane.step(Command {
+            pitch: cmd as f32,
+            roll: roll as f32,
+            yaw: yaw as f32,
+            throttle: self.lever.command(),
+            gear: self.gear,
+            sas: self.sas,
+            air_brake: input.air_brake,
+            wheel_brake: input.wheel_brake,
+            smooth_trim: self.assisted,
+        })?;
+        let mut extra_g = 0.;
+        self.grounded = state[27] != 0.;
+        let scale = if self.grounded { 0. } else { air };
+        if let Some(corrected) = self.turn.update(
+            extra,
+            yaw,
+            scale,
+            self.state[46] as f64,
+            orientation(&state),
+            velocities(&state),
+        ) {
+            state[3..6].copy_from_slice(&corrected.velocity.map(|v| v as f32));
+            state[9..13].copy_from_slice(&corrected.q.map(|v| v as f32));
+            self.plane.apply_motion(&state)?;
+            extra_g = corrected.extra_g;
+        }
+        self.hold = state[63] != 0.;
+        if self.hold {
+            self.lever.follow(state[47] as f64);
+            if self.grounded || state[59] != 0. || state[60] != 0. {
+                self.set_hold(false);
+                state = self.plane.snapshot()?
+            }
+        }
+        let q = orientation(&state);
+        let [x, y, z, w] = q;
+        let fx = -2. * (x * z + y * w);
+        let fy = 2. * (x * w - y * z);
+        let fz = 2. * (x * x + y * y) - 1.;
+        if fx * fx + fz * fz > 1e-8 {
+            self.heading = fx.atan2(-fz);
+            self.bank = (-2. * (x * y + z * w)).atan2(1. - 2. * (x * x + z * z));
+        }
+        let v = velocities(&state);
+        let speed = length(v);
+        let (px, pz) = (state[0] as f64, state[2] as f64);
+        let bed = sky_world::ground(px, pz);
+        let agl = state[1] as f64 - bed.max(sky_world::water(px, pz));
+        self.state = state;
+        self.tick += 1;
+        self.check_contact(q, agl, was_ground, prev_vy, speed);
+        let [power, left, right, slip, kick] = sea::flow(
+            state[1] as f64,
+            v,
+            q,
+            if self.end == End::Flying { bed } else { 0. },
+        );
+        let extra = [
+            self.lever.lever,
+            cmd,
+            extra_g,
+            state[6] as f64 + self.turn.rate[0] * scale,
+            state[7] as f64 + self.turn.rate[1] * scale,
+            state[8] as f64,
+            speed,
+            agl,
+            self.bank,
+            fy.clamp(-1., 1.).asin(),
+            self.heading,
+            roll,
+            flag(self.gear),
+            flag(self.sas),
+            power,
+            left,
+            right,
+            slip,
+            kick,
+            self.end as u8 as f64,
+        ];
+        if !extra.iter().all(|v| v.is_finite()) {
+            return Err("non-finite simulation state");
+        }
+        Ok(Frame {
+            tick: self.tick,
+            state,
+            extra,
+            end: self.end,
+        })
+    }
+    fn check_contact(&mut self, q: Quat, agl: f64, was_ground: bool, vy: f32, speed: f64) {
+        let s = &self.state;
+        let on_strip = runway(s);
+        if s[0].abs().max(s[2].abs()) > 15400. {
+            self.end = End::Outside;
+            return;
+        }
+        let xyz = [s[0] as f64, s[1] as f64, s[2] as f64];
+        if let Some(water) = sea::contact(xyz, agl, q) {
+            self.end = if water { End::Water } else { End::Ground };
+            return;
+        }
+        if self.grounded && !on_strip {
+            self.end =
+                if sky_world::ground(xyz[0], xyz[2]) <= sky_world::water(xyz[0], xyz[2]) + 0.001 {
+                    End::Water
+                } else {
+                    End::Ground
+                };
+            return;
+        }
+        if self.grounded {
+            if !was_ground && self.took_off {
+                if s[13] < 0.96 || self.bank.abs() > 0.22 || vy < -7.6 {
+                    self.end = End::HardLanding;
+                    return;
+                }
+                self.touchdown = true;
+            }
+            self.air_time = 0.;
+            if self.touchdown {
+                self.rollout += DT;
+                if speed < 1.5 && self.rollout > 1. {
+                    self.end = End::Landed;
+                }
+            }
+        } else {
+            self.air_time += DT;
+            if agl > 3. {
+                self.took_off = true;
+            }
+            if self.air_time > 0.5 {
+                self.touchdown = false;
+                self.rollout = 0.;
+            }
+        }
+    }
+}
+fn runway(s: &Snapshot) -> bool {
+    (s[0] - 1160.).abs() <= 59. && (s[2] - 6200.).abs() <= 1630.
+}
