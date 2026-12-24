@@ -442,15 +442,13 @@ struct Geometry {
     facade: bool,
     pure35: Box<[bool]>,
     above_water: MirrorFlags,
-    stems: crowns::Stems,
+    stems: Vec<[f32; 4]>,
     v: w::Buffer,
     i: w::Buffer,
     index_format: w::IndexFormat,
     len: u32,
     cut: u32,
     glass_start: u32,
-    /// What a streamed tile was charged on admission, returned on eviction.
-    charge: u64,
     casters: Range<u32>,
 
     occ: Vec<[f32; 6]>,
@@ -486,7 +484,7 @@ impl Geometry {
             array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX)
         };
         let stems = crowns::stems(&m);
-        let small = Self::small_indices(&m);
+        let small = m.vertices.len() <= 65536;
         drop(m.vertices);
         let (i, index_format) = if small {
             (
@@ -510,18 +508,12 @@ impl Geometry {
             len: m.indices.len() as u32,
             cut: m.cut,
             glass_start: m.glass_start,
-            charge: 0,
             casters: m.casters,
             occ,
 
             tiles: m.tiles,
             scenery: m.scenery,
         }
-    }
-    /// Matches Dev235 `<= 65536` except when index 65535 (Metal's u16 restart marker) is used.
-    fn small_indices(m: &Mesh) -> bool {
-        m.vertices.len() < 65536
-            || (m.vertices.len() == 65536 && m.indices.iter().all(|&i| i < 65535))
     }
     fn bind(&self, p: &mut w::RenderPass) {
         p.set_vertex_buffer(0, self.v.slice(..));
@@ -658,8 +650,6 @@ pub struct Renderer {
     vessels: Vec<world::vessels::Vessel>,
     solar_pipe: w::RenderPipeline,
     shadow_cell: std::cell::Cell<Option<(i32, i32, TimeOfDay)>>,
-    #[cfg(debug_assertions)]
-    omit_twilight: bool,
     weather: w::TextureView,
     shadow_layout: w::BindGroupLayout,
     compare: w::Sampler,
@@ -885,62 +875,6 @@ fn weather_target(
     );
     (weather, group)
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TwilightPolicy {
-    PublicApi,
-    DevFlight(TimeOfDay),
-}
-impl TwilightPolicy {
-    fn omit_twilight(self) -> bool {
-        matches!(self, Self::DevFlight(TimeOfDay::Day | TimeOfDay::Dusk))
-    }
-}
-/// Dedicated single-period Dev flight wrapper: omits the 18 MiB `twilight_map` on
-/// Day/Dusk and pins every `draw` to its construction period (zero per-frame check).
-#[doc(hidden)]
-pub struct FlightRenderer {
-    renderer: Renderer,
-    period: TimeOfDay,
-}
-impl FlightRenderer {
-    pub fn new(gpu: &Gpu, size: [u32; 2], samples: u32, period: TimeOfDay, drone: bool) -> Self {
-        Self {
-            renderer: Renderer::for_single_period_flight(gpu, size, samples, period, drone),
-            period,
-        }
-    }
-    fn pin_settings(period: TimeOfDay, mut settings: Settings) -> Settings {
-        settings.time_of_day = period;
-        settings
-    }
-    pub fn resize(&mut self, gpu: &Gpu, size: [u32; 2]) {
-        self.renderer.resize(gpu, size);
-    }
-    pub fn prime_view(&self, gpu: &Gpu, session: &Session, camera: u8) {
-        self.renderer.prime_view(gpu, session, camera);
-    }
-    pub fn stats(&self) -> String {
-        self.renderer.stats()
-    }
-    pub fn draw(
-        &self,
-        gpu: &Gpu,
-        encoder: &mut w::CommandEncoder,
-        output: &w::TextureView,
-        session: &Session,
-        settings: Settings,
-        overlay: Option<(&crate::hud::Hud, u32)>,
-    ) {
-        self.renderer.draw(
-            gpu,
-            encoder,
-            output,
-            session,
-            Self::pin_settings(self.period, settings),
-            overlay,
-        );
-    }
-}
 impl Renderer {
     pub fn new(gpu: &Gpu, size: [u32; 2], samples: u32) -> Self {
         Self::build(gpu, size, samples, world::lighting::Bake::Survey, false,None)
@@ -953,22 +887,10 @@ impl Renderer {
     pub fn for_vehicle(gpu: &Gpu, size: [u32; 2], samples: u32, period: TimeOfDay, drone: bool) -> Self {
         Self::build(gpu, size, samples, period.bake(), drone,None)
     }
-    pub(crate) fn for_single_period_flight(
-        gpu: &Gpu,
-        size: [u32; 2],
-        samples: u32,
-        period: TimeOfDay,
-        drone: bool,
-    ) -> Self {
-        Self::build_with(gpu, size, samples, period.bake(), drone, None, TwilightPolicy::DevFlight(period))
-    }
     pub(crate) fn atlas(gpu:&Gpu,size:[u32;2],period:TimeOfDay)->Self{
         Self::build(gpu,size,1,period.bake(),false,Some(127))
     }
-    fn build(gpu: &Gpu, size: [u32; 2], samples: u32, bake: world::lighting::Bake, drone: bool, atlas:Option<u8>) -> Self {
-        Self::build_with(gpu, size, samples, bake, drone, atlas, TwilightPolicy::PublicApi)
-    }
-    fn build_with(gpu: &Gpu, size: [u32; 2], samples: u32, bake: world::lighting::Bake, _drone: bool, atlas:Option<u8>, twilight_policy: TwilightPolicy) -> Self {
+    fn build(gpu: &Gpu, size: [u32; 2], samples: u32, bake: world::lighting::Bake, _drone: bool, atlas:Option<u8>) -> Self {
         let night_only = bake == world::lighting::Bake::Night;
         let d = &gpu.device;
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
@@ -1103,17 +1025,12 @@ impl Renderer {
                 tex(w::TextureSampleType::Float { filterable: true }),
             ],
         );
-        let omit_twilight = twilight_policy.omit_twilight();
-        let twilight = if omit_twilight {
-            bytes_map(gpu, 1, w::TextureFormat::Rg8Unorm, &[0; 2])
-        } else {
-            bytes_map(
-                gpu,
-                world::lighting::CLOUD_SIDE,
-                w::TextureFormat::Rg8Unorm,
-                world::lighting::CLOUDS,
-            )
-        };
+        let twilight = bytes_map(
+            gpu,
+            world::lighting::CLOUD_SIDE,
+            w::TextureFormat::Rg8Unorm,
+            world::lighting::CLOUDS,
+        );
         let shared = SceneBindings {
             base,
             map,
@@ -1477,8 +1394,6 @@ impl Renderer {
             vessel_pipe: pipe("vessel_vs", "", &survey, false),
             vessels,
             shadow_cell: std::cell::Cell::new(None),
-            #[cfg(debug_assertions)]
-            omit_twilight,
             solar_pipe: pipe("sky_vs", "solar_depth", &[], false),
             plume_pipe,
             crest_pipe,
@@ -1725,11 +1640,6 @@ impl Renderer {
             self.terrain.borrow_mut().advance(&gpu.device, &self.land.tiles, focus, drift, false);
         }
         let terrain = self.terrain.borrow();
-        #[cfg(debug_assertions)]
-        assert!(
-            !self.omit_twilight || settings.time_of_day != TimeOfDay::Sunset,
-            "single-period Day/Dusk flight renderer omits twilight_map and cannot draw Sunset"
-        );
         let night = settings.time_of_day == TimeOfDay::Night;
         let direct = settings.time_of_day.direct_sun();
         real239::STREAM.set(stream239.elapsed().as_secs_f64()*1e3);
@@ -2120,11 +2030,13 @@ impl Renderer {
                     |t| {
                         in_view(&reflection_planes, t)
                             && near_enough(t, 0.18)
-                            && !taps.as_mut().is_some_and(|c| {
-                                mirror_taps::slot(&page.scenery, t)
-                                    .and_then(|i| page.occ.get(i))
-                                    .is_some_and(|b| c.unread(b))
-                            })
+                            && !(t.far.end.saturating_sub(t.far.start)
+                                >= mirror_taps::MIN_CULL_INDICES
+                                && taps.as_mut().is_some_and(|c| {
+                                    mirror_taps::slot(&page.scenery, t)
+                                        .and_then(|i| page.occ.get(i))
+                                        .is_some_and(|b| c.unread(b))
+                                }))
                     },
                 );
             }
@@ -2473,61 +2385,6 @@ mod static_upload_tests {
             let v = ((1. - q.y) * 480.) as u32;
             assert!((x..x + w).contains(&u) && (y..y + h).contains(&v));
         }
-    }
-    #[test]
-    fn residence4_public_api_counterexample_always_keeps_full_twilight_map() {
-        // Counter-example: Capture::for_period(Day) / Renderer::for_period(Day) /
-        // Renderer::for_vehicle(Day) / Renderer::new / Renderer::atlas / Renderer::build
-        // all route through TwilightPolicy::PublicApi and MUST keep the full 3072^2 map
-        // so drawing Sunset settings afterwards never panics or drops twilight clouds.
-        assert!(!TwilightPolicy::PublicApi.omit_twilight());
-        assert_eq!(
-            world::lighting::CLOUDS.len(),
-            (world::lighting::CLOUD_SIDE as usize) * (world::lighting::CLOUD_SIDE as usize) * 2
-        );
-    }
-    #[test]
-    fn residence4_dev_flight_policy_omits_only_day_and_dusk_and_pins_period() {
-        assert!(TwilightPolicy::DevFlight(TimeOfDay::Day).omit_twilight());
-        assert!(TwilightPolicy::DevFlight(TimeOfDay::Dusk).omit_twilight());
-        assert!(!TwilightPolicy::DevFlight(TimeOfDay::Sunset).omit_twilight());
-        assert!(!TwilightPolicy::DevFlight(TimeOfDay::Night).omit_twilight());
-
-        for period in [
-            TimeOfDay::Day,
-            TimeOfDay::Dusk,
-            TimeOfDay::Sunset,
-            TimeOfDay::Night,
-        ] {
-            let look = period.look();
-            let afterglow = look.purple_sky > 0.5 && look.intensity <= 0.;
-            assert_eq!(afterglow, period == TimeOfDay::Sunset);
-            if TwilightPolicy::DevFlight(period).omit_twilight() {
-                assert!(!afterglow);
-                assert!(period.direct_sun());
-                assert_eq!(look.purple_sky, 0.);
-                assert_ne!(period.bake(), world::lighting::Bake::Night);
-            }
-        }
-
-        // Even if Sunset settings are passed to a Day/Dusk FlightRenderer, draw pins
-        // settings.time_of_day to the construction period so afterglow() cannot fire.
-        let rogue = Settings {
-            time_of_day: TimeOfDay::Sunset,
-            ..Default::default()
-        };
-        assert_eq!(
-            FlightRenderer::pin_settings(TimeOfDay::Day, rogue).time_of_day,
-            TimeOfDay::Day
-        );
-        assert_eq!(
-            FlightRenderer::pin_settings(TimeOfDay::Dusk, rogue).time_of_day,
-            TimeOfDay::Dusk
-        );
-        assert_eq!(
-            FlightRenderer::pin_settings(TimeOfDay::Sunset, Settings::default()).time_of_day,
-            TimeOfDay::Sunset
-        );
     }
     #[test]
     fn merged_draws_preserve_an_invisible_gap() {

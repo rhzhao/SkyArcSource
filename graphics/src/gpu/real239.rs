@@ -131,7 +131,7 @@ fn build(gpu: &Gpu, size: [u32; 2], period: TimeOfDay) -> Renderer {
             }
             true
         });
-        let renderer = Renderer::for_single_period_flight(gpu, size, 1, period, false);
+        let renderer = Renderer::for_period(gpu, size, 1, period);
         drop(done);
         assert!(
             uploads.join().unwrap(),

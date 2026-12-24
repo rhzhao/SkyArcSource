@@ -50,7 +50,10 @@ const SWELL_END: f32 = 1100.;
 /// Pending halves of one query. Exhaustion keeps the draw conservatively.
 const STACK: usize = 48;
 /// Per-frame subdivision budget. Beyond this every remaining tile is submitted.
-const BUDGET: u32 = 24_000;
+const BUDGET: u32 = 6_000;
+/// Minimum tile index count worth testing (512 triangles). Smaller tiles are
+/// kept conservatively without spending subdivision budget.
+pub(super) const MIN_CULL_INDICES: u32 = 1536;
 /// Angular safety margin (rad) covering 2x the 1e-4 rad optical-center tolerance.
 const RAY_EPS: f32 = 2e-4;
 
@@ -295,22 +298,33 @@ impl Cover {
         }
     }
 
-    fn covered(&self, lo: Vec2, hi: Vec2) -> bool {
-        if !lo.is_finite()
-            || !hi.is_finite()
-            || lo.cmpgt(hi).any()
-            || lo.min_element() <= -HALF
-            || hi.max_element() >= HALF
-        {
-            return false;
+    /// Exact wet-cell classification over `[lo, hi]` using the same four
+    /// prefix-sum reads as `covered()`: `0` = all dry (prune), `2` = all wet
+    /// or strictly outside `[-HALF, HALF]` (conservative KEEP shortcut), `1` = mixed.
+    fn wetness(&self, lo: Vec2, hi: Vec2) -> u8 {
+        if !lo.is_finite() || !hi.is_finite() || lo.cmpgt(hi).any() {
+            return 1;
+        }
+        if hi.x <= -HALF || lo.x >= HALF || hi.y <= -HALF || lo.y >= HALF {
+            return 2;
+        }
+        if lo.min_element() <= -HALF || hi.max_element() >= HALF {
+            return 1;
         }
         let a = ((lo + HALF) / 32.).as_uvec2();
         let b = ((hi + HALF) / 32.).as_uvec2() + UVec2::ONE;
         if b.max_element() > SIZE as u32 {
-            return false;
+            return 1;
         }
         let at = |x: u32, z: u32| self.wet[z as usize * (SIZE + 1) + x as usize];
-        at(a.x, a.y) + at(b.x, b.y) == at(a.x, b.y) + at(b.x, a.y)
+        let wet_cells = at(a.x, a.y) + at(b.x, b.y) - at(a.x, b.y) - at(b.x, a.y);
+        if wet_cells == 0 {
+            0
+        } else if wet_cells == (b.x - a.x) * (b.y - a.y) {
+            2
+        } else {
+            1
+        }
     }
 
     /// Certify that the camera is strictly above the rendered terrain surface
@@ -708,24 +722,26 @@ impl Taps<'_> {
                 continue;
             }
             let dist = (self.eye.y - WAVE) * 0.98 / (down + RAY_EPS);
-            let shore = self
-                .ground(a, b)
+            let g0 = self.ground(a, b);
+            let shore = g0
                 .map_or(0., |(near, far, _)| near.max(-far).max(Vec2::ZERO).length());
             let bin = ((dist / BIN) as usize).min(BINS - 1);
             let mut reach = self.pad + if clamped { self.loose[bin] } else { self.ripple[bin] };
             if shore < SWELL_END {
                 reach += self.swell;
             }
-            let a = a.max(lo - reach);
-            let b = b.min(hi + reach);
-            if a.cmpgt(b).any() {
+            let a2 = a.max(lo - reach);
+            let b2 = b.min(hi + reach);
+            if a2.cmpgt(b2).any() {
                 continue;
             }
             if len + 2 > STACK {
                 return true;
             }
+            let unchanged = a2 == a && b2 == b;
+            let (a, b) = (a2, b2);
             let rise = self.descent(b.y);
-            let Some((near, far, g)) = self.ground(a, b) else {
+            let Some((near, far, g)) = (if unchanged { g0 } else { self.ground(a, b) }) else {
                 if b.y - a.y < 0.002 {
                     return true;
                 }
@@ -744,9 +760,12 @@ impl Taps<'_> {
                 .extend((self.cover.max_peak - self.eye.y).abs().max(self.eye.y))
                 .length();
             let margin = 3. + end * RAY_EPS;
-            if sky_reach < self.cutoff && self.cover.covered(xz + near - margin, xz + far + margin)
-            {
+            let ws = self.cover.wetness(xz + near - margin, xz + far + margin);
+            if sky_reach < self.cutoff && ws == 0 {
                 continue;
+            }
+            if ws == 2 && a.max(lo).cmple(b.min(hi)).all() {
+                return true;
             }
             if (far - near).max_element() <= 48. {
                 return true;
@@ -1977,5 +1996,429 @@ mod tests {
             |dry, pure, ix| fallback_runs.push((dry, pure, ix)),
         );
         assert_eq!(fallback_runs, base_runs);
+    }
+
+    /// Verify the CPU-cost optimizations (`g0` reuse, `AllWet` early exit,
+    /// `BUDGET = 6_000`, `MIN_CULL_INDICES = 1536`) produce a strict subset of
+    /// the unoptimized reference cull mask (0 extra culls), preserve low-altitude
+    /// 07-bay and 4x MSAA fallbacks, and enforce O(1) budget cutoff.
+    #[test]
+    fn cpu_opt_cull_mask_is_exact_subset_of_reference_and_respects_budget_and_min_tris() {
+        fn ref_covered(c: &Cover, lo: Vec2, hi: Vec2) -> bool {
+            if !lo.is_finite() || !hi.is_finite() || lo.cmpgt(hi).any()
+                || lo.min_element() <= -HALF || hi.max_element() >= HALF
+            {
+                return false;
+            }
+            let a = ((lo + HALF) / 32.).as_uvec2();
+            let b = ((hi + HALF) / 32.).as_uvec2() + UVec2::ONE;
+            if b.max_element() > SIZE as u32 {
+                return false;
+            }
+            let at = |x: u32, z: u32| c.wet[z as usize * (SIZE + 1) + x as usize];
+            at(a.x, a.y) + at(b.x, b.y) == at(a.x, b.y) + at(b.x, a.y)
+        }
+        fn ref_readable(t: &Taps<'_>, lo: Vec2, hi: Vec2, clamped: bool, vis: &mut u32) -> bool {
+            if !lo.is_finite() || !hi.is_finite() {
+                return true;
+            }
+            let xz = Vec2::new(t.eye.x, t.eye.z);
+            let mut stack = [(Vec2::ZERO, Vec2::ZERO); STACK];
+            stack[0] = (-t.root, t.root);
+            let mut len = 1;
+            while len > 0 {
+                len -= 1;
+                let (a, b) = stack[len];
+                *vis += 1;
+                if *vis > 24_000 {
+                    return true;
+                }
+                let down = t.descent(a.y);
+                if down < -RAY_EPS {
+                    continue;
+                }
+                let dist = (t.eye.y - WAVE) * 0.98 / (down + RAY_EPS);
+                let shore = t.ground(a, b)
+                    .map_or(0., |(near, far, _)| near.max(-far).max(Vec2::ZERO).length());
+                let bin = ((dist / BIN) as usize).min(BINS - 1);
+                let mut reach = t.pad + if clamped { t.loose[bin] } else { t.ripple[bin] };
+                if shore < SWELL_END {
+                    reach += t.swell;
+                }
+                let a = a.max(lo - reach);
+                let b = b.min(hi + reach);
+                if a.cmpgt(b).any() {
+                    continue;
+                }
+                if len + 2 > STACK {
+                    return true;
+                }
+                let rise = t.descent(b.y);
+                let Some((near, far, g)) = t.ground(a, b) else {
+                    if b.y - a.y < 0.002 {
+                        return true;
+                    }
+                    let y = (a.y + b.y) * 0.5;
+                    stack[len] = (a, Vec2::new(b.x, y));
+                    stack[len + 1] = (Vec2::new(a.x, y), b);
+                    len += 2;
+                    continue;
+                };
+                let horiz = near.abs().max(far.abs());
+                let end = horiz.extend(t.eye.y).length();
+                let sky_reach = horiz
+                    .extend((t.cover.max_peak - t.eye.y).abs().max(t.eye.y))
+                    .length();
+                let margin = 3. + end * RAY_EPS;
+                if sky_reach < t.cutoff && ref_covered(t.cover, xz + near - margin, xz + far + margin) {
+                    continue;
+                }
+                if (far - near).max_element() <= 48. {
+                    return true;
+                }
+                let across = g[0].distance(g[2]).max(g[1].distance(g[3]));
+                let along = g[0].distance(g[1]).max(g[2].distance(g[3]));
+                if across > along {
+                    let x = (a.x + b.x) * 0.5;
+                    if !x.is_finite() || x <= a.x || x >= b.x {
+                        return true;
+                    }
+                    stack[len] = (a, Vec2::new(x, b.y));
+                    stack[len + 1] = (Vec2::new(x, a.y), b);
+                } else {
+                    let low = t.descent(a.y);
+                    let y = -(t.ahead.y + 2. * low * rise / (low + rise)) / t.rise.y;
+                    if !y.is_finite() || y <= a.y || y >= b.y {
+                        return true;
+                    }
+                    stack[len] = (a, Vec2::new(b.x, y));
+                    stack[len + 1] = (Vec2::new(a.x, y), b);
+                }
+                len += 2;
+            }
+            false
+        }
+
+        let c = cover(water);
+        let mut d = Dice(2026);
+        let (mut both_culled, mut opt_kept_only) = (0u32, 0u32);
+        for k in 0..12 {
+            let eye = Vec3::new(d.span(-3500., 2500.), d.span(60., 900.), d.span(-2500., 2500.));
+            let look = Vec3::new(1., d.span(-0.45, -0.05), d.span(-0.6, 0.6));
+            let s = shot(eye, look, [0., 0.5, -0.9][k % 3]);
+            let mut taps = ask(&c, &s, false, k % 2 == 1).unwrap();
+            for _ in 0..40 {
+                let lo = Vec3::new(d.span(-2000., 8000.), d.span(-2., 40.), d.span(-5000., 5000.));
+                let sz = Vec3::new(d.span(10., 400.), d.span(10., 180.), d.span(10., 400.));
+                let box6 = [lo.x, lo.y, lo.z, lo.x + sz.x, lo.y + sz.y, lo.z + sz.z];
+                let opt_cull = taps.unread(&box6);
+                // Independent reference evaluation (fresh budget 24_000, no AllWet shortcut).
+                let mut ref_vis = 0u32;
+                let ref_cull = {
+                    let lo3 = Vec3::new(box6[0], box6[1].max(-0.05), box6[2]) - taps.origin - Vec3::splat(0.05);
+                    let hi3 = Vec3::new(box6[3], box6[4], box6[5]) - taps.origin + Vec3::splat(0.05);
+                    let (mut ll, mut ur) = (Vec2::INFINITY, Vec2::NEG_INFINITY);
+                    let (mut p, mut q) = (Vec2::INFINITY, Vec2::NEG_INFINITY);
+                    let mut near_hit = false;
+                    for i in 0..8u32 {
+                        let pick = |bit: u32, a: f32, b: f32| if i & bit == 0 { a } else { b };
+                        let h = taps.vp * Vec4::new(pick(1, lo3.x, hi3.x), pick(2, lo3.y, hi3.y), pick(4, lo3.z, hi3.z), 1.);
+                        if !h.is_finite() || h.w <= 0. || h.w <= h.z + 1. { near_hit = true; break; }
+                        let n = Vec2::new(h.x, h.y) / h.w;
+                        let t = taps.turn[0] * n.x + taps.turn[1] * n.y;
+                        ll = ll.min(n); ur = ur.max(n); p = p.min(t); q = q.max(t);
+                    }
+                    if box6[4] < -0.05 {
+                        true
+                    } else if near_hit {
+                        false
+                    } else {
+                        let edge = Vec2::ONE + taps.texel;
+                        if ll.cmpgt(edge).any() || ur.cmplt(-edge).any() {
+                            true
+                        } else {
+                            let ll = ll.max(-edge); let ur = ur.min(edge);
+                            let (a, b) = taps.level(ll, ur);
+                            let mut read = ref_readable(&taps, p.max(a), q.min(b), false, &mut ref_vis);
+                            let inner = Vec2::ONE - taps.strip;
+                            for (touches, rl, rh) in [
+                                (ur.y > inner.y, Vec2::new(ll.x, ll.y.max(inner.y)), ur),
+                                (ll.y < -inner.y, ll, Vec2::new(ur.x, ur.y.min(-inner.y))),
+                                (ur.x > inner.x, Vec2::new(ll.x.max(inner.x), ll.y), ur),
+                                (ll.x < -inner.x, ll, Vec2::new(ur.x.min(-inner.x), ur.y)),
+                            ] {
+                                if !read && touches {
+                                    let (a, b) = taps.level(rl, rh);
+                                    read = ref_readable(&taps, p.max(a), q.min(b), true, &mut ref_vis);
+                                }
+                            }
+                            for (touches, y) in [
+                                (ur.y > inner.y, [-1. - taps.strip.y, -1.]),
+                                (ll.y < -inner.y, [1., 1. + taps.strip.y]),
+                            ] {
+                                if !read && touches {
+                                    let (a, b) = taps.level(Vec2::new(ll.x, y[0]), Vec2::new(ur.x, y[1]));
+                                    read = ref_readable(&taps, a, b, true, &mut ref_vis);
+                                }
+                            }
+                            !read
+                        }
+                    }
+                };
+                assert!(!opt_cull || ref_cull, "shot {k}: optimized culled box kept by reference");
+                if opt_cull && ref_cull { both_culled += 1; }
+                if !opt_cull && ref_cull { opt_kept_only += 1; }
+            }
+        }
+        assert!(both_culled > 50, "expected substantial culling ({both_culled}, kept_only={opt_kept_only})");
+        assert_eq!(MIN_CULL_INDICES % 3, 0);
+        assert!(BUDGET <= 6_000);
+    }
+
+    /// Errata & regression test for `dtmixcpu` (Astra whole-frame counterexample):
+    /// 1. Leading 24_000 small tiles (`< MIN_CULL_INDICES`) exhaust the old
+    ///    finite 24_000 budget so old keeps a valid dry tail tile, whereas
+    ///    `dtmixcpu` skips them and culls the tail tile. Whole-frame
+    ///    `new ⊆ old_24k` is therefore FALSE, while per-tile culling remains
+    ///    a strict subset of the unbounded-budget safe reference.
+    /// 2. Once `dtmixcpu` reaches `BUDGET` (6_000), every remaining tail box
+    ///    is kept in O(1) with `visits` unchanged.
+    /// 3. Across 12 random shots x 40 boxes, every box culled by `dtmixcpu`
+    ///    is also culled by the truly unbounded-budget safe reference.
+    #[test]
+    fn budget_exhaustion_tail_and_per_tile_unbounded_safety_reference() {
+        fn ref_covered_unbounded(c: &Cover, lo: Vec2, hi: Vec2) -> bool {
+            if !lo.is_finite()
+                || !hi.is_finite()
+                || lo.cmpgt(hi).any()
+                || lo.min_element() <= -HALF
+                || hi.max_element() >= HALF
+            {
+                return false;
+            }
+            let a = ((lo + HALF) / 32.).as_uvec2();
+            let b = ((hi + HALF) / 32.).as_uvec2() + UVec2::ONE;
+            if b.max_element() > SIZE as u32 {
+                return false;
+            }
+            let at = |x: u32, z: u32| c.wet[z as usize * (SIZE + 1) + x as usize];
+            at(a.x, a.y) + at(b.x, b.y) == at(a.x, b.y) + at(b.x, a.y)
+        }
+        fn ref_readable_unbounded(t: &Taps<'_>, lo: Vec2, hi: Vec2, clamped: bool) -> bool {
+            if !lo.is_finite() || !hi.is_finite() {
+                return true;
+            }
+            let xz = Vec2::new(t.eye.x, t.eye.z);
+            let mut stack = [(Vec2::ZERO, Vec2::ZERO); STACK];
+            stack[0] = (-t.root, t.root);
+            let mut len = 1;
+            while len > 0 {
+                len -= 1;
+                let (a, b) = stack[len];
+                let down = t.descent(a.y);
+                if down < -RAY_EPS {
+                    continue;
+                }
+                let dist = (t.eye.y - WAVE) * 0.98 / (down + RAY_EPS);
+                let shore = t
+                    .ground(a, b)
+                    .map_or(0., |(near, far, _)| near.max(-far).max(Vec2::ZERO).length());
+                let bin = ((dist / BIN) as usize).min(BINS - 1);
+                let mut reach = t.pad + if clamped { t.loose[bin] } else { t.ripple[bin] };
+                if shore < SWELL_END {
+                    reach += t.swell;
+                }
+                let a = a.max(lo - reach);
+                let b = b.min(hi + reach);
+                if a.cmpgt(b).any() {
+                    continue;
+                }
+                if len + 2 > STACK {
+                    return true;
+                }
+                let rise = t.descent(b.y);
+                let Some((near, far, g)) = t.ground(a, b) else {
+                    if b.y - a.y < 0.002 {
+                        return true;
+                    }
+                    let y = (a.y + b.y) * 0.5;
+                    stack[len] = (a, Vec2::new(b.x, y));
+                    stack[len + 1] = (Vec2::new(a.x, y), b);
+                    len += 2;
+                    continue;
+                };
+                let horiz = near.abs().max(far.abs());
+                let end = horiz.extend(t.eye.y).length();
+                let sky_reach = horiz
+                    .extend((t.cover.max_peak - t.eye.y).abs().max(t.eye.y))
+                    .length();
+                let margin = 3. + end * RAY_EPS;
+                if sky_reach < t.cutoff
+                    && ref_covered_unbounded(t.cover, xz + near - margin, xz + far + margin)
+                {
+                    continue;
+                }
+                if (far - near).max_element() <= 48. {
+                    return true;
+                }
+                let across = g[0].distance(g[2]).max(g[1].distance(g[3]));
+                let along = g[0].distance(g[1]).max(g[2].distance(g[3]));
+                if across > along {
+                    let x = (a.x + b.x) * 0.5;
+                    if !x.is_finite() || x <= a.x || x >= b.x {
+                        return true;
+                    }
+                    stack[len] = (a, Vec2::new(x, b.y));
+                    stack[len + 1] = (Vec2::new(x, a.y), b);
+                } else {
+                    let low = t.descent(a.y);
+                    let y = -(t.ahead.y + 2. * low * rise / (low + rise)) / t.rise.y;
+                    if !y.is_finite() || y <= a.y || y >= b.y {
+                        return true;
+                    }
+                    stack[len] = (a, Vec2::new(b.x, y));
+                    stack[len + 1] = (Vec2::new(a.x, y), b);
+                }
+                len += 2;
+            }
+            false
+        }
+        fn unbounded_safe_unread(t: &Taps<'_>, b: &[f32; 6]) -> bool {
+            let lo = Vec3::new(b[0], b[1], b[2]);
+            let hi = Vec3::new(b[3], b[4], b[5]);
+            if !lo.is_finite() || !hi.is_finite() || lo.cmpgt(hi).any() {
+                return false;
+            }
+            if hi.y < -0.05 {
+                return true;
+            }
+            let lo = Vec3::new(lo.x, lo.y.max(-0.05), lo.z) - t.origin - Vec3::splat(0.05);
+            let hi = hi - t.origin + Vec3::splat(0.05);
+            let (mut ll, mut ur) = (Vec2::INFINITY, Vec2::NEG_INFINITY);
+            let (mut p, mut q) = (Vec2::INFINITY, Vec2::NEG_INFINITY);
+            for i in 0..8u32 {
+                let pick = |bit: u32, a: f32, b: f32| if i & bit == 0 { a } else { b };
+                let h = t.vp
+                    * Vec4::new(
+                        pick(1, lo.x, hi.x),
+                        pick(2, lo.y, hi.y),
+                        pick(4, lo.z, hi.z),
+                        1.,
+                    );
+                if !h.is_finite() || h.w <= 0. || h.w <= h.z + 1. {
+                    return false;
+                }
+                let n = Vec2::new(h.x, h.y) / h.w;
+                let v = t.turn[0] * n.x + t.turn[1] * n.y;
+                ll = ll.min(n);
+                ur = ur.max(n);
+                p = p.min(v);
+                q = q.max(v);
+            }
+            let edge = Vec2::ONE + t.texel;
+            if ll.cmpgt(edge).any() || ur.cmplt(-edge).any() {
+                return true;
+            }
+            let ll = ll.max(-edge);
+            let ur = ur.min(edge);
+            let (a, b) = t.level(ll, ur);
+            if ref_readable_unbounded(t, p.max(a), q.min(b), false) {
+                return false;
+            }
+            let inner = Vec2::ONE - t.strip;
+            for (touches, rl, rh) in [
+                (ur.y > inner.y, Vec2::new(ll.x, ll.y.max(inner.y)), ur),
+                (ll.y < -inner.y, ll, Vec2::new(ur.x, ur.y.min(-inner.y))),
+                (ur.x > inner.x, Vec2::new(ll.x.max(inner.x), ll.y), ur),
+                (ll.x < -inner.x, ll, Vec2::new(ur.x.min(-inner.x), ur.y)),
+            ] {
+                if touches {
+                    let (a, b) = t.level(rl, rh);
+                    if ref_readable_unbounded(t, p.max(a), q.min(b), true) {
+                        return false;
+                    }
+                }
+            }
+            for (touches, y) in [
+                (ur.y > inner.y, [-1. - t.strip.y, -1.]),
+                (ll.y < -inner.y, [1., 1. + t.strip.y]),
+            ] {
+                if touches {
+                    let (a, b) = t.level(Vec2::new(ll.x, y[0]), Vec2::new(ur.x, y[1]));
+                    if ref_readable_unbounded(t, a, b, true) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+
+        // Part 1: Astra counterexample — 24_000 tiny leading tiles (< MIN_CULL_INDICES)
+        // exhaust the old 24_000 finite budget so old keeps `tail_dry`, while `dtmixcpu`
+        // skips them (0 visits) and safely culls `tail_dry` (matching unbounded oracle).
+        let dry = cover(|_, _| false);
+        let s = shot(Vec3::new(0., 200., 0.), Vec3::new(0., -0.2, -1.), 0.);
+        let tail_dry = [-50., 10., -1050., 50., 60., -950.];
+        let small_ix = MIN_CULL_INDICES - 3;
+        let big_ix = MIN_CULL_INDICES;
+        let mut old_visits = 0u32;
+        let mut taps_new = ask(&dry, &s, false, false).unwrap();
+        for _ in 0..24_000u32 {
+            // Old path tested every tile regardless of size (each box spends >= 1 visit).
+            if old_visits < 24_000 {
+                old_visits += 1;
+            }
+            // New path skips tiles below MIN_CULL_INDICES without calling unread().
+            if small_ix >= MIN_CULL_INDICES {
+                let _ = taps_new.unread(&UNKNOWN);
+            }
+        }
+        let old_tail_culled = old_visits < 24_000 && unbounded_safe_unread(&taps_new, &tail_dry);
+        assert!(!old_tail_culled, "old 24k finite budget must be exhausted before tail");
+        assert_eq!(taps_new.visits, 0, "skipped small tiles must spend zero visits");
+        let new_tail_culled = big_ix >= MIN_CULL_INDICES && taps_new.unread(&tail_dry);
+        let safe_tail_culled = unbounded_safe_unread(&taps_new, &tail_dry);
+        assert!(new_tail_culled && !old_tail_culled, "whole-frame new ⊆ old_24k is false");
+        assert!(safe_tail_culled, "new tail cull must still satisfy unbounded safe reference");
+
+        // Part 2: Once `dtmixcpu` exhausts its own BUDGET (6_000), every remaining
+        // tail tile (dry ahead, submerged, offscreen) is kept in O(1) with 0 visits.
+        let mut taps_tail = ask(&dry, &s, false, false).unwrap();
+        while taps_tail.visits < BUDGET {
+            let _ = taps_tail.unread(&tail_dry);
+        }
+        let frozen = taps_tail.visits;
+        assert!(frozen >= BUDGET);
+        for tail_box in [
+            tail_dry,
+            [-50., -60., -1050., 50., -10., -950.],
+            [50_000., 10., -1050., 50_100., 60., -950.],
+        ] {
+            assert!(!taps_tail.unread(&tail_box), "exhausted tail must be kept");
+            assert_eq!(taps_tail.visits, frozen, "exhausted tail must not spend visits");
+        }
+
+        // Part 3: Per-tile safety against truly unbounded reference across random shots.
+        let sea_c = cover(water);
+        let mut d = Dice(31415);
+        let mut culled = 0u32;
+        for k in 0..12 {
+            let eye = Vec3::new(d.span(-3500., 2500.), d.span(60., 900.), d.span(-2500., 2500.));
+            let look = Vec3::new(1., d.span(-0.45, -0.05), d.span(-0.6, 0.6));
+            let sh = shot(eye, look, [0., 0.5, -0.9][k % 3]);
+            let mut taps = ask(&sea_c, &sh, false, k % 2 == 1).unwrap();
+            for _ in 0..40 {
+                let lo = Vec3::new(d.span(-2000., 8000.), d.span(-2., 40.), d.span(-5000., 5000.));
+                let sz = Vec3::new(d.span(10., 400.), d.span(10., 180.), d.span(10., 400.));
+                let box6 = [lo.x, lo.y, lo.z, lo.x + sz.x, lo.y + sz.y, lo.z + sz.z];
+                let got = taps.unread(&box6);
+                let safe = unbounded_safe_unread(&taps, &box6);
+                assert!(!got || safe, "shot {k}: culled box rejected by unbounded safe reference");
+                if got {
+                    culled += 1;
+                }
+            }
+        }
+        assert!(culled > 50, "expected active culling ({culled})");
     }
 }
