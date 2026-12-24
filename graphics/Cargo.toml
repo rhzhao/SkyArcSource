@@ -11,10 +11,10 @@ sky-view={ path="../crates/sky-view" }
 sky-replay = { path = "../apps/sky-replay" }
 sky-sim = { path = "../crates/sky-sim" }
 sky-world = { path = "../crates/sky-world" }
-wgpu = { version = "24.0", default-features = false, features = ["metal","wgsl"] }
+wgpu = { optional=true, version = "24.0", default-features = false, features = ["metal","wgsl"] }
 glam = "0.29"
 bytemuck = {version = "1", features = ["derive"]}
-pollster = "0.4"
+pollster = {version="0.4",optional=true}
 png = "0.17"
 flate2 = "1"
 
@@ -29,18 +29,26 @@ objc = "0.2.7"
 
 [target.'cfg(any(target_os = "visionos", target_os = "ios", target_os = "macos"))'.dependencies]
 metal = "0.31"
+core-graphics-types = "0.1"
 foreign-types = "0.5"
 
 [dev-dependencies]
 naga={version="24",features=["wgsl-in"]}
 
 [features]
+default=["dev"]
+dev=["dep:wgpu","dep:pollster"]
 apple-native=["dep:serde_json","dep:serde"]
 # Tooling only. Rebuild the airport and outlying geometry against the
 # ungraded regional survey, without linking either city into the other.
-survey143 = ["sky-world/survey143"]
+survey143 = ["sky-world/survey143","dev"]
 
 [[bin]]
 name="sky-apple"
 path="src/apple_main.rs"
 required-features=["apple-native"]
+
+[[bin]]
+name="sky-arc"
+path="src/main.rs"
+required-features=["dev"]

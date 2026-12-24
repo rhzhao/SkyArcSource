@@ -3,7 +3,7 @@
 //! comment says otherwise. Renderer code asks `look(time)` and never
 //! matches on the period for these switches again.
 use super::Bake;
-use crate::gpu::TimeOfDay;
+use crate::period::TimeOfDay;
 
 /// High sun, also used for every daylight bake channel.
 pub(crate) const DAY_SUN: [f32; 3] = [0.63, 0.92, 0.42];

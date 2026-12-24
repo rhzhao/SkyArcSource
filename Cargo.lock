@@ -1479,6 +1479,7 @@ name = "sky-arc"
 version = "0.10.12"
 dependencies = [
  "bytemuck",
+ "core-graphics-types",
  "flate2",
  "foreign-types",
  "glam",

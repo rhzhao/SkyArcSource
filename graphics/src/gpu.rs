@@ -543,45 +543,7 @@ pub struct Renderer {
     beacons: w::Buffer,
     beacon_pipe: w::RenderPipeline,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TimeOfDay {
-    Day,
-    Dusk,
-    Sunset,
-    Night,
-}
-impl TimeOfDay {
-    pub fn next(self) -> Self {
-        match self {
-            Self::Day => Self::Dusk,
-            Self::Dusk => Self::Sunset,
-            Self::Sunset => Self::Night,
-            Self::Night => Self::Day,
-        }
-    }
-    pub fn daylight(self) -> bool {
-        self == Self::Day
-    }
-    /// Central per-period look (world/lighting/period.rs).
-    pub(crate) fn look(self) -> world::lighting::period::Look {
-        world::lighting::period::look(self)
-    }
-    fn bake(self) -> world::lighting::Bake {
-        self.look().ridges
-    }
-    fn sun(self) -> Vec3 {
-        Vec3::from_array(self.look().sun).normalize()
-    }
-}
-impl From<bool> for TimeOfDay {
-    fn from(day: bool) -> Self {
-        if day {
-            Self::Day
-        } else {
-            Self::Dusk
-        }
-    }
-}
+pub use crate::period::TimeOfDay;
 #[test]
 fn daylight_cycle_reaches_an_unlit_night_and_resets() {
     let dusk = TimeOfDay::Day.next();
