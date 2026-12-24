@@ -209,7 +209,7 @@ index bfd83e1..db0f042 100644
  fn late_fill()->vec3f{
   return mix(vec3f(1.),vec3f(.81,.66,1.08),g.atmosphere.y*(1.-.40*sat(g.climate.x)));
  }
-diff --git a/reports/cycle01010/stage/light/graphics/src/world/lighting/period.rs b/graphics/src/world/lighting/period.rs
+diff --git a/graphics/src/world/lighting/period.rs b/graphics/src/world/lighting/period.rs
 new file mode 100644
 index 0000000..e60e0c7
 --- /dev/null
