@@ -3,7 +3,6 @@ mod benchmark;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
 mod crowns;
-pub(crate) mod far;
 mod flight_rays;
 mod stream;
 mod surf;
@@ -418,10 +417,8 @@ fn mist_crop(clip: Mat4, dim: [u32; 2], wing_only: bool) -> Option<[u32; 4]> {
 
 struct Geometry {
     facade: bool,
-    /// 远处可少画的索引区间，与 `scenery` 同序。
-    far: far::Levels,
     above_water: MirrorFlags,
-    stems: Vec<[f32; 4]>,
+    stems: crowns::Stems,
     v: w::Buffer,
     i: w::Buffer,
     index_format: w::IndexFormat,
@@ -435,14 +432,14 @@ struct Geometry {
 }
 impl Geometry {
     fn upload(d: &w::Device, m: Mesh) -> Self {
-        Self::page(d, m, false, Default::default())
+        Self::page(d, m, false)
     }
     #[cfg(not(feature = "survey143"))]
-    fn district(d: &w::Device, m: Mesh, far: far::Levels) -> Self {
+    fn district(d: &w::Device, m: Mesh) -> Self {
         let facade = FacadeVertex::supports(&m);
-        Self::page(d, m, facade, far)
+        Self::page(d, m, facade)
     }
-    fn page(d: &w::Device, m: Mesh, facade: bool, far: far::Levels) -> Self {
+    fn page(d: &w::Device, m: Mesh, facade: bool) -> Self {
         let above_water = MirrorFlags::new(&m, facade);
         let v = if facade {
             packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode)
@@ -466,7 +463,6 @@ impl Geometry {
             )
         };
         Self {
-            far,
             v,
             i,
             index_format,
@@ -887,10 +883,7 @@ impl Renderer {
         let mut places = Vec::new();
         #[cfg(not(feature = "survey143"))]
         if districts.is_some() {
-            far::pages(
-                |emit| world::kovik::districts(&mut city, emit),
-                |page, levels| places.push(Geometry::district(d, page, levels)),
-            );
+            world::kovik::districts(&mut city, |page| places.push(Geometry::district(d, page)));
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
@@ -1887,10 +1880,8 @@ impl Renderer {
             }
             for page in &self.places {
                 page.bind(&mut r);
-                let far = far::View::mirror(vp * reflect, eye, s.p.y, self.dim);
-                let far = page.far.select(&page.scenery, far.as_ref(), s.p);
                 self.city[page.facade as usize].mirror.draw(
-                    &mut r, far.as_deref().unwrap_or(&page.scenery), &page.above_water.scenery,
+                    &mut r, &page.scenery, &page.above_water.scenery,
                     |t| in_view(&reflection_planes, t) && near_enough(t, 0.18),
                 );
             }
@@ -1964,9 +1955,8 @@ impl Renderer {
         for page in &self.places {
             p.set_pipeline(&self.city[page.facade as usize].main);
             page.bind(&mut p);
-            let far = page.far.select(&page.scenery, far::View::main(vp, eye, self.dim, detail_range).as_ref(), s.p);
             runs(
-                far.as_deref().unwrap_or(&page.scenery),
+                &page.scenery,
                 |t| in_view(&main_planes, t) && near_enough(t, detail_range),
                 |ix| {
                     submitted += ix.len() as u64;
