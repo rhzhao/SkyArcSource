@@ -12,3 +12,7 @@ cc="1.2"
 # Standalone offline reference, excluded from application builds.
 [dev-dependencies]
 sky-aero = { path = "../sky-aero" }
+
+# Standalone workspace. Match the reference build.rs (-O3) and the game.
+[profile.dev.package.sky-aero]
+opt-level = 3

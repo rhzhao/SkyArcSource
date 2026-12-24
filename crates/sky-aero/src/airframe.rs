@@ -306,11 +306,20 @@ fn make_surface(
     yaw_mix: f32,
     brake_cd: f32,
 ) -> Surface {
+    let lift_normal_body = lift_normal.normalize();
+    let chord_forward_body = Vec3::NEG_Z;
     Surface {
         role,
+        geometry: crate::surface::Geometry::new(
+            chord_forward_body,
+            lift_normal_body,
+            area_m2,
+            aspect_ratio,
+            profile.sweep_angle_rad,
+        ),
         local_position: pos,
-        chord_forward_body: Vec3::new(0.0, 0.0, -1.0),
-        lift_normal_body: lift_normal.normalize(),
+        chord_forward_body,
+        lift_normal_body,
         area_m2,
         aspect_ratio,
         oswald_efficiency: oswald_eff,
@@ -396,17 +405,16 @@ pub(crate) fn reset(m: &mut Model, pos: Vec3, heading_deg: f32, mach: f32, runwa
 
     let brake = if runway { 0.5 } else { 0.0 };
     let mut body_copy = m.body;
-    dynamics::forces(
-        m,
-        &mut body_copy,
-        0.,
+    let step = dynamics::Step {
+        yaw: 0.,
         brake,
-        DT as f32,
-        Ground::default(),
-        true,
-    );
+        dt: DT as f32,
+        ground: Ground::default(),
+    };
+    let local = atmosphere::local(m, body_copy.position_world.y);
+    let ground_y = dynamics::forces(m, &mut body_copy, step, &local, true);
     m.body = body_copy;
-    telemetry::refresh(m, init_pla, Ground::default());
+    telemetry::refresh(m, init_pla, ground_y, &local);
 
     m.sas.target_ias_design_knots = 145.0f32.max(m.telemetry.calibrated_airspeed_knots);
     m.sas.target_mach_number = 0.35f32.max(m.telemetry.mach_number);

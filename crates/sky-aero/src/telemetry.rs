@@ -2,7 +2,7 @@
 //! Port of AeroAircraft.c 426–609 and sky_bridge.c `sky_snapshot`.
 use crate::math::{clamp, Vec3};
 use crate::types::Model;
-use crate::{atmosphere, dynamics, Ground, Snapshot, G};
+use crate::{atmosphere, dynamics, Snapshot, G};
 
 #[allow(clippy::excessive_precision)]
 const KNOTS_PER_MPS: f32 = 1.94384449;
@@ -20,8 +20,7 @@ pub(crate) fn g_limit(m: &Model) -> f32 {
 }
 
 /// `aero_aircraft_refresh_telemetry_and_rig`.
-pub(crate) fn refresh(m: &mut Model, throttle: f32, ground: Ground) {
-    let atmo = atmosphere::local(m, m.body.position_world.y);
+pub(crate) fn refresh(m: &mut Model, throttle: f32, ground_y: f32, atmo: &crate::types::Air) {
     let v_air_world = m.body.velocity_world - m.ambient_wind_world;
     let v_air_body = m.body.orientation.conjugate().act(v_air_world);
     let tas = v_air_body.length();
@@ -34,7 +33,7 @@ pub(crate) fn refresh(m: &mut Model, throttle: f32, ground: Ground) {
 
     let eas_mps = tas * 0.0f32.max(atmo.density_ratio_sigma).sqrt();
     let eas_knots = eas_mps * KNOTS_PER_MPS;
-    let cas_mps = atmosphere::calibrated(mach, atmo.pressure_pa, atmo.sky_section_flow);
+    let cas_mps = atmosphere::calibrated(mach, atmo.pressure_pa, atmo.flow.uses_sections());
     let cas_knots = cas_mps * KNOTS_PER_MPS;
 
     let mut alpha_rad = 0.0;
@@ -47,8 +46,6 @@ pub(crate) fn refresh(m: &mut Model, throttle: f32, ground: Ground) {
     let weight_n = m.body.mass_kg * G;
     let g_load_normal = m.body.last_non_grav_force_body.y / weight_n.max(1.0);
 
-    let (ground_y, _ground_normal) =
-        ground.contact(m.body.position_world.x, m.body.position_world.z);
     let agl = 0.0f32.max(m.body.position_world.y - ground_y);
     let (ge_drag_factor, _) = dynamics::ground_effect(agl);
 
@@ -145,7 +142,7 @@ pub(crate) fn refresh(m: &mut Model, throttle: f32, ground: Ground) {
     t.altitude_agl = agl;
     t.air_density_kg_m3 = atmo.density_kg_m3;
     t.dynamic_pressure_pa = q_dyn;
-    t.total_temp_kelvin = atmo.temperature_k * (1.0 + 0.2 * mach * mach);
+    t.total_temp_kelvin = atmo.temperature_k * atmo.heat.total_ratio(mach);
     t.pitch_deg = pitch_deg;
     t.roll_deg = roll_deg;
     t.heading_deg = heading_deg;
@@ -303,7 +300,8 @@ mod tests {
     fn zeroed_model_refresh_is_finite() {
         let mut m = Model::default();
         m.body.orientation = Quat::IDENTITY;
-        refresh(&mut m, 0.3, Ground::default());
+        let air = atmosphere::local(&m, m.body.position_world.y);
+        refresh(&mut m, 0.3, 0., &air);
         let t = m.telemetry;
         assert_eq!(t.effective_throttle, 0.3);
         assert_eq!(t.endurance_minutes, 999.0);
@@ -331,7 +329,8 @@ mod tests {
         m.surfaces[3].current_deflection_rad = 0.7;
         m.mass_fuel.fuel_starved = true;
         m.mass_fuel.tanks[3].current_fuel_kg = 42.0;
-        refresh(&mut m, 1.0, Ground::default());
+        let air = atmosphere::local(&m, m.body.position_world.y);
+        refresh(&mut m, 1.0, 0., &air);
         let t = m.telemetry;
         assert!((t.heading_deg - 270.0).abs() < 1e-3);
         assert!(t.alpha_rad.abs() < 1e-5 && t.beta_rad.abs() < 1e-5);

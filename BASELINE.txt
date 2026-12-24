@@ -1,1 +1,0 @@
-SkyArc 0.10.10 Build 159. Identical shader sources to 158. Includes uncommitted files from 7eac701559b75d3da186a4b1b50d6139f0a22832. Verify with shasum -a 256 -c SWRT.sha256. Build on arm64 macOS with Rust, Xcode and ./build-mac.sh. This is the software scene-ray and C17 reference.

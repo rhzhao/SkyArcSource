@@ -53,6 +53,15 @@ pub enum Profile {
     Sim,
     Arcade,
 }
+/// A separate choice from handling assists. Legacy always uses its original solver.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Aerodynamics {
+    /// Pure Rust reproduction of the old recordings, including Sim and Arcade.
+    Reference160,
+    /// Humid gas properties and local section flow, enabled since Build 161.
+    #[default]
+    LocalFlow,
+}
 #[derive(Clone, Copy, Default)]
 struct Ground {
     query: Option<fn(f32, f32) -> f32>,
@@ -64,7 +73,17 @@ impl Ground {
     fn at(self, height: f32) -> Self {
         Self { height, ..self }
     }
-    fn contact(self, x: f32, z: f32) -> (f32, Vec3) {
+    // Center-of-mass and instrument queries never need terrain derivatives.
+    fn height_at(self, x: f32, z: f32) -> f32 {
+        let y = self.query.map_or(self.fallback, |query| query(x, z));
+        if y.is_finite() {
+            y
+        } else {
+            self.fallback
+        }
+    }
+    fn contact(self, wheel: Vec3) -> (f32, Vec3) {
+        let Vec3 { x, y: bottom, z } = wheel;
         let Some(query) = self.query else {
             return (self.fallback, Vec3::Y);
         };
@@ -72,7 +91,9 @@ impl Ground {
         if !y.is_finite() {
             return (self.fallback, Vec3::Y);
         }
-        if self.sample_normals && self.height - y < 12. {
+        // A slope only scales positive penetration. A wheel above the
+        // sampled height cannot touch, so skip all four finite differences.
+        if self.sample_normals && bottom < y && self.height - y < 12. {
             let dx = query(x - 0.6, z) - query(x + 0.6, z);
             let dz = query(x, z - 0.6) - query(x, z + 0.6);
             if dx.is_finite() && dz.is_finite() {
@@ -213,10 +234,14 @@ impl Aircraft {
         self.apply_motion(a)?;
         self.trim_load = None;
         self.model.gear_deploy_ratio = a[13];
-        for engine in &mut self.model.thrusters[..2] {
+        for engine in &mut self.model.thrusters[..self.model.thruster_count] {
             engine.current_spool = a[14];
         }
         Ok(())
+    }
+    /// Select before starting a recording. Has no effect on the Legacy profile.
+    pub fn set_aerodynamics(&mut self, version: Aerodynamics) {
+        self.model.aerodynamics = version;
     }
     pub fn handling(&mut self, profile: Profile) {
         let m = &mut self.model;
@@ -226,10 +251,13 @@ impl Aircraft {
         m.sky_profile = profile as u32;
         let active = profile != Profile::Legacy;
         self.ground.sample_normals = active;
-        for gear in &mut m.gears[..3] {
+        let gears = &mut m.gears[..m.gear_count];
+        for gear in gears.iter_mut() {
             gear.progressive_contact = active;
         }
-        m.gears[0].local_mount_pos.y = if active { -0.47 } else { -0.65 };
+        if let Some(nose) = gears.first_mut() {
+            nose.local_mount_pos.y = if active { -0.47 } else { -0.65 };
+        }
     }
     pub fn density(&self, altitude: f32) -> f32 {
         atmosphere::local(&self.model, altitude).density_kg_m3
@@ -257,7 +285,7 @@ impl Aircraft {
             a.pressure_pa,
             a.density_kg_m3,
             a.speed_of_sound_mps,
-            atmosphere::calibrated(mach, a.pressure_pa, a.sky_section_flow),
+            atmosphere::calibrated(mach, a.pressure_pa, a.flow.uses_sections()),
         ])
     }
     pub fn hold(&mut self, on: bool) {
@@ -298,6 +326,30 @@ mod tests {
             fuel_fraction: 4500. / 8200.,
             temperature_delta: 0.,
         }
+    }
+    #[test]
+    fn still_air_diagnostics_follow_profile_and_do_not_mutate_flight() {
+        let mut a = Aircraft::launch(spec()).unwrap();
+        a.temperature(15.).unwrap();
+        let read = |a: &Aircraft| {
+            (
+                a.engine_bench(0., 0., 0.65).unwrap(),
+                a.wind_tunnel(0., 0.5, 0.09, 0.).unwrap(),
+            )
+        };
+        let legacy = read(&a);
+        a.handling(Profile::Sim);
+        let dry = read(&a);
+        a.environment([5., 0., 0.], 0.).unwrap();
+        assert_eq!(read(&a), dry);
+        a.environment([5., 0., 0.], 0.9).unwrap();
+        let before = a.snapshot().unwrap();
+        let wet = read(&a);
+        assert!(wet.0[2] < dry.0[2] && wet.0[2] > 0.);
+        assert!(wet.1[0] < dry.1[0] && wet.1[0] > 0.);
+        assert_eq!(before, a.snapshot().unwrap());
+        a.set_aerodynamics(Aerodynamics::Reference160);
+        assert_eq!(read(&a), legacy);
     }
     #[test]
     fn handle_isolation() {
@@ -365,8 +417,10 @@ mod tests {
             query: Some(|x, _| x),
             height: 12.,
         };
-        assert_eq!(g.contact(0., 0.), (0., Vec3::Y));
-        assert!(g.at(11.).contact(0., 0.).1.x < -0.70);
-        assert_eq!(g.contact(f32::NAN, 0.), (3., Vec3::Y));
+        let down = Vec3::new(0., -0.1, 0.);
+        assert_eq!(g.contact(down), (0., Vec3::Y));
+        assert!(g.at(11.).contact(down).1.x < -0.70);
+        assert_eq!(g.at(11.).contact(Vec3::Y), (0., Vec3::Y));
+        assert_eq!(g.contact(Vec3::new(f32::NAN, 0., 0.)), (3., Vec3::Y));
     }
 }

@@ -264,7 +264,20 @@ impl Session {
             self.events.push_back(event)
         }
     }
-    pub fn tick(&mut self, mut input: PilotInput) {
+    pub fn tick(&mut self, input: PilotInput) {
+        self.step_frame(input, |_| {});
+    }
+    // Only the opt-in flight survey overrides the rendered trajectory. Run
+    // the normal fixed-step integrator, and apply the pose before recording
+    // chase, vapour and frame history. No changes to the simulation state.
+    #[cfg(feature = "apple-native")]
+    pub(crate) fn scripted(&mut self, ticks: u32, mut pose: impl FnMut(&mut Frame)) {
+        while self.cur().tick < ticks && !self.finished() {
+            self.step_frame(Default::default(), &mut pose);
+        }
+        self.blend = 1.;
+    }
+    fn step_frame(&mut self, mut input: PilotInput, render_pose: impl FnOnce(&mut Frame)) {
         if let Some(drone) = &mut self.quad {
             let tick = self.frames.back().map_or(1, |f| f.tick+1);
             let (frame, heading) = drone.step(input, tick);
@@ -290,7 +303,8 @@ impl Session {
             let goal = (input.axes[axis] as f32 + input.keys[axis] as f32).clamp(-1.,1.);
             *value += (goal - *value).clamp(-0.085,0.085);
         }
-        let f = self.flight.step(input).expect("flight integration");
+        let mut f = self.flight.step(input).expect("flight integration");
+        render_pose(&mut f);
         if f.state[27] > 0.5 {
             self.wheel += f.extra[6] as f32 / 120.;
         }

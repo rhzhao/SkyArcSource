@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<link rel="icon" href="data:,"><title>SkyArc · 群山与海湾　地形图</title>
+<style>
+:root{--ink:#183935;--soft:#586f6e;--line:#d6ddd2;--paper:#fbfaf3;--accent:#096455;--mono:ui-monospace,"SF Mono",Menlo,monospace}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:#e4e9dc;color:var(--ink);font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft Yahei",sans-serif}
+header,nav,.row,.pill,.toggles label,#bottom,.actions,.entry,.head{display:flex;align-items:center}
+button,select,input{font:inherit;color:inherit}
+button,select{cursor:pointer;background:transparent;border:none}
+button{min-height:36px;padding:0 11px;border-radius:6px}button:hover{background:#e9ede3}
+:focus-visible{outline:3px solid #d99031;outline-offset:2px}
+header{position:absolute;inset:0 0 auto;height:62px;background:#112f30;color:white;padding:0 22px;gap:16px;z-index:4;border-bottom:1px solid #436264}
+header svg{width:38px}header b{font:bold 18px var(--mono);letter-spacing:2px}header .bar{height:19px;border-left:1px solid #62807c}
+header span{font-size:15px;letter-spacing:1.8px}header small{font:11px var(--mono);color:#9cbeb8;letter-spacing:1.4px}
+header button{background:#244445;color:white;font-size:13px}header button:hover{background:#326063}nav{gap:7px;margin-left:auto}
+nav button[aria-pressed=true]{background:#d4f0c0;color:#123c32}
+main{position:absolute;inset:62px 0 0;display:flex}
+aside{width:320px;flex-shrink:0;background:var(--paper);overflow:auto;border-right:1px solid #bac5b7;z-index:3;scrollbar-width:thin}
+section{padding:20px 21px;border-bottom:1px solid var(--line)}
+h1,h2,p,h3{margin:0}h1{font-size:26px;letter-spacing:.6px;line-height:1.34;margin-bottom:8px}h2{font-size:15px;letter-spacing:1px}
+.eyebrow{font:11px var(--mono);color:var(--accent);letter-spacing:1.6px;margin-bottom:8px}
+p{color:var(--soft);font-size:13px;line-height:1.72}
+stats{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-top:16px}
+stats b{font:600 16px var(--mono);display:block}stats small{font-size:11px;color:var(--soft)}
+.head{justify-content:space-between;gap:8px;margin-bottom:12px}.head small{font:11px var(--mono);color:var(--soft)}
+.entry{gap:10px;text-align:left;width:100%;padding:7px 9px;border-radius:6px;line-height:1.5;min-height:40px}
+.entry>i{font:12px var(--mono);color:#839991}.entry b{font-size:13px;font-weight:550}.entry span{font-size:12px;color:#697b76;margin-left:auto}
+.entry.chosen{background:#dfede3;color:#135444}.entry.chosen i{color:#096455}.entry.chosen span{color:#316d59}
+.row{justify-content:space-between}.toggles{display:grid;grid-template-columns:1fr 1fr;gap:2px 14px}
+.toggles label{font-size:13px;cursor:pointer;min-height:36px;gap:8px}
+.toggles i{height:9px;width:12px;border-radius:2px;flex-shrink:0}
+input{accent-color:var(--accent);height:16px;width:16px;margin:0 0 0 auto}
+select{font-size:12px;border:1px solid #cbd7cd;padding:5px;border-radius:5px}
+.ramp{height:9px;background:linear-gradient(90deg,#dee3b9,#99ba86 20%,#83a279 33%,#b9ae7e 49%,#b89d7b 64%,#b6afa4 82%,white);border-radius:3px;margin-top:11px;border:1px solid #0001}
+.scale{font:11px var(--mono);color:var(--soft);margin-top:6px}
+#stage{position:relative;overflow:hidden;min-width:0;flex:1;background:#dbe5d9}
+#map{touch-action:none;position:absolute;inset:0;cursor:grab;outline-offset:-3px}
+#map.drag{cursor:grabbing}#map.measure{cursor:crosshair}
+#topright{position:absolute;top:19px;right:18px;display:grid;gap:10px;text-align:center}
+#north,#zoom,#inspect,#note,#bottom,.mini{background:#fffef6f7;color:var(--ink);box-shadow:0 2px 12px #1d392926,0 0 0 1px #072b3320;border-radius:8px}
+#north{height:65px;display:grid;justify-items:center;align-content:center;gap:3px;font:600 12px var(--mono)}
+#north svg{height:34px}#zoom{display:grid;overflow:hidden}#zoom button{width:43px;height:43px;font:23px var(--mono);border-radius:0}#zoom button+button{border-top:1px solid var(--line)}
+#bottom{position:absolute;bottom:17px;left:18px;padding:10px 14px;gap:16px;font:11px var(--mono);pointer-events:none;max-width:calc(100% - 36px)}
+#ruler{display:flex;align-items:center;gap:8px;white-space:nowrap}#rule{border:solid var(--ink);height:6px;border-width:0 1.5px 2px}
+#xy{border-left:1px solid #bdc8bc;padding-left:13px;white-space:nowrap}
+#inspect{position:absolute;left:18px;top:18px;padding:15px 17px;width:min(326px,calc(100% - 96px))}
+#inspect h3{font-size:18px}#inspect b{font:600 14px var(--mono)}
+#inspect .row{margin-top:12px}
+#inspect p{margin-top:5px}#inspect button{font-size:13px;padding:0 9px;background:#e6ede5}
+#inspect .x{float:right;font-size:21px!important;margin:-7px -9px auto 8px;background:none;line-height:1}
+#profile{width:100%;height:106px;display:block;margin-top:9px}
+#note{position:absolute;bottom:72px;left:18px;padding:9px 13px;font-size:12px;max-width:calc(100% - 36px)}
+#loading{position:absolute;inset:0;display:grid;place-items:center;color:var(--ink);background:#e2eadf}
+[hidden]{display:none!important}
+#menu{display:none}
+details{color:var(--soft);font-size:13px}summary{cursor:pointer;font-weight:600;color:var(--ink)}details p{margin-top:10px}#fine{font-size:11px;color:var(--soft);margin-top:9px}
+dialog{width:min(490px,90vw);border:none;border-radius:12px;background:var(--paper);color:var(--ink);padding:24px}dialog::backdrop{background:#10272877}dialog p{margin:12px 0}dialog button{background:#e2eee3;float:right}
+@media(max-height:850px){section{padding:14px 18px}.entry{min-height:35px;padding:6px 8px}.head{margin-bottom:7px}aside{width:298px}.toggles label{min-height:33px}}
+@media(max-width:900px),(max-height:530px){header{height:52px;gap:8px;padding:0 10px}header svg{width:27px}header b{font-size:14px}header span,header .bar,header small{display:none}main{top:52px}#menu{display:block}nav{gap:4px}header button{font-size:12px;padding:0 9px}
+aside{position:absolute;inset:0 auto 0 0;display:none;width:min(312px,88vw);box-shadow:5px 0 20px #10373330}aside.open{display:block}.entry,.toggles label{min-height:42px}
+#bottom{bottom:calc(11px + env(safe-area-inset-bottom));left:10px;padding:8px;font-size:10px;gap:7px;max-width:calc(100% - 20px)}#xy{padding-left:7px}#note{left:10px;bottom:60px}#north{height:49px;font-size:10px}#north svg{height:24px}
+#topright{top:10px;right:10px}#inspect{left:10px;top:10px;padding:11px;width:min(296px,calc(100% - 75px));max-height:calc(100% - 68px);overflow:auto}#inspect h3{font-size:15px}#inspect p{font-size:12px}#profile{height:78px}}
+@media(max-width:360px){header b{display:none}#xy{font-size:9px}}
+.assetlink{color:#086055;text-decoration:none;font-weight:600;padding:8px 0}
+#catalog{display:flex;align-items:center;color:#123c32;background:#c4ebcc;min-height:36px;padding:0 12px;border-radius:6px;text-decoration:none;font-weight:600}
+@media(max-width:520px){header button,#catalog{padding:0 7px;font-size:12px}header b{letter-spacing:1px}header svg{display:none}}
+@media(max-width:354px){nav{margin:auto}}
+@@css@@
+</style>
+<header><svg viewBox="0 0 44 34" fill="none" stroke="#bde9c7" stroke-width="2.2" aria-hidden="true"><path d="M2 28 19 4 38 28H2ZM10 28l9-13 5 7 11-14 7 10M4 32h31"/></svg><b>SKYARC</b><i class="bar"></i><span id="titleText">飞行地形图</span><small>ATLAS　/　16 M</small><nav>
+<a id="editLink" href="/editor">编辑地图</a><a id="catalog" href="/catalog">图鉴</a><button id="menu" aria-expanded="false">图层</button><button id="home">全图</button><button id="measure" aria-pressed="false">测距</button><button id="help">说明</button><div class="ed-only fileActions"><button id="loadPlan">导入</button><button id="savePlan"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M10 2v11m-4-4 4 4 4-4M3 12v5h14v-5"/></svg>导出<span>方案</span></button></div>
+</nav></header>
+<main>@@panel@@
+<aside id="drawer">
+<section id="catalogRow"><a class="assetlink" style="display:block" href="/catalog">打开场景图鉴　↗</a><small>建筑 · 植被 · 交通工具 · 原始贴图</small></section>
+<section><div class="eyebrow">REGION　/　01</div><h1>群山与海湾</h1><p>外围河道向外连入大海。沿着峡湾向南，越过主机场可以看到林地环绕的海湾。西侧群峰间藏着湖泊和山顶索道。</p><stats><div><b>2,416</b><small>面积 km²</small></div><div><b>3,263</b><small>最高点 m</small></div><div><b id="roadKm">…</b><small>城市道路 km</small></div></stats></section>
+<section><div class="head"><h2>地点导览</h2><small>GO TO</small></div><div id="places"></div></section>
+<section><div class="head"><h2>图层</h2><select id="step" aria-label="等高距"><option value="0">自动等高距</option><option value="20">20 米</option><option value="50">50 米</option><option value="100">100 米</option><option value="200">200 米</option><option value="500">500 米</option></select></div><div class="toggles" id="layers"></div>
+<div id="fine">等高距随缩放变化</div></section>
+<section><div class="head"><h2>海拔</h2><small>米 / M</small></div><div class="ramp"></div><div class="row scale"><span>0</span><span>600</span><span>1,200</span><span>2,000</span><span>3,263</span></div>
+<p style="margin-top:12px">深蓝为海洋，湖蓝为湖泊，青绿为河流。放大后，青色细线标出海陆交界。可见主次道路、楼群轮廓、滑行道和码头。</p></section>
+<section><details><summary>数据来源与精度</summary><p>地形来自 SkyArc 引擎 3,073 × 3,073 个地表采样点，间隔 16 米。山脊与沟谷叠加程序生成的高频起伏，湖海按水面计高。放大后显示由游戏近景 2 米网格提取的海岸及两座湖泊的水线。海拔点读仍为 16 米采样，不包含动态波浪。</p><p>城市采用 Web 0.7.4 的道路和建筑包围轮廓，含裙楼和附属结构。机场、林地、泊位和索道从原生场景直接采集，机场和码头用主要表面投影简化。地名用于游戏内辨认。</p></details></section>
+</aside>
+<div id="stage"><canvas id="map" tabindex="0" aria-label="交互地形图，方向键平移，加减键缩放，零键回全图"></canvas>
+<div id="topright"><div id="north">N<svg viewBox="0 0 26 44"><path d="M13 1 25 42 13 34 1 42Z" fill="#174039"/><path d="M13 1 13 34 25 42Z" fill="#cd7041"/></svg></div><div id="zoom"><button id="in" aria-label="放大">+</button><button id="out" aria-label="缩小">−</button></div></div>
+<div id="inspect" hidden></div><div id="note" role="status" hidden></div>
+<div id="bottom"><div id="ruler"><i id="rule"></i><span id="bar"></span></div><span id="xy"></span></div>
+<div id="loading">正在绘制地形与城镇…</div></div>
+</main>
+<dialog id="guide"><h2>读图与操作</h2><p class="ed-only">选择笔刷后，在图上按住拖动。空格临时平移，B 恢复画笔，⌘Z 撤销。东部山湖与河谷可以直接修改。选择「定高」并勾选「跟随当地水位」，输入 −6 可挖到水面下 6 米，输入 3 可抬到水面上 3 米。红色保护区禁止修改，改动区域的水线为 16 米预览，游戏导入后重新细分。</p><p class="ed-only">在「城区规划」选类别，逐点勾勒边界，点击「完成范围」。选中分区后可以拖动白点、拉动边线中点加拐角。「＋ 新分区」开始下一块，重叠时后画的范围优先。公园留白阻止新增建筑。导出的 JSON 包含全部已完成分区和高程改动。</p><p>鼠标滚轮或双指缩放，拖动平移，双击放大。点地图查看地表海拔、建筑或道路，点带标记的地名进入该区域。按 0 或「全图」返回。</p><p>「测距」下依次点起点和终点，可查看水平距离、航向、端点高差和沿途地形。航向以图上北方为 0°，顺时针增加。剖面不含楼高与树冠。</p><p>本图上北下南，X 向东，Z 向南，原点在地图中心。地形图仅用于 SkyArc 游戏。</p><button id="done">知道了</button></dialog>
+<script type="application/octet-stream" id="packed">@@data@@</script><script>@@code@@</script></html>

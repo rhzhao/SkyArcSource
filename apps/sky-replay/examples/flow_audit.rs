@@ -1,6 +1,6 @@
 //! Paired CPU test on the same game, terrain, inputs and weather. No GPU.
 use sky_replay::Scenario;
-use sky_sim::{End, Profile};
+use sky_sim::{Aerodynamics, End, Profile};
 use std::{hint::black_box, time::Instant};
 const CASES: [(&str, &str); 4] = [
     (
@@ -23,11 +23,15 @@ fn main() {
         let scenario = Scenario::parse(text).unwrap();
         for weather in [0, 2] {
             for run in 0..=10 {
-                {
+                for i in 0..2 {
                     let mut f = scenario.spawn().unwrap();
-                    let variant = 0;
+                    let variant = if (run + i) % 2 == 0 {
+                        Aerodynamics::Reference160
+                    } else {
+                        Aerodynamics::LocalFlow
+                    };
                     f.set_profile(Profile::Sim);
-                    
+                    f.set_aerodynamics(variant);
                     f.set_weather(weather);
                     let mut peak = 0f32;
                     let mut drag = 0f64;

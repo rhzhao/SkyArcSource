@@ -74,7 +74,7 @@ pub(crate) fn update(
         t.flamed_out = true;
         let wind_n1 = 8.0 + 24.0 * m.min(1.4);
         let wind_n2 = 12.0 + 26.0 * m.min(1.4);
-        let amb_c = a.temperature_k * (1.0 + 0.2 * m * m) - 273.15;
+        let amb_c = a.temperature_k * a.heat.total_ratio(m) - 273.15;
 
         if dt_ok {
             t.afterburner_ratio = 0.0f32.max(t.afterburner_ratio - 14.0 * dt);
@@ -114,7 +114,7 @@ pub(crate) fn update(
     if dt_ok {
         let base_rate = t.spool_rate_per_sec.max(0.25);
 
-        let delta_t2 = a.pressure_ratio_delta * (1.0 + 0.2 * m * m).powf(3.5);
+        let delta_t2 = a.pressure_ratio_delta * a.heat.total_ratio(m).powf(a.heat.pressure_power);
         let alt_density_accel = clamp(delta_t2.max(0.08).powf(0.18), 0.62, 1.15);
 
         let spooling_up = target_spool > t.current_spool;
@@ -148,7 +148,7 @@ pub(crate) fn update(
     }
 
     let s = t.current_spool;
-    let theta_t2 = a.temp_ratio_theta * (1.0 + 0.2 * m * m);
+    let theta_t2 = a.temp_ratio_theta * a.heat.total_ratio(m);
     let cold_corr_boost = clamp(1.0 / theta_t2.max(0.5).sqrt(), 0.94, 1.035);
 
     t.n2_core_pct = 62.0 + 38.0 * s.powf(0.58);
@@ -157,7 +157,15 @@ pub(crate) fn update(
 }
 
 /// `aero_thruster_evaluate_thermodynamics`: installed thrust in body space.
-pub(crate) fn force(t: &mut Thruster, a: &Air, tas: f32, mach: f32, alpha: f32, beta: f32) -> Vec3 {
+pub(crate) fn force(
+    t: &mut Thruster,
+    a: &Air,
+    tas: f32,
+    mach: f32,
+    alpha: f32,
+    beta: f32,
+    commit: bool,
+) -> Vec3 {
     let m = sanitize_mach(mach);
     let v0 = if tas.is_finite() && tas > 0.0 {
         tas
@@ -166,15 +174,13 @@ pub(crate) fn force(t: &mut Thruster, a: &Air, tas: f32, mach: f32, alpha: f32, 
     };
 
     // 1. Stagnation conditions at the compressor face.
-    let ram_temp_ratio = 1.0 + 0.2 * m * m;
-    let ram_pres_ratio = ram_temp_ratio.powf(3.5);
+    let ram_temp_ratio = a.heat.total_ratio(m);
+    let ram_pres_ratio = ram_temp_ratio.powf(a.heat.pressure_power);
 
     let tt2 = a.temperature_k * ram_temp_ratio;
     let theta_t2 = tt2 / 288.15;
     let eta_r = inlet_pressure_recovery(m, alpha, beta);
     let delta_t2 = a.pressure_ratio_delta * ram_pres_ratio * eta_r;
-
-    t.inlet_recovery_eta = eta_r;
 
     // 2. High-Mach thermal limiter.
     let mut thermal_protect = 1.0f32;
@@ -197,7 +203,8 @@ pub(crate) fn force(t: &mut Thruster, a: &Air, tas: f32, mach: f32, alpha: f32, 
         0.24 + 0.76 * s_eff.powf(0.62)
     };
 
-    let m_dot_air = m_dot_design * (delta_t2 / 0.988) * corr_flow * airflow_spool_frac;
+    let m_dot_air =
+        m_dot_design * (delta_t2 / 0.988) * corr_flow * airflow_spool_frac * a.heat.mass_factor;
 
     // 4. C-D nozzle expansion and gross thrust.
     let ve_dry_sl = t.max_dry_thrust_sl_n / m_dot_design;
@@ -225,6 +232,22 @@ pub(crate) fn force(t: &mut Thruster, a: &Air, tas: f32, mach: f32, alpha: f32, 
     let ram_drag_n = m_dot_air * v0;
     let net_thrust_n = gross_thrust_n - ram_drag_n;
 
+    // Thrust vectoring in body space; ram drag acts purely along +Z.
+    let cp = t.nozzle_pitch_rad.cos();
+    let sp = t.nozzle_pitch_rad.sin();
+    let cy = t.nozzle_yaw_rad.cos();
+    let sy = t.nozzle_yaw_rad.sin();
+
+    let nozzle_reaction_dir = Vec3::new(-cp * sy, -sp, -cp * cy);
+    let ram_drag_body = Vec3::new(0.0, 0.0, ram_drag_n);
+    let force_body = nozzle_reaction_dir * gross_thrust_n + ram_drag_body;
+
+    // Trial stages only request a force. Persist instruments and account
+    // for fuel once, after the integrator has chosen the final state.
+    if !commit {
+        return force_body;
+    }
+    t.inlet_recovery_eta = eta_r;
     // 6. TSFC and fuel flow.
     let mut fuel_flow_kg_s = 0.0f32;
     let mut tsfc = 0.0f32;
@@ -247,16 +270,6 @@ pub(crate) fn force(t: &mut Thruster, a: &Air, tas: f32, mach: f32, alpha: f32, 
         let equiv_combustor_thrust = net_thrust_n.max(0.16 * gross_thrust_n + 1800.0);
         fuel_flow_kg_s = tsfc * equiv_combustor_thrust;
     }
-
-    // 7. Thrust vectoring in body space; ram drag acts purely along +Z.
-    let cp = t.nozzle_pitch_rad.cos();
-    let sp = t.nozzle_pitch_rad.sin();
-    let cy = t.nozzle_yaw_rad.cos();
-    let sy = t.nozzle_yaw_rad.sin();
-
-    let nozzle_reaction_dir = Vec3::new(-cp * sy, -sp, -cp * cy);
-    let ram_drag_body = Vec3::new(0.0, 0.0, ram_drag_n);
-    let force_body = nozzle_reaction_dir * gross_thrust_n + ram_drag_body;
 
     t.air_mass_flow_kg_s = m_dot_air;
     t.gross_thrust_n = gross_thrust_n;
@@ -295,7 +308,11 @@ pub(crate) fn gear(
         .act(wheel_uncompressed_body - b.center_of_mass_body);
     let wheel_pos_world = b.position_world + wheel_offset_world;
 
-    let (ground_height_y, normal) = ground.contact(wheel_pos_world.x, wheel_pos_world.z);
+    let (ground_height_y, normal) = ground.contact(wheel_pos_world);
+    if wheel_pos_world.y >= ground_height_y {
+        lift_off(g);
+        return;
+    }
     let n_len = normal.length();
     let ground_normal = if n_len > 1e-5 {
         normal / n_len
@@ -471,7 +488,7 @@ mod tests {
         update(&mut t, 1.0, 2.0, -2.0, &sea_level(), 0.5, false, true, 0.0);
         assert!(t.flamed_out);
         assert_eq!(t.n1_fan_pct, 8.0 + 24.0 * 0.5);
-        let f = force(&mut t, &sea_level(), 170.0, 0.5, 0.0, 0.0);
+        let f = force(&mut t, &sea_level(), 170.0, 0.5, 0.0, 0.0, true);
         assert_eq!(t.fuel_flow_kg_s, 0.0);
         assert!(t.current_thrust_n < 0.0);
         assert_eq!(f.to_array(), t.last_thrust_force_body.to_array());
@@ -481,7 +498,7 @@ mod tests {
     fn static_military_thrust_is_calibrated() {
         let mut t = engine();
         t.current_spool = 1.0;
-        let f = force(&mut t, &sea_level(), 0.0, 0.0, 0.0, 0.0);
+        let f = force(&mut t, &sea_level(), 0.0, 0.0, 0.0, 0.0, true);
         assert!((t.current_thrust_n - 100_000.0).abs() < 100.0);
         assert!(f.z < 0.0 && f.x == 0.0);
     }

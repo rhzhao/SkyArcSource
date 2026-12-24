@@ -55,11 +55,9 @@ impl Body {
         self.add_force_body(force);
         self.add_torque_body((point - self.center_of_mass_body).cross(force));
     }
-    pub fn air_velocity(&self, point: Vec3, wind: Vec3) -> Vec3 {
-        self.orientation.conjugate().act(self.velocity_world - wind)
-            + self
-                .angular_velocity_body
-                .cross(point - self.center_of_mass_body)
+    /// The shared velocity is already relative to wind and rotated into body space.
+    pub fn air_velocity(arm: Vec3, relative_body: Vec3, omega: Vec3) -> Vec3 {
+        relative_body + omega.cross(arm)
     }
     pub fn integrate_euler(&mut self, dt: f32, gravity: bool) {
         if !dt.is_finite() || dt <= 0. {

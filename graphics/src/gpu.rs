@@ -1,3 +1,5 @@
+#[cfg(all(test, not(any(target_os = "ios", target_os = "visionos")), not(feature = "survey143")))]
+mod benchmark;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
 mod crowns;
@@ -5,6 +7,7 @@ mod flight_rays;
 mod stream;
 mod surf;
 mod traffic;
+use crate::world::survey::{self, FacadeVertex, MirrorFlags, SurveyVertex, SURVEY_STRIDE, FACADE_STRIDE};
 use crate::{
     session::{point, velocity, Sample, Session},
     world::{self, Mesh, Tile, Vertex},
@@ -29,7 +32,8 @@ const SCENE: &str = concat!(
     include_str!("../shaders/scene.wgsl"),
     include_str!("../shaders/traffic.wgsl"),
     include_str!("../shaders/spray.wgsl"),
-    include_str!("../shaders/deck.wgsl")
+    include_str!("../shaders/deck.wgsl"),
+    include_str!("../shaders/facade.wgsl")
 );
 /// Same material and shadow paths in flight and in the settled map.
 /// Upscaling is a separate display choice handled by the Apple hosts.
@@ -305,53 +309,64 @@ fn runs<'a>(
         draw(range);
     }
 }
-// Static world positions, road UVs and boat offsets keep their full bits.
-// 28 B per vertex vs 44 B in the editor. The last signed byte stores the
-// material family. A zero normal requests reconstruction on a flat facet.
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct SurveyVertex {
-    xyz: [f32; 3],
-    normal_class: [i8; 4],
-    u: f32,
-    vw: [i16; 2],
-    info: f32,
-}
-impl SurveyVertex {
-    fn quantize(v: &Vertex) -> Self {
-        let [nx, ny, nz] = if v.n == [0.6, -0.8, 0.] {
-            [0; 3]
-        } else {
-            v.n.map(|k| (k * 127.).round() as i8)
-        };
-        let class = if v.part == 3.5 { 127 } else { v.part as i8 };
-        let [u, v1, w, info] = v.paint;
-        let vw = [v1, w].map(|f| (f * 1024.).round() as i16);
-        Self {
-            xyz: v.p,
-            normal_class: [nx, ny, nz, class],
-            u,
-            vw,
-            info,
-        }
-    }
-}
-fn static_buffer(d: &w::Device, src: &[Vertex]) -> w::Buffer {
+// Populate the backend-provided mapping before the buffer becomes visible to
+// the GPU. On discrete adapters wgpu can use staging and device-local memory.
+fn packed_buffer<S, T: Pod>(
+    d: &w::Device,
+    label: &str,
+    usage: w::BufferUsages,
+    src: &[S],
+    encode: impl Fn(&S) -> T,
+) -> w::Buffer {
+    let bytes = (src.len() * std::mem::size_of::<T>()) as u64;
+    let size = bytes.next_multiple_of(w::COPY_BUFFER_ALIGNMENT);
     let buffer = d.create_buffer(&w::BufferDescriptor {
-        size: (src.len() * std::mem::size_of::<SurveyVertex>()) as u64,
-        label: Some("World survey"),
-        usage: w::BufferUsages::VERTEX,
-        mapped_at_creation: true,
+        size,
+        label: Some(label),
+        usage,
+        mapped_at_creation: size > 0,
     });
-    {
+    if size > 0 {
         let mut mapped = buffer.slice(..).get_mapped_range_mut();
-        let output: &mut [SurveyVertex] = bytemuck::cast_slice_mut(&mut mapped);
-        for (target, vertex) in output.iter_mut().zip(src) {
-            *target = SurveyVertex::quantize(vertex);
+        let (payload, padding) = mapped.split_at_mut(bytes as usize);
+        for (target, item) in bytemuck::cast_slice_mut::<u8, T>(payload).iter_mut().zip(src) {
+            *target = encode(item);
         }
+        padding.fill(0);
+        drop(mapped);
+        buffer.unmap();
     }
-    buffer.unmap();
     buffer
+}
+
+struct MirrorPipelines {
+    opaque: w::RenderPipeline,
+    clipped: w::RenderPipeline,
+}
+
+impl MirrorPipelines {
+    fn draw(
+        &self,
+        pass: &mut w::RenderPass,
+        tiles: &[Tile],
+        flags: &[bool],
+        visible: impl FnMut(&Tile) -> bool,
+    ) {
+        let mut mode = None;
+        survey::mirror_runs(tiles, flags, visible, |dry, ix| {
+            if mode != Some(dry) {
+                pass.set_pipeline(if dry { &self.opaque } else { &self.clipped });
+                mode = Some(dry);
+            }
+            pass.draw_indexed(ix, 0, 0..1);
+        });
+    }
+}
+
+struct CityPipelines {
+    main: w::RenderPipeline,
+    mirror: MirrorPipelines,
+    depth: w::RenderPipeline,
 }
 
 // A positive-w convex box is conservatively bounded by its projected
@@ -395,6 +410,8 @@ fn mist_crop(clip: Mat4, dim: [u32; 2], wing_only: bool) -> Option<[u32; 4]> {
 }
 
 struct Geometry {
+    facade: bool,
+    above_water: MirrorFlags,
     stems: Vec<[f32; 4]>,
     v: w::Buffer,
     i: w::Buffer,
@@ -409,8 +426,19 @@ struct Geometry {
 }
 impl Geometry {
     fn upload(d: &w::Device, m: Mesh) -> Self {
-        let v = if !m.tiles.is_empty() || !m.scenery.is_empty() {
-            static_buffer(d, &m.vertices)
+        Self::page(d, m, false)
+    }
+    #[cfg(not(feature = "survey143"))]
+    fn district(d: &w::Device, m: Mesh) -> Self {
+        let facade = FacadeVertex::supports(&m);
+        Self::page(d, m, facade)
+    }
+    fn page(d: &w::Device, m: Mesh, facade: bool) -> Self {
+        let above_water = MirrorFlags::new(&m, facade);
+        let v = if facade {
+            packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode)
+        } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
+            packed_buffer(d, "World survey", w::BufferUsages::VERTEX, &m.vertices, SurveyVertex::quantize)
         } else {
             array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX)
         };
@@ -418,9 +446,8 @@ impl Geometry {
         let small = m.vertices.len() <= 65536;
         drop(m.vertices);
         let (i, index_format) = if small {
-            let indices: Vec<u16> = m.indices.iter().map(|&idx| idx as u16).collect();
             (
-                array(d, "local indices", &indices, w::BufferUsages::INDEX),
+                packed_buffer(d, "local indices", w::BufferUsages::INDEX, &m.indices, |&i| i as u16),
                 w::IndexFormat::Uint16,
             )
         } else {
@@ -433,6 +460,8 @@ impl Geometry {
             v,
             i,
             index_format,
+            above_water,
+            facade,
             stems,
             len: m.indices.len() as u32,
             cut: m.cut,
@@ -487,12 +516,13 @@ pub struct Renderer {
     depth: w::TextureView,
     street: Vec<[f32; 4]>,
     avenues: Option<w::Buffer>,
+    #[cfg(test)]
+    test_map_raster: bool,
     crown_cache: crowns::Cache,
     crowns: w::Buffer,
     shadow: w::TextureView,
     district: w::TextureView,
     solar_pipe: w::RenderPipeline,
-    district_pipe: w::RenderPipeline,
     shadow_cell: std::cell::Cell<Option<(i32, i32, TimeOfDay)>>,
     weather: w::TextureView,
     shadow_layout: w::BindGroupLayout,
@@ -524,15 +554,15 @@ pub struct Renderer {
     mirror_frame: w::BindGroup,
     mirror_layout: w::BindGroupLayout,
     mirror_group: w::BindGroup,
-    reflected: [w::RenderPipeline; 3],
+    reflected: [w::RenderPipeline; 2],
     group: w::BindGroup,
     shadow_group: w::BindGroup,
     sky_pipe: w::RenderPipeline,
     air_pipe: w::RenderPipeline,
     land_pipe: w::RenderPipeline,
-    place_pipe: w::RenderPipeline,
+    city: [CityPipelines; 2],
     ridge_pipe: w::RenderPipeline,
-    mirror_ridge: w::RenderPipeline,
+    mirror_ridge: MirrorPipelines,
     trees: w::RenderPipeline,
     sea_pipe: w::RenderPipeline,
     shade_pipe: w::RenderPipeline,
@@ -543,45 +573,7 @@ pub struct Renderer {
     beacons: w::Buffer,
     beacon_pipe: w::RenderPipeline,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TimeOfDay {
-    Day,
-    Dusk,
-    Sunset,
-    Night,
-}
-impl TimeOfDay {
-    pub fn next(self) -> Self {
-        match self {
-            Self::Day => Self::Dusk,
-            Self::Dusk => Self::Sunset,
-            Self::Sunset => Self::Night,
-            Self::Night => Self::Day,
-        }
-    }
-    pub fn daylight(self) -> bool {
-        self == Self::Day
-    }
-    /// Central per-period look (world/lighting/period.rs).
-    pub(crate) fn look(self) -> world::lighting::period::Look {
-        world::lighting::period::look(self)
-    }
-    fn bake(self) -> world::lighting::Bake {
-        self.look().ridges
-    }
-    fn sun(self) -> Vec3 {
-        Vec3::from_array(self.look().sun).normalize()
-    }
-}
-impl From<bool> for TimeOfDay {
-    fn from(day: bool) -> Self {
-        if day {
-            Self::Day
-        } else {
-            Self::Dusk
-        }
-    }
-}
+pub use crate::period::TimeOfDay;
 #[test]
 fn daylight_cycle_reaches_an_unlit_night_and_resets() {
     let dusk = TimeOfDay::Day.next();
@@ -808,7 +800,7 @@ impl Renderer {
         let mut places = Vec::new();
         #[cfg(not(feature = "survey143"))]
         if districts.is_some() {
-            world::kovik::districts(&mut city, |page| places.push(Geometry::upload(d, page)));
+            world::kovik::districts(&mut city, |page| places.push(Geometry::district(d, page)));
         }
         let lights = std::mem::take(&mut city.lights);
         let trees = flight_rays::trees(&proxy, &city);
@@ -957,11 +949,15 @@ impl Renderer {
             attributes: &w::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x4,3=>Float32],
         }];
         let survey = [w::VertexBufferLayout {
-            array_stride: std::mem::size_of::<SurveyVertex>() as u64,
+            array_stride: SURVEY_STRIDE,
             step_mode: w::VertexStepMode::Vertex,
             attributes: &w::vertex_attr_array![0=>Float32x3,1=>Sint8x4,2=>Float32,3=>Sint16x2,4=>Float32],
         }];
-        let (town_vs, town_layout) = ("settlement_vs", &survey[..]);
+        let facade = [w::VertexBufferLayout {
+            array_stride: FACADE_STRIDE,
+            step_mode: w::VertexStepMode::Vertex,
+            attributes: &w::vertex_attr_array![0=>Float32x3,1=>Sint8x4,2=>Float32,3=>Sint16x2],
+        }];
         let stems = [w::VertexBufferLayout {
             step_mode: w::VertexStepMode::Instance,
             ..packed[0].clone()
@@ -1059,12 +1055,28 @@ impl Renderer {
         let pipe = |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool| {
             make(vs, fs, buffers, alpha, samples)
         };
+        // Reflections always have one sample, even with a 4x main target.
+        let mirrors = |vs: &str, fs: &str, clipped: &str, layout: &[w::VertexBufferLayout], main: &w::RenderPipeline| {
+            MirrorPipelines {
+                opaque: if samples == 1 { main.clone() } else { make(vs, fs, layout, false, 1) },
+                clipped: make(vs, clipped, layout, false, 1),
+            }
+        };
+        let city_pipes = |vs: &str, depth_vs: &str, layout: &[w::VertexBufferLayout]| {
+            let main = pipe(vs, "land_fs", layout, false);
+            CityPipelines {
+                mirror: mirrors(vs, "land_fs", "mirror_land_fs", layout, &main),
+                depth: pipe(depth_vs, "", layout, false),
+                main,
+            }
+        };
         // Construct the independent, expensive terrain and water pipelines
         // concurrently on first open. Leave the frame loop single-threaded.
-        let (clouds, reflected, land_pipe, place_pipe, deck_pipe, sea_pipe) =
+        let (clouds, reflected, land_pipe, city_pipelines, deck_pipe, sea_pipe) =
             std::thread::scope(|scope| {
                 let land = scope.spawn(|| pipe("land_vs", "land_fs", &packed, false));
-                let town = scope.spawn(|| pipe(town_vs, "land_fs", town_layout, false));
+                let town = scope.spawn(|| city_pipes("settlement_vs", "district_vs", &survey));
+                let facades = scope.spawn(|| city_pipes("facade_vs", "facade_depth_vs", &facade));
                 let water = scope.spawn(|| {
                     (
                         pipe("deck_vs", "deck_fs", &packed, false),
@@ -1074,7 +1086,6 @@ impl Renderer {
                 let clouds = make("sky_vs", "cloud_fs", &[], false, 1);
                 let reflected = [
                     make("air_vs", "air_fs", &packed, false, 1),
-                    make(town_vs, "mirror_land_fs", town_layout, false, 1),
                     make("sky_vs", "sky_fs", &[], false, 1),
                 ];
                 let (deck, sea) = water.join().unwrap();
@@ -1082,7 +1093,7 @@ impl Renderer {
                     clouds,
                     reflected,
                     land.join().unwrap(),
-                    town.join().unwrap(),
+                    [town.join().unwrap(), facades.join().unwrap()],
                     deck,
                     sea,
                 )
@@ -1093,13 +1104,15 @@ impl Renderer {
         // The reflection and primary views use the same target format,
         // vertex layouts and depth state. Only MSAA requires distinct PSOs.
         let (air_pipe, sky_pipe) = if samples == 1 {
-            (reflected[0].clone(), reflected[2].clone())
+            (reflected[0].clone(), reflected[1].clone())
         } else {
             (
                 pipe("air_vs", "air_fs", &packed, false),
                 pipe("sky_vs", "sky_fs", &[], false),
             )
         };
+        let ridge_pipe = pipe("ridge_vs", "ridge_fs", &survey, false);
+        let mirror_ridge = mirrors("ridge_vs", "ridge_fs", "mirror_ridge_fs", &survey, &ridge_pipe);
         let shade_pipe = pipe("shadow_vs", "", &packed, false);
         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
@@ -1123,6 +1136,8 @@ impl Renderer {
             crowns,
             street,
             avenues,
+            #[cfg(test)]
+            test_map_raster: false,
             crown_cache: Default::default(),
             weather,
             compare,
@@ -1161,16 +1176,15 @@ impl Renderer {
             sky_pipe,
             air_pipe,
             land_pipe,
-            place_pipe,
-            ridge_pipe: pipe("ridge_vs", "ridge_fs", &survey, false),
-            mirror_ridge: make("ridge_vs", "mirror_ridge_fs", &survey, false, 1),
+            city: city_pipelines,
+            ridge_pipe,
+            mirror_ridge,
             trees: pipe("grove_vs", "tree_fs", &stems, false),
             sea_pipe,
             shade_pipe,
             district,
             shadow_cell: std::cell::Cell::new(None),
             solar_pipe: pipe("sky_vs", "solar_depth", &[], false),
-            district_pipe: pipe("district_vs", "", &survey, false),
             plume_pipe,
             crest_pipe,
             spray_pipe,
@@ -1348,7 +1362,10 @@ impl Renderer {
         };
         let map = session.is_none();
         let preview = map && !settings.fx;
-        let quality = SceneQuality::resolve(settings.economy, preview, session.is_none_or(|v| v.rays));
+        let rays_requested = session.is_none_or(|v| v.rays);
+        #[cfg(test)]
+        let rays_requested = rays_requested && !(map && self.test_map_raster);
+        let quality = SceneQuality::resolve(settings.economy, preview, rays_requested);
         let rays = quality == SceneQuality::Rays;
         // Build157: the settled map lights the ground exactly like balanced
         // flight (scene rays, no raster district cache). Economy and drag
@@ -1618,7 +1635,7 @@ impl Renderer {
         };
         for (is_scene, target, pipe) in [
             (false, &self.shadow, &self.shade_pipe),
-            (true, &self.district, &self.district_pipe),
+            (true, &self.district, &self.city[0].depth),
         ] {
             if night || (is_scene && (!district_shadows || !changed)) || (!is_scene && map) {
                 continue;
@@ -1645,6 +1662,7 @@ impl Renderer {
             if is_scene {
                 let light_planes = planes(district);
                 for page in &self.places {
+                    p.set_pipeline(&self.city[page.facade as usize].depth);
                     page.bind(&mut p);
                     runs(
                         &page.scenery,
@@ -1656,16 +1674,19 @@ impl Renderer {
                 if proxy_end>0{self.proxy.draw(&mut p, 0..proxy_end);}
             }
         }
-        let reflect = Mat4::from_translation(Vec3::Y * (-2. * s.p.y))
-            * Mat4::from_scale(Vec3::new(1., -1., 1.));
-        let mut rev = u;
-        rev.vp = (vp * reflect).to_cols_array();
-        rev.inv = (vp * reflect).inverse().to_cols_array();
-        rev.eye[1] = -2. * s.p.y - eye.y;
-        rev.origin[3] = 1.;
-        gpu.queue
-            .write_buffer(&self.mirror_buf, 0, bytemuck::bytes_of(&rev));
-        if mirror_mix > 0. {
+        let mut sea = world::water::visible(
+            &self.water, Vec3::new(eye.x, -s.p.y, eye.z), &main_planes, cutoff,
+        ).peekable();
+        if mirror_mix > 0. && sea.peek().is_some() {
+            let reflect = Mat4::from_translation(Vec3::Y * (-2. * s.p.y))
+                * Mat4::from_scale(Vec3::new(1., -1., 1.));
+            let mut rev = u;
+            rev.vp = (vp * reflect).to_cols_array();
+            rev.inv = (vp * reflect).inverse().to_cols_array();
+            rev.eye[1] = -2. * s.p.y - eye.y;
+            rev.origin[3] = 1.;
+            gpu.queue
+                .write_buffer(&self.mirror_buf, 0, bytemuck::bytes_of(&rev));
             let mut r = encoder.begin_render_pass(&w::RenderPassDescriptor {
                 label: Some("planar reflection"),
                 color_attachments: &[Some(w::RenderPassColorAttachment {
@@ -1691,28 +1712,21 @@ impl Renderer {
             if !rays && reflection_planes.iter().all(|a| a.w >= -15.) {
                 if proxy_end>0{self.proxy.draw(&mut r, 0..proxy_end);}
             }
-            r.set_pipeline(&self.reflected[1]);
             for page in &self.places {
                 page.bind(&mut r);
-                runs(
-                    &page.scenery,
+                self.city[page.facade as usize].mirror.draw(
+                    &mut r, &page.scenery, &page.above_water.scenery,
                     |t| in_view(&reflection_planes, t) && near_enough(t, 0.18),
-                    |ix| r.draw_indexed(ix, 0, 0..1),
                 );
             }
-            r.set_pipeline(&self.mirror_ridge);
             self.land.bind(&mut r);
-            runs(
-                &self.land.scenery,
-                |t| in_view(&reflection_planes, t),
-                |ix| r.draw_indexed(ix, 0, 0..1),
-            );
-            runs(
-                &self.land.tiles,
-                |t| in_view(&reflection_planes, t),
-                |ix| r.draw_indexed(ix, 0, 0..1),
-            );
-            r.set_pipeline(&self.reflected[2]);
+            for (tiles, flags) in [
+                (&self.land.scenery, &self.land.above_water.scenery),
+                (&self.land.tiles, &self.land.above_water.tiles),
+            ] {
+                self.mirror_ridge.draw(&mut r, tiles, flags, |t| in_view(&reflection_planes, t));
+            }
+            r.set_pipeline(&self.reflected[1]);
             r.draw(0..3, 0..1);
         }
         let mut p = encoder.begin_render_pass(&w::RenderPassDescriptor {
@@ -1763,7 +1777,6 @@ impl Renderer {
             }
             if let Some(outfit) = &self.outfit { outfit.draw(&mut p, 0..outfit.len); }
         }
-        p.set_pipeline(&self.place_pipe);
         // The simulator counts actual indexed submissions, excluding effects,
         // aircraft, billboards, shadow and mirror work.
         let mut submitted = 0u64;
@@ -1771,6 +1784,7 @@ impl Renderer {
         // distant glazing and trim on the first settled frame (also for picking).
         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
         for page in &self.places {
+            p.set_pipeline(&self.city[page.facade as usize].main);
             page.bind(&mut p);
             runs(
                 &page.scenery,
@@ -1828,16 +1842,10 @@ impl Renderer {
         p.set_pipeline(&self.sea_pipe);
         p.set_bind_group(2, &self.mirror_group, &[]);
         p.set_index_buffer(self.grid.slice(..), w::IndexFormat::Uint32);
-        world::water::visible(
-            &self.water,
-            Vec3::new(eye.x, -s.p.y, eye.z),
-            &main_planes,
-            cutoff,
-            |range| {
-                submitted += range.len() as u64;
-                p.draw_indexed(range, 0, 0..1)
-            },
-        );
+        for range in sea {
+            submitted += range.len() as u64;
+            p.draw_indexed(range, 0, 0..1);
+        }
         if night {
             if let Some(traffic) = &self.traffic { traffic.lights(&mut p); }
         }
@@ -1938,39 +1946,30 @@ fn shaders_are_valid_even_without_a_gpu() {
         include_str!("../shaders/hud.wgsl"),
     ] {
         let module = naga::front::wgsl::parse_str(src).unwrap();
-        naga::valid::Validator::new(
+        let info = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::empty(),
         )
         .validate(&module)
         .unwrap();
+        // Dev uses Vulkan outside Apple. Shader creation runs on the destination
+        // GPU, so cross-compiling Rust alone can't catch translation failures.
+        for entry in &module.entry_points {
+            let pipeline = naga::back::spv::PipelineOptions {
+                shader_stage: entry.stage,
+                entry_point: entry.name.clone(),
+            };
+            let code = naga::back::spv::write_vec(
+                &module, &info, &Default::default(), Some(&pipeline),
+            ).unwrap_or_else(|err| panic!("{}: {err:?}", entry.name));
+            assert_eq!(code.first(), Some(&0x0723_0203));
+        }
     }
 }
 
 #[cfg(test)]
 mod static_upload_tests {
     use super::*;
-
-    #[test]
-    fn packed_vertices_preserve_survey_positions_and_custom_materials() {
-        assert_eq!(std::mem::size_of::<SurveyVertex>(), 28);
-        for (part, tag) in [(3.5, 127), (85., 85), (83., 83), (93., 93)] {
-            let v = Vertex {
-                p: [24339.074, 99.29, -17820.],
-                n: [0.6, -0.8, 0.],
-                paint: [7545.564, -4.391, 19.6, 16777215.],
-                part,
-            };
-            let p = SurveyVertex::quantize(&v);
-            assert_eq!(p.xyz, v.p);
-            assert_eq!(p.normal_class, [0, 0, 0, tag]);
-            assert_eq!(p.info, v.paint[3]);
-            assert_eq!(p.u, v.paint[0]);
-            for i in 0..2 {
-                assert!((f32::from(p.vw[i]) / 1024. - v.paint[i + 1]).abs() <= 0.00049);
-            }
-        }
-    }
 
     #[test]
     fn expanding_mist_keeps_the_near_plane_and_both_wings() {
