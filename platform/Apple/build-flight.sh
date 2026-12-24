@@ -28,6 +28,11 @@ xcrun --sdk "$sdk" swiftc -sdk "$sdkPath" -target "arm64-apple-$os" -parse-as-li
     -Xlinker -dead_strip -import-objc-header "$src/Game.h" "${sources[@]}" "$archive" \
     -framework Metal -framework MetalKit -framework QuartzCore -framework UIKit -framework CoreGraphics \
     -o "$app/SkyArc"
+if [[ "$target" == ios* ]]; then
+    xcrun --sdk "$sdk" actool "$PWD/$src/Assets.xcassets" --compile "$(cd "$app" && pwd)" --platform "$sdk" \
+        --target-device iphone --minimum-deployment-target 17.0 --app-icon AppIcon \
+        --output-partial-info-plist "$out/$1/icons.plist" >&2
+fi
 python3 - "$app" "$platform" <<'PY'
 import plistlib,sys
 app,platform=sys.argv[1:]
@@ -38,7 +43,8 @@ p=dict(CFBundleExecutable='SkyArc',CFBundleIdentifier='org.skyarc.flightlab',CFB
     MinimumOSVersion='2.0' if xr else '17.0',LSRequiresIPhoneOS=True,UILaunchScreen={},
     UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=xr))
 if not xr:
-    p.update(CFBundleShortVersionString='0.10.9',CFBundleVersion='154',UISupportedInterfaceOrientations=['UIInterfaceOrientationLandscapeRight','UIInterfaceOrientationLandscapeLeft'],
+    with open(app+"/../icons.plist","rb") as icons: p.update(plistlib.load(icons))
+    p.update(CFBundleShortVersionString='0.10.9',CFBundleVersion='155',UISupportedInterfaceOrientations=['UIInterfaceOrientationLandscapeRight','UIInterfaceOrientationLandscapeLeft'],
              UIStatusBarHidden=True,UIRequiresFullScreen=True)
 with open(app+'/Info.plist','wb') as f: plistlib.dump(p,f)
 PY
