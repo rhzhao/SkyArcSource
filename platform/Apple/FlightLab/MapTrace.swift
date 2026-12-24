@@ -36,7 +36,7 @@
     private var gpuPeak: UInt32 = 0
     private var gpuSamples = 0
     private var mode = ""
-    private var frames = 0, skipped = 0, errors = 0
+    private var frames = 0, skipped = 0, errors = 0, cancellations = 0
     private var peakDraw = 0.0, peakGap = 0.0, peakMain = 0.0, peakQueue = 0.0
     private var lastError = 0.0
     private var status: ((String) -> Void)?
@@ -137,6 +137,8 @@
           if let last = self.submitted { self.peakGap = max(self.peakGap, t - last) }
           self.submitted = t
           self.frames += 1
+        } else if code == -5 {
+          self.cancellations += 1
         } else {
           self.errors += 1
         }
@@ -152,6 +154,7 @@
       frames = 0
       skipped = 0
       errors = 0
+      cancellations = 0
       gpuPeak = 0
       gpuSamples = 0
       peakDraw = 0
@@ -173,7 +176,7 @@
           "fps": fps, "renderPaused": resting, "maxSubmitGapMs": gap, "maxRenderMs": draw,
           "maxMainGapMs": ui, "maxQueueMs": Int(peakQueue * 1000), "busyTicks": skipped,
           "gpuSceneSamples": gpuSamples, "gpuSceneMaxUs": gpuPeak,
-          "errors": errors, "stage": stage, "camera": view, "mode": mode,
+          "errors": errors, "cancellations": cancellations, "stage": stage, "camera": view, "mode": mode,
           "footprintMiB": memory, "thermal": ProcessInfo.processInfo.thermalState.rawValue,
         ])
       let gpu = gpuSamples > 0 ? String(format: "%.1f ms", Double(gpuPeak) / 1000) : "—"
@@ -278,7 +281,7 @@
             "format": "SkyArc.MapTrace/1", "events": records, "metricKit": reports,
             "cameraFields": "x y z yaw pitch magnification", "writeFailed": self.failed,
             "timings":
-              "FPS counts host submissions. GPU scene peak sampled every eighth submission, excludes MetalFX, 0 samples means unavailable. Camera angles in degrees.",
+              "FPS counts host submissions. Map GPU scene timing is requested per submission since Build 158, every eighth in older builds. Reports completed samples only, excluding MetalFX. Zero samples means unavailable. Camera angles in degrees.",
           ])
         } catch { data = nil }
         DispatchQueue.main.async { done(data) }

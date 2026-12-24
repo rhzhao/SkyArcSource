@@ -487,7 +487,10 @@ final class RenderSurface: UIView {
   var attempt = 0
   var active = true {
     didSet {
-      if active != oldValue { refresh = true }
+      // SwiftUI updates this property for HUD changes too. Only an actual
+      // lifecycle transition may restart the load / stall deadlines.
+      guard active != oldValue else { return }
+      refresh = true
       if !active {
         deck?.neutral()
         timestamp = 0
@@ -549,7 +552,7 @@ final class RenderSurface: UIView {
       fxPresented = 0
       if let device = metal.device ?? MTLCreateSystemDefaultDevice() {
         fx = FlightFX(device: device, input: plan.input, output: plan.output,
-                      format: game == nil ? .bgra8Unorm_srgb : metal.pixelFormat)
+                      format: metal.pixelFormat)
       }
       if fx != nil {
         fxEverBuilt = true
@@ -671,45 +674,6 @@ final class RenderSurface: UIView {
     let w = 2 * UInt32(bounds.width * ratio / 2)
     let h = 2 * UInt32(bounds.height * ratio / 2)
     if link.preferredFramesPerSecond != rate { link.preferredFramesPerSecond = rate }
-    #if canImport(MetalFX)
-      // Native and economy render straight to the drawable. Only balanced
-      // needs a second color target, for spatial upscaling.
-      if deck.quality == .balanced {
-        let input = CGSize(width: Int(w), height: Int(h))
-        let target = targetSize()
-        if target.width > input.width && target.height > input.height {
-          let plan = Plan(input: input, output: target)
-          let now = CACurrentMediaTime()
-          if attempted != plan {
-            discardFX()
-            attempted = plan
-            buildFX(metal, plan, now)
-            refresh = true
-          } else if fx == nil && !fxUnsupported && now >= fxRetryAt {
-            buildFX(metal, plan, now)
-            refresh = true
-          }
-          if let current = fx, current.failed {
-            if current.interrupted {
-              // iOS rejected in-flight work while backgrounded. Rebuild on
-              // the next frame without counting toward the backoff.
-              fx = nil
-              fxRecovering = true
-              fxRetryAt = 0
-              refresh = true
-              NSLog("SkyArc FX interrupted in background, rebuilding")
-            } else {
-              dropFX("commandBuffer", now)
-            }
-          }
-          if fx == nil && deck.fxStatus != "FX 回退" { deck.fxStatus = "FX 回退" }
-        } else if attempted != nil {
-          discardFX()
-          deck.fxStatus = ""
-          refresh = true
-        }
-      }
-    #endif
     if game == nil {
       metal.isOpaque = true
       #if targetEnvironment(simulator)
@@ -755,6 +719,46 @@ final class RenderSurface: UIView {
         return
       }
     }
+    #if canImport(MetalFX)
+      // Native and economy render straight to the drawable. Only balanced
+      // needs a second color target, for spatial upscaling. The engine
+      // has configured this layer's actual sRGB format by this point.
+      if deck.quality == .balanced {
+        let input = CGSize(width: Int(w), height: Int(h))
+        let target = targetSize()
+        if target.width > input.width && target.height > input.height {
+          let plan = Plan(input: input, output: target)
+          let now = CACurrentMediaTime()
+          if attempted != plan {
+            discardFX()
+            attempted = plan
+            buildFX(metal, plan, now)
+            refresh = true
+          } else if fx == nil && !fxUnsupported && now >= fxRetryAt {
+            buildFX(metal, plan, now)
+            refresh = true
+          }
+          if let current = fx, current.failed {
+            if current.interrupted {
+              // iOS rejected in-flight work while backgrounded. Rebuild on
+              // the next frame without counting toward the backoff.
+              fx = nil
+              fxRecovering = true
+              fxRetryAt = 0
+              refresh = true
+              NSLog("SkyArc FX interrupted in background, rebuilding")
+            } else {
+              dropFX("commandBuffer", now)
+            }
+          }
+          if fx == nil && deck.fxStatus != "FX 回退" { deck.fxStatus = "FX 回退" }
+        } else if attempted != nil {
+          discardFX()
+          deck.fxStatus = ""
+          refresh = true
+        }
+      }
+    #endif
     let starting = timestamp == 0 || waiting
     let elapsed = Float(max(0, link.timestamp - timestamp))
     // The previous callback may include a synchronous terrain load. Only

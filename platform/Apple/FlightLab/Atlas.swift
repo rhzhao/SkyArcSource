@@ -136,6 +136,7 @@
     private var fx: FlightFX?
     private var attempted: [CGSize] = []
     private var directPreview = false
+    private var missedDrawables = 0
     private var retryAfter = 0.0
     private var retryCount = 0
     init() { layer.device = MTLCreateSystemDefaultDevice() }
@@ -145,6 +146,7 @@
       fx = nil
       attempted = []
       directPreview = false
+      missedDrawables = 0
       retryAfter = 0
       retryCount = 0
       if let ptr { closeMap(ptr); self.ptr = nil }
@@ -226,8 +228,16 @@
       if let fx = presenter, code == 1 {
         if layer.drawableSize != output { layer.drawableSize = output }
         switch fx.present(handles, layer, active: { lease.active }) {
-        case .presented: break
-        case .noDrawable: return lease.active ? -3 : -5
+        case .presented: missedDrawables = 0
+        case .noDrawable:
+          guard lease.active else { return -5 }
+          missedDrawables += 1
+          if missedDrawables >= 3 {
+            MapTrace.shared.event("fxDrawableTimeout")
+            missedDrawables = 0
+            deferFX()
+          }
+          return -3
         case .failed:
           MapTrace.shared.event("fxSubmitFailed")
           deferFX()
