@@ -150,6 +150,9 @@ pub fn at(t: f32) -> Pose {
     }
 }
 pub fn camera(p: Pose, aspect: f32) -> (Vec3, Mat4) {
+    if super::stress240::active().is_some() {
+        return super::stress240::camera(p, aspect);
+    }
     let rot =
         Quat::from_rotation_y(-p.yaw.to_radians()) * Quat::from_rotation_x(-p.pitch.to_radians());
     let eye = rot * Vec3::Z * 30.5;
@@ -157,6 +160,9 @@ pub fn camera(p: Pose, aspect: f32) -> (Vec3, Mat4) {
     (eye, proj * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y))
 }
 pub fn fly(s: &mut Session, t: f32) -> Pose {
+    if let Some(route) = super::stress240::active() {
+        return super::stress240::fly(route, s, t);
+    }
     let ticks = ((t + LEAD) * 120.).round() as u32;
     s.throttle_target = Some(0.57);
     s.scripted(2 + ticks, |f| {

@@ -11,6 +11,7 @@ mod instruments;
 mod mirror_crop;
 mod notes;
 mod lab218;
+mod rt240;
 mod pipeline;
 mod ray;
 #[cfg(all(test, target_os = "macos"))]
@@ -297,7 +298,18 @@ impl Client {
                 .find(|a| a[0] == name)
                 .and_then(|a| a[1].parse::<u8>().ok())
         };
+        #[cfg(target_os="ios")]
+        if args.iter().any(|s|s=="--duo") {
+            use objc::{class,msg_send,sel,sel_impl,runtime::Object};
+            let state:isize=unsafe{
+                let info:*mut Object=msg_send![class!(NSProcessInfo), processInfo];
+                msg_send![info, thermalState]
+            };
+            eprintln!("Duo240 start_heat={state}");
+            if state>=2 {eprintln!("Duo hot before scene {state}");}
+        }
         let trial = trial::Trial::new(&args);
+        let trial=if rt240::init(&args, trial.is_some()){trial}else{None};
         lab218::init(&args, trial.is_some());
         let drone = trial.is_none() && args.iter().any(|s| s == "--drone");
         let arc49 = cfg!(any()) && !drone && trial.as_ref().map_or_else(
@@ -1079,12 +1091,12 @@ impl Client {
         }
         if let Some(t) = self.trial.as_mut().filter(|_| self.gpu.ready()) {
             let Some(s) = self.session.as_mut() else {
-                self.trial = None;
+                rt240::stop(); self.trial = None;
                 return;
             };
             if !t.advance(s, now) {
                 if t.finished(now) {
-                    self.trial = None;
+                    rt240::stop(); self.trial = None;
                     self.action(Action::Home);
                 }
                 return;
