@@ -1,0 +1,1785 @@
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:114:
+ #[derive(Clone, Copy, Debug)]
+ pub(crate) enum Target {
+     /// Tallest reflection shell (one real building) within `radius` of `near`.
+-    Tallest { near: Vec3, radius: f32, min_height: f32 },
++    Tallest {
++        near: Vec3,
++        radius: f32,
++        min_height: f32,
++    },
+     /// Shell nearest to `near`, for a manual pick from a screenshot.
+     Nearest { near: Vec3 },
+     /// LIGHT09: shell nearest to `near` (within `radius`) that is the only
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:129:
+ pub(crate) enum Op {
+     /// Add a recognisable test tower on dry, free, gently sloped ground
+     /// near `near`, searching along `along` and across it.
+-    Tower { label: &'static str, near: Vec3, along: Vec3, size: Vec3 },
++    Tower {
++        label: &'static str,
++        near: Vec3,
++        along: Vec3,
++        size: Vec3,
++    },
+     /// Remove one real building: faces, shell, lamps and beacons.
+     Remove { label: &'static str, target: Target },
+     /// Move one real building to the first free dry site along `along`.
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:136:
+-    Move { label: &'static str, target: Target, along: Vec3 },
++    Move {
++        label: &'static str,
++        target: Target,
++        along: Vec3,
++    },
+     /// LIGHT09: `Tower` plus four roof beacons and two street lamps.
+-    LitTower { label: &'static str, near: Vec3, along: Vec3, size: Vec3 },
++    LitTower {
++        label: &'static str,
++        near: Vec3,
++        along: Vec3,
++        size: Vec3,
++    },
+     /// LIGHT09: exchange building `a` with the nearest building that owns no
+     /// beacon, has a similar footprint and fits at the other's site.
+-    Swap { label: &'static str, a: Target, radius: f32 },
++    Swap {
++        label: &'static str,
++        a: Target,
++        radius: f32,
++    },
+     /// L12: `Swap` that records why every candidate was rejected. With
+     /// `fallback`, a failed exchange becomes a chain of two real moves: `a`
+     /// to the first free dry site, the nearest fitting partner onto `a`'s
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:145:
+     /// old site. Without a fitting partner it is an error with the proof.
+-    SwapOr { label: &'static str, a: Target, radius: f32, fallback: bool },
++    SwapOr {
++        label: &'static str,
++        a: Target,
++        radius: f32,
++        fallback: bool,
++    },
+     /// L12: keep the building; retire its owned lamps and install two new
+     /// lamps in front of the lit wall (same street level, 6 m poles).
+     Relight { label: &'static str, target: Target },
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:222:
+ }
+ impl OBox {
+     fn of(s: &Shell) -> Self {
+-        Self { c: s.center, e: s.extent, a: s.axis }
++        Self {
++            c: s.center,
++            e: s.extent,
++            a: s.axis,
++        }
+     }
+     fn holds(&self, p: Vec3, margin: f32, above: f32) -> bool {
+         let d = Vec2::new(p.x - self.c.x, p.z - self.c.z);
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:246:
+         [c + u + v, c + u - v, c - u - v, c - u + v]
+     }
+     fn shifted(self, by: Vec3) -> Self {
+-        Self { c: self.c + by, ..self }
++        Self {
++            c: self.c + by,
++            ..self
++        }
+     }
+     /// LIGHT09: horizontal distance from `p` to the footprint (0 inside).
+     fn gap(&self, p: Vec3) -> f32 {
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:258:
+     /// LIGHT09: footprints overlap or come closer than `margin` (2D SAT).
+     fn overlaps(&self, o: &OBox, margin: f32) -> bool {
+         let (p, q) = (self.corners(), o.corners());
+-        let axes = [self.a, Vec2::new(-self.a.y, self.a.x), o.a, Vec2::new(-o.a.y, o.a.x)];
++        let axes = [
++            self.a,
++            Vec2::new(-self.a.y, self.a.x),
++            o.a,
++            Vec2::new(-o.a.y, o.a.x),
++        ];
+         axes.iter().all(|&ax| {
+             let span = |c: &[Vec2; 4]| {
+-                c.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
+-                    let t = v.dot(ax);
+-                    (lo.min(t), hi.max(t))
+-                })
++                c.iter()
++                    .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
++                        let t = v.dot(ax);
++                        (lo.min(t), hi.max(t))
++                    })
+             };
+             let ((a0, a1), (b0, b1)) = (span(&p), span(&q));
+             a0 <= b1 + margin && b0 <= a1 + margin
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:283:
+         let q = Vec2::new(self.c.x, self.c.z)
+             + self.a * u.clamp(-self.e.x, self.e.x)
+             + side * v.clamp(-self.e.z, self.e.z);
+-        let n = if u.abs() - self.e.x >= v.abs() - self.e.z { self.a * u.signum() } else { side * v.signum() };
++        let n = if u.abs() - self.e.x >= v.abs() - self.e.z {
++            self.a * u.signum()
++        } else {
++            side * v.signum()
++        };
+         (q, n)
+     }
+     /// L12: half length of the wall whose outward normal is `n`.
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:326:
+     fn aabb(&self) -> (Vec3, Vec3) {
+         let c = self.corners();
+         let lo = c.iter().fold(Vec2::splat(f32::INFINITY), |a, p| a.min(*p));
+-        let hi = c.iter().fold(Vec2::splat(f32::NEG_INFINITY), |a, p| a.max(*p));
+-        (Vec3::new(lo.x, self.bottom(), lo.y), Vec3::new(hi.x, self.c.y + self.e.y, hi.y))
++        let hi = c
++            .iter()
++            .fold(Vec2::splat(f32::NEG_INFINITY), |a, p| a.max(*p));
++        (
++            Vec3::new(lo.x, self.bottom(), lo.y),
++            Vec3::new(hi.x, self.c.y + self.e.y, hi.y),
++        )
+     }
+ }
+ 
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:476:
+         .collect();
+     let sole = |k: &usize| {
+         let p = beacon_at(&city.lights[*k]);
+-        city.shells.iter().filter(|s| OBox::of(s).owns_light(p)).count() == 1
++        city.shells
++            .iter()
++            .filter(|s| OBox::of(s).owns_light(p))
++            .count()
++            == 1
+     };
+     (!own.is_empty() && own.iter().all(sole)).then_some(own)
+ }
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:483:
+ // L12: LIGHT09 `fits` is replaced by `fits_why` (same rule, with a reason).
+ fn lowest(b: &OBox) -> f32 {
+-    b.corners().map(ground).into_iter().fold(f32::INFINITY, f32::min)
++    b.corners()
++        .map(ground)
++        .into_iter()
++        .fold(f32::INFINITY, f32::min)
+ }
+ fn pick(city: &Mesh, t: Target) -> Option<usize> {
+     let flat = |s: &Shell, p: Vec3| Vec2::new(s.center.x - p.x, s.center.z - p.z).length();
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:493:
+             .enumerate()
+             .filter(|&(_, s)| flat(s, near) <= radius)
+             .filter(|&(i, _)| sole_beacons(city, i).is_some())
+-            .min_by(|a, b| flat(a.1, near).total_cmp(&flat(b.1, near)).then(a.0.cmp(&b.0)))
++            .min_by(|a, b| {
++                flat(a.1, near)
++                    .total_cmp(&flat(b.1, near))
++                    .then(a.0.cmp(&b.0))
++            })
+             .map(|(i, _)| i),
+         Target::Nearest { near } => city
+             .shells
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:501:
+             .enumerate()
+             .min_by(|a, b| flat(a.1, near).total_cmp(&flat(b.1, near)))
+             .map(|(i, _)| i),
+-        Target::Tallest { near, radius, min_height } => city
++        Target::Tallest {
++            near,
++            radius,
++            min_height,
++        } => city
+             .shells
+             .iter()
+             .enumerate()
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:571:
+     let (w, d, h) = (t.b.e.x * 2., t.b.e.z * 2., t.height);
+     let p = Vec3::new(t.b.c.x, t.base, t.b.c.z);
+     m.block(p, Vec3::new(w, h * 0.86, d), SHAFT, 3.5);
+-    m.block(p + Vec3::Y * (h * 0.86), Vec3::new(w * 0.78, h * 0.14, d * 0.78), CROWN, 3.5);
++    m.block(
++        p + Vec3::Y * (h * 0.86),
++        Vec3::new(w * 0.78, h * 0.14, d * 0.78),
++        CROWN,
++        3.5,
++    );
+     for y in [0.34, 0.62] {
+-        m.block(p + Vec3::Y * (h * y), Vec3::new(w + 1.2, 3.2, d + 1.2), CROWN, 3.5);
++        m.block(
++            p + Vec3::Y * (h * y),
++            Vec3::new(w + 1.2, 3.2, d + 1.2),
++            CROWN,
++            3.5,
++        );
+     }
+     // Same as a streamed Kovik page: one always-visible caster range per cell.
+     m.cluster(0);
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:659:
+     if class < 2 {
+         return class;
+     }
+-    if class == 2 && (3.495..3.535).contains(&v.part) && matches!(v.paint[3], 6. | 35. | 39. | 43. | 44.) {
++    if class == 2
++        && (3.495..3.535).contains(&v.part)
++        && matches!(v.paint[3], 6. | 35. | 39. | 43. | 44.)
++    {
+         return 2;
+     }
+     class + 1
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:672:
+ /// Census cell of a triangle: centroid on the 64 m reflection grid.
+ pub(crate) fn census_cell(a: Vec3, b: Vec3, c: Vec3) -> u32 {
+     let m = (a + b + c) / 3.;
+-    let bin = |x: f32| (((x + 24576.) / 64.).floor() as i64).clamp(0, CENSUS_SIDE as i64 - 1) as u32;
++    let bin =
++        |x: f32| (((x + 24576.) / 64.).floor() as i64).clamp(0, CENSUS_SIDE as i64 - 1) as u32;
+     bin(m.x) + CENSUS_SIDE as u32 * bin(m.z)
+ }
+ 
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:692:
+     let reach = b.radius() + 2.;
+     let blocked = city.shells.iter().enumerate().find(|(i, s)| {
+         let o = OBox::of(s);
+-        !skip.contains(i) && Vec2::new(o.c.x - b.c.x, o.c.z - b.c.z).length() < reach + o.radius() && b.overlaps(&o, 1.)
++        !skip.contains(i)
++            && Vec2::new(o.c.x - b.c.x, o.c.z - b.c.z).length() < reach + o.radius()
++            && b.overlaps(&o, 1.)
+     });
+     match blocked {
+         Some((i, _)) => Err(format!("blocked-by#{i}")),
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:714:
+             let (mut best, mut first, mut second) = (usize::MAX, f32::INFINITY, f32::INFINITY);
+             for (i, b) in boxes.iter().enumerate() {
+                 // Cheap reject before the exact gap.
+-                if Vec2::new(b.c.x - p.x, b.c.z - p.z).length() - b.radius() > LAMP_REACH + OWN_CLEAR {
++                if Vec2::new(b.c.x - p.x, b.c.z - p.z).length() - b.radius()
++                    > LAMP_REACH + OWN_CLEAR
++                {
+                     continue;
+                 }
+                 let g = b.gap(p);
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:724:
+                     second = g;
+                 }
+             }
+-            let screen = screens.iter().map(|b| b.gap(p)).fold(f32::INFINITY, f32::min);
+-            (best != usize::MAX && first > 0.5 && first <= OWN_GAP && second >= first + OWN_CLEAR && screen >= first + OWN_CLEAR)
++            let screen = screens
++                .iter()
++                .map(|b| b.gap(p))
++                .fold(f32::INFINITY, f32::min);
++            (best != usize::MAX
++                && first > 0.5
++                && first <= OWN_GAP
++                && second >= first + OWN_CLEAR
++                && screen >= first + OWN_CLEAR)
+                 .then_some(best)
+         })
+         .collect()
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:734:
+ /// L12: other shells and screens within `LAMP_REACH` of a lamp.
+ fn receivers(city: &Mesh, p: Vec3, skip: usize) -> usize {
+     let near = |o: &OBox| o.gap(p) < LAMP_REACH;
+-    city.shells.iter().enumerate().filter(|&(i, s)| i != skip && near(&OBox::of(s))).count()
++    city.shells
++        .iter()
++        .enumerate()
++        .filter(|&(i, s)| i != skip && near(&OBox::of(s)))
++        .count()
+         + city.screens.iter().filter(|s| near(&OBox::of(s))).count()
+ }
+ 
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:765:
+     if pages.is_empty() {
+         return Err("Lit target without decoded pages".into());
+     }
+-    let boxes: Vec<OBox> = city.shells.iter().chain(&city.screens).map(OBox::of).collect();
++    let boxes: Vec<OBox> = city
++        .shells
++        .iter()
++        .chain(&city.screens)
++        .map(OBox::of)
++        .collect();
+     let focal = |v: &LitView| v.size.y * 0.5 / (FOV_Y.to_radians() * 0.5).tan();
+     let clear = |v: &LitView, q: Vec3, skip: usize| -> bool {
+         // Chase aircraft in front of the lens.
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:796:
+     for (k, l) in city.lamps.iter().enumerate() {
+         n[0] += 1;
+         let p = l.truncate();
+-        if !views.iter().any(|v| Vec2::new(p.x - v.eye.x, p.z - v.eye.z).length() <= radius) {
++        if !views
++            .iter()
++            .any(|v| Vec2::new(p.x - v.eye.x, p.z - v.eye.z).length() <= radius)
++        {
+             continue;
+         }
+         n[1] += 1;
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:803:
+-        let Some(i) = owner.get(k).copied().flatten() else { continue };
++        let Some(i) = owner.get(k).copied().flatten() else {
++            continue;
++        };
+         n[2] += 1;
+         let b = OBox::of(&city.shells[i]);
+         let street = l.w;
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:828:
+                 }
+                 stage[2] = true;
+                 let d = w.distance(v.eye);
+-                let cos = face.dot(Vec2::new(v.eye.x - w.x, v.eye.z - w.z).normalize_or_zero()).max(0.);
++                let cos = face
++                    .dot(Vec2::new(v.eye.x - w.x, v.eye.z - w.z).normalize_or_zero())
++                    .max(0.);
+                 let lit_w = (2. * b.half_wall(face)).min(24.);
+                 let px = (focal(v) / d).powi(2) * lit_w * 12. * cos;
+                 if best.as_ref().map_or(true, |s| px > s.px) {
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:835:
+                     let sole = receivers(city, p, i) == 0;
+-                    best = Some(Seen { lamp: k, shell: i, view: vi, q, face, street, px, sole });
++                    best = Some(Seen {
++                        lamp: k,
++                        shell: i,
++                        view: vi,
++                        q,
++                        face,
++                        street,
++                        px,
++                        sole,
++                    });
+                 }
+             }
+         }
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:873:
+         for (t, tri) in m.indices.chunks_exact(3).enumerate() {
+             let Some(v) = corners(m, tri) else { continue };
+             let p = v.map(|x| Vec3::from(x.p));
+-            let Some(list) = grid.get(&census_cell(p[0], p[0], p[0])) else { continue };
++            let Some(list) = grid.get(&census_cell(p[0], p[0], p[0])) else {
++                continue;
++            };
+             if !structural(&v[0]) {
+                 continue;
+             }
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:916:
+     let mut table: Vec<(f32, String)> = vec![];
+     for (ci, &i) in shells.iter().enumerate() {
+         for vi in 0..views.len() {
+-            let mine: Vec<usize> =
+-                (0..seen.len()).filter(|&s| seen[s].shell == i && seen[s].view == vi && walls[s] > 0).collect();
++            let mine: Vec<usize> = (0..seen.len())
++                .filter(|&s| seen[s].shell == i && seen[s].view == vi && walls[s] > 0)
++                .collect();
+             if mine.is_empty() {
+                 continue;
+             }
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:931:
+                     views[vi].name,
+                     tris[ci],
+                     classes[ci],
+-                    mine.iter().map(|&s| seen[s].lamp.to_string()).collect::<Vec<_>>().join("+")
++                    mine.iter()
++                        .map(|&s| seen[s].lamp.to_string())
++                        .collect::<Vec<_>>()
++                        .join("+")
+                 ),
+             ));
+             let key = (blas, sole, px, i, vi);
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:938:
+             let better = match best {
+                 None => true,
+-                Some(b) => (key.0, key.1).cmp(&(b.0, b.1)).then(key.2.total_cmp(&b.2)).then(b.3.cmp(&key.3)).is_gt(),
++                Some(b) => (key.0, key.1)
++                    .cmp(&(b.0, b.1))
++                    .then(key.2.total_cmp(&b.2))
++                    .then(b.3.cmp(&key.3))
++                    .is_gt(),
+             };
+             if better {
+                 best = Some(key);
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:949:
+         n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8], table.len()
+     );
+     let Some((_, sole, px, shell, vi)) = best else {
+-        return Err(format!("no real building with a visible owned street lamp: {survey}"));
++        return Err(format!(
++            "no real building with a visible owned street lamp: {survey}"
++        ));
+     };
+     let ci = shells.binary_search(&shell).unwrap_or(0);
+     let mine: Vec<usize> = (0..seen.len())
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:956:
+         .filter(|&s| seen[s].shell == shell && seen[s].view == vi && walls[s] > 0)
+         .collect();
+-    let top = mine.iter().copied().max_by(|&a, &b| seen[a].px.total_cmp(&seen[b].px)).unwrap_or(0);
++    let top = mine
++        .iter()
++        .copied()
++        .max_by(|&a, &b| seen[a].px.total_cmp(&seen[b].px))
++        .unwrap_or(0);
+     let b = OBox::of(&city.shells[shell]);
+     let (lo, hi) = b.aabb();
+     let pick = LitPick {
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:962:
+         shell,
+-        lamps: (0..owner.len()).filter(|&k| owner[k] == Some(shell)).collect(),
++        lamps: (0..owner.len())
++            .filter(|&k| owner[k] == Some(shell))
++            .collect(),
+         seen: mine.iter().map(|&s| seen[s].lamp).collect(),
+         view: views[vi].name,
+         shot: views[vi].shot,
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:982:
+ }
+ 
+ /// LIGHT09: drop or shift members of a cut, keeping the order of the rest.
+-fn edit<T: Copy>(items: &mut Vec<T>, of: &[Option<usize>], cuts: &[Cut], shift: impl Fn(&mut T, Vec3)) {
++fn edit<T: Copy>(
++    items: &mut Vec<T>,
++    of: &[Option<usize>],
++    cuts: &[Cut],
++    shift: impl Fn(&mut T, Vec3),
++) {
+     let old = std::mem::take(items);
+     for (mut x, o) in old.into_iter().zip(of) {
+         match o.map(|i| cuts[i].by) {
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1004:
+     /// L12: `pages` are the decoded district pages (read only). Only
+     /// `Target::Lit` reads them; every other target behaves as before.
+     pub(crate) fn resolve_with(&self, city: &Mesh, pages: &[Mesh]) -> Result<Plan, String> {
+-        let mut plan = Plan { id: self.id, ..Default::default() };
++        let mut plan = Plan {
++            id: self.id,
++            ..Default::default()
++        };
+         let mut taken: Vec<OBox> = vec![];
+         let views = &self.views[..];
+         for op in self.ops.iter().cloned() {
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1011:
+             match op {
+-                Op::Tower { label, near, along, size } => {
++                Op::Tower {
++                    label,
++                    near,
++                    along,
++                    size,
++                } => {
+                     if size.min_element() < 3. || size.max_element() > 600. {
+                         return Err(format!("{label}: tower size {size:?} outside shell limits"));
+                     }
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1022:
+                     let (b, lo) = search(city, &taken, b0, along, step, None, false)
+                         .ok_or_else(|| format!("{label}: no dry free site near {near:?}"))?;
+                     let base = lo - 2.;
+-                    let b = OBox { c: Vec3::new(b.c.x, base + size.y * 0.5, b.c.z), ..b };
++                    let b = OBox {
++                        c: Vec3::new(b.c.x, base + size.y * 0.5, b.c.z),
++                        ..b
++                    };
+                     taken.push(b);
+-                    plan.towers.push(Placed { label, b, base, height: size.y, lit: false });
++                    plan.towers.push(Placed {
++                        label,
++                        b,
++                        base,
++                        height: size.y,
++                        lit: false,
++                    });
+                 }
+-                Op::LitTower { label, near, along, size } => {
++                Op::LitTower {
++                    label,
++                    near,
++                    along,
++                    size,
++                } => {
+                     if size.min_element() < 3. || size.max_element() > 600. {
+                         return Err(format!("{label}: tower size {size:?} outside shell limits"));
+                     }
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1033:
+-                    let b0 = OBox { c: Vec3::new(near.x, 0., near.z), e: size * 0.5, a: Vec2::X };
++                    let b0 = OBox {
++                        c: Vec3::new(near.x, 0., near.z),
++                        e: size * 0.5,
++                        a: Vec2::X,
++                    };
+                     // Room for the two foot lamps outside the walls.
+                     let step = size.x.max(size.z) + 24.;
+                     let (b, lo) = search(city, &taken, b0, along, step, None, false)
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1037:
+                         .ok_or_else(|| format!("{label}: no dry free site near {near:?}"))?;
+                     let base = lo - 2.;
+-                    let b = OBox { c: Vec3::new(b.c.x, base + size.y * 0.5, b.c.z), ..b };
++                    let b = OBox {
++                        c: Vec3::new(b.c.x, base + size.y * 0.5, b.c.z),
++                        ..b
++                    };
+                     taken.push(b);
+-                    plan.towers.push(Placed { label, b, base, height: size.y, lit: true });
++                    plan.towers.push(Placed {
++                        label,
++                        b,
++                        base,
++                        height: size.y,
++                        lit: true,
++                    });
+                 }
+                 Op::Swap { label, a, radius } => {
+                     plan.swap(city, pages, views, &mut taken, label, a, radius, None)?;
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1045:
+                 }
+-                Op::SwapOr { label, a, radius, fallback } => {
+-                    plan.swap(city, pages, views, &mut taken, label, a, radius, Some(fallback))?;
++                Op::SwapOr {
++                    label,
++                    a,
++                    radius,
++                    fallback,
++                } => {
++                    plan.swap(
++                        city,
++                        pages,
++                        views,
++                        &mut taken,
++                        label,
++                        a,
++                        radius,
++                        Some(fallback),
++                    )?;
+                 }
+-                Op::BeaconsOnly { label, target } | Op::LampsOnly { label, target } | Op::Relight { label, target } => {
++                Op::BeaconsOnly { label, target }
++                | Op::LampsOnly { label, target }
++                | Op::Relight { label, target } => {
+                     let index = plan.take(city, pages, views, label, target)?;
+                     if plan.lights_only.iter().any(|e| e.index == index) {
+                         return Err(format!("{label}: shell {index} already has a light edit"));
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1059:
+                     }
+                     plan.picks.push((label, index));
+                     let b = OBox::of(&city.shells[index]);
+-                    let owned = (lit && !beacons).then(|| plan.lit.as_ref().map(|p| p.lamps.clone()).unwrap_or_default());
+-                    let relight = if relight { plan.relight_lamps(&b) } else { vec![] };
+-                    plan.lights_only.push(LightEdit { label, index, b, beacons, hits: 0, owned, relight });
++                    let owned = (lit && !beacons).then(|| {
++                        plan.lit
++                            .as_ref()
++                            .map(|p| p.lamps.clone())
++                            .unwrap_or_default()
++                    });
++                    let relight = if relight {
++                        plan.relight_lamps(&b)
++                    } else {
++                        vec![]
++                    };
++                    plan.lights_only.push(LightEdit {
++                        label,
++                        index,
++                        b,
++                        beacons,
++                        hits: 0,
++                        owned,
++                        relight,
++                    });
+                 }
+                 Op::Remove { label, target } => {
+                     let index = plan.take(city, pages, views, label, target)?;
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1071:
+                     plan.mark(&mut cut, target);
+                     plan.cuts.push(cut);
+                 }
+-                Op::Move { label, target, along } => {
++                Op::Move {
++                    label,
++                    target,
++                    along,
++                } => {
+                     let index = plan.take(city, pages, views, label, target)?;
+                     // L12: a zero axis on a Lit target slides along the lit wall.
+                     let along = match (&plan.lit, along == Vec3::ZERO) {
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1078:
+-                        (Some(p), true) if matches!(target, Target::Lit { .. }) => Vec3::new(-p.face.y, 0., p.face.x),
++                        (Some(p), true) if matches!(target, Target::Lit { .. }) => {
++                            Vec3::new(-p.face.y, 0., p.face.x)
++                        }
+                         _ => along,
+                     };
+                     let b = OBox::of(&city.shells[index]);
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1083:
+                     avoid.push(b);
+                     let step = 2. * b.radius() + 16.;
+                     let (dest, lo) = search(city, &avoid, b, along, step, Some(index), true)
+-                        .ok_or_else(|| format!("{label}: no dry free destination for shell {index}"))?;
+-                    let src = b.corners().map(ground).into_iter().fold(f32::INFINITY, f32::min);
++                        .ok_or_else(|| {
++                            format!("{label}: no dry free destination for shell {index}")
++                        })?;
++                    let src = b
++                        .corners()
++                        .map(ground)
++                        .into_iter()
++                        .fold(f32::INFINITY, f32::min);
+                     let by = Vec3::new(dest.c.x - b.c.x, lo - src, dest.c.z - b.c.z);
+                     taken.push(b);
+                     taken.push(b.shifted(by));
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1116:
+ }
+ impl Plan {
+     fn claim(&self, city: &Mesh, label: &str, target: Target) -> Result<usize, String> {
+-        let index = pick(city, target).ok_or_else(|| format!("{label}: no building matches {target:?}"))?;
++        let index =
++            pick(city, target).ok_or_else(|| format!("{label}: no building matches {target:?}"))?;
+         if self.cuts.iter().any(|c| c.index == index) {
+-            return Err(format!("{label}: shell {index} is already edited in this revision"));
++            return Err(format!(
++                "{label}: shell {index} is already edited in this revision"
++            ));
+         }
+         Ok(index)
+     }
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1125:
+     /// L12: `claim`, with `Target::Lit` resolved once per revision.
+-    fn take(&mut self, city: &Mesh, pages: &[Mesh], views: &[LitView], label: &str, target: Target) -> Result<usize, String> {
++    fn take(
++        &mut self,
++        city: &Mesh,
++        pages: &[Mesh],
++        views: &[LitView],
++        label: &str,
++        target: Target,
++    ) -> Result<usize, String> {
+         let Target::Lit { radius } = target else {
+             return self.claim(city, label, target);
+         };
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1131:
+             if self.owner.is_empty() {
+                 self.owner = frontage_owners(city);
+             }
+-            let (pick, lines) = survey_lit(city, pages, views, radius, &self.owner).map_err(|e| format!("{label}: {e}"))?;
++            let (pick, lines) = survey_lit(city, pages, views, radius, &self.owner)
++                .map_err(|e| format!("{label}: {e}"))?;
+             for line in lines {
+-                self.lit_lines.push(format!("{},lit-survey,{label},{},-,-,-,-,-,-,-", self.id, line.replace(',', ";")));
++                self.lit_lines.push(format!(
++                    "{},lit-survey,{label},{},-,-,-,-,-,-,-",
++                    self.id,
++                    line.replace(',', ";")
++                ));
+             }
+             self.lit_lines.push(format!(
+                 "{},lit-pick,{label},shell#{} view={} shot={},{},{},-,-,{},px={:.0} sole={},lamps={} seen={} walls={} classes={:?}",
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1155:
+         }
+         let index = self.lit.as_ref().map_or(usize::MAX, |p| p.shell);
+         if self.cuts.iter().any(|c| c.index == index) {
+-            return Err(format!("{label}: shell {index} is already edited in this revision"));
++            return Err(format!(
++                "{label}: shell {index} is already edited in this revision"
++            ));
+         }
+         Ok(index)
+     }
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1176:
+     }
+     /// L12: frontage lamps of shell `i` (empty before any `Lit` survey).
+     fn owned_by(&self, i: usize) -> Vec<usize> {
+-        (0..self.owner.len()).filter(|&k| self.owner[k] == Some(i)).collect()
++        (0..self.owner.len())
++            .filter(|&k| self.owner[k] == Some(i))
++            .collect()
+     }
+     /// L12: two new 6 m lamps, 5 m in front of the lit wall, ±10 m from its
+     /// centre (one centred lamp on a short wall), at the old street level.
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1183:
+     fn relight_lamps(&self, b: &OBox) -> Vec<Vec4> {
+         let Some(p) = &self.lit else { return vec![] };
+         let along = Vec2::new(-p.face.y, p.face.x);
+-        let depth = if p.face.dot(b.a).abs() > 0.5 { b.e.x } else { b.e.z };
++        let depth = if p.face.dot(b.a).abs() > 0.5 {
++            b.e.x
++        } else {
++            b.e.z
++        };
+         let centre = Vec2::new(b.c.x, b.c.z) + p.face * (depth + 5.);
+         let off = (b.half_wall(p.face) - 3.).min(10.);
+         let spots: Vec<f32> = if off < 2. { vec![0.] } else { vec![-off, off] };
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1261:
+             n[4] += 1;
+             let dv = Vec3::new(bb.c.x - ba.c.x, 0., bb.c.z - ba.c.z);
+             let (to_b, to_a) = (ba.shifted(dv), bb.shifted(-dv));
+-            if taken.iter().any(|t| t.overlaps(&to_b, 1.) || t.overlaps(&to_a, 1.)) {
++            if taken
++                .iter()
++                .any(|t| t.overlaps(&to_b, 1.) || t.overlaps(&to_a, 1.))
++            {
+                 why.push((d, j, "site-taken".into()));
+                 continue;
+             }
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1271:
+             n[6] += usize::from(there.is_ok());
+             n[7] += usize::from(here.is_ok());
+             if let (Ok(lo_b), Ok(lo_a)) = (&there, &here) {
+-                found = Some((j, bb, Vec3::new(dv.x, lo_b - lowest(&ba), dv.z), Vec3::new(-dv.x, lo_a - lowest(&bb), -dv.z)));
++                found = Some((
++                    j,
++                    bb,
++                    Vec3::new(dv.x, lo_b - lowest(&ba), dv.z),
++                    Vec3::new(-dv.x, lo_a - lowest(&bb), -dv.z),
++                ));
+                 break;
+             }
+             if let (None, Ok(lo_a)) = (&chain, &here) {
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1278:
+                 chain = Some((j, bb, Vec3::new(-dv.x, lo_a - lowest(&bb), -dv.z)));
+             }
+-            let text = |r: &Result<f32, String>| r.as_ref().map_or_else(|e| e.clone(), |_| "ok".to_string());
+-            why.push((d, j, format!("a-at-partner:{} partner-at-a:{}", text(&there), text(&here))));
++            let text = |r: &Result<f32, String>| {
++                r.as_ref().map_or_else(|e| e.clone(), |_| "ok".to_string())
++            };
++            why.push((
++                d,
++                j,
++                format!("a-at-partner:{} partner-at-a:{}", text(&there), text(&here)),
++            ));
+         }
+         why.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+         let summary = format!(
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1286:
+             n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7]
+         );
+         if proof.is_some() {
+-            self.lit_lines.push(format!("{},swap-proof,{label},shell#{ia},-,-,-,-,-,{summary},radius={radius}", self.id));
++            self.lit_lines.push(format!(
++                "{},swap-proof,{label},shell#{ia},-,-,-,-,-,{summary},radius={radius}",
++                self.id
++            ));
+             for (d, j, w) in why.iter().take(10) {
+-                self.lit_lines.push(format!("{},swap-reject,{label},shell#{j},-,-,-,-,{d:.0}m,{},-", self.id, w.replace(',', ";")));
++                self.lit_lines.push(format!(
++                    "{},swap-reject,{label},shell#{j},-,-,-,-,{d:.0}m,{},-",
++                    self.id,
++                    w.replace(',', ";")
++                ));
+             }
+         }
+-        let own = |plan: &Plan, i: usize| if matches!(a, Target::Lit { .. }) { Some(plan.owned_by(i)) } else { None };
++        let own = |plan: &Plan, i: usize| {
++            if matches!(a, Target::Lit { .. }) {
++                Some(plan.owned_by(i))
++            } else {
++                None
++            }
++        };
+         let (j, bb, by_a, by_b) = match (found, chain, proof) {
+             (Some(f), _, _) => f,
+             (None, Some((j, bb, by_b)), Some(true)) => {
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1309:
+                     "{},swap-substitute,{label},chain shell#{ia}->free site; shell#{j}->site of #{ia},-,-,-,-,-,{summary},-",
+                     self.id
+                 ));
+-                (j, bb, Vec3::new(dest.c.x - ba.c.x, lo - lowest(&ba), dest.c.z - ba.c.z), by_b)
++                (
++                    j,
++                    bb,
++                    Vec3::new(dest.c.x - ba.c.x, lo - lowest(&ba), dest.c.z - ba.c.z),
++                    by_b,
++                )
+             }
+             _ => {
+-                let extra = if proof.is_some() { format!(": {summary}") } else { String::new() };
+-                return Err(format!("{label}: no exchange partner within {radius} m of shell {ia}{extra}"));
++                let extra = if proof.is_some() {
++                    format!(": {summary}")
++                } else {
++                    String::new()
++                };
++                return Err(format!(
++                    "{label}: no exchange partner within {radius} m of shell {ia}{extra}"
++                ));
+             }
+         };
+         for b in [ba, bb, ba.shifted(by_a), bb.shifted(by_b)] {
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1338:
+         }
+         let p = v.map(|x| Vec3::from(x.p));
+         let top = p[0].y.max(p[1].y).max(p[2].y);
+-        self.cuts.iter().position(|c| {
+-            top > c.b.bottom() + 1. && p.iter().all(|&q| c.b.holds(q, MARGIN, ABOVE))
+-        })
++        self.cuts
++            .iter()
++            .position(|c| top > c.b.bottom() + 1. && p.iter().all(|&q| c.b.holds(q, MARGIN, ABOVE)))
+     }
+     /// Cut removed and moved buildings out of one page before its upload.
+     pub(crate) fn page(&mut self, mut m: Mesh) -> Mesh {
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1348:
+             return m;
+         }
+         if m.indices.len() % 3 != 0 {
+-            self.notes.push(format!("{},note,page,-,-,-,-,-,{} indices not triangles,-,-", self.id, m.indices.len()));
++            self.notes.push(format!(
++                "{},note,page,-,-,-,-,-,{} indices not triangles,-,-",
++                self.id,
++                m.indices.len()
++            ));
+             return m;
+         }
+         let n = m.indices.len() / 3;
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1396:
+     /// case) this keeps the DYN result, order and ledger lines.
+     pub(crate) fn base(&mut self, city: &mut Mesh) {
+         let mut cuts = std::mem::take(&mut self.cuts);
+-        let band = |c: &Cut, light: bool| if light && c.lit { LIGHT_ABOVE } else { ABOVE + 6. };
+-        let first = |p: Vec3, light: bool| cuts.iter().position(|c| c.b.holds(p, MARGIN, band(c, light)));
+-        let shell_of: Vec<Option<usize>> = city.shells.iter().map(|s| first(s.center, false)).collect();
+-        let screen_of: Vec<Option<usize>> = city.screens.iter().map(|s| first(s.center, false)).collect();
++        let band = |c: &Cut, light: bool| {
++            if light && c.lit {
++                LIGHT_ABOVE
++            } else {
++                ABOVE + 6.
++            }
++        };
++        let first = |p: Vec3, light: bool| {
++            cuts.iter()
++                .position(|c| c.b.holds(p, MARGIN, band(c, light)))
++        };
++        let shell_of: Vec<Option<usize>> =
++            city.shells.iter().map(|s| first(s.center, false)).collect();
++        let screen_of: Vec<Option<usize>> = city
++            .screens
++            .iter()
++            .map(|s| first(s.center, false))
++            .collect();
+         // L12: a lit cut also owns its frontage lamps; the positional rule
+         // still applies to every cut (identical to LIGHT09/DYN without them).
+         let lamp_of: Vec<Option<usize>> = city
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1412:
+                     .or_else(|| first(l.truncate(), true))
+             })
+             .collect();
+-        let light_of: Vec<Option<usize>> = city.lights.iter().map(|l| first(beacon_at(l), true)).collect();
++        let light_of: Vec<Option<usize>> = city
++            .lights
++            .iter()
++            .map(|l| first(beacon_at(l), true))
++            .collect();
+         // L12: owned-lamp light edits, decided on the unedited lamp list.
+         let lamp_edit: Vec<Option<usize>> = (0..city.lamps.len())
+             .map(|k| {
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1419:
+                 if lamp_of[k].is_some() {
+                     return None;
+                 }
+-                self.lights_only.iter().position(|e| e.owned.as_ref().is_some_and(|v| v.contains(&k)))
++                self.lights_only
++                    .iter()
++                    .position(|e| e.owned.as_ref().is_some_and(|v| v.contains(&k)))
+             })
+             .collect();
+         for (ci, c) in cuts.iter_mut().enumerate() {
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1457:
+             }
+             c.beacons = lights;
+             let to = |p: Vec3| c.by.map_or("-".to_string(), |by| v3(p + by));
+-            for (k, l) in city.lights.iter().enumerate().filter(|(k, _)| light_of[*k] == Some(ci)) {
++            for (k, l) in city
++                .lights
++                .iter()
++                .enumerate()
++                .filter(|(k, _)| light_of[*k] == Some(ci))
++            {
+                 let p = beacon_at(l);
+                 self.light_lines.push(format!(
+                     "{},beacon,{},shell#{} light#{k} phase={:.2},{},-,{},-,-,-,-",
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1464:
+-                    self.id, c.label, c.index, l[3], v3(p), to(p)
++                    self.id,
++                    c.label,
++                    c.index,
++                    l[3],
++                    v3(p),
++                    to(p)
+                 ));
+                 self.beacons_old.push(p);
+                 match c.by {
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1477:
+                 if lamp_of[k] == Some(ci) {
+                     self.light_lines.push(format!(
+                         "{},lamp,{},shell#{} lamp#{k},{},-,{},-,-,-,-",
+-                        self.id, c.label, c.index, v3(p), to(p)
++                        self.id,
++                        c.label,
++                        c.index,
++                        v3(p),
++                        to(p)
+                     ));
+                     self.lamps_old.push(p);
+                     match c.by {
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1488:
+                         None => self.count.lamps_removed += 1,
+                     }
+                 } else if lamp_of[k].is_none()
+-                    && (c.b.gap(p) <= LAMP_REACH || c.by.is_some_and(|by| c.b.shifted(by).gap(p) <= LAMP_REACH))
++                    && (c.b.gap(p) <= LAMP_REACH
++                        || c.by.is_some_and(|by| c.b.shifted(by).gap(p) <= LAMP_REACH))
+                 {
+                     // The lamp stays; the walls it lights are removed, moved in or out.
+                     self.count.lamp_receivers += 1;
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1495:
+                     self.light_lines.push(format!(
+                         "{},lamp-receiver,{},shell#{} lamp#{k},{},-,-,-,-,-,-",
+-                        self.id, c.label, c.index, v3(p)
++                        self.id,
++                        c.label,
++                        c.index,
++                        v3(p)
+                     ));
+                 }
+             }
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1502:
+         edit(&mut city.shells, &shell_of, &cuts, |s, by| s.center += by);
+         edit(&mut city.screens, &screen_of, &cuts, |s, by| s.center += by);
+         if lamp_edit.iter().all(Option::is_none) {
+-            edit(&mut city.lamps, &lamp_of, &cuts, |l, by| *l += by.extend(by.y));
++            edit(&mut city.lamps, &lamp_of, &cuts, |l, by| {
++                *l += by.extend(by.y)
++            });
+         } else {
+             // Same as `edit`, plus the owned-lamp light edits in one pass.
+             let old = std::mem::take(&mut city.lamps);
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1522:
+                     self.lamps_old.push(p);
+                     self.light_lines.push(format!(
+                         "{},lamp,{},shell#{} lamp#{k} owned street={:.1},{},-,-,-,-,-,-",
+-                        self.id, e.label, e.index, l.w, v3(p)
++                        self.id,
++                        e.label,
++                        e.index,
++                        l.w,
++                        v3(p)
+                     ));
+                     continue;
+                 }
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1542:
+                     let p = l.truncate();
+                     self.light_lines.push(format!(
+                         "{},lamp,{},shell#{} relight#{j} lamp#{} street={:.1},-,-,{},-,-,-,-",
+-                        self.id, e.label, e.index, city.lamps.len(), l.w, v3(p)
++                        self.id,
++                        e.label,
++                        e.index,
++                        city.lamps.len(),
++                        l.w,
++                        v3(p)
+                     ));
+                     city.lamps.push(*l);
+                     self.lamps_new.push(p);
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1560:
+                         self.beacons_old.push(p);
+                         self.light_lines.push(format!(
+                             "{},beacon,{},shell#{} light#{k} phase={:.2},{},-,-,-,-,-,-",
+-                            self.id, e.label, e.index, l[3], v3(p)
++                            self.id,
++                            e.label,
++                            e.index,
++                            l[3],
++                            v3(p)
+                         ));
+                     } else {
+                         keep.push(*l);
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1577:
+                         self.lamps_old.push(p);
+                         self.light_lines.push(format!(
+                             "{},lamp,{},shell#{} lamp#{k} gap={:.1},{},-,-,-,-,-,-",
+-                            self.id, e.label, e.index, e.b.gap(p), v3(p)
++                            self.id,
++                            e.label,
++                            e.index,
++                            e.b.gap(p),
++                            v3(p)
+                         ));
+                     } else {
+                         keep.push(*l);
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1598:
+                 SHAFT,
+             );
+             if city.shells.len() == before {
+-                self.notes.push(format!("{},note,{},tower,-,-,-,-,shell rejected,-,-", self.id, t.label));
++                self.notes.push(format!(
++                    "{},note,{},tower,-,-,-,-,shell rejected,-,-",
++                    self.id, t.label
++                ));
+             } else {
+                 self.shells_added += 1;
+             }
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1608:
+             // Four beacons on the crown corners, two lamps at the foot.
+             let top = t.base + t.height;
+             let (hx, hz) = (t.b.e.x * 0.78 - 1., t.b.e.z * 0.78 - 1.);
+-            for (j, (sx, sz)) in [(1., 1.), (1., -1.), (-1., -1.), (-1., 1.)].into_iter().enumerate() {
++            for (j, (sx, sz)) in [(1., 1.), (1., -1.), (-1., -1.), (-1., 1.)]
++                .into_iter()
++                .enumerate()
++            {
+                 let p = Vec3::new(t.b.c.x + sx * hx, top + 0.6, t.b.c.z + sz * hz);
+                 self.light_lines.push(format!(
+                     "{},beacon,{},tower light#{},-,-,{},-,-,-,-",
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1615:
+-                    self.id, t.label, city.lights.len(), v3(p)
++                    self.id,
++                    t.label,
++                    city.lights.len(),
++                    v3(p)
+                 ));
+                 city.lights.push([p.x, p.y, p.z, PHASE[j]]);
+                 self.beacons_new.push(p);
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1624:
+                 let p = Vec3::new(x, g + 6., t.b.c.z);
+                 self.light_lines.push(format!(
+                     "{},lamp,{},tower lamp#{},-,-,{},-,-,-,-",
+-                    self.id, t.label, city.lamps.len(), v3(p)
++                    self.id,
++                    t.label,
++                    city.lamps.len(),
++                    v3(p)
+                 ));
+                 city.lamps.push(p.extend(g));
+                 self.lamps_new.push(p);
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1648:
+                     continue;
+                 }
+                 let p = v.map(|x| Vec3::from(x.p));
+-                self.census(census_cell(p[0], p[1], p[2]), rt_class(m, 3 * t as u32), &v[0], 1);
++                self.census(
++                    census_cell(p[0], p[1], p[2]),
++                    rt_class(m, 3 * t as u32),
++                    &v[0],
++                    1,
++                );
+             }
+         }
+         out
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1655:
+     }
+     /// L12: one expected census entry, with both tier rules.
+     fn census(&mut self, cell: u32, class: usize, v: &Vertex, delta: i64) {
+-        let key = (cell, class.min(255) as u8, rt_tier_low(class, v).min(255) as u8);
++        let key = (
++            cell,
++            class.min(255) as u8,
++            rt_tier_low(class, v).min(255) as u8,
++        );
+         *self.blas.entry(key).or_insert(0) += delta;
+     }
+     pub(crate) fn finish(self) -> Result<Ledger, String> {
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1668:
+                 return Err(format!("{}: shell {} matched no faces", c.label, c.index));
+             }
+             if c.need_beacon && c.beacons == 0 {
+-                return Err(format!("{}: lit cut on shell {} owns no beacon", c.label, c.index));
++                return Err(format!(
++                    "{}: lit cut on shell {} owns no beacon",
++                    c.label, c.index
++                ));
+             }
+             old_boxes.push((c.lo, c.hi));
+             if let Some(by) = c.by {
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1683:
+             if c.by.is_some() {
+                 boxes.push((lo2, hi2));
+             }
+-            let (new_lo, new_hi) = if c.by.is_some() { (v3(lo2), v3(hi2)) } else { ("-".into(), "-".into()) };
++            let (new_lo, new_hi) = if c.by.is_some() {
++                (v3(lo2), v3(hi2))
++            } else {
++                ("-".into(), "-".into())
++            };
+             lines.push(format!(
+                 "{},{kind},{},shell#{} c={},{},{},{new_lo},{new_hi},{},{}/{},{}/{}",
+                 self.id,
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1694:
+                 v3(c.hi),
+                 c.removed,
+                 shadow(c.lo, c.hi, TimeOfDay::Day),
+-                if c.by.is_some() { shadow(lo2, hi2, TimeOfDay::Day) } else { "-".into() },
++                if c.by.is_some() {
++                    shadow(lo2, hi2, TimeOfDay::Day)
++                } else {
++                    "-".into()
++                },
+                 shadow(c.lo, c.hi, TimeOfDay::Dusk),
+-                if c.by.is_some() { shadow(lo2, hi2, TimeOfDay::Dusk) } else { "-".into() },
++                if c.by.is_some() {
++                    shadow(lo2, hi2, TimeOfDay::Dusk)
++                } else {
++                    "-".into()
++                },
+             ));
+         }
+         for t in &self.towers {
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1703:
+             let lo = Vec3::new(t.b.c.x - t.b.e.x - 0.6, t.base, t.b.c.z - t.b.e.z - 0.6);
+-            let hi = Vec3::new(t.b.c.x + t.b.e.x + 0.6, t.base + t.height, t.b.c.z + t.b.e.z + 0.6);
++            let hi = Vec3::new(
++                t.b.c.x + t.b.e.x + 0.6,
++                t.base + t.height,
++                t.b.c.z + t.b.e.z + 0.6,
++            );
+             boxes.push((lo, hi));
+             new_boxes.push((lo, hi));
+             lines.push(format!(
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1717:
+         }
+         for e in &self.lights_only {
+             if e.hits == 0 && e.owned.is_some() {
+-                return Err(format!("{}: shell {} has no owned street lamp to edit", e.label, e.index));
++                return Err(format!(
++                    "{}: shell {} has no owned street lamp to edit",
++                    e.label, e.index
++                ));
+             }
+             if e.hits == 0 && e.owned.is_none() {
+-                return Err(format!("{}: shell {} has no {} to edit", e.label, e.index, if e.beacons { "beacon" } else { "street lamp in reach" }));
++                return Err(format!(
++                    "{}: shell {} has no {} to edit",
++                    e.label,
++                    e.index,
++                    if e.beacons {
++                        "beacon"
++                    } else {
++                        "street lamp in reach"
++                    }
++                ));
+             }
+         }
+         lines.extend(self.notes);
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1727:
+         lines.extend(self.light_lines);
+         lines.extend(self.lit_lines);
+-        let blas: Vec<(u32, u8, u8, i64)> =
+-            self.blas.iter().filter(|(_, d)| **d != 0).map(|(&(c, hi, lo), &d)| (c, hi, lo, d)).collect();
++        let blas: Vec<(u32, u8, u8, i64)> = self
++            .blas
++            .iter()
++            .filter(|(_, d)| **d != 0)
++            .map(|(&(c, hi, lo), &d)| (c, hi, lo, d))
++            .collect();
+         for line in &lines {
+             eprintln!("DYN ledger {line}");
+         }
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1765:
+         let mut city = Mesh::default();
+         let mut page = Mesh::default();
+         for x in [0., 100.] {
+-            page.block(Vec3::new(x, 0., 0.), Vec3::new(20., 40., 20.), [0.5, 0.5, 0.5, 1.], 3.5);
+-            city.reflector(Vec3::new(x, 20., 0.), Vec3::new(20., 40., 20.), Vec3::X, [0.5, 0.5, 0.5, 1.]);
++            page.block(
++                Vec3::new(x, 0., 0.),
++                Vec3::new(20., 40., 20.),
++                [0.5, 0.5, 0.5, 1.],
++                3.5,
++            );
++            city.reflector(
++                Vec3::new(x, 20., 0.),
++                Vec3::new(20., 40., 20.),
++                Vec3::X,
++                [0.5, 0.5, 0.5, 1.],
++            );
+         }
+         page.cluster(0);
+         page.casters = 0..page.indices.len() as u32;
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1779:
+         let rev = Revision {
+             id: 7,
+             views: vec![],
+-            ops: vec![Op::Remove { label: "t", target: Target::Nearest { near: Vec3::ZERO } }],
++            ops: vec![Op::Remove {
++                label: "t",
++                target: Target::Nearest { near: Vec3::ZERO },
++            }],
+         };
+         let mut plan = rev.resolve(&city).unwrap();
+         let before = page.indices.len();
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1793:
+         assert_eq!(last as usize, page.indices.len());
+         assert_eq!(page.casters, 0..page.indices.len() as u32);
+         // The survivor is the building at x = 100.
+-        assert!(page.indices.iter().all(|&i| page.vertices[i as usize].p[0] >= 89.));
++        assert!(page
++            .indices
++            .iter()
++            .all(|&i| page.vertices[i as usize].p[0] >= 89.));
+         plan.base(&mut city);
+         assert_eq!(city.shells.len(), 1);
+         assert!(plan.extra().is_empty());
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1800:
+         let ledger = plan.finish().unwrap();
+-        assert_eq!((ledger.removed, ledger.added, ledger.shells_removed), (10, 0, 1));
++        assert_eq!(
++            (ledger.removed, ledger.added, ledger.shells_removed),
++            (10, 0, 1)
++        );
+     }
+ 
+     #[test]
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1807:
+         let rev = Revision {
+             id: 8,
+             views: vec![],
+-            ops: vec![Op::Remove { label: "t", target: Target::Nearest { near: Vec3::ZERO } }],
++            ops: vec![Op::Remove {
++                label: "t",
++                target: Target::Nearest { near: Vec3::ZERO },
++            }],
+         };
+         let plan = rev.resolve(&city).unwrap();
+         assert!(plan.finish().is_err());
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1816:
+             views: vec![],
+             ops: vec![Op::Remove {
+                 label: "x",
+-                target: Target::Tallest { near: Vec3::ZERO, radius: 1., min_height: 1.0e4 },
++                target: Target::Tallest {
++                    near: Vec3::ZERO,
++                    radius: 1.,
++                    min_height: 1.0e4,
++                },
+             }],
+         };
+         assert!(none.resolve(&city).is_err());
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1826:
+     fn tower_page_is_a_facade_caster_page() {
+         let t = Placed {
+             label: "t",
+-            b: OBox { c: Vec3::new(5., 75., 5.), e: Vec3::new(18., 75., 18.), a: Vec2::X },
++            b: OBox {
++                c: Vec3::new(5., 75., 5.),
++                e: Vec3::new(18., 75., 18.),
++                a: Vec2::X,
++            },
+             base: 0.,
+             height: 150.,
+             lit: false,
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1841:
+ 
+     #[test]
+     fn moved_faces_keep_their_reach_classes() {
+-        let mut v = Vertex { p: [0.; 3], n: [0.6, -0.8, 0.], paint: [0.5, 0.5, 0.5, 1.], part: 3.5 };
++        let mut v = Vertex {
++            p: [0.; 3],
++            n: [0.6, -0.8, 0.],
++            paint: [0.5, 0.5, 0.5, 1.],
++            part: 3.5,
++        };
+         let mut tris = vec![];
+-        for (k, reach) in [f32::INFINITY, 2500., f32::INFINITY, 5000.].into_iter().enumerate() {
++        for (k, reach) in [f32::INFINITY, 2500., f32::INFINITY, 5000.]
++            .into_iter()
++            .enumerate()
++        {
+             v.p = [k as f32, 0., 0.];
+             let mut w = v;
+             w.p[1] = 10.;
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1873:
+     #[test]
+     fn light09_beacon_target_needs_a_sole_owner() {
+         let (mut city, _) = lit_city();
+-        let pick0 = pick(&city, Target::Beacon { near: Vec3::new(100., 0., 0.), radius: 500. });
+-        assert_eq!(pick0, Some(0), "building 100 owns no beacon, building 0 does");
++        let pick0 = pick(
++            &city,
++            Target::Beacon {
++                near: Vec3::new(100., 0., 0.),
++                radius: 500.,
++            },
++        );
++        assert_eq!(
++            pick0,
++            Some(0),
++            "building 100 owns no beacon, building 0 does"
++        );
+         // A beacon shared by two footprints is not a usable link.
+-        city.reflector(Vec3::new(1., 20., 1.), Vec3::new(10., 40., 10.), Vec3::X, [0.5; 4]);
+-        assert_eq!(pick(&city, Target::Beacon { near: Vec3::ZERO, radius: 500. }), None);
++        city.reflector(
++            Vec3::new(1., 20., 1.),
++            Vec3::new(10., 40., 10.),
++            Vec3::X,
++            [0.5; 4],
++        );
++        assert_eq!(
++            pick(
++                &city,
++                Target::Beacon {
++                    near: Vec3::ZERO,
++                    radius: 500.
++                }
++            ),
++            None
++        );
+     }
+ 
+     #[test]
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1886:
+         let rev = Revision {
+             id: 21,
+             views: vec![],
+-            ops: vec![Op::Remove { label: "lit", target: Target::Beacon { near: Vec3::ZERO, radius: 50. } }],
++            ops: vec![Op::Remove {
++                label: "lit",
++                target: Target::Beacon {
++                    near: Vec3::ZERO,
++                    radius: 50.,
++                },
++            }],
+         };
+         let mut plan = rev.resolve(&city).unwrap();
+         let _ = plan.page(page);
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1899:
+         assert_eq!(l.beacons_old.len(), 2);
+         // The DYN plain remove keeps the 12 m band: the mast beacon stays.
+         let (mut city, page) = lit_city();
+-        let rev = Revision { id: 22, views: vec![], ops: vec![Op::Remove { label: "p", target: Target::Nearest { near: Vec3::ZERO } }] };
++        let rev = Revision {
++            id: 22,
++            views: vec![],
++            ops: vec![Op::Remove {
++                label: "p",
++                target: Target::Nearest { near: Vec3::ZERO },
++            }],
++        };
+         let mut plan = rev.resolve(&city).unwrap();
+         let _ = plan.page(page);
+         plan.base(&mut city);
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1906:
+         let l = plan.finish().unwrap();
+         assert_eq!(city.lights.len(), 1);
+         assert_eq!(l.lights, LightCount::default());
+-        assert!(l.lines.iter().any(|x| x == "22,lights,p,shell#0,-,-,-,-,lamps -0 beacons -1,-,-"));
++        assert!(l
++            .lines
++            .iter()
++            .any(|x| x == "22,lights,p,shell#0,-,-,-,-,lamps -0 beacons -1,-,-"));
+     }
+ 
+     #[test]
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1914:
+         let (mut city, page) = lit_city();
+         let (a, b) = (OBox::of(&city.shells[0]), OBox::of(&city.shells[1]));
+         let d = Vec3::new(100., 0., 0.);
+-        let mut plan = Plan { id: 23, ..Default::default() };
++        let mut plan = Plan {
++            id: 23,
++            ..Default::default()
++        };
+         let mut first = Cut::new("x", 0, a, Some(d));
+         first.lit = true;
+         first.need_beacon = true;
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1940:
+         let rev = Revision {
+             id: 24,
+             views: vec![],
+-            ops: vec![Op::BeaconsOnly { label: "b", target: Target::Beacon { near: Vec3::ZERO, radius: 50. } }],
++            ops: vec![Op::BeaconsOnly {
++                label: "b",
++                target: Target::Beacon {
++                    near: Vec3::ZERO,
++                    radius: 50.,
++                },
++            }],
+         };
+         let mut plan = rev.resolve(&city).unwrap();
+         let n = page.indices.len();
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1948:
+         plan.base(&mut city);
+         assert!(plan.extra().is_empty());
+         let l = plan.finish().unwrap();
+-        assert_eq!((l.lights.beacons_removed, city.lights.len(), city.shells.len(), city.lamps.len()), (2, 0, 2, 2));
++        assert_eq!(
++            (
++                l.lights.beacons_removed,
++                city.lights.len(),
++                city.shells.len(),
++                city.lamps.len()
++            ),
++            (2, 0, 2, 2)
++        );
+         let (mut city, _) = lit_city();
+         let rev = Revision {
+             id: 25,
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1955:
+             views: vec![],
+-            ops: vec![Op::LampsOnly { label: "l", target: Target::Nearest { near: Vec3::ZERO } }],
++            ops: vec![Op::LampsOnly {
++                label: "l",
++                target: Target::Nearest { near: Vec3::ZERO },
++            }],
+         };
+         let mut plan = rev.resolve(&city).unwrap();
+         plan.base(&mut city);
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1960:
+         let l = plan.finish().unwrap();
+-        assert_eq!((l.lights.lamps_removed, city.lamps.len(), city.lights.len()), (1, 1, 2));
++        assert_eq!(
++            (l.lights.lamps_removed, city.lamps.len(), city.lights.len()),
++            (1, 1, 2)
++        );
+         // No lamp in reach is an error, not a silent no-op.
+         let (mut city, _) = lit_city();
+         city.lamps.clear();
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1970:
+     #[test]
+     fn light09_lit_tower_adds_four_beacons_two_lamps() {
+         let mut city = Mesh::default();
+-        let mut plan = Plan { id: 26, ..Default::default() };
++        let mut plan = Plan {
++            id: 26,
++            ..Default::default()
++        };
+         plan.towers.push(Placed {
+             label: "t",
+-            b: OBox { c: Vec3::new(5., 75., 5.), e: Vec3::new(18., 75., 18.), a: Vec2::X },
++            b: OBox {
++                c: Vec3::new(5., 75., 5.),
++                e: Vec3::new(18., 75., 18.),
++                a: Vec2::X,
++            },
+             base: 0.,
+             height: 150.,
+             lit: true,
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1982:
+         let pages = plan.extra();
+         let l = plan.finish().unwrap();
+         assert_eq!((l.lights.beacons_added, l.lights.lamps_added), (4, 2));
+-        assert_eq!((city.lights.len(), city.lamps.len(), pages.len()), (4, 2, 1));
+-        assert!(city.lights.iter().all(|b| b[1] > 150. && OBox::of(&city.shells[0]).owns_light(beacon_at(b))));
++        assert_eq!(
++            (city.lights.len(), city.lamps.len(), pages.len()),
++            (4, 2, 1)
++        );
++        assert!(city
++            .lights
++            .iter()
++            .all(|b| b[1] > 150. && OBox::of(&city.shells[0]).owns_light(beacon_at(b))));
+         assert!(city.lamps.iter().all(|v| (3.5..7.).contains(&(v.y - v.w))));
+     }
+ 
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:1998:
+         for (dx, w) in [(0f32, 20f32), (100., partner)] {
+             let c = Vec3::new(base.x + dx, street - 2., base.y);
+             page.block(c, Vec3::new(w, 40., w), [0.5, 0.5, 0.5, 1.], 3.5);
+-            city.reflector(c + Vec3::Y * 20., Vec3::new(w, 40., w), Vec3::X, [0.5, 0.5, 0.5, 1.]);
++            city.reflector(
++                c + Vec3::Y * 20.,
++                Vec3::new(w, 40., w),
++                Vec3::X,
++                [0.5, 0.5, 0.5, 1.],
++            );
+         }
+         page.cluster(0);
+         page.casters = 0..page.indices.len() as u32;
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:2005:
+         // Lamp 0: 6 m in front of building 0's +z wall (owned, sole).
+         // Lamp 1: 64 m from both buildings (no owner).
+-        city.lamps.push(Vec4::new(base.x, street + 6., base.y + 16., street));
+-        city.lamps.push(Vec4::new(base.x + 50., street + 6., base.y + 60., street));
++        city.lamps
++            .push(Vec4::new(base.x, street + 6., base.y + 16., street));
++        city.lamps
++            .push(Vec4::new(base.x + 50., street + 6., base.y + 60., street));
+         // Camera 80 m out on +z, 30 m up; the chase aircraft (origin) sits
+         // 25 m below the eye, off the sight line.
+         let target = Vec3::new(base.x, street + 6., base.y + 10.);
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:2014:
+         let size = Vec2::new(1536., 1081.);
+         let vp = Mat4::perspective_infinite_reverse_rh(FOV_Y.to_radians(), size.x / size.y, 0.55)
+             * Mat4::look_at_rh(eye - origin, target - origin, Vec3::Y);
+-        (city, page, LitView { name: "test-night", shot: 2, eye, origin, vp, size }, street)
++        (
++            city,
++            page,
++            LitView {
++                name: "test-night",
++                shot: 2,
++                eye,
++                origin,
++                vp,
++                size,
++            },
++            street,
++        )
+     }
+     fn l12_rev(id: u64, op: Op, view: LitView) -> Revision {
+-        Revision { id, ops: vec![op], views: vec![view] }
++        Revision {
++            id,
++            ops: vec![op],
++            views: vec![view],
++        }
+     }
+     const LIT: Target = Target::Lit { radius: 2000. };
+ 
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:2027:
+         assert_eq!(frontage_owners(&city), vec![Some(0), None]);
+         let (mut crowded, ..) = l12_city(20.);
+         // A second shell 6 m from the lamp makes the owner ambiguous.
+-        crowded.reflector(Vec3::new(2381. + 14., 40., -3666. + 22.), Vec3::new(4., 40., 4.), Vec3::X, [0.5; 4]);
++        crowded.reflector(
++            Vec3::new(2381. + 14., 40., -3666. + 22.),
++            Vec3::new(4., 40., 4.),
++            Vec3::X,
++            [0.5; 4],
++        );
+         assert_eq!(frontage_owners(&crowded)[0], None);
+     }
+ 
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:2034:
+     #[test]
+     fn l12_lit_target_and_lamps_only() {
+         let (mut city, page, view, _) = l12_city(20.);
+-        let rev = l12_rev(40, Op::LampsOnly { label: "off", target: LIT }, view);
+-        let mut plan = rev.resolve_with(&city, std::slice::from_ref(&page)).unwrap();
++        let rev = l12_rev(
++            40,
++            Op::LampsOnly {
++                label: "off",
++                target: LIT,
++            },
++            view,
++        );
++        let mut plan = rev
++            .resolve_with(&city, std::slice::from_ref(&page))
++            .unwrap();
+         let n = page.indices.len();
+         assert_eq!(plan.page(page).indices.len(), n);
+         plan.base(&mut city);
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:2042:
+         assert!(plan.extra().is_empty());
+         let l = plan.finish().unwrap();
+         let pick = l.lit.clone().unwrap();
+-        assert_eq!((pick.shell, pick.lamps.clone(), pick.seen.clone(), pick.sole), (0, vec![0], vec![0], true));
++        assert_eq!(
++            (pick.shell, pick.lamps.clone(), pick.seen.clone(), pick.sole),
++            (0, vec![0], vec![0], true)
++        );
+         assert!(pick.walls > 0 && pick.px > MIN_PX && pick.blas_classes[0] == 10);
+-        assert_eq!((l.lights.lamps_removed, l.lights.lamps_added, city.lamps.len()), (1, 0, 1));
++        assert_eq!(
++            (
++                l.lights.lamps_removed,
++                l.lights.lamps_added,
++                city.lamps.len()
++            ),
++            (1, 0, 1)
++        );
+         assert!(l.blas.is_empty());
+-        assert!(l.lines.iter().any(|x| x.contains(",lit-pick,off,shell#0 view=test-night shot=2")));
++        assert!(l
++            .lines
++            .iter()
++            .any(|x| x.contains(",lit-pick,off,shell#0 view=test-night shot=2")));
+         // Without views the same revision is an error, not a silent pick.
+         let (city, page, ..) = l12_city(20.);
+-        let bad = Revision { id: 41, ops: vec![Op::LampsOnly { label: "off", target: LIT }], views: vec![] };
++        let bad = Revision {
++            id: 41,
++            ops: vec![Op::LampsOnly {
++                label: "off",
++                target: LIT,
++            }],
++            views: vec![],
++        };
+         assert!(bad.resolve_with(&city, &[page]).is_err());
+     }
+ 
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:2056:
+     #[test]
+     fn l12_relight_replaces_owned_lamps_in_front_of_the_lit_wall() {
+         let (mut city, page, view, street) = l12_city(20.);
+-        let rev = l12_rev(42, Op::Relight { label: "re", target: LIT }, view);
+-        let mut plan = rev.resolve_with(&city, std::slice::from_ref(&page)).unwrap();
++        let rev = l12_rev(
++            42,
++            Op::Relight {
++                label: "re",
++                target: LIT,
++            },
++            view,
++        );
++        let mut plan = rev
++            .resolve_with(&city, std::slice::from_ref(&page))
++            .unwrap();
+         let _ = plan.page(page);
+         plan.base(&mut city);
+         let l = plan.finish().unwrap();
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:2064:
+-        assert_eq!((l.lights.lamps_removed, l.lights.lamps_added, city.lamps.len()), (1, 2, 3));
++        assert_eq!(
++            (
++                l.lights.lamps_removed,
++                l.lights.lamps_added,
++                city.lamps.len()
++            ),
++            (1, 2, 3)
++        );
+         for v in &city.lamps[1..] {
+-            assert!((v.z - (-3666. + 15.)).abs() < 0.01 && (v.x - 2381.).abs() > 6.9 && v.w == street && v.y == street + 6.);
++            assert!(
++                (v.z - (-3666. + 15.)).abs() < 0.01
++                    && (v.x - 2381.).abs() > 6.9
++                    && v.w == street
++                    && v.y == street + 6.
++            );
+         }
+         assert_eq!(l.lamps_old.len(), 1);
+         assert_eq!(l.lamps_new.len(), 2);
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:2072:
+     #[test]
+     fn l12_lit_remove_retires_faces_lamp_and_census() {
+         let (mut city, page, view, _) = l12_city(20.);
+-        let rev = l12_rev(43, Op::Remove { label: "rm", target: LIT }, view);
+-        let mut plan = rev.resolve_with(&city, std::slice::from_ref(&page)).unwrap();
++        let rev = l12_rev(
++            43,
++            Op::Remove {
++                label: "rm",
++                target: LIT,
++            },
++            view,
++        );
++        let mut plan = rev
++            .resolve_with(&city, std::slice::from_ref(&page))
++            .unwrap();
+         let page = plan.page(page);
+         assert_eq!(page.indices.len(), 30);
+         plan.base(&mut city);
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:2080:
+         let l = plan.finish().unwrap();
+-        assert_eq!((l.lights.lamps_removed, city.lamps.len(), city.shells.len()), (1, 1, 1));
++        assert_eq!(
++            (l.lights.lamps_removed, city.lamps.len(), city.shells.len()),
++            (1, 1, 1)
++        );
+         assert_eq!(l.blas.iter().map(|e| e.3).sum::<i64>(), -10);
+         assert!(l.blas.iter().all(|e| e.1 == 0 && e.2 == 0));
+     }
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:2086:
+     #[test]
+     fn l12_swap_carries_owned_lamps_and_keeps_census_total() {
+         let (mut city, page, view, _) = l12_city(20.);
+-        let rev = l12_rev(44, Op::SwapOr { label: "sw", a: LIT, radius: 700., fallback: true }, view);
+-        let mut plan = rev.resolve_with(&city, std::slice::from_ref(&page)).unwrap();
++        let rev = l12_rev(
++            44,
++            Op::SwapOr {
++                label: "sw",
++                a: LIT,
++                radius: 700.,
++                fallback: true,
++            },
++            view,
++        );
++        let mut plan = rev
++            .resolve_with(&city, std::slice::from_ref(&page))
++            .unwrap();
+         let _ = plan.page(page);
+         plan.base(&mut city);
+         assert_eq!(plan.extra().len(), 1);
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:2095:
+         assert_eq!(l.substitute, None);
+         assert_eq!(l.lights.lamps_moved, 1);
+         assert_eq!(l.blas.iter().map(|e| e.3).sum::<i64>(), 0);
+-        assert!(l.lines.iter().any(|x| x.contains(",swap-proof,sw,shell#0,")));
++        assert!(l
++            .lines
++            .iter()
++            .any(|x| x.contains(",swap-proof,sw,shell#0,")));
+         let xs: Vec<f32> = city.shells.iter().map(|s| s.center.x - 2381.).collect();
+         assert!((xs[0] - 100.).abs() < 0.01 && xs[1].abs() < 0.01, "{xs:?}");
+-        assert!((city.lamps.iter().filter(|v| (v.x - 2481.).abs() < 0.01).count()) == 1);
++        assert!(
++            (city
++                .lamps
++                .iter()
++                .filter(|v| (v.x - 2481.).abs() < 0.01)
++                .count())
++                == 1
++        );
+     }
+ 
+     #[test]
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:2107:
+         // partner stand there but not the 20 m building.
+         let blocked = || {
+             let (mut city, page, view, street) = l12_city(16.);
+-            city.reflector(Vec3::new(2381. + 100. + 8. + 1.5 + 2., street + 18., -3666.), Vec3::new(4., 40., 20.), Vec3::X, [0.5; 4]);
++            city.reflector(
++                Vec3::new(2381. + 100. + 8. + 1.5 + 2., street + 18., -3666.),
++                Vec3::new(4., 40., 20.),
++                Vec3::X,
++                [0.5; 4],
++            );
+             (city, page, view)
+         };
+         let (city, page, view) = blocked();
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:2114:
+-        let strict = l12_rev(45, Op::SwapOr { label: "sw", a: LIT, radius: 700., fallback: false }, view);
++        let strict = l12_rev(
++            45,
++            Op::SwapOr {
++                label: "sw",
++                a: LIT,
++                radius: 700.,
++                fallback: false,
++            },
++            view,
++        );
+         let err = strict.resolve_with(&city, &[page]).err().unwrap();
+-        assert!(err.contains("no exchange partner") && err.contains("a-fits-there=0") && err.contains("partner-fits-here=1"), "{err}");
++        assert!(
++            err.contains("no exchange partner")
++                && err.contains("a-fits-there=0")
++                && err.contains("partner-fits-here=1"),
++            "{err}"
++        );
+         let (mut city, page, view) = blocked();
+-        let rev = l12_rev(46, Op::SwapOr { label: "sw", a: LIT, radius: 700., fallback: true }, view);
+-        let mut plan = rev.resolve_with(&city, std::slice::from_ref(&page)).unwrap();
++        let rev = l12_rev(
++            46,
++            Op::SwapOr {
++                label: "sw",
++                a: LIT,
++                radius: 700.,
++                fallback: true,
++            },
++            view,
++        );
++        let mut plan = rev
++            .resolve_with(&city, std::slice::from_ref(&page))
++            .unwrap();
+         let _ = plan.page(page);
+         plan.base(&mut city);
+         let l = plan.finish().unwrap();
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/world/revision.rs:2123:
+         assert_eq!(l.substitute, Some("chain"));
+-        assert!(l.lines.iter().any(|x| x.contains(",swap-substitute,sw,chain shell#0->free site; shell#1->site of #0")));
+-        assert!((city.shells[1].center.x - 2381.).abs() < 0.01, "partner on the old site");
++        assert!(l.lines.iter().any(
++            |x| x.contains(",swap-substitute,sw,chain shell#0->free site; shell#1->site of #0")
++        ));
++        assert!(
++            (city.shells[1].center.x - 2381.).abs() < 0.01,
++            "partner on the old site"
++        );
+         let c0 = city.shells[0].center;
+-        assert!(Vec2::new(c0.x - 2381., c0.z + 3666.).length() > 30., "building 0 moved away");
++        assert!(
++            Vec2::new(c0.x - 2381., c0.z + 3666.).length() > 30.,
++            "building 0 moved away"
++        );
+         assert_eq!(l.lights.lamps_moved, 1);
+     }
+ }

@@ -1,0 +1,276 @@
+// GP219-v1. Only GP capture frames replay unblended color(0). Opaque
+// color passes share one command, library, snapshot and reversed depth rule.
+use super::lab218;
+use metal::*;
+use std::cell::Cell;
+use std::{
+    fs::File,
+    io::{self, Write},
+    path::Path,
+};
+
+pub(super) const FORMAT: MTLPixelFormat = MTLPixelFormat::RG32Float;
+
+use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    OnceLock,
+};
+
+type Plane = (&'static str, u8, &'static str, &'static str);
+// Filled at assembly only for the independent diagnostic bundle.
+const EXTRA: &[Plane] = &[];
+static SELECTED: OnceLock<&'static str> = OnceLock::new();
+
+pub(super) fn configure(args: &[String], mode: &str, gp: bool) -> bool {
+    let mut values = args
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| *k == "--gp219-plane");
+    let east = args.iter().filter(|k| *k == "--gp219-east-window").count();
+    if east > 1 || (east == 1 && (!gp || mode != "nora-photos")) {
+        return false;
+    }
+    let Some((pos, _)) = values.next() else {
+        return true;
+    };
+    if !gp || values.next().is_some() {
+        return false;
+    }
+    let Some(name) = args.get(pos + 1) else {
+        return false;
+    };
+    let Some(row) = EXTRA.iter().find(|item| item.0 == name.as_str()) else {
+        return false;
+    };
+    SELECTED.set(row.0).is_ok()
+}
+
+pub(super) fn shader(src: &str) -> bool {
+    if SELECTED.get().is_some() {
+        src.contains("struct G3Observation {")
+    } else {
+        src.contains("struct GP219 {")
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn pick(lib: lab218::Lib, default: lab218::Pick) -> lab218::Pick {
+    let Some(&plane) = SELECTED.get() else {
+        return default;
+    };
+    if !active() || lib == lab218::Lib::Raster || !lab218::lib_sha(lib as u8).is_empty() {
+        return default;
+    }
+    let &(_, _, sha, src) = EXTRA
+        .iter()
+        .find(|item| item.0 == plane && item.1 == lib as u8)
+        .expect("GP219 incomplete assembly");
+    lab218::Pick {
+        src,
+        sha,
+        origin: "GP",
+        note: "",
+    }
+}
+
+pub(super) fn crc<T: bytemuck::Pod>(data: &[T]) -> u32 {
+    let mut c = flate2::Crc::new();
+    c.update(bytemuck::cast_slice(data));
+    c.sum()
+}
+
+pub(super) fn generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(super) fn mesh(m: &crate::world::Mesh) -> [u32; 3] {
+    if !active() {
+        return [0; 3];
+    }
+    let mut c = flate2::Crc::new();
+    c.update(bytemuck::cast_slice(&[
+        m.cut,
+        m.glass_start,
+        m.casters.start,
+        m.casters.end,
+    ]));
+    for rows in [&m.tiles, &m.scenery] {
+        c.update(&rows.len().to_le_bytes());
+        for t in rows {
+            c.update(&t.id.to_le_bytes());
+            c.update(bytemuck::cast_slice(&t.center.to_array()));
+            c.update(bytemuck::cast_slice(&[t.radius, t.reach]));
+            c.update(bytemuck::cast_slice(&[t.far.start, t.far.end]));
+        }
+    }
+    [crc(&m.vertices), crc(&m.indices), c.sum()]
+}
+
+pub(super) fn active() -> bool {
+    matches!(lab218::arm(), lab218::Arm::GP)
+}
+
+pub(super) struct Targets {
+    pub(super) primary: Texture,
+    pub(super) requested: Cell<bool>,
+    pub(super) poses: Cell<Option<Vec<[f32; 11]>>>,
+    pub(super) before: Cell<Option<Value>>,
+    verified: Cell<Option<Value>>,
+    command: Cell<usize>,
+}
+impl Targets {
+    pub(super) fn new(d: &DeviceRef, size: [u32; 2]) -> Option<Option<Self>> {
+        if !active() {
+            return Some(None);
+        }
+        let desc = TextureDescriptor::new();
+        desc.set_pixel_format(FORMAT);
+        desc.set_width(size[0].into());
+        desc.set_height(size[1].into());
+        desc.set_usage(MTLTextureUsage::RenderTarget);
+        desc.set_storage_mode(MTLStorageMode::Shared);
+        let primary = super::render::allocate_texture(d, &desc)?;
+        Some(Some(Self {
+            primary,
+            requested: Cell::new(false),
+            poses: Cell::new(None),
+            before: Cell::new(None),
+            verified: Cell::new(None),
+            command: Cell::new(0),
+        }))
+    }
+
+    pub(super) fn request(&self, cmd: &CommandBufferRef, capture: bool) {
+        self.requested.set(capture);
+        self.poses.set(None);
+        self.before.set(None);
+        self.verified.set(None);
+        self.command.set(if capture {
+            cmd as *const CommandBufferRef as usize
+        } else {
+            0
+        });
+    }
+
+    pub(super) fn confirm(
+        &self,
+        cmd: &CommandBufferRef,
+        main: Option<Value>,
+        cars: &[[f32; 11]],
+        n: u64,
+    ) {
+        self.verified.set(None);
+        let (Some(mut stamp), Some(main), Some(raw)) =
+            (self.before.take(), main, self.poses.take())
+        else {
+            return;
+        };
+        if self.command.get() != cmd as *const CommandBufferRef as usize
+            || stamp != main
+            || cars.len() as u64 != n
+            || bytemuck::cast_slice::<_, u8>(&raw) != bytemuck::cast_slice::<_, u8>(cars)
+        {
+            return;
+        }
+        stamp["traffic"] = json!([n, crc(cars) as u64]);
+        self.verified.set(Some(stamp));
+    }
+}
+
+pub(super) struct Frame<'a> {
+    pub(super) serial: usize,
+    pub(super) id: usize,
+    pub(super) period: u8,
+    pub(super) time: f32,
+    pub(super) lib: u8,
+    pub(super) nora: bool,
+    pub(super) cold: bool,
+    pub(super) run: &'a Path,
+}
+
+impl Frame<'_> {
+    // The caller is still in Renderer::draw after this very command's
+    // completion. No later encoder can clear the attachment until return.
+    pub(super) fn write(
+        &self,
+        cmd: &CommandBufferRef,
+        targets: &Targets,
+        file: &Path,
+    ) -> io::Result<()> {
+        let texture = &targets.primary;
+        let (w, h) = (texture.width(), texture.height());
+        let lib = self.lib;
+        let sha = lab218::lib_sha(lib);
+        let resource = lab218::resources();
+        let stamp = targets.verified.take().ok_or_else(|| {
+            io::Error::other("GP219 replay missing or scene/pose/trace generation changed")
+        })?;
+        let town = stamp["town"].as_u64().unwrap_or(0) as u8;
+        if !active()
+            || !targets.requested.replace(false)
+            || targets.command.replace(0) != cmd as *const CommandBufferRef as usize
+            || stamp["library"] != lib
+            || stamp["period"] != self.period
+            || (town != lib && !(self.period == 3 && town == 5 && lib == 1))
+            || lab218::lib_origin(town) != "GP"
+            || lab218::lib_sha(town).len() != 64
+            || lab218::partial() != ""
+            || cmd.status() != MTLCommandBufferStatus::Completed
+            || !matches!(lib, 1..=4)
+            || lab218::actual() != "GP"
+            || lab218::requested() != "GP"
+            || lab218::lib_origin(lib) != "GP"
+            || sha.len() != 64
+            || resource.len() != 16
+            || texture.pixel_format() != FORMAT
+            || w == 0
+            || h == 0
+        {
+            return Err(io::Error::other(
+                "GP219 rejected command, attachment or library",
+            ));
+        }
+        let run = self
+            .run
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| io::Error::other("GP219 invalid run"))?;
+        let mut out = File::create_new(file)?;
+        writeln!(
+            out,
+            "GP219v1 {w} {h} {} {} {} {:.5} {lib} {sha} {resource} {} {} {run}",
+            self.serial, self.id, self.period, self.time, self.nora as u8, self.cold as u8
+        )?;
+        // A small stripe avoids another full-sized capture allocation.
+        let mut crc = flate2::Crc::new();
+        let mut bytes = vec![0u8; (w * 8 * 32) as usize];
+        for y in (0..h).step_by(32) {
+            let rows = (h - y).min(32);
+            texture.get_bytes(
+                bytes.as_mut_ptr().cast(),
+                w * 8,
+                MTLRegion::new_2d(0, y, w, rows),
+                0,
+            );
+            let raw = &bytes[..(w * 8 * rows) as usize];
+            crc.update(raw);
+            out.write_all(raw)?;
+        }
+        out.write_all(&crc.sum().to_le_bytes())?;
+        out.flush()?;
+        let meta = json!({
+            "schema": "GP219-R2", "run": run, "serial": self.serial, "shot": self.id,
+            "cold": self.cold, "plane": SELECTED.get().copied().unwrap_or("D"),
+            "resources": resource, "seal": lab218::seal(),
+            "library_sha256": sha, "town_sha256": lab218::lib_sha(town),
+            "payload_crc32": crc.sum(), "same_command": true, "inputs": stamp,
+        });
+        // This records observed inputs only. It never fabricates publisher
+        // tokens for independent lighting/AS/visibility producers.
+        let mut receipt = File::create_new(file.with_extension("gp219.json"))?;
+        serde_json::to_writer(&mut receipt, &meta).map_err(io::Error::other)?;
+        receipt.flush()
+    }
+}

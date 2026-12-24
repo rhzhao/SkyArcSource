@@ -1,0 +1,273 @@
+// Frozen 01 and 08 packets, CPU only. A diagnostic of eligibility and
+// slot mapping, not a view-dependent occlusion or performance measurement.
+#![allow(dead_code)]
+use std::collections::BTreeMap;
+extern crate self as sky_world;
+#[path = "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/baseline/src218/crates/sky-world/src/kovik.rs"]
+pub mod kovik;
+mod world {
+    #[derive(Clone, Copy)]
+    pub struct Center;
+    impl Center {
+        pub fn to_array(self) -> [f32; 3] {
+            [0.; 3]
+        }
+    }
+    pub struct Vertex {
+        pub p: [f32; 3],
+        pub part: f32,
+        pub paint: [f32; 4],
+    }
+    pub struct Tile {
+        pub id: usize,
+        pub center: Center,
+        pub radius: f32,
+        pub reach: f32,
+        pub far: std::ops::Range<u32>,
+    }
+    pub struct Mesh {
+        pub vertices: Vec<Vertex>,
+        pub indices: Vec<u32>,
+    }
+}
+#[path = "hiz_math.rs"]
+mod math;
+mod hiz219 {
+    pub use super::math::*;
+    pub fn enabled() -> bool {
+        true
+    }
+}
+mod indirect;
+mod v219;
+use world::{Mesh, Tile, Vertex};
+
+mod geometry {
+    use super::Mesh;
+    pub struct Page {
+        pub facade: bool,
+        pub hiz_solid219: super::hiz219::Targets219,
+        len: u32,
+        pub generation: u64,
+    }
+    impl Page {
+        fn generation219(&self) -> u64 {
+            self.generation
+        }
+        fn index_bytes219(&self) -> u32 {
+            4
+        }
+        fn cuts219(&self) -> Option<()> {
+            Some(())
+        }
+        pub fn mask(m: &Mesh, facade: bool, generation219: u64) -> Self {
+            
+        let hiz_solid219 = if facade && super::hiz219::enabled() {
+            super::hiz219::Targets219::build(generation219, m.indices.len(), |tri| {
+                m.indices[tri*3..tri*3+3].iter().all(|&i| m.vertices.get(i as usize).is_some_and(|v| {
+                    if !super::hiz219::target(v.part, v.paint[3]) || !v.p.iter().all(|x| x.is_finite()) {
+                        return false;
+                    }
+                    let level = sky_world::kovik::stage(v.p[0] as f64, v.p[2] as f64)
+                        .unwrap_or(0.).max(0.);
+                    // Preserve both exact and V1-rounded waterline vetoes.
+                    v.p[1] > level as f32 + 1. && (v.p[1] as f64) > level + 1.
+                }))
+            })
+        } else {
+            Default::default()
+        };
+
+            Self {
+                facade,
+                generation: generation219,
+                len: m.indices.len() as u32,
+                hiz_solid219,
+            }
+        }
+        
+    pub(super) fn hiz_ready219(&self) -> bool {
+        self.facade && self.cuts219().is_some()
+            && matches!(self.index_bytes219(), 2 | 4)
+            && self.hiz_solid219.matches(self.generation219(), self.len)
+    }
+
+    pub(super) fn hiz_query219(&self, first: u32, count: u32, bounds: [f32;6])
+        -> super::hiz219::Query {
+        self.hiz_solid219.query(if self.facade { self.generation219() } else { 0 },
+            self.len, self.index_bytes219() == 2, first, count, bounds)
+    }
+
+    }
+}
+fn main() {
+    let file = std::env::args().nth(1).unwrap();
+    let data = std::fs::read(&file).unwrap();
+    assert_eq!(&data[..8], b"KOVIK005");
+    let word = |i| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+    let (n, nv, ni) = (word(8), word(12), word(16));
+    assert!(nv < 1_000_000);
+    let mut m = Mesh {
+        vertices: Vec::new(),
+        indices: Vec::new(),
+    };
+    let mut bins = BTreeMap::new();
+    let mut p = 20;
+    for _ in 0..n {
+        let (points, detail, k) = (data[p], data[p + 1], data[p + 2]);
+        assert!((3..=4).contains(&points) && detail <= 3);
+        p += 6;
+        let i = m.vertices.len() as u32;
+        for _ in 0..points {
+            let xyz = std::array::from_fn(|axis| f32::from_bits(word(p + axis * 4)));
+            // World::cluster resets all four LOD tags to part 3.5.
+            m.vertices.push(Vertex {
+                p: xyz,
+                part: 3.5,
+                paint: [0., 0., 0., k as f32],
+            });
+            p += 12;
+        }
+        if (24..=27).contains(&k) {
+            p += 12;
+        }
+        let [x, _, z] = m.vertices[i as usize].p;
+        let bin = bins
+            .entry((detail, (x / 448.).floor() as i32, (z / 448.).floor() as i32))
+            .or_insert_with(Vec::new);
+        bin.extend([i, i + 1, i + 2]);
+        if points == 4 {
+            bin.extend([i, i + 2, i + 3]);
+        }
+    }
+    let mut tiles = Vec::new();
+    for bucket in bins.into_values() {
+        let first = m.indices.len() as u32;
+        m.indices.extend(bucket);
+        tiles.push(Tile {
+            id: tiles.len(),
+            center: world::Center,
+            radius: 1.,
+            reach: 1.,
+            far: first..m.indices.len() as u32,
+        });
+    }
+    assert_eq!(
+        (m.vertices.len(), m.indices.len()),
+        (nv as usize, ni as usize)
+    );
+    let water = |x: f32, z: f32| kovik::stage(x.into(), z.into()).unwrap_or(0.).max(0.) as f32 + 1.;
+    let v1 = v219::Page::build(&m.vertices, &m.indices, &tiles, 7, false, water).unwrap();
+    assert!(v1.matches(&tiles, ni, 7, 4, [u64::from(nv) * 24, u64::from(ni) * 4]));
+    assert!(!v1.matches(&tiles, ni, 8, 4, [u64::from(nv) * 24, u64::from(ni) * 4]));
+    let (mut old_count, mut old_tris) = (0, 0);
+    let mut page = geometry::Page::mask(&m, true, 7);
+    assert!(page.hiz_ready219());
+    let (mut count, mut trusted, mut covered, mut tris) = (0, 0, 0, 0);
+    let mut sample = None;
+    v1.visit(
+        8,
+        &tiles,
+        None,
+        |_| true,
+        |parent, r| {
+            assert_eq!(r.first, covered);
+            assert!(parent.contains(&r.first));
+            let q = page.hiz_query219(r.first, r.count, r.bounds);
+            let ids = &m.indices[r.first as usize..(r.first + r.count) as usize];
+            let old = ids
+                .iter()
+                .all(|&i| matches!(m.vertices[i as usize].paint[3] as u8,33..=35|38..=45|60|64));
+            if old {
+                old_count += 1;
+                old_tris += r.count / 3;
+            }
+            let expected = ids.iter().all(|&i| {
+                let v = &m.vertices[i as usize];
+                let [x, y, z] = v.p;
+                !matches!(v.paint[3] as u8,24..=28|31|46|48|50..=52|65..=255)
+                    && y > water(x, z)
+                    && f64::from(y) > 1. + kovik::stage(x.into(), z.into()).unwrap_or(0.).max(0.)
+            });
+            assert_eq!(q.generation, 7);
+            assert_eq!(q.opaque_static, expected);
+            if q.opaque_static && v1.inherited(r.first){ println!("hit {} {}",r.first,r.count); } if q.opaque_static {
+                trusted += 1;
+                tris += r.count / 3;
+                sample.get_or_insert(r);
+            }
+            covered += r.count;
+            count += 1;
+        },
+    );
+    assert_eq!(covered, ni);
+    println!("218 {file}: {n} faces, {} parent tiles, {count} R2 slots, old materials on R2 {old_count} slots ({old_tris} triangles), new {trusted} slots ({tris}/{} triangles), bitmap {} B",tiles.len(),ni/3,(ni/3).div_ceil(64)*8);
+    // Replace one material with water on an eligible slot; rebuild the
+    // page, do not carry its allowlist to the replacement.
+    let r = sample.expect("no solid fixture slot");
+    let idx = m.indices[r.first as usize] as usize;
+    let old = m.vertices[idx].paint[3];
+    page.generation = 8;
+    assert!(!page.hiz_ready219());
+    assert_eq!(page.hiz_query219(r.first, r.count, r.bounds).generation, 0);
+    m.vertices[idx].paint[3] = 31.;
+    let e = geometry::Page::mask(&m, true, 8);
+    assert!(!e.hiz_query219(r.first, r.count, r.bounds).opaque_static);
+    m.vertices[idx].paint[3] = old;
+    assert!(
+        geometry::Page::mask(&m, true, 9)
+            .hiz_query219(r.first, r.count, r.bounds)
+            .opaque_static
+    );
+    println!(
+        "fixture tile={} first={} count={} material={} -> 31 -> {}: admitted, kept, admitted",
+        r.tile, r.first, r.count, old, old
+    );
+    // ABI bridge for positive/negative rows at the same V3 slot.
+    let a = indirect::full(r.first, r.count);
+    let mut b = a;
+    b[0] = 0;
+    let s = [7, 8, 9, 10];
+    for bit in [0, 1] {
+        let far = if bit == 1 { 0.75 } else { 0.25 };
+        let row = hiz219::Row {
+            stamp: s,
+            meta: [1, bit, if bit == 1 { 1 } else { 6 }, 2],
+            z: [0.25, far, far / 32768., 0.],
+        };
+        assert!(hiz219::validate(
+            &row,
+            &[0, 0, 1, 1, 0, 32, 2, 0.25_f32.to_bits()],
+            s,
+            1
+        ));
+        assert!(indirect::verify(
+            s,
+            s,
+            1,
+            row.meta,
+            row.z,
+            true,
+            a,
+            a,
+            if bit == 1 { b } else { a },
+            0,
+            0
+        )
+        .is_ok());
+        assert!(indirect::verify(
+            s,
+            s,
+            1,
+            row.meta,
+            row.z,
+            true,
+            a,
+            a,
+            if bit == 1 { a } else { b },
+            0,
+            0
+        )
+        .is_err());
+    }
+}

@@ -1,0 +1,1458 @@
+--- n02_candidate.py	2026-12-21 01:59:59
++++ reply/n02_candidate.py	2026-12-21 02:20:29
+@@ -1,4 +1,4 @@
+-"""Minimal, strictly SHA-256-gated experimental patch generator for T1 / N02.
++"""Minimal, strictly SHA-256-gated experimental patch generator for T1 / N02 (C1 reply).
+ 
+ Baseline: frozen B (f230) bench219/F daylight.metal & clear_dusk.metal.
+ Arms:
+@@ -9,18 +9,18 @@
+                 to immediately after the `k_2 == 42.0` early-return block and before
+                 `if (k_2 == 39.0)`).
+ 
+-Strictly offline artifact. Default OFF. Never modifies host or frozen baseline files.
+-Prohibits mixing with S12 (E4 zero-weight skip), FC (bed 3-read), S11, or flat-id/rint.
++AC-4 compliance: `emit_artifacts(out_dir)` only writes to an explicit caller-provided
++directory and never overwrites frozen baseline or original C1 files.
+ """
+ 
+ from __future__ import annotations
+ 
++import argparse
+ import difflib
+ import hashlib
+ import json
+ import pathlib
+ 
+-C1_DIR = pathlib.Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/C1")
+ F_SHADERS = pathlib.Path(
+     "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/work/f230/graphics/src/apple/bench219/F"
+ )
+@@ -183,27 +183,23 @@
+     out = src.replace(WALL_FINISH_ORIG, WALL_FINISH_ORIG + "\n\n" + helper, 1)
+     out = out.replace(F1_FORWARD_CALL_ANCHOR, F1_FORWARD_CALL_REPL, 1)
+ 
+-    # Post-condition: landscape call site must remain completely untouched
+     assert out.count(LANDSCAPE_CALL_ANCHOR) == 1
+     assert out.count(WALL_FINISH_ORIG) == 1
+     return out
+ 
+ 
+-def emit_artifacts() -> dict:
+-    C1_DIR.mkdir(parents=True, exist_ok=True)
+-    tmp_dir = C1_DIR / "tmp"
+-    tmp_dir.mkdir(parents=True, exist_ok=True)
+-
+-    meta = {"inputs": {}, "outputs": {}}
++def compute_artifacts_in_memory() -> tuple[dict, dict[str, str], dict[str, str]]:
++    """Pure read-only computation of all 4 transformed shaders, diffs, and hash catalog."""
++    meta: dict = {"inputs": {}, "outputs": {}}
++    metals: dict[str, str] = {}
++    diffs: dict[str, str] = {}
+     for lib in ("daylight", "clear_dusk"):
+-        in_path = F_SHADERS / f"{lib}.metal"
+-        src = in_path.read_text()
++        src = (F_SHADERS / f"{lib}.metal").read_text()
+         meta["inputs"][lib] = hashlib.sha256(src.encode("utf-8")).hexdigest()
+         for arm in ("N02_NULL", "N02"):
+             out = transform(src, lib, arm)
+             tag = arm.lower()
+-            out_path = tmp_dir / f"{tag}-{lib}.metal"
+-            out_path.write_text(out)
++            key = f"{tag}-{lib}"
+             diff_lines = list(
+                 difflib.unified_diff(
+                     src.splitlines(keepends=True),
+@@ -214,11 +210,11 @@
+                 )
+             )
+             diff_text = "".join(diff_lines)
+-            diff_path = C1_DIR / f"{tag}-{lib}.diff"
+-            diff_path.write_text(diff_text)
+-            meta["outputs"][f"{tag}-{lib}"] = {
++            metals[key] = out
++            diffs[f"{key}.diff"] = diff_text
++            meta["outputs"][key] = {
+                 "metal_sha256": hashlib.sha256(out.encode("utf-8")).hexdigest(),
+-                "diff_file": diff_path.name,
++                "diff_file": f"{key}.diff",
+                 "diff_sha256": hashlib.sha256(diff_text.encode("utf-8")).hexdigest(),
+                 "added_lines": sum(
+                     1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++")
+@@ -228,22 +224,42 @@
+                 ),
+             }
+ 
+-    # Verify daylight -> clear_dusk 3-constant substitution invariance for both arms
+-    for arm in ("n02_null", "n02"):
+-        d_txt = (tmp_dir / f"{arm}-daylight.metal").read_text()
+-        c_txt = (tmp_dir / f"{arm}-clear_dusk.metal").read_text()
++    for tag in ("n02_null", "n02"):
+         sub = (
+-            d_txt.replace("g.sun.w", "0.24f")
++            metals[f"{tag}-daylight"]
++            .replace("g.sun.w", "0.24f")
+             .replace("g.climate.x", "0.0f")
+             .replace("g.atmosphere.x", "0.0f")
+         )
+-        assert sub == c_txt, f"3-constant substitution mismatch for {arm}"
++        assert sub == metals[f"{tag}-clear_dusk"], f"3-constant substitution mismatch for {tag}"
+ 
+-    (C1_DIR / "n02_hashes.json").write_text(json.dumps(meta, indent=2) + "\n")
++    return meta, metals, diffs
++
++
++def emit_artifacts(out_dir: pathlib.Path) -> dict:
++    """Write diffs, tmp/*.metal, and n02_hashes.json into caller-specified out_dir."""
++    out_dir = out_dir.resolve()
++    tmp_dir = out_dir / "tmp"
++    out_dir.mkdir(parents=True, exist_ok=True)
++    tmp_dir.mkdir(parents=True, exist_ok=True)
++
++    meta, metals, diffs = compute_artifacts_in_memory()
++    for key, text in metals.items():
++        (tmp_dir / f"{key}.metal").write_text(text)
++    for fname, dtext in diffs.items():
++        (out_dir / fname).write_text(dtext)
++    (out_dir / "n02_hashes.json").write_text(json.dumps(meta, indent=2) + "\n")
+     return meta
+ 
+ 
+-if __name__ == "__main__":
+-    info = emit_artifacts()
++def main():
++    ap = argparse.ArgumentParser(description="Emit N02_NULL / N02 shader diffs to an explicit directory.")
++    ap.add_argument("--out-dir", type=pathlib.Path, required=True, help="Explicit output directory")
++    args = ap.parse_args()
++    info = emit_artifacts(args.out_dir)
+     print("N02_EMIT_OK")
+     print(json.dumps(info, indent=2))
++
++
++if __name__ == "__main__":
++    main()
+--- wall_audit.py	2026-12-21 01:57:34
++++ reply/wall_audit.py	2026-12-21 02:20:29
+@@ -1,16 +1,23 @@
+ """Independent CPU audit of wall_finish call graph, static/window submitted burden,
+-and frame-325 interpolation boundary records.
++and frame-325 interpolation boundary records (C1 reply, AC-4 read-only compliant).
+ 
+-Read-only over frozen B (f230), O/jobs/D1, and frozen KOVIK005 packs.
+-Outputs deterministic CSV/JSON artifacts under D/jobs/C1.
++Modes:
++  - Default (--verify-only): strictly read-only. Recomputes all tables in memory and
++    verifies byte-exact equality against frozen CSV/JSON artifacts in --frozen-dir
++    (default: directory of this script). Writes ZERO files.
++  - --out-dir <DIR>: writes freshly computed CSV/JSON artifacts into an explicit
++    caller-provided directory without touching frozen directories.
++
+ Does NOT estimate visible pixels, GPU time, or cache speedup.
+ """
+ 
+ from __future__ import annotations
+ 
++import argparse
+ import collections
+ import csv
+ import hashlib
++import io
+ import json
+ import math
+ import pathlib
+@@ -18,7 +25,7 @@
+ import struct
+ import zlib
+ 
+-C1_DIR = pathlib.Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/C1")
++HERE = pathlib.Path(__file__).resolve().parent
+ B_DIR = pathlib.Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/work/f230")
+ D1_DIR = pathlib.Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/jobs/D1")
+ F_SHADERS = B_DIR / "graphics/src/apple/bench219/F"
+@@ -57,24 +64,11 @@
+ 
+ 
+ def decode_frozen_packs():
+-    """Decode KOVIK005 packs into the exact 22 pages, replicating frozen.rs cluster() order.
+-
+-    Returns list of dicts per page (1..22):
+-      - page: 1-based page number
+-      - layer: 1-based pack index
+-      - vertices: vertex count
+-      - triangles: triangle count
+-      - tile_ranges: list of (first_tri, end_tri)
+-      - tri_mats: bytearray of length `triangles` storing material id per triangle
+-                  (verified zero mixed-material triangles across all 22 pages)
+-    """
+     pages = []
+ 
+     def flush_batch(batch_verts, batch_tris, layer_idx):
+         if not batch_tris:
+             return
+-        # Replicate Mesh::cluster(0):
+-        # key = (detail, floor(v0.x / 448.0), floor(v0.z / 448.0))
+         bins: dict[tuple[int, int, int], list[int]] = collections.defaultdict(list)
+         for detail, gx, gz, mat in batch_tris:
+             bins[(detail, gx, gz)].append(mat)
+@@ -109,7 +103,7 @@
+         pos += 12
+ 
+         batch_verts = 0
+-        batch_tris = []  # tuples of (detail, gx, gz, k)
++        batch_tris = []
+         cnt_v = 0
+         cnt_i = 0
+ 
+@@ -122,8 +116,6 @@
+             n, detail, k, _r, _g, _b = struct.unpack_from("<BBBBBB", mv, pos)
+             pos += 6
+             assert 3 <= n <= 4 and detail <= 3
+-            # Vertex 0 position determines cluster bin for all triangles of this face
+-            # (both tri [i, i+1, i+2] and quad second tri [i, i+2, i+3] start at vertex i)
+             p0x, _p0y, p0z = struct.unpack_from("<fff", mv, pos)
+             pos += n * 12
+             if 24 <= k <= 27:
+@@ -142,7 +134,6 @@
+         assert (cnt_v, cnt_i) == (nv, ni), f"Count mismatch in {pack_path}"
+         flush_batch(batch_verts, batch_tris, layer_idx)
+ 
+-        # Verify trailing 3 slabs consume stream exactly
+         for elem_floats in (12, 4, 9):
+             (slab_n,) = struct.unpack_from("<I", mv, pos)
+             pos += 4 + slab_n * elem_floats * 4
+@@ -153,14 +144,18 @@
+ 
+ 
+ def verify_against_d1_csvs(pages):
+-    """Cross-check decoded pages against O/jobs/D1/{pages.csv, materials.csv, tiles.csv}."""
+-    # 1. Verify pages.csv
+     seen_pages = {}
+     with (D1_DIR / "pages.csv").open() as f:
+         for r in csv.DictReader(f):
+             p = int(r["page"])
+             if p not in seen_pages:
+-                seen_pages[p] = (int(r["layer"]), int(r["vertices"]), int(r["triangles"]), int(r["tiles"]), int(r["mixed"]))
++                seen_pages[p] = (
++                    int(r["layer"]),
++                    int(r["vertices"]),
++                    int(r["triangles"]),
++                    int(r["tiles"]),
++                    int(r["mixed"]),
++                )
+     assert len(seen_pages) == 22
+     for pg in pages:
+         p = pg["page"]
+@@ -171,9 +166,8 @@
+             tris,
+             ntiles,
+             mixed,
+-        ), f"Page {p} mismatch vs pages.csv"
++        )
+ 
+-    # 2. Verify tiles.csv exact tile index ranges
+     csv_tiles = collections.defaultdict(list)
+     with (D1_DIR / "tiles.csv").open() as f:
+         for r in csv.DictReader(f):
+@@ -182,20 +176,18 @@
+             assert s % 3 == 0 and e % 3 == 0
+             csv_tiles[int(r["page"])].append((s // 3, e // 3))
+     for pg in pages:
+-        assert pg["tile_ranges"] == csv_tiles[pg["page"]], f"Tile ranges mismatch on page {pg['page']}"
++        assert pg["tile_ranges"] == csv_tiles[pg["page"]]
+ 
+-    # 3. Verify materials.csv exact per-page material counts
+     csv_mats = collections.defaultdict(dict)
+     with (D1_DIR / "materials.csv").open() as f:
+         for r in csv.DictReader(f):
+             csv_mats[int(r["page"])][int(r["material"])] = int(r["triangles"])
+     for pg in pages:
+         cnt = collections.Counter(pg["tri_mats"])
+-        assert dict(cnt) == csv_mats[pg["page"]], f"Material counts mismatch on page {pg['page']}"
++        assert dict(cnt) == csv_mats[pg["page"]]
+ 
+ 
+ def build_prefix_sums(pages):
+-    """Build prefix sums per page for each wall material (38..45, 64) for O(1) draw queries."""
+     prefixes = {}
+     for pg in pages:
+         p = pg["page"]
+@@ -215,7 +207,6 @@
+ 
+ 
+ def audit_windows(pages, prefixes):
+-    """Compute exact per-draw, per-frame, per-window wall triangle counts from parent.csv + whole.csv."""
+     draws_by_serial = collections.defaultdict(list)
+     with (D1_DIR / "parent.csv").open() as f:
+         for r in csv.DictReader(f):
+@@ -252,6 +243,7 @@
+ 
+     window_rows = []
+     mat_rows = []
++    east_by_page = collections.defaultdict(lambda: collections.Counter())
+ 
+     for wname, pred in window_defs:
+         picked = [fr for fr in frames if pred(fr)]
+@@ -266,12 +258,10 @@
+         frames_with_masonry = 0
+         per_frame_wall_pcts = []
+         per_frame_masonry_pcts = []
+-        per_frame_40_pcts = []
+ 
+         for fr in picked:
+             fr_wall = 0
+             fr_masonry = 0
+-            fr_40 = 0
+             total_tris += fr["triangles"]
+             for page, s, e in fr["list"]:
+                 total_draws += 1
+@@ -288,6 +278,8 @@
+                             d_masonry += c
+                         if m == 40:
+                             d_40 += c
++                        if wname == "east_bank_16.30_17.30":
++                            east_by_page[page][m] += c
+                 if d_wall:
+                     draws_with_wall += 1
+                 if d_masonry:
+@@ -296,7 +288,6 @@
+                     draws_with_40 += 1
+                 fr_wall += d_wall
+                 fr_masonry += d_masonry
+-                fr_40 += d_40
+             if fr_wall:
+                 frames_with_wall += 1
+             if fr_masonry:
+@@ -304,7 +295,6 @@
+             if fr["triangles"] > 0:
+                 per_frame_wall_pcts.append(100.0 * fr_wall / fr["triangles"])
+                 per_frame_masonry_pcts.append(100.0 * fr_masonry / fr["triangles"])
+-                per_frame_40_pcts.append(100.0 * fr_40 / fr["triangles"])
+ 
+         wall_total = sum(mat_totals.values())
+         masonry_total = sum(mat_totals[m] for m in WALL_MASONRY)
+@@ -370,7 +360,8 @@
+                 }
+             )
+ 
+-    return window_rows, mat_rows
++    east_detail = {str(p): {str(m): c for m, c in sorted(cnt.items())} for p, cnt in sorted(east_by_page.items())}
++    return window_rows, mat_rows, east_detail
+ 
+ 
+ def audit_static_pages(pages):
+@@ -380,10 +371,6 @@
+         tot = pg["triangles"]
+         wall_all = sum(cnt[m] for m in WALL_MAT_LIST)
+         masonry = sum(cnt[m] for m in WALL_MASONRY)
+-        m40 = cnt[40]
+-        wood = sum(cnt[m] for m in WALL_WOOD)
+-        fins = cnt[42]
+-        metal = cnt[45]
+         rows.append(
+             {
+                 "page": pg["page"],
+@@ -396,36 +383,29 @@
+                 "masonry_pct": round(100.0 * masonry / tot, 5),
+                 "m38": cnt[38],
+                 "m39": cnt[39],
+-                "m40": m40,
++                "m40": cnt[40],
+                 "m41": cnt[41],
+                 "m64": cnt[64],
+-                "m42_fins": fins,
++                "m42_fins": cnt[42],
+                 "m43_wood": cnt[43],
+                 "m44_wood": cnt[44],
+-                "m45_metal": metal,
++                "m45_metal": cnt[45],
+             }
+         )
+     return rows
+ 
+ 
+ def audit_frame325_samples():
+-    """Independently re-sum O/jobs/D1/reply/samples.csv for wall materials (38..45, 64).
+-    Explicitly non-occluded CPU interpolation samples only (NOT visible pixel coverage).
+-    """
+     agg = collections.defaultdict(lambda: [0, 0, 0, 0])
+     pages_by_mat = collections.defaultdict(list)
+     with (D1_DIR / "reply/samples.csv").open() as f:
+         for r in csv.DictReader(f):
+             m = int(r["material"])
+             p = int(r["page"])
+-            inter = int(r["interior_samples"])
+-            ident = int(r["identical_input"])
+-            unsafe = int(r["unsafe_path_changes"])
+-            ghits = int(r["guard_hits"])
+-            agg[m][0] += inter
+-            agg[m][1] += ident
+-            agg[m][2] += unsafe
+-            agg[m][3] += ghits
++            agg[m][0] += int(r["interior_samples"])
++            agg[m][1] += int(r["identical_input"])
++            agg[m][2] += int(r["unsafe_path_changes"])
++            agg[m][3] += int(r["guard_hits"])
+             pages_by_mat[m].append(p)
+ 
+     out = {}
+@@ -445,7 +425,6 @@
+ 
+ 
+ def audit_shader_callgraph():
+-    """Parse daylight.metal & clear_dusk.metal to verify wall_finish call sites and L1 cost."""
+     result = {}
+     for lib in ("daylight", "clear_dusk", "hardware", "night", "nocturnal"):
+         path = F_SHADERS / f"{lib}.metal"
+@@ -458,7 +437,6 @@
+             "wall_finish_occurrences": wf_lines,
+         }
+ 
+-    # Verify daylight -> clear_dusk exact 3-constant substitution relation
+     day_src = (F_SHADERS / "daylight.metal").read_text()
+     dusk_src = (F_SHADERS / "clear_dusk.metal").read_text()
+     substituted = (
+@@ -466,67 +444,52 @@
+         .replace("g.climate.x", "0.0f")
+         .replace("g.atmosphere.x", "0.0f")
+     )
+-    assert substituted == dusk_src, "clear_dusk.metal does not match 3-constant substitution of daylight.metal"
++    assert substituted == dusk_src
+ 
+-    # Extract wall_finish body from daylight.metal
+     day_lines = day_src.splitlines()
+     wf_start = next(i for i, ln in enumerate(day_lines) if ln.startswith("metal::float3 wall_finish("))
+     wf_end = next(i for i in range(wf_start, len(day_lines)) if day_lines[i] == "}")
+     wf_body = "\n".join(day_lines[wf_start : wf_end + 1])
+ 
+-    # Confirm clear_dusk wall_finish is byte-identical
+     dusk_lines = dusk_src.splitlines()
+     assert day_lines[wf_start : wf_end + 1] == dusk_lines[wf_start : wf_end + 1]
+ 
+-    # Count L1 operations inside wall_finish
+     noise_calls = [
+         (wf_start + 1 + idx, ln.strip())
+         for idx, ln in enumerate(day_lines[wf_start : wf_end + 1])
+         if re.search(r"\bnoise\(", ln)
+     ]
+-    smoothstep_calls = len(re.findall(r"metal::smoothstep\(", wf_body))
+-    curb_calls = len(re.findall(r"\bcurb_line\(", wf_body))
+-    deriv_calls = len(re.findall(r"\b(dfdx|dfdy|fwidth)\(", wf_body))
+-    rt_calls = len(re.findall(r"\b(intersect|nativeScene|nativeRelief|nativeVehicle)\b", wf_body))
+-
+     result["daylight_wall_finish_l1"] = {
+         "start_line": wf_start + 1,
+         "end_line": wf_end + 1,
+         "noise_calls": noise_calls,
+-        "smoothstep_calls": smoothstep_calls,
+-        "curb_line_calls": curb_calls,
+-        "implicit_derivative_calls": deriv_calls,
+-        "rt_calls": rt_calls,
++        "smoothstep_calls": len(re.findall(r"metal::smoothstep\(", wf_body)),
++        "curb_line_calls": len(re.findall(r"\bcurb_line\(", wf_body)),
++        "implicit_derivative_calls": len(re.findall(r"\b(dfdx|dfdy|fwidth)\(", wf_body)),
++        "rt_calls": len(re.findall(r"\b(intersect|nativeScene|nativeRelief|nativeVehicle)\b", wf_body)),
+         "clear_dusk_substitution_exact": True,
+     }
+     return result
+ 
+ 
+-def write_csv(path: pathlib.Path, rows: list[dict]):
+-    assert rows
+-    with path.open("w", newline="") as f:
+-        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()), lineterminator="\n")
+-        w.writeheader()
+-        w.writerows(rows)
++def serialize_csv(rows: list[dict]) -> str:
++    buf = io.StringIO()
++    w = csv.DictWriter(buf, fieldnames=list(rows[0].keys()), lineterminator="\n")
++    w.writeheader()
++    w.writerows(rows)
++    return buf.getvalue()
+ 
+ 
+-def main():
+-    C1_DIR.mkdir(parents=True, exist_ok=True)
+-    (C1_DIR / "tmp").mkdir(parents=True, exist_ok=True)
+-
++def compute_all_outputs() -> dict[str, str]:
+     pages = decode_frozen_packs()
+     verify_against_d1_csvs(pages)
+     prefixes = build_prefix_sums(pages)
+ 
+     static_rows = audit_static_pages(pages)
+-    window_rows, mat_rows = audit_windows(pages, prefixes)
++    window_rows, mat_rows, east_detail = audit_windows(pages, prefixes)
+     samples_325 = audit_frame325_samples()
+     shader_info = audit_shader_callgraph()
+ 
+-    write_csv(C1_DIR / "wall_static_pages.csv", static_rows)
+-    write_csv(C1_DIR / "wall_windows.csv", window_rows)
+-    write_csv(C1_DIR / "wall_materials_windows.csv", mat_rows)
+-
+     summary = {
+         "note": "Pure CPU offline recalculation over frozen KOVIK005 packs, D1 CSVs, and B F shaders. Submitted triangle counts and CPU interpolation samples do NOT estimate visible pixels or GPU time.",
+         "total_pages": len(pages),
+@@ -535,30 +498,40 @@
+         "pages_without_any_wall": [r["page"] for r in static_rows if r["wall_all_tris"] == 0],
+         "pages_with_masonry": [r["page"] for r in static_rows if r["masonry_tris"] > 0],
+         "pages_with_mat40": [r["page"] for r in static_rows if r["m40"] > 0],
++        "east_bank_wall_by_page": east_detail,
+         "windows": window_rows,
+         "frame325_cpu_interpolation_samples": samples_325,
+         "shader_callgraph": shader_info,
+     }
+-    (C1_DIR / "audit_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
++    return {
++        "wall_static_pages.csv": serialize_csv(static_rows),
++        "wall_windows.csv": serialize_csv(window_rows),
++        "wall_materials_windows.csv": serialize_csv(mat_rows),
++        "audit_summary.json": json.dumps(summary, indent=2, ensure_ascii=False) + "\n",
++    }
+ 
+-    print("WALL_AUDIT_OK")
+-    for w in window_rows:
+-        print(
+-            f"{w['window']:30s} frames={w['frames']:3d} total={w['total_submitted_tris']:11d} "
+-            f"wall={w['wall_all_tris']:10d} ({w['wall_all_pct']:7.3f}%) "
+-            f"masonry={w['masonry_tris']:10d} ({w['masonry_pct_of_all']:7.3f}%) "
+-            f"m40={w['mat40_tris']:10d} ({w['mat40_pct_of_all']:7.3f}%) "
+-            f"wood={w['wood_43_44_tris']:8d} fins={w['fins_42_tris']:7d} metal={w['metal_45_tris']:7d}"
+-        )
+-    print("Frame 325 non-exact CPU interpolation samples (NOT visible pixels):")
+-    for m in ("40", "43"):
+-        s = samples_325[m]
+-        print(
+-            f"  mat {m}: interior={s['interior_samples']} exact={s['identical_input']} "
+-            f"non_exact={s['non_exact_input']} ({s['non_exact_pct']}%) "
+-            f"old_d1_unsafe={s['old_d1_unsafe_path_changes']}"
+-        )
+ 
++def main():
++    ap = argparse.ArgumentParser(description="Independent CPU wall audit (read-only verify by default).")
++    ap.add_argument("--out-dir", type=pathlib.Path, default=None, help="Write outputs into this explicit directory.")
++    ap.add_argument("--frozen-dir", type=pathlib.Path, default=HERE, help="Frozen directory to compare against in read-only mode.")
++    args = ap.parse_args()
+ 
++    outputs = compute_all_outputs()
++    if args.out_dir is not None:
++        out_dir = args.out_dir.resolve()
++        out_dir.mkdir(parents=True, exist_ok=True)
++        for name, text in outputs.items():
++            (out_dir / name).write_text(text)
++        print(f"WALL_AUDIT_EMIT_OK out_dir={out_dir}")
++    else:
++        frozen_dir = args.frozen_dir.resolve()
++        for name, text in outputs.items():
++            path = frozen_dir / name
++            assert path.exists(), f"Missing frozen file: {path}"
++            assert path.read_text() == text, f"Content mismatch vs frozen file: {path}"
++        print(f"WALL_AUDIT_READONLY_VERIFY_OK frozen_dir={frozen_dir} files={len(outputs)}")
++
++
+ if __name__ == "__main__":
+     main()
+--- test_n02.py	2026-12-21 02:00:44
++++ reply/test_n02.py	2026-12-21 02:20:29
+@@ -1,31 +1,47 @@
+-"""Independent CPU self-test for T1 / N02:
+-1. Exact IEEE-754 float32 simulation of f1_forward wall dispatch + wall_finish (F vs N02),
+-   using deterministic 256x256 RG8Unorm bilinear noise_tex with Repeat addressing.
+-2. Full 27-case wall-interior identity table (38..45, 64 x {-1 ULP, exact, +1 ULP})
+-   plus extended half-integer / boundary cases (37.5, 45.5, 63.5, 64.5, -0.0, 39.5),
+-   tested across near (clarity > 0) and far (clarity == 0) footprints.
+-3. Explicit 40/43 and 38..45 1-ULP sub-branch flip audit + rint/flat corruption negative control.
+-4. Structural single-variable & no-mixing negative controls (rejecting S12 E4 zero-weight skip,
+-   moving _e287, touching landscape:6296, mixing FC bed 3-read / S11, bad SHA, cross-lib swap,
+-   truncation, .metal suffix, double apply, unknown arm).
+-5. Writes wall_27_cases.csv, selftest.json, and SHA256SUMS under D/jobs/C1.
++"""Independent CPU self-test & read-only verifier for T1 / N02 (C1 reply).
+ 
++Addresses F-group Astra review findings C-1, C-2, C-3, and AC-4:
++1. C-1 (Blocking): Replaces partial heuristic checks with a full-file byte-exact
++   whitelist verifier (`verify_whitelist_output`) covering BOTH daylight and clear_dusk
++   and BOTH N02_NULL and N02, binding input SHA-256, emitted metal SHA-256, and unified
++   diff SHA-256. Explicitly tests all 8 Astra post-generation mutations (4 mutations x 2
++   libs) plus N02_NULL/tail/comment mutations and all 6 mixing-ban mutations.
++2. C-2 (Required):
++   - Computes real local `district_paving` tail (`F:5048, 3094-3097`) for out-of-wall
++     core cases 01 (4217ffff) and 24 (42340001), cross-checking against Astra's
++     independent hex `3f10ddd9,3ecccfb7,3e9fda50` at fp=0.04.
++   - Records BOTH `rgb_F_hex` and `rgb_N02_hex` in `wall_27_cases.csv` and computes
++     `rgb_N02_bit_exact` dynamically (never hardcoded `1`).
++   - Strictly separates denominators: 75 in-wall RGB pairs + 6 out-of-wall local
++     district_paving RGB pairs (81 total local RGB pairs) for core 27x3; 3 in-wall RGB
++     pairs vs 3 out-of-wall branch-only checks for the 6 extended cases.
++   - Fixes `rint_f32` to preserve IEEE-754 signed zero via `math.copysign`, and
++     explicitly notes `-0.0` exits to `district_paving` and does not prove signed-zero
++     fidelity inside `wall_finish`.
++   - Separates all control counts cleanly by category (no mixed "23 negative controls").
++3. AC-4 (Required): Default mode is strictly read-only (`--verify-only`): verifies
++   frozen `inputs.sha256`, `code.sha256`, `outputs.sha256`, and byte-exact matches of
++   all frozen artifacts without writing or re-signing anything. Writing requires
++   explicit `--out-dir <DIR>`.
++
+ Pure CPU Python (-B). No GPU, no Metal compiler, no device access.
+ """
+ 
+ from __future__ import annotations
+ 
++import argparse
+ import csv
++import difflib
+ import hashlib
++import io
+ import json
+ import math
+ import pathlib
+-import re
+ import struct
+ 
+ import n02_candidate as cand
+ 
+-C1_DIR = pathlib.Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/C1")
++HERE = pathlib.Path(__file__).resolve().parent
+ F_SHADERS = cand.F_SHADERS
+ 
+ 
+@@ -63,8 +79,10 @@
+ 
+ 
+ def rint_f32(x: float) -> float:
+-    """IEEE-754 round-to-nearest-even matching metal::rint."""
+-    return f32(round(f32(x)))
++    """IEEE-754 round-to-nearest-even preserving signed zero, matching metal::rint."""
++    v = f32(x)
++    r = float(round(v))
++    return f32(math.copysign(r, v))
+ 
+ 
+ def clamp_f32(x: float, lo: float, hi: float) -> float:
+@@ -92,7 +110,7 @@
+ 
+ def fract_f32(x: float) -> float:
+     x = f32(x)
+-    return f32(x - floor_f32(x))
++    return min(f32(x - floor_f32(x)), f32(1.0 - 2.0**-24))
+ 
+ 
+ def mix_f32(a: float, b: float, t: float) -> float:
+@@ -108,9 +126,8 @@
+     return f32(f32(f32(1.0) - s) * _e14)
+ 
+ 
+-# ---------- Deterministic 256x256 RG8Unorm noise table with bilinear Repeat ----------
++# ---------- Deterministic 256x256 RG8Unorm fixture noise table ----------
+ def build_noise_table() -> list[float]:
+-    # Deterministic LCG table in [0..255]/255 matching RG8Unorm x-channel range
+     state = 0x20261221
+     table = []
+     for _ in range(256 * 256):
+@@ -123,7 +140,6 @@
+ 
+ 
+ def sample_noise_bilinear_repeat(u: float, v: float) -> float:
+-    # Metal Repeat + Linear on 256x256 texel centers
+     tx = f32(f32(u) * f32(256.0) - f32(0.5))
+     ty = f32(f32(v) * f32(256.0) - f32(0.5))
+     x0 = math.floor(tx)
+@@ -155,7 +171,7 @@
+     return sample_noise_bilinear_repeat(u, v)
+ 
+ 
+-# ---------- Exact f1_forward wall entry + wall_finish (F vs N02) ----------
++# ---------- Exact f1_forward wall dispatch + wall_finish + district_paving else tail ----------
+ def eval_wall_path(
+     raw_paint_w: float,
+     colour: tuple[float, float, float],
+@@ -169,29 +185,97 @@
+     if corrupt_rint:
+         w = rint_f32(w)
+     mat1 = rint_f32(w)
++    c0, c1, c2 = f32(colour[0]), f32(colour[1]), f32(colour[2])
++    px, py, pz = f32(p[0]), f32(p[1]), f32(p[2])
++    nx, ny, nz = f32(n[0]), f32(n[1]), f32(n[2])
++    fp_7 = f32(fp_7)
++    nlog: list[tuple[str, float, float]] = []
+ 
+-    # Check earlier f1_forward returns (47..53, 33..35)
+     if w >= f32(47.0) and w <= f32(53.0):
+         if w in (f32(47.0), f32(49.0), f32(51.0), f32(52.0), f32(53.0)):
+-            return {"entered_wall": False, "outer_branch": f"Special_{int(w)}", "k_2": None}
++            return {"entered_wall": False, "outer_branch": f"Special_{int(w)}", "k_2": None, "rgb_scope": "not_modeled", "rgb": None}
+     if mat1 >= f32(32.0):
+         if w in (f32(33.0), f32(34.0), f32(35.0)):
+-            return {"entered_wall": False, "outer_branch": f"Metal33_35_{int(w)}", "k_2": None}
++            return {"entered_wall": False, "outer_branch": f"Metal33_35_{int(w)}", "k_2": None, "rgb_scope": "not_modeled", "rgb": None}
+ 
+     entered_wall = (mat1 >= f32(32.0)) and ((w >= f32(38.0) and w <= f32(45.0)) or (mat1 == f32(64.0)))
+     if not entered_wall:
+-        # Check kovik / glass / paving
+         if mat1 >= f32(54.0) and mat1 <= f32(60.0):
+             outer = "Kovik54_60"
+-        elif mat1 in (f32(32.0), f32(37.0), f32(63.0)):
++            return {
++                "entered_wall": False,
++                "outer_branch": outer,
++                "k_2": None,
++                "sub_branch": "None",
++                "early_return": False,
++                "span": None,
++                "stagger": None,
++                "seam_width": None,
++                "lime": None,
++                "clarity": None,
++                "noise_log": [],
++                "rgb_scope": "not_modeled",
++                "rgb": None,
++            }
++        if mat1 in (f32(32.0), f32(37.0), f32(63.0)):
+             outer = "FacadeGlass"
+-        else:
+-            outer = "DistrictPaving"
++            return {
++                "entered_wall": False,
++                "outer_branch": outer,
++                "k_2": None,
++                "sub_branch": "None",
++                "early_return": False,
++                "span": None,
++                "stagger": None,
++                "seam_width": None,
++                "lime": None,
++                "clarity": None,
++                "noise_log": [],
++                "rgb_scope": "not_modeled",
++                "rgb": None,
++            }
++
++        # Exact district_paving default else tail (F:5048, 3094-3097) applies when k_6=rint(w)
++        # is not in any special district_paving branch (e.g. k_6 in {38.0, 45.0}).
++        special_paving = (
++            (mat1 >= f32(1.0) and mat1 <= f32(5.0))
++            or (mat1 >= f32(24.0) and mat1 <= f32(28.0))
++            or mat1 in (
++                f32(6.0), f32(7.0), f32(8.0), f32(9.0), f32(10.0), f32(11.0),
++                f32(12.0), f32(13.0), f32(14.0), f32(15.0), f32(16.0), f32(17.0),
++                f32(18.0), f32(19.0), f32(20.0), f32(21.0), f32(22.0), f32(23.0),
++                f32(29.0), f32(30.0), f32(31.0), f32(46.0), f32(48.0), f32(50.0),
++            )
++        )
++        if not special_paving:
++            # F:3094-3097 exact binary32 evaluation (note: neither F nor N02 alters district_paving)
++            _e1137 = curb_line_f32(f32(fract_f32(f32(py * f32(0.193))) - f32(0.5)), f32(0.036), f32(fp_7 * f32(0.193)))
++            _e1141 = noise_f32(f32(px * f32(0.23)), f32(pz * f32(0.23)), nlog, "_e1141")
++            mul = f32(
++                f32(f32(0.85) + f32(f32(0.16) * _e1141))
++                - f32(f32(f32(0.21) * _e1137) * f32(f32(1.0) - f32(abs(ny))))
++            )
++            rgb = (f32(c0 * mul), f32(c1 * mul), f32(c2 * mul))
++            return {
++                "entered_wall": False,
++                "outer_branch": "DistrictPaving",
++                "k_2": None,
++                "sub_branch": "DistrictPavingElseTail",
++                "early_return": False,
++                "span": None,
++                "stagger": None,
++                "seam_width": None,
++                "lime": None,
++                "clarity": None,
++                "noise_log": nlog,
++                "rgb_scope": "district_paving_else_tail",
++                "rgb": rgb,
++            }
+         return {
+             "entered_wall": False,
+-            "outer_branch": outer,
++            "outer_branch": "DistrictPaving",
+             "k_2": None,
+-            "sub_branch": "None",
++            "sub_branch": f"DistrictPavingSpecial_{int(mat1)}",
+             "early_return": False,
+             "span": None,
+             "stagger": None,
+@@ -199,19 +283,15 @@
+             "lime": None,
+             "clarity": None,
+             "noise_log": [],
++            "rgb_scope": "out_of_wall_not_modeled",
+             "rgb": None,
+         }
+ 
+     k_2 = f32(39.0) if (mat1 == f32(64.0)) else w
+-    c0, c1, c2 = f32(colour[0]), f32(colour[1]), f32(colour[2])
+-    px, py, pz = f32(p[0]), f32(p[1]), f32(p[2])
+-    nx, ny, nz = f32(n[0]), f32(n[1]), f32(n[2])
+-    fp_7 = f32(fp_7)
+ 
+     span_x, span_y = f32(1.44), f32(0.68)
+     horizontal = pz if (abs(nx) > abs(nz)) else px
+     qx, qy = (px, pz) if (abs(ny) > f32(0.71)) else (horizontal, py)
+-    nlog: list[tuple[str, float, float]] = []
+ 
+     # Early return 1: Wood 43 / 44
+     if k_2 == f32(43.0) or k_2 == f32(44.0):
+@@ -251,6 +331,7 @@
+             "lime": None,
+             "clarity": None,
+             "noise_log": nlog,
++            "rgb_scope": "wall_finish",
+             "rgb": rgb,
+         }
+ 
+@@ -289,6 +370,7 @@
+             "lime": None,
+             "clarity": None,
+             "noise_log": nlog,
++            "rgb_scope": "wall_finish",
+             "rgb": rgb,
+         }
+ 
+@@ -309,6 +391,7 @@
+             "lime": None,
+             "clarity": None,
+             "noise_log": nlog,
++            "rgb_scope": "wall_finish",
+             "rgb": rgb,
+         }
+ 
+@@ -374,88 +457,119 @@
+         "lime": lime,
+         "clarity": clarity,
+         "noise_log": nlog,
++        "rgb_scope": "wall_finish",
+         "rgb": rgb,
+     }
+ 
+ 
+-def check_structural_invariants(orig: str, out: str, arm: str) -> list[str]:
+-    """Verify strict single-variable & no-mixing invariants on generated MSL."""
+-    errors = []
+-    # 1. Original wall_finish untouched
+-    if out.count(cand.WALL_FINISH_ORIG) != 1:
+-        errors.append("original wall_finish altered or missing")
+-    # 2. landscape call site untouched
+-    if out.count(cand.LANDSCAPE_CALL_ANCHOR) != 1:
+-        errors.append("landscape:6296 wall_finish call altered")
+-    # 3. f1_forward call site wired to wall_finish_n02
+-    if out.count(cand.F1_FORWARD_CALL_REPL) != 1:
+-        errors.append("f1_forward:5018 not wired to wall_finish_n02")
+-    # 4. Extract wall_finish_n02 body
+-    m = re.search(r"metal::float3 wall_finish_n02\((.*?)\n\}", out, re.S)
+-    if not m:
+-        errors.append("wall_finish_n02 definition not found")
+-        return errors
+-    body = m.group(0)
++# ---------- C-1 FIX: Full-file byte-exact whitelist verifier ----------
++def verify_whitelist_output(
++    orig_src: str,
++    out_src: str,
++    lib: str,
++    arm: str,
++    diff_text: str | None = None,
++) -> list[str]:
++    """Full-file byte-exact whitelist verification against frozen B F baseline.
+ 
+-    # 5. Exact noise call count inside wall_finish_n02 must stay 9 total (3 wood, 3 metal, 3 masonry)
+-    noise_calls = re.findall(r"\bnoise\(", body)
+-    if len(noise_calls) != 9:
+-        errors.append(f"expected 9 noise() calls in wall_finish_n02, got {len(noise_calls)}")
+-    # 6. No S12 clarity<=0 zero-weight skip mixed in
+-    if re.search(r"if\s*\(\s*clarity", body):
+-        errors.append("S12 clarity zero-weight gate mixed into wall_finish_n02")
+-    # 7. No rint() added inside wall_finish_n02
+-    if "rint(" in body:
+-        errors.append("rint() introduced inside wall_finish_n02")
+-    # 8. Check exact _e290 and _e287 placement
+-    pos_42 = body.find("if (k_2 == 42.0)")
+-    pos_39 = body.find("if (k_2 == 39.0)")
+-    pos_e275 = body.find("float _e275 = noise(")
+-    pos_e287 = body.find("float _e287 = noise(")
+-    pos_e290 = body.find("float _e290 = noise(")
+-    if min(pos_42, pos_39, pos_e275, pos_e287, pos_e290) < 0:
+-        errors.append("missing expected anchor inside wall_finish_n02")
+-    else:
+-        if not (pos_e275 < pos_e287):
+-            errors.append("_e287 moved ahead of _e275 (violates single-variable rule)")
+-        if arm == "N02":
+-            if not (pos_42 < pos_e290 < pos_39):
+-                errors.append("_e290 not placed between k_2==42 return and k_2==39")
+-        else:
+-            if not (pos_e287 < pos_e290):
+-                errors.append("N02_NULL moved _e290 unexpectedly")
++    Permits ONLY:
++      1. Exact approved comment line after original wall_finish (line 3180)
++      2. Byte-identical renamed clone `wall_finish_n02` (72 lines)
++      3. For arm == "N02" only: exact 1-line move of `_e290` from offset 68 to offset 43
++         (immediately after `k_2 == 42.0` closing brace, before `if (k_2 == 39.0) {`)
++      4. Exact 1-line rewire at `f1_forward:5018` (`wall_finish(` -> `wall_finish_n02(`)
++      5. Zero byte changes anywhere else in the entire ~565 KB shader (including
++         original `wall_finish`, `landscape:6296`, `bed`, `facade_glass`, all RT/derivatives).
++    """
++    errors: list[str] = []
++    if lib not in cand.FROZEN_SHA256:
++        return [f"unsupported lib {lib!r}"]
++    if arm not in cand.VALID_ARMS:
++        return [f"unsupported arm {arm!r}"]
+ 
+-    # 9. Check no forbidden cross-mechanism edits anywhere in file (bed, facade_glass, RT)
+-    for fn_name in ("float bed(", "metal::float3 facade_glass(", "metal::float2 nativeHit(", "metal::float2 nativeAny("):
+-        i0 = orig.find(fn_name)
+-        i1 = out.find(fn_name)
+-        assert i0 >= 0 and i1 >= 0
+-        e0 = orig.find("\n}\n", i0)
+-        e1 = out.find("\n}\n", i1)
+-        if orig[i0:e0] != out[i1:e1]:
+-            errors.append(f"forbidden edit detected in {fn_name}")
++    orig_sha = hashlib.sha256(orig_src.encode("utf-8")).hexdigest()
++    if orig_sha != cand.FROZEN_SHA256[lib]:
++        return [f"orig_src SHA-256 mismatch for {lib}: {orig_sha}"]
+ 
+-    # 10. Verify global derivative / RT call counts unchanged
+-    for tok in ("tracer.intersect(", "opaque.intersect(", "metal::fwidth(", "metal::dfdx(", "metal::dfdy("):
+-        if orig.count(tok) != out.count(tok):
+-            errors.append(f"global count of {tok} changed: {orig.count(tok)} -> {out.count(tok)}")
++    base_lines = orig_src.splitlines(keepends=True)
++    out_lines = out_src.splitlines(keepends=True)
+ 
++    # Exact structural offsets verified against frozen daylight/clear_dusk
++    if not (base_lines[3108].startswith("metal::float3 wall_finish(") and base_lines[3179] == "}\n"):
++        return ["frozen baseline wall_finish line anchor mismatch"]
++    if base_lines[3176].strip() != "float _e290 = noise(q_18 * 11.0, noise_tex, repeat_samp);":
++        return ["frozen baseline _e290 line anchor mismatch"]
++
++    expected_comment = (
++        "// duo231 C1 N02_NULL (same-logic copy for f1_forward only)\n"
++        if arm == "N02_NULL"
++        else "// duo231 C1 N02 (single-variable hoist of _e290 for f1_forward only)\n"
++    )
++    clone = list(base_lines[3108:3180])
++    clone[0] = clone[0].replace("metal::float3 wall_finish(", "metal::float3 wall_finish_n02(", 1)
++    if arm == "N02":
++        e290_line = clone.pop(68)
++        assert e290_line == base_lines[3176]
++        assert clone[42].strip() == "}" and clone[43].strip() == "if (k_2 == 39.0) {"
++        clone.insert(43, e290_line)
++
++    tail = list(base_lines[3180:])
++    f1_idx = 5017 - 3180
++    assert "wall_finish(" in tail[f1_idx]
++    tail[f1_idx] = tail[f1_idx].replace("wall_finish(", "wall_finish_n02(", 1)
++
++    expected_lines = list(base_lines[:3180]) + ["\n", expected_comment] + clone + tail
++    expected_src = "".join(expected_lines)
++
++    if out_src != expected_src:
++        # Find exact first differing line for actionable diagnostics
++        for idx, (a, b) in enumerate(zip(expected_lines, out_lines), start=1):
++            if a != b:
++                errors.append(
++                    f"whitelist byte mismatch at line {idx}: expected={a.strip()!r} got={b.strip()!r}"
++                )
++                break
++        else:
++            errors.append(
++                f"whitelist length mismatch: expected {len(expected_lines)} lines, got {len(out_lines)}"
++            )
++
++    if diff_text is not None:
++        tag = arm.lower()
++        expected_diff = "".join(
++            difflib.unified_diff(
++                base_lines,
++                expected_lines,
++                fromfile=f"bench219/F/{lib}.metal",
++                tofile=f"C1/{tag}/{lib}.metal",
++                n=3,
++            )
++        )
++        if diff_text != expected_diff:
++            errors.append("unified diff does not match whitelisted byte output")
++
+     return errors
+ 
+ 
+-def run_27_case_audit():
++def fmt_rgb_hex(rgb: tuple[float, float, float] | None) -> str:
++    if rgb is None:
++        return ""
++    return ",".join(f32_bits(x) for x in rgb)
++
++
++def run_27_case_audit() -> tuple[dict, str]:
+     colour = (f32(0.58), f32(0.41), f32(0.32))
+-    # Fixed world position & normal that triggers non-trivial stagger (odd row: 19.74/0.132=149.55, 19.74/0.68=29.03)
+     p_fix = (f32(1412.37), f32(19.74), f32(-3318.42))
+-    n_fix = (f32(0.0), f32(0.0), f32(1.0))  # horizontal = p.x, q_18 = (p.x, p.y)
++    n_fix = (f32(0.0), f32(0.0), f32(1.0))
+ 
+-    # Sanity-check exact binary32 ULP bit patterns matching O/jobs/D1/reply/ulp.csv
+     assert f32_bits(next_f32(40.0, -1)) == "421fffff"
+     assert f32_bits(next_f32(40.0, 1)) == "42200001"
+     assert f32_bits(next_f32(43.0, -1)) == "422bffff"
+     assert f32_bits(next_f32(43.0, 1)) == "422c0001"
++    # Signed-zero rint_f32 sanity check
++    assert f32_bits(rint_f32(f32(-0.0))) == "80000000"
++    assert f32_bits(rint_f32(f32(0.0))) == "00000000"
+ 
+-    # Test both near footprint (clarity > 0) and far footprint (clarity == 0)
+     regimes = [
+         ("near_fp0.04", f32(0.04)),
+         ("mid_fp0.18", f32(0.18)),
+@@ -464,24 +578,31 @@
+ 
+     nominals_27 = [38, 39, 40, 41, 42, 43, 44, 45, 64]
+     rows_csv = []
+-    exact_matches = 0
+-    total_checks = 0
+-    rint_corrupt_mismatches_27 = 0
++
++    core_dispatch_checks = 0
++    core_in_wall_rgb_pairs = 0
++    core_in_wall_rgb_exact = 0
++    core_out_wall_paving_rgb_pairs = 0
++    core_out_wall_paving_rgb_exact = 0
++    rint_corrupt_diverging_27 = 0
+     wall_flip_cases = []
+ 
+     for nom in nominals_27:
+         for step in (-1, 0, 1):
+             val = next_f32(float(nom), step)
+-            # Primary regime (near_fp0.04) recorded in CSV
+             rF = eval_wall_path(val, colour, p_fix, n_fix, regimes[0][1], variant="F")
+             rN = eval_wall_path(val, colour, p_fix, n_fix, regimes[0][1], variant="N02")
+             rBad = eval_wall_path(val, colour, p_fix, n_fix, regimes[0][1], variant="F", corrupt_rint=True)
+ 
+-            # Verify bit-exact equivalence across ALL 3 regimes
++            # Cross-check out-of-wall cases 01 (4217ffff) & 24 (42340001) at fp=0.04 against independent hex
++            if not rF["entered_wall"]:
++                assert fmt_rgb_hex(rF["rgb"]) == "3f10ddd9,3ecccfb7,3e9fda50"
++                assert fmt_rgb_hex(rN["rgb"]) == "3f10ddd9,3ecccfb7,3e9fda50"
++
+             for _rname, fp in regimes:
+                 a = eval_wall_path(val, colour, p_fix, n_fix, fp, variant="F")
+                 b = eval_wall_path(val, colour, p_fix, n_fix, fp, variant="N02")
+-                total_checks += 1
++                core_dispatch_checks += 1
+                 assert a["entered_wall"] == b["entered_wall"]
+                 assert a["outer_branch"] == b["outer_branch"]
+                 assert a["sub_branch"] == b["sub_branch"]
+@@ -491,29 +612,28 @@
+                 assert a["seam_width"] == b["seam_width"]
+                 assert a["lime"] == b["lime"]
+                 assert a["clarity"] == b["clarity"]
+-                # Same multiset of noise tags & exact coordinates (only order of _e290 differs on masonry)
+                 assert sorted(a["noise_log"]) == sorted(b["noise_log"])
+                 assert len(a["noise_log"]) == len(b["noise_log"])
+-                if a["rgb"] is not None:
+-                    assert [f32_bits(x) for x in a["rgb"]] == [f32_bits(x) for x in b["rgb"]]
++                assert a["rgb"] is not None and b["rgb"] is not None
++                hex_a, hex_b = fmt_rgb_hex(a["rgb"]), fmt_rgb_hex(b["rgb"])
++                assert hex_a == hex_b
++                if a["rgb_scope"] == "wall_finish":
++                    core_in_wall_rgb_pairs += 1
++                    core_in_wall_rgb_exact += int(hex_a == hex_b)
++                elif a["rgb_scope"] == "district_paving_else_tail":
++                    core_out_wall_paving_rgb_pairs += 1
++                    core_out_wall_paving_rgb_exact += int(hex_a == hex_b)
+                 else:
+-                    assert b["rgb"] is None
+-                exact_matches += 1
++                    raise AssertionError(f"Unexpected rgb_scope: {a['rgb_scope']}")
+ 
+-            # Check if corrupt_rint diverges from F
+             corrupt_diff = (
+                 (rBad["entered_wall"] != rF["entered_wall"])
+                 or (rBad["sub_branch"] != rF["sub_branch"])
+-                or (
+-                    rF["rgb"] is not None
+-                    and rBad["rgb"] is not None
+-                    and [f32_bits(x) for x in rF["rgb"]] != [f32_bits(x) for x in rBad["rgb"]]
+-                )
++                or (fmt_rgb_hex(rBad["rgb"]) != fmt_rgb_hex(rF["rgb"]))
+             )
+             if corrupt_diff:
+-                rint_corrupt_mismatches_27 += 1
++                rint_corrupt_diverging_27 += 1
+ 
+-            # Check if step != 0 differs from nominal exact step == 0
+             rNom = eval_wall_path(float(nom), colour, p_fix, n_fix, regimes[0][1], variant="F")
+             diff_vs_nom = (rF["outer_branch"] != rNom["outer_branch"]) or (rF["sub_branch"] != rNom["sub_branch"])
+             if diff_vs_nom:
+@@ -531,6 +651,11 @@
+             def fmt_coords(log):
+                 return ";".join(f"{t}({x:.4f},{y:.4f})" for t, x, y in log)
+ 
++            hex_f = fmt_rgb_hex(rF["rgb"])
++            hex_n = fmt_rgb_hex(rN["rgb"])
++            # Dynamic comparison (NEVER hardcoded 1)
++            bit_exact_flag = int(hex_f == hex_n) if (hex_f and hex_n) else "NA"
++
+             rows_csv.append(
+                 {
+                     "nominal": nom,
+@@ -553,15 +678,21 @@
+                     "noise_order_F": ",".join(t for t, _, _ in rF["noise_log"]),
+                     "noise_order_N02": ",".join(t for t, _, _ in rN["noise_log"]),
+                     "noise_coords_F": fmt_coords(rF["noise_log"]),
++                    "rgb_scope": rF["rgb_scope"],
+                     "rgb_F": "" if rF["rgb"] is None else ",".join(f"{x:.6f}" for x in rF["rgb"]),
+-                    "rgb_N02_bit_exact": 1,
++                    "rgb_F_hex": hex_f,
++                    "rgb_N02_hex": hex_n,
++                    "rgb_N02_bit_exact": bit_exact_flag,
+                     "diff_vs_nominal_branch": int(diff_vs_nom),
+                     "corrupt_rint_differs_from_F": int(corrupt_diff),
+                 }
+             )
+ 
+-    # Extended boundary cases (not in the 27-row core, verified separately)
++    # Extended 6 boundary cases with explicitly separated in-wall vs out-of-wall denominators
+     ext_cases = []
++    ext_in_wall_rgb_exact = 0
++    ext_in_wall_total = 0
++    ext_out_wall_total = 0
+     for label, val in [
+         ("below_38_half", f32(37.5)),
+         ("above_45_half", f32(45.5)),
+@@ -573,57 +704,95 @@
+         a = eval_wall_path(val, colour, p_fix, n_fix, regimes[0][1], variant="F")
+         b = eval_wall_path(val, colour, p_fix, n_fix, regimes[0][1], variant="N02")
+         assert a["entered_wall"] == b["entered_wall"]
++        assert a["outer_branch"] == b["outer_branch"]
+         assert a["sub_branch"] == b["sub_branch"]
+         assert sorted(a["noise_log"]) == sorted(b["noise_log"])
+-        if a["rgb"] is not None:
+-            assert [f32_bits(x) for x in a["rgb"]] == [f32_bits(x) for x in b["rgb"]]
++        ha, hb = fmt_rgb_hex(a["rgb"]), fmt_rgb_hex(b["rgb"])
++        if a["entered_wall"]:
++            ext_in_wall_total += 1
++            assert ha and ha == hb
++            ext_in_wall_rgb_exact += 1
++            wall_rgb_status = "BIT_EXACT_IN_WALL"
++        else:
++            ext_out_wall_total += 1
++            wall_rgb_status = "NOT_IN_WALL_FINISH"
+         ext_cases.append(
+             {
+                 "label": label,
+                 "val": repr(val),
+                 "bits": f32_bits(val),
+-                "rint": rint_f32(val),
++                "rint": repr(rint_f32(val)),
++                "rint_bits": f32_bits(rint_f32(val)),
+                 "entered_wall": a["entered_wall"],
+                 "outer_branch": a["outer_branch"],
+                 "sub_branch": a["sub_branch"],
+-                "n02_bit_exact": True,
++                "rgb_scope": a["rgb_scope"],
++                "rgb_F_hex": ha,
++                "rgb_N02_hex": hb,
++                "wall_finish_rgb_status": wall_rgb_status,
++                "note": (
++                    "Exits wall_finish to district_paving; does not prove signed-zero behavior inside wall_finish"
++                    if label == "neg_zero"
++                    else ""
++                ),
+             }
+         )
+ 
+-    with (C1_DIR / "wall_27_cases.csv").open("w", newline="") as f:
+-        w = csv.DictWriter(f, fieldnames=list(rows_csv[0].keys()), lineterminator="\n")
+-        w.writeheader()
+-        w.writerows(rows_csv)
++    assert core_dispatch_checks == 81
++    assert (core_in_wall_rgb_pairs, core_in_wall_rgb_exact) == (75, 75)
++    assert (core_out_wall_paving_rgb_pairs, core_out_wall_paving_rgb_exact) == (6, 6)
++    assert (ext_in_wall_total, ext_in_wall_rgb_exact, ext_out_wall_total) == (3, 3, 3)
+ 
+-    return {
++    buf = io.StringIO()
++    w = csv.DictWriter(buf, fieldnames=list(rows_csv[0].keys()), lineterminator="\n")
++    w.writeheader()
++    w.writerows(rows_csv)
++
++    audit_summary = {
+         "core_27_cases": len(rows_csv),
+         "regimes_per_case": len(regimes),
+-        "total_f_vs_n02_checks": total_checks,
+-        "exact_0ulp_matches": exact_matches,
+-        "rint_corrupt_diverging_cases_out_of_27": rint_corrupt_mismatches_27,
++        "core_dispatch_and_noise_checks": core_dispatch_checks,
++        "core_in_wall_rgb_pairs_checked": core_in_wall_rgb_pairs,
++        "core_in_wall_rgb_bit_exact": core_in_wall_rgb_exact,
++        "core_out_of_wall_district_paving_rgb_pairs_checked": core_out_wall_paving_rgb_pairs,
++        "core_out_of_wall_district_paving_rgb_bit_exact": core_out_wall_paving_rgb_exact,
++        "core_total_local_rgb_pairs_checked": core_in_wall_rgb_pairs + core_out_wall_paving_rgb_pairs,
++        "core_total_local_rgb_bit_exact": core_in_wall_rgb_exact + core_out_wall_paving_rgb_exact,
++        "extended_cases_total": len(ext_cases),
++        "extended_in_wall_rgb_pairs_checked": ext_in_wall_total,
++        "extended_in_wall_rgb_bit_exact": ext_in_wall_rgb_exact,
++        "extended_out_of_wall_branch_only_cases": ext_out_wall_total,
++        "rint_corrupt_diverging_cases_out_of_27": rint_corrupt_diverging_27,
+         "ulp_branch_flips": wall_flip_cases,
+         "extended_boundary_cases": ext_cases,
+     }
++    return audit_summary, buf.getvalue()
+ 
+ 
+-def run_negative_controls() -> dict:
++def run_categorized_controls(metals: dict[str, str], diffs: dict[str, str]) -> dict:
+     day_src = (F_SHADERS / "daylight.metal").read_text()
+     dusk_src = (F_SHADERS / "clear_dusk.metal").read_text()
+     hw_src = (F_SHADERS / "hardware.metal").read_text()
+     noct_src = (F_SHADERS / "nocturnal.metal").read_text()
+     night_src = (F_SHADERS / "night.metal").read_text()
+ 
+-    passed = {}
++    cats: dict[str, dict[str, str]] = {
++        "input_gate_rejections": {},
++        "passthrough_libs": {},
++        "positive_whitelist_checks": {},
++        "post_gen_mutation_rejections": {},
++        "mixing_ban_rejections": {},
++    }
+ 
+     def expect_raises(name: str, fn):
+         try:
+             fn()
+         except ValueError as e:
+-            passed[name] = f"REJECTED: {e}"
++            cats["input_gate_rejections"][name] = f"REJECTED: {e}"
+             return
+-        raise AssertionError(f"Negative control {name} failed to raise ValueError")
++        raise AssertionError(f"Input-gate negative control {name} failed to raise ValueError")
+ 
+-    # Input gate negative controls
++    # 1. Input gate rejections (12)
+     expect_raises("empty_src", lambda: cand.transform("", "daylight", "N02"))
+     expect_raises("non_str_src", lambda: cand.transform(None, "daylight", "N02"))  # type: ignore[arg-type]
+     expect_raises("empty_lib", lambda: cand.transform(day_src, "", "N02"))
+@@ -634,117 +803,160 @@
+     expect_raises("cross_lib_dusk_to_day", lambda: cand.transform(dusk_src, "daylight", "N02"))
+     expect_raises("truncated_daylight", lambda: cand.transform(day_src[:-100], "daylight", "N02"))
+     expect_raises("truncated_clear_dusk", lambda: cand.transform(dusk_src[:-100], "clear_dusk", "N02"))
+-    expect_raises("mutated_e290_src", lambda: cand.transform(day_src.replace("q_18 * 11.0", "q_18 * 12.0"), "daylight", "N02"))
+-    n02_day = cand.transform(day_src, "daylight", "N02")
+-    expect_raises("double_apply_daylight", lambda: cand.transform(n02_day, "daylight", "N02"))
++    expect_raises("mutated_e290_input", lambda: cand.transform(day_src.replace("q_18 * 11.0", "q_18 * 12.0"), "daylight", "N02"))
++    expect_raises("double_apply_daylight", lambda: cand.transform(metals["n02-daylight"], "daylight", "N02"))
+ 
+-    # Passthrough checks
+-    assert cand.transform(hw_src, "hardware", "N02") == hw_src
+-    assert cand.transform(noct_src, "nocturnal", "N02") == noct_src
+-    assert cand.transform(night_src, "night", "N02") == night_src
+-    passed["passthrough_hardware_nocturnal_night"] = "BYTE_IDENTICAL"
++    # 2. Passthrough libraries (3, counted individually)
++    for lib_name, src_txt in (("hardware", hw_src), ("nocturnal", noct_src), ("night", night_src)):
++        assert cand.transform(src_txt, lib_name, "N02") == src_txt
++        assert cand.transform(src_txt, lib_name, "N02_NULL") == src_txt
++        cats["passthrough_libs"][lib_name] = "BYTE_IDENTICAL_N02_AND_N02_NULL"
+ 
+-    # Positive structural invariant checks on all 4 outputs
+-    for lib, src in (("daylight", day_src), ("clear_dusk", dusk_src)):
++    # 3. Positive full-file byte-exact whitelist checks (4)
++    for lib, orig_src in (("daylight", day_src), ("clear_dusk", dusk_src)):
+         for arm in ("N02_NULL", "N02"):
+-            out = cand.transform(src, lib, arm)
+-            errs = check_structural_invariants(src, out, arm)
+-            assert not errs, f"Invariant failure on {lib}/{arm}: {errs}"
+-            passed[f"invariants_{lib}_{arm}"] = "PASS"
++            key = f"{arm.lower()}-{lib}"
++            errs = verify_whitelist_output(orig_src, metals[key], lib, arm, diffs[f"{key}.diff"])
++            assert not errs, f"Whitelist failure on {key}: {errs}"
++            cats["positive_whitelist_checks"][key] = "BYTE_EXACT_WHITELIST_PASS"
+ 
+-    # Mixing-ban structural negative controls (synthetic forbidden edits must be caught!)
+-    def expect_invariant_fail(name: str, mutated_out: str, arm: str = "N02"):
+-        errs = check_structural_invariants(day_src, mutated_out, arm)
+-        assert errs, f"Mixing negative control {name} was NOT caught!"
+-        passed[name] = f"CAUGHT: {errs[0]}"
++    # 4. C-1 Post-generation mutation negative controls (both daylight and clear_dusk)
++    def expect_post_gen_caught(cat_name: str, name: str, orig_src: str, mutated_out: str, lib: str, arm: str):
++        errs = verify_whitelist_output(orig_src, mutated_out, lib, arm)
++        assert errs, f"Post-generation mutation {name} was NOT caught!"
++        cats[cat_name][name] = f"CAUGHT: {errs[0]}"
+ 
+-    # 1. Mixing S12 (E4 clarity<=0 skip)
+-    mix_s12 = n02_day.replace(
+-        "    float _e275 = noise(metal::floor(cell_3) + metal::float2(0.23), noise_tex, repeat_samp);",
+-        "    float _e275 = 0.5;\n    if (clarity > 0.0) { _e275 = noise(metal::floor(cell_3) + metal::float2(0.23), noise_tex, repeat_samp); }",
+-        1,
+-    )
+-    # Put S12 inside wall_finish_n02 (second occurrence)
+-    parts = n02_day.split("metal::float3 wall_finish_n02(")
+-    mix_s12_n02 = parts[0] + "metal::float3 wall_finish_n02(" + parts[1].replace(
++    # Exact 8 Astra C-1 mutations (4 mutations x 2 libs) on N02
++    astra_4_mutations = [
++        ("e290_coord_11_to_12", "q_18 * 11.0", "q_18 * 12.0"),
++        ("lime_044_to_043", "0.44 : -0.39", "0.43 : -0.39"),
++        ("wood_43_to_42", "k_2 == 43.0", "k_2 == 42.0"),
++        ("e287_coord_0078_to_0079", "q_18.y * 0.078", "q_18.y * 0.079"),
++    ]
++    for lib, orig_src in (("daylight", day_src), ("clear_dusk", dusk_src)):
++        body = metals[f"n02-{lib}"]
++        intro, rest = body.split("metal::float3 wall_finish_n02(", 1)
++        for mname, old, new in astra_4_mutations:
++            mutant = intro + "metal::float3 wall_finish_n02(" + rest.replace(old, new, 1)
++            assert mutant != body
++            expect_post_gen_caught("post_gen_mutation_rejections", f"{lib}_n02_{mname}", orig_src, mutant, lib, "N02")
++
++    # Additional post-generation mutations on N02_NULL, diff tamper, and tail/comment tamper
++    for lib, orig_src in (("daylight", day_src), ("clear_dusk", dusk_src)):
++        null_body = metals[f"n02_null-{lib}"]
++        intro, rest = null_body.split("metal::float3 wall_finish_n02(", 1)
++        mutant_null = intro + "metal::float3 wall_finish_n02(" + rest.replace("0.44 : -0.39", "0.43 : -0.39", 1)
++        expect_post_gen_caught("post_gen_mutation_rejections", f"{lib}_n02_null_lime_044_to_043", orig_src, mutant_null, lib, "N02_NULL")
++        # Tampered diff while metal is clean
++        errs_diff = verify_whitelist_output(orig_src, metals[f"n02-{lib}"], lib, "N02", diffs[f"n02-{lib}.diff"] + "\n")
++        assert errs_diff
++        cats["post_gen_mutation_rejections"][f"{lib}_n02_diff_tamper"] = f"CAUGHT: {errs_diff[0]}"
++
++    # 5. Mixing-ban negative controls (6)
++    n02_day = metals["n02-daylight"]
++    parts = n02_day.split("metal::float3 wall_finish_n02(", 1)
++
++    mix_s12 = parts[0] + "metal::float3 wall_finish_n02(" + parts[1].replace(
+         "    float _e275 = noise(metal::floor(cell_3) + metal::float2(0.23), noise_tex, repeat_samp);",
+         "    float _e275 = 0.5;\n    if (clarity > 0.0) { _e275 = noise(metal::floor(cell_3) + metal::float2(0.23), noise_tex, repeat_samp); }",
+         1,
+     )
+-    expect_invariant_fail("forbid_mix_S12_clarity_skip", mix_s12_n02)
++    expect_post_gen_caught("mixing_ban_rejections", "forbid_mix_S12_clarity_skip", day_src, mix_s12, "daylight", "N02")
+ 
+-    # 2. Mixing _e287 hoist alongside _e290
+     e287_line = "    float _e287 = noise(metal::float2(horizontal * 1.31, q_18.y * 0.078), noise_tex, repeat_samp);\n"
+     e290_line = "    float _e290 = noise(q_18 * 11.0, noise_tex, repeat_samp);\n"
+     mix_e287 = parts[0] + "metal::float3 wall_finish_n02(" + parts[1].replace(e287_line, "", 1).replace(
+         e290_line, e290_line + e287_line, 1
+     )
+-    expect_invariant_fail("forbid_mix_hoist_e287", mix_e287)
++    expect_post_gen_caught("mixing_ban_rejections", "forbid_mix_hoist_e287", day_src, mix_e287, "daylight", "N02")
+ 
+-    # 3. Mixing rint() inside wall_finish_n02
+     mix_rint = parts[0] + "metal::float3 wall_finish_n02(" + parts[1].replace(
+         "if (k_2 == 40.0)", "if (metal::rint(k_2) == 40.0)", 1
+     )
+-    expect_invariant_fail("forbid_mix_rint_inside_wall", mix_rint)
++    expect_post_gen_caught("mixing_ban_rejections", "forbid_mix_rint_inside_wall", day_src, mix_rint, "daylight", "N02")
+ 
+-    # 4. Touching landscape:6296 caller
+     mix_landscape = n02_day.replace(
+         cand.LANDSCAPE_CALL_ANCHOR,
+         cand.LANDSCAPE_CALL_ANCHOR.replace("wall_finish(", "wall_finish_n02("),
+         1,
+     )
+-    expect_invariant_fail("forbid_touch_landscape_6296", mix_landscape)
++    expect_post_gen_caught("mixing_ban_rejections", "forbid_touch_landscape_6296", day_src, mix_landscape, "daylight", "N02")
+ 
+-    # 5. Mixing FC (bed 3-read) into N02
+     mix_fc = n02_day.replace("metal::float4 _e25 = height_tex.read(metal::uint2(m), 0);", "// fc mixed", 1)
+-    expect_invariant_fail("forbid_mix_FC_bed", mix_fc)
++    expect_post_gen_caught("mixing_ban_rejections", "forbid_mix_FC_bed", day_src, mix_fc, "daylight", "N02")
+ 
+-    # 6. Mixing S11 (facade_glass edit) into N02
+-    mix_s11 = n02_day.replace("metal::float3 facade_glass(", "metal::float3 facade_glass(/*s11*/ ", 1)
+-    # Actually edit inside facade_glass body so signature anchor still matches
+     fg_idx = n02_day.find("metal::float3 facade_glass(")
+     fg_nl = n02_day.find(") {", fg_idx) + 3
+-    mix_s11_body = n02_day[:fg_nl] + "\n    // s11 mixed" + n02_day[fg_nl:]
+-    expect_invariant_fail("forbid_mix_S11_facade_glass", mix_s11_body)
++    mix_s11 = n02_day[:fg_nl] + "\n    // s11 mixed" + n02_day[fg_nl:]
++    expect_post_gen_caught("mixing_ban_rejections", "forbid_mix_S11_facade_glass", day_src, mix_s11, "daylight", "N02")
+ 
+-    return passed
++    counts = {k: len(v) for k, v in cats.items()}
++    return {"counts_by_category": counts, "details": cats}
+ 
+ 
+-def write_checksums():
+-    files = sorted(
+-        p
+-        for p in C1_DIR.iterdir()
+-        if p.is_file() and p.name not in ("SHA256SUMS", "report.md")
+-    )
+-    lines = []
+-    for p in files:
+-        h = hashlib.sha256(p.read_bytes()).hexdigest()
+-        lines.append(f"{h}  {p.name}")
+-    (C1_DIR / "SHA256SUMS").write_text("\n".join(lines) + "\n")
++def verify_sha256_manifest(manifest_path: pathlib.Path, base_dir: pathlib.Path) -> int:
++    count = 0
++    for line in manifest_path.read_text().splitlines():
++        if not line.strip():
++            continue
++        expected_hash, rel_path = line.split("  ", 1)
++        target = pathlib.Path(rel_path) if rel_path.startswith("/") else (base_dir / rel_path)
++        assert target.exists(), f"Manifest entry missing: {target}"
++        actual = hashlib.sha256(target.read_bytes()).hexdigest()
++        assert actual == expected_hash, f"Manifest SHA mismatch for {target}: {actual} != {expected_hash}"
++        count += 1
++    return count
+ 
+ 
+ def main():
+-    emit_info = cand.emit_artifacts()
+-    audit_27 = run_27_case_audit()
+-    neg_info = run_negative_controls()
++    ap = argparse.ArgumentParser(description="Independent CPU self-test for T1/N02 (read-only verify by default).")
++    ap.add_argument("--out-dir", type=pathlib.Path, default=None, help="Emit outputs into this explicit directory.")
++    ap.add_argument("--frozen-dir", type=pathlib.Path, default=HERE, help="Frozen directory to verify in read-only mode.")
++    args = ap.parse_args()
+ 
++    emit_meta, metals, diffs = cand.compute_artifacts_in_memory()
++    audit_27, csv_27_text = run_27_case_audit()
++    controls = run_categorized_controls(metals, diffs)
++
+     result = {
+         "status": "PASS",
+-        "emit": emit_info,
++        "emit": emit_meta,
+         "wall_27_case_audit": audit_27,
+-        "negative_controls": neg_info,
++        "controls_by_category": controls,
+     }
+-    (C1_DIR / "selftest.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
+-    write_checksums()
++    selftest_text = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
++    hashes_text = json.dumps(emit_meta, indent=2) + "\n"
+ 
+-    print("TEST_N02_PASS")
++    if args.out_dir is not None:
++        out_dir = args.out_dir.resolve()
++        cand.emit_artifacts(out_dir)
++        (out_dir / "wall_27_cases.csv").write_text(csv_27_text)
++        (out_dir / "selftest.json").write_text(selftest_text)
++        print(f"TEST_N02_EMIT_OK out_dir={out_dir}")
++    else:
++        frozen_dir = args.frozen_dir.resolve()
++        # 1. Verify frozen manifests (read-only, never re-sign)
++        for mname in ("inputs.sha256", "code.sha256", "outputs.sha256"):
++            mpath = frozen_dir / mname
++            assert mpath.exists(), f"Missing manifest: {mpath}"
++            n_entries = verify_sha256_manifest(mpath, frozen_dir)
++            print(f"MANIFEST_OK {mname} entries={n_entries}")
++        # 2. Verify computed outputs match frozen files byte-for-byte
++        assert (frozen_dir / "n02_hashes.json").read_text() == hashes_text
++        assert (frozen_dir / "wall_27_cases.csv").read_text() == csv_27_text
++        assert (frozen_dir / "selftest.json").read_text() == selftest_text
++        for fname, dtext in diffs.items():
++            assert (frozen_dir / fname).read_text() == dtext
++        print(f"TEST_N02_READONLY_VERIFY_OK frozen_dir={frozen_dir}")
++
+     print(
+-        f"27-case audit: {audit_27['exact_0ulp_matches']}/{audit_27['total_f_vs_n02_checks']} "
+-        f"bit-exact (0 ULP) across {audit_27['regimes_per_case']} fp_7 regimes; "
+-        f"rint-corruption diverges on {audit_27['rint_corrupt_diverging_cases_out_of_27']}/27 cases; "
+-        f"1-ULP branch flips detected: {len(audit_27['ulp_branch_flips'])}"
++        f"Core 27x3: dispatch={audit_27['core_dispatch_and_noise_checks']}/81 | "
++        f"in_wall_rgb={audit_27['core_in_wall_rgb_bit_exact']}/{audit_27['core_in_wall_rgb_pairs_checked']} | "
++        f"out_wall_paving_rgb={audit_27['core_out_of_wall_district_paving_rgb_bit_exact']}/{audit_27['core_out_of_wall_district_paving_rgb_pairs_checked']} | "
++        f"ext_in_wall_rgb={audit_27['extended_in_wall_rgb_bit_exact']}/{audit_27['extended_in_wall_rgb_pairs_checked']} "
++        f"(ext_out_wall={audit_27['extended_out_of_wall_branch_only_cases']})"
+     )
+-    print(f"Negative & invariant controls: {len(neg_info)}/ {len(neg_info)} PASS")
++    print("Controls by category:", controls["counts_by_category"])
+ 
+ 
+ if __name__ == "__main__":

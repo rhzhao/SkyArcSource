@@ -1,0 +1,40 @@
+from pathlib import Path
+p=Path("collector.py")
+s=p.read_text().replace("for v in (lab['schema'],meta['schema'],meta['quality'])))","for v in (lab['schema'],meta['schema'])))\n    check(type(meta['quality']) is int and meta['quality'] in (1,2))")
+s=s.replace("    tables=[]\n","""    for control in ('quality','period'):
+        expected=getattr(opts,control,None)
+        check(expected is None or (type(expected) is int and meta[control]==expected))
+    tables=[]
+""").replace("        show=float(f['present_s'])","""        check(f['quality']==str(meta['quality']) and f['period']==str(meta['period']))
+        show=float(f['present_s'])""")
+p.write_text(s)
+p=Path("frames.py")
+s=p.read_text().replace("    opts=SimpleNamespace(mode=mode,arm=arm,v3_proof=proof,v3_c03_revision=c03,motion219=meta.get('motion219'))","""    opts=SimpleNamespace(mode=mode,arm=arm,v3_proof=proof,v3_c03_revision=c03,
+                         period=meta['period'],quality=meta['quality'],motion219=meta.get('motion219'))""").replace("meta['quality']==app['quality']==1","meta['quality']==app['quality']")
+p.write_text(s)
+p=Path('check_cpu.py')
+s=p.read_text().replace("def stub(path,arm,mode,case):","def stub(path,arm,mode,case,quality=1,period=1):").replace("            row.update(serial=i,arm=arm","            row.update(serial=i,quality=quality,period=period,arm=arm")
+p.write_text(s)
+p=Path('check_collect.py')
+s=p.read_text().replace('def test_local(root,arm,mode,unprobed=False):','def test_local(root,arm,mode,unprobed=False,quality=1,period=1):').replace("stub(data,arm,mode,'zero-display')","stub(data,arm,mode,'zero-display',quality,period)").replace("schema=1,period=1,quality=1,recovery=False","schema=1,period=period,quality=quality,recovery=False").replace("arm=arm,quality=1,period=1,model=","arm=arm,quality=quality,period=period,model=").replace("dict(quality=2),dict(period=0)","dict(quality=3-quality),dict(period=1-period)")
+s=s.replace("    print(arm,mode,'proof'", "    print(arm,mode,'q'+str(quality),'p'+str(period),'proof'")
+s=s.replace("('flight.csv','gpu_start_s','nan'),", """('flight.csv','gpu_start_s','nan'),
+                           ('flight.csv','period',str(1-period)),('flight.csv','quality',str(3-quality)),""")
+s=s.replace('including 14 recomputed','including 16 recomputed')
+s=s.replace("    test_local(root,'VO','nora-photos')", """    test_local(root,'VO','nora-photos')
+    native=root/'native'
+    native.mkdir()
+    first=test_local(native,'VS',MODE,quality=2,period=0)
+    second=test_local(native,'VO',MODE,quality=2,period=0)
+    frames.compare(first,second)
+    reject(frames.compare,clean,second)""")
+p.write_text(s)
+p=Path('archive.py')
+s=p.read_text().replace('import csv,hashlib,io,json,sys,zlib','import csv,hashlib,io,json,math,sys,zlib').replace("        assert meta['period']==app['period']==period and app['rows']==690","""        assert meta['period']==app['period']==period and app['rows']==690
+        assert meta['quality']==app['quality']==1 and not meta.get('recovery')""").replace("            assert (show==-1)","""            assert math.isfinite(show) and (show==-1 or show>=0)
+            assert f['quality']=='1' and f['period']==str(period)
+            assert (show==-1)""")
+p.write_text(s)
+p=Path('check_registry.py')
+s=p.read_text().replace("opts=SimpleNamespace(mode=MODE,arm=arm,v3_proof=proof)","opts=SimpleNamespace(mode=MODE,arm=arm,v3_proof=proof,v3_c03_revision=6 if r6 else 5)")
+p.write_text(s)

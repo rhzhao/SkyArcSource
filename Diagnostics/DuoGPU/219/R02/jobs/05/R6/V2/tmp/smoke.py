@@ -1,0 +1,13 @@
+import chain,patch,endpoint,pins,check,tempfile
+source=chain.before(pins.PEERS)
+v3=chain.load(pins.PEERS/'V3')
+src=source.copy()
+edits=patch._adapter(*(src[n] for n in ['mod.rs','geometry.rs','scene.rs','pipeline.rs','render.rs','v219.rs']))
+out=pins.J/'tmp'/next(tempfile._get_candidate_names())
+out.mkdir()
+check.verify_staging(out,src,edits)
+print(out)
+src.update(edits)
+a,b=v3.prepare(src.__getitem__,True)
+final=chain.finish({**src,**a,**b})
+endpoint.exercise(endpoint.fixture(out,check.RUST,source,final,v3))

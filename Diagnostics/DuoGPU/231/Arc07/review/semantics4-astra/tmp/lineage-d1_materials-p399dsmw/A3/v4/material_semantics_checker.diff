@@ -1,0 +1,959 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/A3/v3/material_semantics_checker.py	2026-12-21 02:44:44
++++ /Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/A3/v4/material_semantics_checker.py	2026-12-21 02:57:01
+@@ -36,10 +36,13 @@
+ import hashlib
+ import json
+ import math
++import os
+ import pathlib
+ import re
+ import statistics
+ import struct
++import sys
++import types
+ from dataclasses import dataclass, replace
+ from typing import Any
+ 
+@@ -51,6 +54,7 @@
+     "/Volumes/SkyArcStorage/SideChat/2026-12-21-GPU230/coverage.csv"
+ )
+ JOBS_DIR = pathlib.Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs")
++FROZEN_JOBS_DIR = pathlib.Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs")
+ 
+ EXPECTED_DAYLIGHT_SHA256 = "d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378"
+ EXPECTED_CLEAR_DUSK_SHA256 = "01fbce1ec3ab591e1ca28dbb06c6e46411f6638687c8a4c2bae5d0ae5bff2fdc"
+@@ -59,6 +63,15 @@
+     "clear_dusk": EXPECTED_CLEAR_DUSK_SHA256,
+ }
+ 
++# Frozen archive SHA-256 locks for authoritative route analysis (never trust caller-mutated manifests!)
++FROZEN_ARCHIVE_SHAS = {
++    "d1_materials": (D1_DIR / "materials.csv", "bf52e8275ee581b03f71d0ab23842fd5d90df2d7353fe7a3c53cd0451ff67511"),
++    "d1_pages": (D1_DIR / "pages.csv", "5fe20ae70513a7d65f61edda38daf13e2beadb222c71adef9246b66a577cb473"),
++    "d1_parent": (D1_DIR / "parent.csv", "487df615ffb8325f0319de6c548534b0c6e0a158b0641925ab12da3eba0d580b"),
++    "a1_pages": (FROZEN_JOBS_DIR / "A1/pages.csv", "92aa4e8fdb3871100f5d99f61aa2fbf92f366a7b99f8e60bf9bab5ad9a169e3b"),
++    "b2_pages": (FROZEN_JOBS_DIR / "B2/ability/pages.csv", "efff05fbe7e7cfc1d0da7a5c468fd79dd8fe8cf7573839e1201a226e69644241"),
++}
++
+ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+ 
+ # ---------------------------------------------------------------------------
+@@ -150,8 +163,8 @@
+         "is_fallback_f": False,
+         "excluded_caps": frozenset(),
+         "single_function_constant": True,
+-        "allowed_plans": frozenset({"p1_route_only", "plan_a_style", "plan_b_capability"}),
+-        "required_style_for_plan_a": frozenset({"O", "M", "S"}),
++        "allowed_plans": frozenset({"p1_route_only"}),
++        "required_style_for_plan_a": None,
+         "allowed_pso_ids": {
+             "daylight": frozenset({"pso_p1_facade_daylight"}),
+             "clear_dusk": frozenset({"pso_p1_facade_clear_dusk"}),
+@@ -200,14 +213,31 @@
+ # Canonical 22-page manifest loader (from frozen D1 + A1 order_sha256)
+ # ---------------------------------------------------------------------------
+ 
+-def load_canonical_pages() -> dict[int, dict[str, Any]]:
++def _verify_frozen_archive_file(key: str) -> pathlib.Path:
++    path, expected_sha = FROZEN_ARCHIVE_SHAS[key]
++    actual_sha = hashlib.sha256(path.read_bytes()).hexdigest()
++    assert actual_sha == expected_sha, f"Frozen archive SHA mismatch for {key}: {actual_sha} != {expected_sha}"
++    return path
++
++
++def _load_frozen_canonical_pages() -> types.MappingProxyType:
++    """
++    Reconstruct authoritative 22-page manifest directly from SHA-256 verified frozen archive files.
++    Returns deeply immutable MappingProxyType so callers CANNOT mutate authoritative truth!
++    """
++    d1_mats_path = _verify_frozen_archive_file("d1_materials")
++    d1_pages_path = _verify_frozen_archive_file("d1_pages")
++    _verify_frozen_archive_file("d1_parent")
++    a1_pages_path = _verify_frozen_archive_file("a1_pages")
++    b2_pages_path = _verify_frozen_archive_file("b2_pages")
++
+     page_mats: dict[int, set[int]] = collections.defaultdict(set)
+-    with (D1_DIR / "materials.csv").open() as f:
++    with d1_mats_path.open() as f:
+         for r in csv.DictReader(f):
+             page_mats[int(r["page"])].add(int(r["material"]))
+ 
+     page_meta: dict[int, dict[str, Any]] = {}
+-    with (D1_DIR / "pages.csv").open() as f:
++    with d1_pages_path.open() as f:
+         for r in csv.DictReader(f):
+             p = int(r["page"])
+             if p not in page_meta:
+@@ -218,7 +248,7 @@
+                     "materials": frozenset(page_mats[p]),
+                 }
+ 
+-    with (JOBS_DIR / "A1/pages.csv").open() as f:
++    with a1_pages_path.open() as f:
+         for r in csv.DictReader(f):
+             p = int(r["page"])
+             assert p in page_meta
+@@ -227,10 +257,23 @@
+             page_meta[p]["order_sha256"] = r["order_sha256"]
+             page_meta[p]["a1_hint"] = r["hint"]
+ 
++    with b2_pages_path.open() as f:
++        for r in csv.DictReader(f):
++            p = int(r["page"])
++            assert p in page_meta
++            assert int(r["triangles"]) == page_meta[p]["triangles"]
++            assert frozenset(map(int, r["materials"].split())) == page_meta[p]["materials"]
++
+     assert set(page_meta.keys()) == set(range(1, 23))
+-    return page_meta
++    return types.MappingProxyType({p: types.MappingProxyType(v) for p, v in page_meta.items()})
+ 
+ 
++def load_canonical_pages() -> dict[int, dict[str, Any]]:
++    """Return a fresh dict copy of the SHA-verified frozen 22-page manifest (for inspection only)."""
++    frozen = _load_frozen_canonical_pages()
++    return {p: dict(v) for p, v in frozen.items()}
++
++
+ # ---------------------------------------------------------------------------
+ # Shader branch & capability classifiers
+ # ---------------------------------------------------------------------------
+@@ -454,31 +497,18 @@
+ 
+ 
+ # ---------------------------------------------------------------------------
+-# Verifiable On-Disk Credential Bundle (test booleans NEVER grant deployable!)
++# Offline-Only Policy & Strict Validators (NO fake deployment authorization!)
+ # ---------------------------------------------------------------------------
++# Arc07 offline checker has ZERO authority to issue deployable admission.
++# `CredentialBundle` and file-receipt acceptance have been PHYSICALLY REMOVED.
++# Both `verify_route_decision` and `evaluate_synthetic_rule_model` HARDCODE
++# `deployable_admitted = False` and `admitted = False`.
+ 
+-@dataclass
+-class CredentialBundle:
+-    """Real verifiable on-disk evidence receipts required before deployable admission."""
+-    interpolation_bound_receipt_path: str | None = None
+-    interpolation_bound_receipt_sha256: str | None = None
+-    interpolation_max_abs_error: float | None = None
+-    positive_control_31_receipt_path: str | None = None
+-    positive_control_31_receipt_sha256: str | None = None
+-    positive_control_31_exposed_pixels: int = 0
+-    pso_reflection_receipt_path: str | None = None
+-    pso_reflection_receipt_sha256: str | None = None
+-    f_runtime_receipt_path: str | None = None
+-    f_runtime_receipt_sha256: str | None = None
+-
+-
+-def _verify_file_receipt(path_str: str | None, expected_sha: str | None) -> bool:
+-    if not isinstance(path_str, str) or not isinstance(expected_sha, str) or not HEX64_RE.match(expected_sha):
++def is_valid_interpolation_bound(val: Any) -> bool:
++    """Pure numeric guard for future device interpolation bounds: finite non-bool in [0.0, 0.5)."""
++    if type(val) not in (int, float):
+         return False
+-    p = pathlib.Path(path_str)
+-    if not p.is_file():
+-        return False
+-    return hashlib.sha256(p.read_bytes()).hexdigest() == expected_sha
++    return math.isfinite(val) and (0.0 <= float(val) < 0.5)
+ 
+ 
+ def _strict_bool(val: Any, name: str, errors: list[str]) -> bool:
+@@ -488,6 +518,10 @@
+     return val
+ 
+ 
++def _strict_pos_int(val: Any) -> bool:
++    return type(val) is int and val > 0
++
++
+ @dataclass
+ class PageSpec:
+     page: int
+@@ -517,6 +551,27 @@
+     single_function_constant: bool = True
+ 
+ 
++def _canonical_matches_frozen(caller_canon: Any, frozen: types.MappingProxyType) -> bool:
++    if not isinstance(caller_canon, (dict, types.MappingProxyType)):
++        return False
++    if set(caller_canon.keys()) != set(frozen.keys()):
++        return False
++    for p, fv in frozen.items():
++        cv = caller_canon.get(p)
++        if not isinstance(cv, (dict, types.MappingProxyType)):
++            return False
++        if (
++            cv.get("layer") != fv["layer"]
++            or cv.get("triangles") != fv["triangles"]
++            or cv.get("mixed") != fv["mixed"]
++            or cv.get("order_sha256") != fv["order_sha256"]
++            or cv.get("a1_hint") != fv["a1_hint"]
++            or frozenset(cv.get("materials", ())) != fv["materials"]
++        ):
++            return False
++    return True
++
++
+ def _evaluate_route_core(
+     *,
+     page: PageSpec,
+@@ -533,23 +588,31 @@
+     f_available: Any = False,
+     f_shader_sha_ok: Any = False,
+     f_pso_ready: Any = False,
+-    credentials: CredentialBundle | None = None,
++    expected_object_version: int | None = None,
++    expected_snapshot_version: int | None = None,
+     synthetic_mode: bool = False,
+-    canonical_pages: dict[int, dict[str, Any]] | None = None,
++    canonical_pages: Any = None,
++    **_unused_or_forbidden: Any,
+ ) -> dict[str, Any]:
+     """
+-    Core route-gate evaluation shared by:
+-      - `verify_route_decision(...)` (`synthetic_mode=False`): NEVER accepts test booleans as
+-        deployable credentials; requires verified on-disk CredentialBundle to issue deployable.
+-      - `evaluate_synthetic_rule_model(...)` (`synthetic_mode=True`): tests structural/semantic
+-        rule-engine transitions under explicit synthetic assumptions; STILL hardcodes
+-        `deployable_admitted = False`!
++    Core offline semantic & structural route evaluator.
++    HARDCODES `deployable_admitted = False` and `admitted = False` in ALL paths:
++      - Arc07 offline checker has NO deployment authorization authority.
++      - Authoritative 22-page manifest is ALWAYS reconstructed from SHA-256 verified
++        frozen archive files; any caller-supplied `canonical_pages` override that
++        diverges from frozen disk is rejected!
++      - All structural, canonical-page, PSO, generation, version, and preservation
++        checks run BEFORE map/preview and fallback_f gates so fake F can NEVER bypass them.
+     """
+-    if canonical_pages is None:
+-        canonical_pages = load_canonical_pages()
+-
++    # ALWAYS reconstruct authoritative canonical manifest from SHA-verified frozen disk!
++    frozen_canon = _load_frozen_canonical_pages()
+     reasons: list[str] = []
+ 
++    if _unused_or_forbidden:
++        reasons.append(f"UNSUPPORTED_OR_FORBIDDEN_KWARGS: {sorted(_unused_or_forbidden.keys())}")
++    if canonical_pages is not None and not _canonical_matches_frozen(canonical_pages, frozen_canon):
++        reasons.append("CALLER_CANONICAL_OVERRIDE_REJECTED: caller-supplied canonical_pages diverges from SHA-verified frozen archive")
++
+     # 0. Strict boolean type enforcement (rejects "false", 1, None, etc.)
+     b_sha_ok = _strict_bool(shader_sha_ok, "shader_sha_ok", reasons)
+     b_pso_ready = _strict_bool(pso_ready, "pso_ready", reasons)
+@@ -574,11 +637,6 @@
+ 
+     # Independent F usability (fail-closed!)
+     f_booleans_ok = b_f_avail and b_f_sha and b_f_pso and lib_pinned_ok
+-    f_cred_ok = (
+-        credentials is not None
+-        and _verify_file_receipt(credentials.f_runtime_receipt_path, credentials.f_runtime_receipt_sha256)
+-    )
+-    f_usable = f_booleans_ok if synthetic_mode else (f_booleans_ok and f_cred_ok)
+ 
+     # 1. Plan & Template contract checks (ALWAYS run — even on map/preview or fallback_f!)
+     if not isinstance(plan_kind, str) or plan_kind not in VALID_PLAN_KINDS:
+@@ -609,64 +667,9 @@
+     if unknown_caps:
+         reasons.append(f"UNKNOWN_EXCLUDED_CAPABILITIES: {unknown_caps}")
+ 
+-    # 2. Map / preview hard gate (never admits experimental template or fake/unverified F!)
+-    if b_map_prev:
+-        if not (contract is not None and template.name == "F_GENERIC" and b_is_fb_f and not template.excluded_caps and plan_kind == "fallback_f"):
+-            reasons.append("HARD_GATE_MAP_OR_PREVIEW: only verified F_GENERIC passthrough permitted")
+-        if not f_booleans_ok:
+-            reasons.append("MAP_PREVIEW_F_UNVERIFIED_OR_UNAVAILABLE -> A_FALLBACK")
+-        if not synthetic_mode and not f_cred_ok:
+-            reasons.append("UNVERIFIABLE_F_RUNTIME_CREDENTIAL: test booleans cannot authorize F passthrough")
+-        syn_pass = len(reasons) == 0
+-        dep_admit = (not synthetic_mode) and syn_pass and f_cred_ok
+-        route_val = "ORIGINAL_F_PASSTHROUGH" if (dep_admit or (synthetic_mode and syn_pass)) else "A_FALLBACK"
+-        out_d: dict[str, Any] = {
+-            "page": page.page,
+-            "plan_kind": plan_kind,
+-            "requested_template": template.name,
+-            "deployable_admitted": dep_admit,
+-            "admitted": dep_admit,
+-            "effective_route": "A_FALLBACK" if synthetic_mode else route_val,
+-            "required_caps": [],
+-            "excluded_caps": sorted(template.excluded_caps),
+-            "violated_caps": [],
+-            "reasons": reasons,
+-        }
+-        if synthetic_mode:
+-            out_d["synthetic_rule_pass"] = syn_pass
+-            out_d["synthetic_effective_route"] = route_val
+-        return out_d
+-
+-    # 3. Fallback F path (flight)
+-    if b_is_fb_f or template.name == "F_GENERIC" or plan_kind == "fallback_f":
+-        if not (template.name == "F_GENERIC" and b_is_fb_f and plan_kind == "fallback_f" and not template.excluded_caps):
+-            reasons.append("FALLBACK_F_CONTRACT_MISMATCH")
+-        if not f_booleans_ok:
+-            reasons.append("FALLBACK_F_UNAVAILABLE_OR_UNVERIFIED -> A_FALLBACK")
+-        if not synthetic_mode and not f_cred_ok:
+-            reasons.append("UNVERIFIABLE_F_RUNTIME_CREDENTIAL: test booleans cannot authorize F deployment")
+-        syn_pass = len(reasons) == 0
+-        dep_admit = (not synthetic_mode) and syn_pass and f_cred_ok
+-        route_val = "F_GENERIC" if (dep_admit or (synthetic_mode and syn_pass)) else "A_FALLBACK"
+-        out_d = {
+-            "page": page.page,
+-            "plan_kind": plan_kind,
+-            "requested_template": template.name,
+-            "deployable_admitted": dep_admit,
+-            "admitted": dep_admit,
+-            "effective_route": "A_FALLBACK" if synthetic_mode else route_val,
+-            "required_caps": [],
+-            "excluded_caps": sorted(template.excluded_caps),
+-            "violated_caps": [],
+-            "reasons": reasons,
+-        }
+-        if synthetic_mode:
+-            out_d["synthetic_rule_pass"] = syn_pass
+-            out_d["synthetic_effective_route"] = route_val
+-        return out_d
+-
+-    # 4. Canonical 22-page manifest binding checks (page 1..22, layer, triangles, range, digest, materials!)
+-    canon = canonical_pages.get(page.page) if type(page.page) is int else None
++    # 2. Common canonical-page, range, digest, generation, version, preservation & PSO checks
++    #    (RUN BEFORE map/preview and fallback_f so fake F can NEVER bypass PSO/generation/reorder/canonical checks!)
++    canon = frozen_canon.get(page.page) if type(page.page) is int else None
+     if canon is None:
+         reasons.append(f"INVALID_PAGE_ID: page={page.page!r} not in canonical 1..22")
+     if type(page.triangles) is not int or page.triangles <= 0:
+@@ -680,7 +683,7 @@
+         if page.triangles != canon["triangles"]:
+             reasons.append(f"CANONICAL_TRIANGLES_MISMATCH: got {page.triangles}, canonical {canon['triangles']}")
+ 
+-    # Index range: exact alignment & full-page L0 length
++    # Index range: exact whole-page L0 bounds (0, triangles * 3) — closes aligned out-of-range (3, k*3+3)!
+     if (
+         not isinstance(page.index_range, tuple)
+         or len(page.index_range) != 2
+@@ -694,8 +697,12 @@
+             reasons.append(f"UNALIGNED_OR_INVALID_INDEX_RANGE: {(r0, r1)}")
+         elif type(page.triangles) is int and page.triangles > 0 and (r1 - r0) != page.triangles * 3:
+             reasons.append(f"INDEX_RANGE_LENGTH_MISMATCH: span={r1 - r0} != triangles*3={page.triangles * 3}")
++        elif canon is not None and (r0 != 0 or r1 != canon["triangles"] * 3):
++            reasons.append(
++                f"INDEX_RANGE_OUT_OF_PAGE_BOUNDS: got {(r0, r1)}, expected (0, {canon['triangles'] * 3})"
++            )
+ 
+-    # Derived table digest format & canonical page lock (catches bad format, wrong page digest, and tampered materials under same digest!)
++    # Derived table digest format & canonical page lock (against SHA-verified frozen disk!)
+     if not isinstance(page.derived_table_sha256, str) or not HEX64_RE.match(page.derived_table_sha256):
+         reasons.append(f"INVALID_DERIVED_TABLE_SHA256_FORMAT: {page.derived_table_sha256!r}")
+     elif canon is not None:
+@@ -705,14 +712,26 @@
+             )
+         elif frozenset(page.materials) != canon["materials"]:
+             reasons.append(
+-                f"MATERIAL_SET_MISMATCH_UNDER_SAME_DIGEST: page {page.page} materials differ from canonical archive under identical digest"
++                f"MATERIAL_SET_MISMATCH_UNDER_SAME_DIGEST: page {page.page} materials differ from frozen canonical archive under identical digest"
+             )
+ 
+-    # Per-page version & actual PSO allowlist check
+-    if type(page.object_version) is not int or page.object_version <= 0:
++    # Generation, object_version & snapshot_version strict binding (closes unrelated_object_snapshot!)
++    if not _strict_pos_int(page.generation) or not _strict_pos_int(expected_generation) or page.generation != expected_generation:
++        reasons.append(f"STALE_OR_ZERO_GENERATION: page.gen={page.generation!r}, expected={expected_generation!r}")
++    if not _strict_pos_int(page.object_version):
+         reasons.append("MISSING_OBJECT_VERSION")
+-    if type(page.snapshot_version) is not int or page.snapshot_version <= 0:
++    elif not _strict_pos_int(expected_object_version) or page.object_version != expected_object_version:
++        reasons.append(
++            f"UNBOUND_OR_MISMATCHED_OBJECT_VERSION: page={page.object_version!r}, expected={expected_object_version!r}"
++        )
++    if not _strict_pos_int(page.snapshot_version):
+         reasons.append("MISSING_SNAPSHOT_VERSION")
++    elif not _strict_pos_int(expected_snapshot_version) or page.snapshot_version != expected_snapshot_version:
++        reasons.append(
++            f"UNBOUND_OR_MISMATCHED_SNAPSHOT_VERSION: page={page.snapshot_version!r}, expected={expected_snapshot_version!r}"
++        )
++
++    # Actual PSO strict allowlist (applies to F_GENERIC in preview/flight AND all experimental templates!)
+     if contract is not None and page.library_name in contract["allowed_pso_ids"]:
+         if page.actual_pso_id not in contract["allowed_pso_ids"][page.library_name]:
+             reasons.append(
+@@ -721,7 +740,7 @@
+     else:
+         reasons.append(f"UNVERIFIABLE_ACTUAL_PSO_ID: {page.actual_pso_id!r}")
+ 
+-    # 5. Material validity, mixed triangles, raw paint.w & L0 budget
++    # Material validity, mixed triangles, raw paint.w & L0 budget preservation (applies to F too!)
+     unknown_mats = sorted(m for m in page.materials if type(m) is not int or m not in KNOWN_MATERIAL_IDS)
+     if unknown_mats:
+         reasons.append(f"UNKNOWN_MATERIAL_ID: {unknown_mats}")
+@@ -732,21 +751,84 @@
+     if not b_ord_ok or type(template.extra_draws) is not int or template.extra_draws != 0:
+         reasons.append("L0_BUDGET_VIOLATION")
+ 
+-    # 6. Plan A style label strict allowlist & template compatibility (closes M + typo on ORDINARY_NO_GLASS!)
++    # 3. Map / preview hard gate (never admits experimental template or fake/invalid/unverified F!)
++    if b_map_prev:
++        if not (contract is not None and template.name == "F_GENERIC" and b_is_fb_f and not template.excluded_caps and plan_kind == "fallback_f"):
++            reasons.append("HARD_GATE_MAP_OR_PREVIEW: only verified F_GENERIC passthrough permitted")
++        if not f_booleans_ok:
++            reasons.append("MAP_PREVIEW_F_UNVERIFIED_OR_UNAVAILABLE -> A_FALLBACK")
++        syn_pass = len(reasons) == 0
++        if not synthetic_mode:
++            reasons.append("OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker cannot authorize deployment or preview F switch")
++        out_d: dict[str, Any] = {
++            "page": page.page,
++            "plan_kind": plan_kind,
++            "requested_template": template.name,
++            "deployable_admitted": False,  # HARDCODED False — offline has NO deployment authority!
++            "admitted": False,             # HARDCODED False!
++            "effective_route": "A_FALLBACK",
++            "required_caps": [],
++            "excluded_caps": sorted(template.excluded_caps),
++            "violated_caps": [],
++            "reasons": reasons,
++        }
++        if synthetic_mode:
++            out_d["synthetic_rule_pass"] = syn_pass
++            out_d["synthetic_effective_route"] = "ORIGINAL_F_PASSTHROUGH" if syn_pass else "A_FALLBACK"
++        return out_d
++
++    # 4. Fallback F path (flight)
++    if b_is_fb_f or template.name == "F_GENERIC" or plan_kind == "fallback_f":
++        if not (template.name == "F_GENERIC" and b_is_fb_f and plan_kind == "fallback_f" and not template.excluded_caps):
++            reasons.append("FALLBACK_F_CONTRACT_MISMATCH")
++        if not f_booleans_ok:
++            reasons.append("FALLBACK_F_UNAVAILABLE_OR_UNVERIFIED -> A_FALLBACK")
++        syn_pass = len(reasons) == 0
++        if not synthetic_mode:
++            reasons.append("OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker cannot authorize F deployment")
++        out_d = {
++            "page": page.page,
++            "plan_kind": plan_kind,
++            "requested_template": template.name,
++            "deployable_admitted": False,  # HARDCODED False!
++            "admitted": False,             # HARDCODED False!
++            "effective_route": "A_FALLBACK",  # Offline F runtime is unverified -> ALWAYS A_FALLBACK!
++            "required_caps": [],
++            "excluded_caps": sorted(template.excluded_caps),
++            "violated_caps": [],
++            "reasons": reasons,
++        }
++        if synthetic_mode:
++            out_d["synthetic_rule_pass"] = syn_pass
++            out_d["synthetic_effective_route"] = "F_GENERIC" if syn_pass else "A_FALLBACK"
++        return out_d
++
++    # 5. Plan A style label strict allowlist, canonical a1_hint binding & template compatibility
++    #    (closes p3_hint_F_declared_O, p3_hint_F_declared_M_route_only, M & typo on ORDINARY_NO_GLASS!)
+     if plan_kind == "plan_a_style":
+         if page.style_label is None:
+             reasons.append("MISSING_STYLE_LABEL")
+         elif page.style_label not in VALID_STYLE_LABELS:
+             reasons.append(f"UNKNOWN_STYLE_LABEL: {page.style_label!r}")
+-        elif contract is not None and contract["required_style_for_plan_a"] is not None:
+-            if page.style_label not in contract["required_style_for_plan_a"]:
++        else:
++            if canon is not None and page.style_label != canon["a1_hint"]:
+                 reasons.append(
+-                    f"INCOMPATIBLE_STYLE_FOR_TEMPLATE: style={page.style_label!r} forbidden for {template.name!r} (requires {sorted(contract['required_style_for_plan_a'])})"
++                    f"CANONICAL_STYLE_HINT_MISMATCH: declared style={page.style_label!r} != frozen A1 hint={canon['a1_hint']!r}"
+                 )
+-
+-    # 7. Conservative required capability union (including canonical materials if page.materials tampered!)
++            if contract is not None and contract["required_style_for_plan_a"] is not None:
++                if page.style_label not in contract["required_style_for_plan_a"]:
++                    reasons.append(
++                        f"INCOMPATIBLE_STYLE_FOR_TEMPLATE: style={page.style_label!r} forbidden for {template.name!r} (requires {sorted(contract['required_style_for_plan_a'])})"
++                    )
++    elif page.style_label is not None and canon is not None and page.style_label != canon["a1_hint"]:
++        reasons.append(
++            f"CANONICAL_STYLE_HINT_MISMATCH: declared style={page.style_label!r} != frozen A1 hint={canon['a1_hint']!r}"
++        )
++
++    # 6. Conservative required capability union (computed over UNION of request + frozen canonical materials!)
++    all_check_mats = set(page.materials) | (set(canon["materials"]) if canon is not None else set())
+     required_caps: set[str] = set()
+-    for m in page.materials:
++    for m in all_check_mats:
+         mc, _ = capabilities_for_material_id_with_ulp(m)
+         required_caps |= mc
+     ex = set(template.excluded_caps) & ALL_CAPABILITY_SET
+@@ -754,11 +836,9 @@
+     if violated_caps:
+         reasons.append(f"REACHABLE_CAPABILITY_EXCLUDED: {violated_caps}")
+ 
+-    # 8. Runtime & proof gates (ALL fail-closed!)
++    # 7. Runtime & proof gates (ALL fail-closed!)
+     if not b_sha_ok:
+         reasons.append("SHADER_SHA_MISMATCH")
+-    if type(page.generation) is not int or type(expected_generation) is not int or page.generation <= 0 or page.generation != expected_generation:
+-        reasons.append(f"STALE_OR_ZERO_GENERATION: page.gen={page.generation!r}, expected={expected_generation!r}")
+     if not b_pso_ready:
+         reasons.append("PSO_NOT_READY")
+     if not b_indirect:
+@@ -766,7 +846,7 @@
+     if not b_lib_chain:
+         reasons.append("MISSING_ACTUAL_LIBRARY_AND_CALLCHAIN_PROOF")
+ 
+-    # Fallback F MUST ALSO be independently verified before any experimental route can deploy!
++    # Fallback F MUST ALSO be independently verified before any experimental route can even pass synthetic checks!
+     if not f_booleans_ok:
+         reasons.append("MANDATORY_FALLBACK_F_UNVERIFIED_OR_UNAVAILABLE -> A_FALLBACK")
+ 
+@@ -776,28 +856,6 @@
+         if (ex & set(N01_EXACT_EXCLUDED_CAPS)) and not b_pos31:
+             reasons.append("MISSING_REAL_EXPOSED_MAT31_POSITIVE_CONTROL")
+ 
+-    # 9. Real deployability credential verification (FORBIDS test booleans from issuing deployable!)
+-    if not synthetic_mode:
+-        if credentials is None:
+-            reasons.append(
+-                "TEST_BOOLEANS_ARE_NOT_DEPLOYABLE_CREDENTIALS: verifiable on-disk CredentialBundle required; offline cannot issue deployable"
+-            )
+-        else:
+-            if not f_cred_ok:
+-                reasons.append("UNVERIFIED_FALLBACK_F_RUNTIME_CREDENTIAL")
+-            if not _verify_file_receipt(credentials.pso_reflection_receipt_path, credentials.pso_reflection_receipt_sha256):
+-                reasons.append("UNVERIFIED_DEVICE_PSO_REFLECTION_CREDENTIAL")
+-            if ex:
+-                if not _verify_file_receipt(credentials.interpolation_bound_receipt_path, credentials.interpolation_bound_receipt_sha256):
+-                    reasons.append("UNVERIFIED_HARDWARE_INTERPOLATION_CREDENTIAL")
+-                elif credentials.interpolation_max_abs_error is None or credentials.interpolation_max_abs_error >= 0.5:
+-                    reasons.append("INTERPOLATION_ERROR_BOUND_EXCEEDS_MARGIN")
+-                if ex & set(N01_EXACT_EXCLUDED_CAPS):
+-                    if not _verify_file_receipt(credentials.positive_control_31_receipt_path, credentials.positive_control_31_receipt_sha256):
+-                        reasons.append("UNVERIFIED_MAT31_POSITIVE_CONTROL_CREDENTIAL")
+-                    elif type(credentials.positive_control_31_exposed_pixels) is not int or credentials.positive_control_31_exposed_pixels <= 0:
+-                        reasons.append("ZERO_EXPOSED_MAT31_POSITIVE_CONTROL_PIXELS")
+-
+     fallback_route = "F_FALLBACK" if f_booleans_ok else "A_FALLBACK"
+     if synthetic_mode:
+         syn_pass = len(reasons) == 0
+@@ -806,24 +864,27 @@
+             "plan_kind": plan_kind,
+             "requested_template": template.name,
+             "synthetic_rule_pass": syn_pass,
+-            "deployable_admitted": False,  # ALWAYS False in synthetic mode!
+-            "admitted": False,             # ALWAYS False in synthetic mode!
++            "deployable_admitted": False,  # ALWAYS False!
++            "admitted": False,             # ALWAYS False!
+             "synthetic_effective_route": template.name if syn_pass else fallback_route,
+-            "effective_route": fallback_route,
++            "effective_route": "A_FALLBACK",  # Real offline route ALWAYS stays A_FALLBACK!
+             "required_caps": sorted(required_caps),
+             "excluded_caps": sorted(template.excluded_caps),
+             "violated_caps": violated_caps,
+             "reasons": reasons,
+         }
+ 
+-    dep_admit = len(reasons) == 0
++    # Offline Arc07 checker NEVER issues deployable_admitted=True and NEVER routes to unverified F!
++    reasons.append(
++        "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
++    )
+     return {
+         "page": page.page,
+         "plan_kind": plan_kind,
+         "requested_template": template.name,
+-        "deployable_admitted": dep_admit,
+-        "admitted": dep_admit,
+-        "effective_route": template.name if dep_admit else ("F_FALLBACK" if f_booleans_ok else "A_FALLBACK"),
++        "deployable_admitted": False,  # HARDCODED False — physically cannot authorize deployment!
++        "admitted": False,             # HARDCODED False!
++        "effective_route": "A_FALLBACK",  # Unverified offline F runtime -> ALWAYS A_FALLBACK!
+         "required_caps": sorted(required_caps),
+         "excluded_caps": sorted(template.excluded_caps),
+         "violated_caps": violated_caps,
+@@ -833,9 +894,9 @@
+ 
+ def verify_route_decision(**kwargs: Any) -> dict[str, Any]:
+     """
+-    Production / offline deployment gate.
+-    NEVER issues `deployable_admitted=True` from bare test booleans; verifiable on-disk
+-    `CredentialBundle` is mandatory.
++    Offline semantic/structural verifier.
++    Physically CANNOT authorize deployment: `deployable_admitted` and `admitted` are
++    ALWAYS hardcoded `False`. No file receipts or test booleans can grant admission.
+     """
+     kwargs.pop("synthetic_mode", None)
+     return _evaluate_route_core(synthetic_mode=False, **kwargs)
+@@ -844,9 +905,8 @@
+ def evaluate_synthetic_rule_model(**kwargs: Any) -> dict[str, Any]:
+     """
+     Isolated synthetic rule-engine test harness (合成测试单列).
+-    Evaluates structural/semantic rule transitions under synthetic boolean inputs,
+-    and HARDCODES `deployable_admitted=False` so synthetic tests can NEVER be confused
+-    with real deployable admission.
++    Evaluates structural/semantic rule transitions against the SHA-verified frozen archive,
++    while HARDCODING `deployable_admitted=False` and `admitted=False`.
+     """
+     kwargs.pop("synthetic_mode", None)
+     return _evaluate_route_core(synthetic_mode=True, **kwargs)
+@@ -914,7 +974,10 @@
+         parent_rows = list(csv.DictReader(f))
+     parent_keys = [(r["serial"], r["page"], r["first_index"], r["end_index"]) for r in parent_rows]
+ 
+-    def _validate_l0_routes(all_r: list[dict[str, str]]) -> tuple[bool, list[str], dict[int, set[str]], int]:
++    def _validate_l0_routes(
++        all_r: list[dict[str, str]],
++        job_label: str,
++    ) -> tuple[bool, list[str], dict[int, set[str]], int]:
+         errs: list[str] = []
+         l0_r = [r for r in all_r if r["level"] == "L0"]
+         if len(l0_r) != len(parent_rows):
+@@ -923,13 +986,37 @@
+         if l0_keys != parent_keys:
+             errs.append("L0_KEY_SEQUENCE_DIVERGES_FROM_D1_PARENT")
+         by_pg: dict[int, set[str]] = collections.defaultdict(set)
++        serial_counts: collections.Counter = collections.Counter()
+         non_f = 0
++        bad_parent = 0
++        bad_tri_or_range = 0
++        bad_hint = 0
+         for r in l0_r:
+-            by_pg[int(r["page"])].add(r["route"])
++            s = int(r["serial"])
++            pg = int(r["page"])
++            lo = int(r["first_index"])
++            hi = int(r["end_index"])
++            tri = int(r["triangles"])
++            par = int(r["parent"])
++            if par != serial_counts[s]:
++                bad_parent += 1
++            serial_counts[s] += 1
++            if pg not in canonical_pages or lo % 3 != 0 or hi % 3 != 0 or not (0 <= lo < hi <= canonical_pages[pg]["triangles"] * 3) or (hi - lo) != tri * 3:
++                bad_tri_or_range += 1
++            by_pg[pg].add(r["route"])
+             if r["route"] != "F":
+                 non_f += 1
++            allowed_hints = ({"F", a1_pages[pg]["hint"]} if job_label == "A1" else {"F" if int(a1_pages[pg]["n31"]) else "N01"})
++            if r["hint"] not in allowed_hints:
++                bad_hint += 1
+         if non_f > 0:
+             errs.append(f"NON_F_L0_DRAWS: {non_f}")
++        if bad_parent > 0:
++            errs.append(f"BAD_PARENT_ORDINAL_ROWS: {bad_parent}")
++        if bad_tri_or_range > 0:
++            errs.append(f"BAD_TRIANGLES_OR_RANGE_ROWS: {bad_tri_or_range}")
++        if bad_hint > 0:
++            errs.append(f"BAD_HINT_ROWS: {bad_hint}")
+         return (len(errs) == 0), errs, by_pg, len(l0_r)
+ 
+     routes_audit: dict[str, Any] = {}
+@@ -938,22 +1025,37 @@
+     for label, rpath in [("A1", a1_routes_path), ("B2/ability", b2_routes_path)]:
+         with rpath.open() as f:
+             all_r = list(csv.DictReader(f))
+-        ok, errs, by_pg, l0_cnt = _validate_l0_routes(all_r)
++        ok, errs, by_pg, l0_cnt = _validate_l0_routes(all_r, label)
+         assert ok, f"{label} routes.csv failed audit: {errs}"
+         routes_by_page[label] = by_pg
+-        # Negative control mirroring a3_binding.py: flip L0,1,46,19,1453986,1492560 route -> N01
+-        mut = [dict(r) for r in all_r]
+-        hit = [r for r in mut if r["level"] == "L0" and r["serial"] == "46" and r["page"] == "19" and r["first_index"] == "1453986" and r["end_index"] == "1492560"]
+-        assert len(hit) == 1
+-        hit[0]["route"] = "N01"
+-        ok_mut, errs_mut, _, _ = _validate_l0_routes(mut)
+-        assert not ok_mut and any("NON_F_L0_DRAWS: 1" in e for e in errs_mut), f"{label} route mutation not caught!"
+-        binding_negatives[f"{label}_row46_N01_rejected"] = errs_mut
+-        # Negative control: drop one L0 row
+-        last_l0_idx = max(i for i, r in enumerate(all_r) if r["level"] == "L0")
+-        ok_drop, errs_drop, _, _ = _validate_l0_routes(all_r[:last_l0_idx] + all_r[last_l0_idx + 1:])
+-        assert not ok_drop, f"{label} dropped-row mutation not caught!"
+-        binding_negatives[f"{label}_dropped_row_rejected"] = errs_drop
++
++        # Negative controls mirroring ALL 6 binding_replay.py mutations on L0,1,46,19,1453986,1492560!
++        def _mut_row46(field: str, new_val: str) -> list[dict[str, str]]:
++            mut = [dict(r) for r in all_r]
++            hit = [r for r in mut if r["level"] == "L0" and r["serial"] == "1" and r["parent"] == "46" and r["page"] == "19" and r["first_index"] == "1453986" and r["end_index"] == "1492560"]
++            assert len(hit) == 1
++            hit[0][field] = new_val
++            return mut
++
++        for mname, field, val in [
++            ("route_N01", "route", "N01"),
++            ("range_shift", "first_index", "1453989"),
++            ("parent_45", "parent", "45"),
++            ("triangles_12857", "triangles", "12857"),
++        ]:
++            ok_m, errs_m, _, _ = _validate_l0_routes(_mut_row46(field, val), label)
++            assert not ok_m, f"{label} {mname} mutation not caught!"
++            binding_negatives[f"{label}_{mname}_rejected"] = errs_m
++
++        # Omit & duplicate L0 row negative controls
++        row46_idx = next(i for i, r in enumerate(all_r) if r["level"] == "L0" and r["serial"] == "1" and r["parent"] == "46" and r["page"] == "19")
++        ok_omit, errs_omit, _, _ = _validate_l0_routes(all_r[:row46_idx] + all_r[row46_idx + 1 :], label)
++        assert not ok_omit, f"{label} omit-row mutation not caught!"
++        binding_negatives[f"{label}_omit_rejected"] = errs_omit
++        ok_dup, errs_dup, _, _ = _validate_l0_routes(all_r[:row46_idx] + [dict(all_r[row46_idx])] + all_r[row46_idx:], label)
++        assert not ok_dup, f"{label} duplicate-row mutation not caught!"
++        binding_negatives[f"{label}_duplicate_rejected"] = errs_dup
++
+         routes_audit[label] = {
+             "path": str(rpath),
+             "sha256": hashlib.sha256(rpath.read_bytes()).hexdigest(),
+@@ -961,6 +1063,7 @@
+             "l0_rows": l0_cnt,
+             "matches_d1_parent_exact": True,
+             "non_f_l0_draws": 0,
++            "bad_parent_or_triangles_or_hint": 0,
+         }
+     routes_audit["binding_negative_controls"] = binding_negatives
+ 
+@@ -997,21 +1100,23 @@
+             page=ps,
+             template=tpl_ord,
+             expected_generation=1,
++            expected_object_version=1,
++            expected_snapshot_version=1,
+             shader_sha_ok=True,
+             pso_ready=False,
+             map_or_preview=False,
+             plan_kind="plan_a_style",
+-            canonical_pages=canonical_pages,
+         )
+         res_b2 = verify_route_decision(
+             page=ps,
+             template=tpl_n01,
+             expected_generation=1,
++            expected_object_version=1,
++            expected_snapshot_version=1,
+             shader_sha_ok=True,
+             pso_ready=False,
+             map_or_preview=False,
+             plan_kind="n01",
+-            canonical_pages=canonical_pages,
+         )
+         assert res_a1["deployable_admitted"] is False and res_b2["deployable_admitted"] is False
+         if res_a1["deployable_admitted"] or res_b2["deployable_admitted"]:
+@@ -1168,6 +1273,7 @@
+     n01 = TemplateSpec("N01_NO_WATER_31", caps, single_function_constant=True)
+     tpl_f = TemplateSpec("F_GENERIC", set(), is_fallback_f=True)
+     tpl_ord = TemplateSpec("ORDINARY_NO_GLASS", {"CAP_FACADE_GLASS_DIRECT", "CAP_FACADE_GLASS_INDIRECT"})
++    tpl_p1 = TemplateSpec("P1_ROUTE_ONLY", set())
+ 
+     pf = ("interpolation_bound_proved", "positive_control_31_proved", "indirect_caller_audited", "actual_library_and_callchain_proved")
+     fc = ("f_available", "f_shader_sha_ok", "f_pso_ready")
+@@ -1177,6 +1283,8 @@
+         template=n01,
+         plan_kind="n01",
+         expected_generation=100,
++        expected_object_version=10,
++        expected_snapshot_version=20,
+         shader_sha_ok=True,
+         pso_ready=True,
+         map_or_preview=False,
+@@ -1187,10 +1295,13 @@
+         f_available=True,
+         f_shader_sha_ok=True,
+         f_pso_ready=True,
+-        canonical_pages=canonical,
+     )
+ 
+-    # Full 45-case matrix mirroring EVERY SINGLE case in D/review/semantics2-astra/gates.py!
++    # Caller-tampered canonical_pages fixture (mirrors gate_replay.py p19_remove_31_caller_supplied_canonical!)
++    tampered_canon = load_canonical_pages()
++    tampered_canon[19]["materials"] = tampered_canon[19]["materials"] - {31}
++
++    # Full 58-case matrix: ALL 47 semantics2-astra/gates.py cases + ALL 11 new semantics3-astra/gate_replay.py challenges!
+     matrix: list[tuple[str, str, tuple[str, ...], dict[str, Any]]] = [
+         ("baseline_hypothesis_14", "synthetic_pass", (), {}),
+         ("A1_01_no_proofs", "F_FALLBACK", pf, {}),
+@@ -1239,27 +1350,38 @@
+         ("night_F_SHA_mismatch", "A_FALLBACK", pf + fc, dict(page=replace(p14, library_name="night", library_sha256="0" * 64), template=tpl_f, plan_kind="fallback_f")),
+         ("F_name_mismatch", "A_FALLBACK", pf, dict(template=replace(tpl_f, name="N01_NO_WATER_31"), plan_kind="fallback_f")),
+         ("string_false_as_proofs", "F_FALLBACK", (), {k: "false" for k in pf}),
++        # --- NEW semantics3-astra/gate_replay.py challenges ---
++        ("p14_aligned_out_of_range", "F_FALLBACK", (), dict(page=replace(p14, index_range=(3, p14.triangles * 3 + 3)))),
++        ("p14_unrelated_object_snapshot", "F_FALLBACK", (), dict(page=replace(p14, object_version=701, snapshot_version=702))),
++        ("p14_missing_expected_versions", "F_FALLBACK", ("expected_object_version", "expected_snapshot_version"), {}),
++        ("p19_remove_31_caller_supplied_canonical", "F_FALLBACK", (), dict(page=replace(p19, materials=p19.materials - {31}), canonical_pages=tampered_canon)),
++        ("p3_hint_F_declared_O", "F_FALLBACK", (), dict(page=replace(p3, style_label="O", actual_pso_id="pso_ordinary_no_glass_facade_daylight"), template=tpl_ord, plan_kind="plan_a_style")),
++        ("p3_hint_F_declared_M_route_only", "F_FALLBACK", (), dict(page=replace(p3, style_label="M", actual_pso_id="pso_p1_facade_daylight"), template=tpl_p1, plan_kind="plan_a_style")),
++        ("flight_fake_F_wrong_actual_pso", "A_FALLBACK", (), dict(map_or_preview=False, page=replace(p14, actual_pso_id="pso_facade_mirror_night"), plan_kind="fallback_f", template=tpl_f)),
++        ("flight_fake_F_wrong_pso_stale_reorder", "A_FALLBACK", (), dict(map_or_preview=False, page=replace(p14, actual_pso_id="pso_facade_mirror_night", generation=99), plan_kind="fallback_f", template=replace(tpl_f, preserves_raw_paint_w=False, preserves_index_order=False, extra_draws=7))),
++        ("preview_fake_F_wrong_actual_pso", "A_FALLBACK", (), dict(map_or_preview=True, page=replace(p14, actual_pso_id="pso_facade_mirror_night"), plan_kind="fallback_f", template=tpl_f)),
++        ("preview_fake_F_wrong_pso_stale_reorder", "A_FALLBACK", (), dict(map_or_preview=True, page=replace(p14, actual_pso_id="pso_facade_mirror_night", generation=99), plan_kind="fallback_f", template=replace(tpl_f, preserves_raw_paint_w=False, preserves_index_order=False, extra_draws=7))),
++        ("forbidden_credentials_kwarg_rejected", "F_FALLBACK", (), dict(credentials={"fake": True})),
+     ]
+ 
+-    # (A) Real deployment gate verification: 100% MUST have deployable_admitted == False!
+-    #     (Including baseline_hypothesis_14 because bare test booleans are NEVER deployable credentials!)
++    # (A) Offline gate verification: 100% MUST have deployable_admitted == False (physically impossible to be True!)
+     prod_gate_results = {}
+     for name, expected, omit, updates in matrix:
+         kw = {k: v for k, v in base_syn.items() if k not in omit}
+         kw.update(updates)
+         res = verify_route_decision(**kw)
+         assert res["deployable_admitted"] is False and res["admitted"] is False, (
+-            f"Production gate MUST NOT issue deployable from test booleans on {name}: {res}"
++            f"Offline gate MUST NEVER issue deployable on {name}: {res}"
+         )
++        assert res["effective_route"] == "A_FALLBACK", (
++            f"Offline gate without verified F runtime MUST fall back to A_FALLBACK on {name}: {res}"
++        )
+         if expected != "synthetic_pass":
+-            # Verify specific structural/semantic fault reason exists (not ONLY missing CredentialBundle!)
+-            non_cred_reasons = [r for r in res["reasons"] if not r.startswith("TEST_BOOLEANS_ARE_NOT_DEPLOYABLE_CREDENTIALS")]
+-            assert len(non_cred_reasons) > 0, f"Fault {name} was not specifically diagnosed: {res['reasons']}"
+-            if expected == "A_FALLBACK":
+-                assert res["effective_route"] == "A_FALLBACK", f"{name} expected A_FALLBACK, got {res['effective_route']}"
++            non_offline_reasons = [r for r in res["reasons"] if not r.startswith("OFFLINE_DEPLOYMENT_PROHIBITED")]
++            assert len(non_offline_reasons) > 0, f"Fault {name} was not specifically diagnosed: {res['reasons']}"
+         else:
+             assert res["reasons"] == [
+-                "TEST_BOOLEANS_ARE_NOT_DEPLOYABLE_CREDENTIALS: verifiable on-disk CredentialBundle required; offline cannot issue deployable"
++                "OFFLINE_DEPLOYMENT_PROHIBITED: Arc07 offline checker has no authority to authorize deployment; F runtime unverified offline -> A_FALLBACK"
+             ], f"baseline_hypothesis_14 unexpected structural errors: {res['reasons']}"
+         prod_gate_results[name] = {
+             "deployable_admitted": res["deployable_admitted"],
+@@ -1278,7 +1400,7 @@
+         if expected == "synthetic_pass":
+             assert res["synthetic_rule_pass"] is True and res["synthetic_effective_route"] == "N01_NO_WATER_31"
+         else:
+-            assert res["synthetic_rule_pass"] is False, f"Synthetic rule failed to reject {name}"
++            assert res["synthetic_rule_pass"] is False, f"Synthetic rule failed to reject {name}: {res}"
+             assert res["synthetic_effective_route"] == expected, (
+                 f"Synthetic {name}: expected {expected}, got {res['synthetic_effective_route']} ({res['reasons']})"
+             )
+@@ -1289,45 +1411,32 @@
+             "reasons": res["reasons"],
+         }
+ 
+-    # (C) Tampered/unverifiable CredentialBundle negative controls: MUST NEVER issue deployable_admitted=True!
+-    cred_negs = {
+-        "missing_receipt_files": CredentialBundle(
+-            f_runtime_receipt_path="/nonexistent/f_runtime.json",
+-            f_runtime_receipt_sha256="0" * 64,
+-            pso_reflection_receipt_path="/nonexistent/pso.json",
+-            pso_reflection_receipt_sha256="0" * 64,
+-            interpolation_bound_receipt_path="/nonexistent/interp.json",
+-            interpolation_bound_receipt_sha256="0" * 64,
+-            interpolation_max_abs_error=0.01,
+-            positive_control_31_receipt_path="/nonexistent/pos31.json",
+-            positive_control_31_receipt_sha256="0" * 64,
+-            positive_control_31_exposed_pixels=100,
+-        ),
+-        "bad_sha_existing_file": CredentialBundle(
+-            f_runtime_receipt_path=str(FROZEN_F_DIR / "daylight.metal"),
+-            f_runtime_receipt_sha256="f" * 64,
+-            pso_reflection_receipt_path=str(FROZEN_F_DIR / "daylight.metal"),
+-            pso_reflection_receipt_sha256="f" * 64,
+-            interpolation_bound_receipt_path=str(FROZEN_F_DIR / "daylight.metal"),
+-            interpolation_bound_receipt_sha256=EXPECTED_DAYLIGHT_SHA256,
+-            interpolation_max_abs_error=0.6,
+-            positive_control_31_receipt_path=str(FROZEN_F_DIR / "daylight.metal"),
+-            positive_control_31_receipt_sha256=EXPECTED_DAYLIGHT_SHA256,
+-            positive_control_31_exposed_pixels=0,
+-        ),
++    # (C) Pure numeric interpolation-bound validator tests (closes negative/NaN/bool bound bugs!)
++    bound_checks = {
++        "neg_-1.0": is_valid_interpolation_bound(-1.0),
++        "nan": is_valid_interpolation_bound(float("nan")),
++        "pos_inf": is_valid_interpolation_bound(float("inf")),
++        "neg_inf": is_valid_interpolation_bound(float("-inf")),
++        "bool_False": is_valid_interpolation_bound(False),
++        "bool_True": is_valid_interpolation_bound(True),
++        "str_0.01": is_valid_interpolation_bound("0.01"),
++        "at_0.5": is_valid_interpolation_bound(0.5),
++        "gt_0.6": is_valid_interpolation_bound(0.6),
++        "valid_0.0": is_valid_interpolation_bound(0.0),
++        "valid_0.01": is_valid_interpolation_bound(0.01),
+     }
+-    cred_neg_results = {}
+-    for cname, cb in cred_negs.items():
+-        rc = verify_route_decision(**base_syn, credentials=cb)
+-        assert rc["deployable_admitted"] is False and rc["admitted"] is False
+-        assert len(rc["reasons"]) >= 2
+-        cred_neg_results[cname] = {"deployable_admitted": False, "reasons": rc["reasons"]}
++    for k, v in bound_checks.items():
++        if k.startswith("valid_"):
++            assert v is True, f"Expected valid bound {k}"
++        else:
++            assert v is False, f"Expected rejected bound {k}"
+ 
+     return {
+         "total_cases": len(matrix),
+-        "production_gate_zero_deployable_from_booleans": True,
++        "offline_deployment_authorization_physically_removed": True,
++        "production_gate_zero_deployable": True,
+         "production_gate_all_faults_specifically_diagnosed": True,
+-        "credential_bundle_negative_controls": cred_neg_results,
++        "interpolation_bound_numeric_guard_tests": bound_checks,
+         "production_gate_results": prod_gate_results,
+         "synthetic_rule_model_isolated_tests": {
+             "notice": "SYNTHETIC_TESTS_ONLY — deployable_admitted is hardcoded False for all cases",
+@@ -1337,11 +1446,61 @@
+     }
+ 
+ 
++def _guard_output_dir(out_dir: pathlib.Path, *, allow_author_in_v4: bool, target_files: tuple[str, ...]) -> None:
++    """Reject writing inside A3_ROOT (including APFS case-insensitive & symlink aliases) or overwriting existing outputs."""
++    a3_roots = {
++        os.path.realpath(str(FROZEN_JOBS_DIR / "A3")),
++        os.path.realpath(str(pathlib.Path(__file__).resolve().parent.parent)),
++    }
++    v4_dir = os.path.realpath(str(pathlib.Path(__file__).resolve().parent))
++    out_raw = os.path.abspath(str(out_dir))
++    out_real = os.path.realpath(out_raw)
++
++    def _same_or_under(cand: str, base: str) -> bool:
++        cur = cand
++        seen = set()
++        while cur and cur not in seen:
++            seen.add(cur)
++            if os.path.exists(cur):
++                try:
++                    if os.path.samefile(cur, base):
++                        return True
++                except OSError:
++                    pass
++            parent = os.path.dirname(cur)
++            if parent == cur:
++                break
++            cur = parent
++        c_cf, b_cf = cand.casefold(), base.casefold()
++        return c_cf == b_cf or c_cf.startswith(b_cf + os.sep)
++
++    in_a3 = any(_same_or_under(out_raw, r) or _same_or_under(out_real, r) for r in a3_roots)
++    if allow_author_in_v4:
++        if not (os.path.exists(out_real) and os.path.samefile(out_real, v4_dir)):
++            sys.stderr.write(f"ERROR: --author-build-in-v4 only allowed for exact {v4_dir}\n")
++            sys.exit(2)
++        return
++
++    if in_a3:
++        sys.stderr.write(f"ERROR: --out-dir must be OUTSIDE {sorted(a3_roots)} (case/symlink/ancestor rejected before mkdir)\n")
++        sys.exit(2)
++    for fname in target_files:
++        if os.path.lexists(os.path.join(out_real, fname)):
++            sys.stderr.write(f"ERROR: refusing to overwrite existing output {os.path.join(out_real, fname)}\n")
++            sys.exit(2)
++
++
+ def main() -> None:
+     ap = argparse.ArgumentParser()
+     ap.add_argument("--out-dir", type=pathlib.Path, required=True)
++    ap.add_argument("--author-build-in-v4", action="store_true", help="Internal author-only build flag for D/jobs/A3/v4")
+     args = ap.parse_args()
+     out_dir: pathlib.Path = args.out_dir
++    _guard_output_dir(
++        out_dir,
++        allow_author_in_v4=args.author_build_in_v4,
++        target_files=("page_capabilities.csv", "checker_selftest.json"),
++    )
+     out_dir.mkdir(parents=True, exist_ok=True)
+ 
+     day_bytes = (FROZEN_F_DIR / "daylight.metal").read_bytes()
+@@ -1376,10 +1535,10 @@
+     out_json = out_dir / "checker_selftest.json"
+     out_json.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
+ 
+-    print(f"[PASS] material_semantics_checker.py (v3) -> {out_json}")
++    print(f"[PASS] material_semantics_checker.py (v4) -> {out_json}")
+     print(f"  - f1_forward vs landscape: {eq_audit['probes_tested']} probes, 0 mismatches")
+-    print(f"  - A1/B2 L0 routes.csv locked: 25,769/25,769 exact D1 parent match, 0 non-F; 0/22 deployable")
+-    print(f"  - Gate & isolated synthetic suite: {gate_suites['total_cases']}/{gate_suites['total_cases']} passed, 0 deployable from test booleans")
++    print(f"  - A1/B2 L0 routes.csv locked: 25,769/25,769 exact D1 parent/range/triangles/hint match, 0 non-F; 0/22 deployable")
++    print(f"  - Offline gate & isolated synthetic suite: {gate_suites['total_cases']}/{gate_suites['total_cases']} passed, 0 deployable (offline auth removed)")
+ 
+ 
+ if __name__ == "__main__":

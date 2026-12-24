@@ -1,0 +1,51 @@
+def check_sources(state,limits):
+    """Supplement, never replace, G1's full capture and route validation."""
+    src=state["sources"]
+    trace=state["trace"]
+    installed=src["installed"]
+    objects=installed["objects"]
+    need(installed["site"]=="Renderer.pending.try_recv" and type(installed["serial"]) is int
+         and installed["serial"]>0 and objects["trace"]==trace and objects["world"]==state["world"],
+         "stale installed world or trace")
+    for name in ("city","aircraft"):
+        need(objects[name]==[list(v) for v in zip(state[name],src["packed"][name])]
+             and len(objects[name])==len(state[name])==len(src["packed"][name]),"stale "+name)
+    need(objects["land"]==[state["land"],src["packed"]["land"]]
+         and trace["proxy"]==state["aircraft"][2] and
+         trace["pages"]==[[False,e] for e in state["city"][1:]+state["city"][:1]]+[[True,state["land"]]],
+         "bad page or proxy provenance")
+    for name in ("water","cars","block_count","lights","trees","sun_channels"):
+        need(objects["assets"][name]==src[name],"upstream asset mismatch "+name)
+    seen=src["bindings"]
+    main,probe=seen["main"],seen["probe"]
+    scratch=state["globals"][:]
+    scratch[119]=struct.unpack("<I",struct.pack("<f",219.))[0]
+    need(main["globals"]==state["globals"] and probe["globals"]==scratch,"probe pose mismatch")
+    need(seen["mirror_readers"]==2 and (seen["mirror"] is not None)==state["planar"],
+         "mirror attachment mismatch")
+    for event in ([probe,seen["mirror"]] if state["planar"] else [probe]):
+        need(all(main[k]==event[k] and main[k] is not None for k in ("attachments","static","ray")),
+             "main and replay bindings disagree")
+    if seen["mirror"] is not None:
+        need(seen["mirror"]["globals"]==state["mirror"]["globals"],"mirror pose mismatch")
+    ray=main["ray"]
+    need((state["shadow"] is None and seen["shadow_ray"] is None) or
+         (state["shadow"] is not None and ray==seen["shadow_ray"] and
+          state["shadow"]["generation"]==trace["generation"] and state["shadow"]["globals"]==state["globals"]),
+         "shadow binding mismatch")
+    city,terrain,air=limits
+    need(ray["generation"]==trace["generation"] and ray["scene2"]==city and ray["relief5"]==terrain
+         and ray["vehicle6"]==air and ray["vehicle_input"]==trace["vehicle"]
+         and ray["colors3"]>=16*city and ray["paint7"]>=16*(air+18)
+         and ray["sizes20"]==[16*src["block_count"],16*city,16*(air+18)],
+         "AS or material binding mismatch")
+
+
+def classify(counts,shot,period,nora,allow_empty_night):
+    if sum(counts[k] for k in KINDS[2:])>0:
+        return "DIAGNOSTIC_ONLY"
+    need(allow_empty_night and nora=="0" and period==3 and shot in (46,49)
+         and counts["no_ray"]>0 and counts["miss"]==0,"no winning glass hits")
+    return "EMPTY_NIGHT_CONTROL_ONLY"
+
+

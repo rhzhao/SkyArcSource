@@ -1,0 +1,33 @@
+        let serial = (i + 1).to_string();
+        let number = |v: &String| {
+            v.parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("invalid stamp {serial}"))
+        };
+        let (sub, start, end, show) = (
+            number(&t[14])?,
+            number(&f[30])?,
+            number(&f[31])?,
+            number(&f[29])?,
+        );
+        if t[0] == serial && t[20] != "1" {
+            return Err(if i == 689 {
+                "missing final presentation callback 690".to_owned()
+            } else {
+                format!("missing presentation callback {serial}")
+            });
+        }
+        if t[0] != serial
+            || t[1] != f[0]
+            || t[2] != f[4]
+            || t[3..6] != r[3..6]
+            || f[32] != "4"
+            || f[33] != "0"
+            || !(submit < sub && sub <= start && gpu < start && start < end)
+            || !((show == 0. && t[21] == "0") || (t[21] == "1" && show >= end && show > presented))
+        {
+            return Err(format!(
+                "missing submit, completion or presentation callback {serial}"
+            ));
+        }

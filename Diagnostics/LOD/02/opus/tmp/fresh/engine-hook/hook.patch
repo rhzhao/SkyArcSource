@@ -1,0 +1,177 @@
+--- a/graphics/Cargo.toml
++++ b/graphics/Cargo.toml
+@@ -37,6 +37,7 @@
+ foreign-types = "0.5"
+ 
+ [dev-dependencies]
++sky-lod={path="/Volumes/SkyArcStorage/SideChat/2026-12-21-LOD/sky-lod"}
+ naga={version="24",features=["wgsl-in","spv-out"]}
+ 
+ [features]
+--- a/graphics/src/apple/mod.rs
++++ b/graphics/src/apple/mod.rs
+@@ -4,6 +4,8 @@
+ mod effects;
+ mod frame;
+ mod fx;
++#[cfg(all(test,target_os="macos"))]
++mod lod01;
+ mod geometry;
+ mod host;
+ mod inputs;
+--- a/graphics/src/apple/review.rs
++++ b/graphics/src/apple/review.rs
+@@ -210,7 +210,7 @@
+     static PASSES: std::cell::RefCell<Option<PassTimes>> = const { std::cell::RefCell::new(None) };
+ }
+ 
+-fn setup_passes(d: &DeviceRef) {
++pub(super) fn setup_passes(d: &DeviceRef) {
+     let Some(path) = std::env::var_os("SKYARC_STAGE_TIMES") else {
+         return;
+     };
+@@ -265,7 +265,7 @@
+         }
+     });
+ }
+-fn record(n: u8, idx: usize, cpu_ms: f64) {
++pub(super) fn record(n: u8, idx: usize, cpu_ms: f64) {
+     use std::io::Write;
+     PASSES.with(|p| {
+         let mut p = p.borrow_mut();
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -508,6 +508,14 @@
+         std::mem::swap(&mut self.rt.as_mut().expect("hardware RT").0, programs);
+     }
+ 
++    #[cfg(all(test, target_os = "macos"))]
++    pub(super) fn lod01_mirrored(&self) -> bool {
++        self.planar_encoded
++    }
++    #[cfg(all(test, target_os = "macos"))]
++    pub(super) fn lod01_rays(&self) -> usize {
++        self.rt.as_ref().map_or(0, |(_, t)| t.triangles())
++    }
+     pub fn build(d: &DeviceRef, q: &CommandQueueRef, gate: Gate) -> Result<Self, String> {
+         let start = Instant::now();
+         super::lab218::mark("scene_build_start", "");
+@@ -518,14 +526,22 @@
+         let mut city = world::map_settlements(true, bake, Some(127));
+         let mut pages = vec![];
+         world::kovik::districts(&mut city, |m| {
++            #[cfg(all(test,target_os="macos"))]
++            super::lod01::dump(pages.len()+1,&m);
+             super::lab218::digest_mesh(1, &m);
+             if let Some(b) = builder.as_mut() {
++                #[cfg(all(test,target_os="macos"))]
++                if let Some(r)=super::lod01::ray_mesh(pages.len()+1) {b.add(&r,false);} else {b.add(&m,false);}
++                #[cfg(not(all(test,target_os="macos")))]
+                 b.add(&m, false)
+             }
+             pages.push(Geometry::district(d, m));
+         });
+         let mut pages = pages.into_iter().collect::<Result<Vec<_>, _>>()?;
+         if let Some(b) = builder.as_mut() {
++            #[cfg(all(test,target_os="macos"))]
++            if let Some(r)=super::lod01::ray_mesh(0) {b.add(&r,false);} else {b.add(&city,false);}
++            #[cfg(not(all(test,target_os="macos")))]
+             b.add(&city, false)
+         }
+         let mut gp219_world = [0; 5];
+@@ -1211,8 +1227,12 @@
+                     .iter()
+                     .all(|side| side.dot(c.extend(1.)) >= -tile.radius)
+         };
++        #[cfg(all(test,target_os="macos"))]
++        let unlimited = super::lod01::mode()==super::lod01::Mode::Full;
++        #[cfg(not(all(test,target_os="macos")))]
++        let unlimited = false;
+         let range = |tile: &Tile, ratio: f32| {
+-            tile.center.distance_squared(absolute) <= (tile.reach * ratio + tile.radius).powi(2)
++            unlimited || tile.center.distance_squared(absolute) <= (tile.reach * ratio + tile.radius).powi(2)
+         };
+         let proxy = if quad { &self.drone } else { &plane.proxy };
+         let end = if s.act[3] > 0.01 {
+@@ -1380,6 +1400,12 @@
+             self.planar_encoded=false;
+             pass("Planar placeholder",Some(&t.mirror),None).end_encoding();
+         }
++        #[cfg(all(test,target_os="macos"))]
++        {
++            let back = Mat4::from_cols_array(&u.mirror().vp);
++            super::lod01::select(cmd, s.p, (v.vp, absolute, t.size, clip),
++                self.planar_encoded.then(|| (back, Vec3::new(absolute.x,-absolute.y,absolute.z), mirror_size(t.size), planes(back))));
++        }
+         if self.planar_encoded {
+             let rev = u.mirror();
+             let sides = planes(Mat4::from_cols_array(&rev.vp));
+@@ -1419,7 +1445,15 @@
+                 proxy.draw(e, 0..end);
+             }
+ 
+-            for m in &self.city {
++            #[cfg(all(test,target_os="macos"))]
++            let lod01 = !map && super::lod01::draw(d,e,true,&Mat4::from_cols_array(&rev.vp),
++                Vec3::new(absolute.x,-absolute.y,absolute.z),mirror_size(t.size),
++                |c,r|visible(&sides,&Tile{center:c,radius:r,reach:f32::INFINITY,id:0,far:0..0}),
++                |facade,dry|&**match (facade,dry) {(true,true)=>&pipes.facade,(true,false)=>&pipes.facade_mirror,
++                    (false,true)=>&pipes.town,(false,false)=>&pipes.mirror_land});
++            #[cfg(not(all(test,target_os="macos")))]
++            let lod01 = false;
++            for m in self.city.iter().filter(|_|!lod01) {
+                 let (opaque, clipped) = if m.facade {
+                     (&pipes.facade, &pipes.facade_mirror)
+                 } else {
+@@ -1432,7 +1466,12 @@
+                     &m.above_water.scenery,
+                     opaque,
+                     clipped,
+-                    |t| visible(&sides, t) && range(t, 0.18),
++                    |t| {
++                        let pass = visible(&sides, t) && range(t, 0.18);
++                        #[cfg(all(test,target_os="macos"))]
++                        super::lod01::count(true, pass, (t.far.end - t.far.start) / 3);
++                        pass
++                    },
+                 );
+             }
+ 
+@@ -1819,9 +1858,20 @@
+             self.experiment218.used231=if applied231==half231 {act231} else {0};
+             self.experiment218.city231=city231;
+             } else {
+-            for m in &self.city {
++            #[cfg(all(test,target_os="macos"))]
++            let lod01 = !map && super::lod01::draw(d,e,false,&v.vp,absolute,t.size,
++                |c,r|visible(&clip,&Tile{center:c,radius:r,reach:f32::INFINITY,id:0,far:0..0}),
++                |facade,_|if facade {&*pipes.facade} else {&**town});
++            #[cfg(not(all(test,target_os="macos")))]
++            let lod01 = false;
++            for m in self.city.iter().filter(|_|!lod01) {
+                 e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
+-                subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
++                subset(m, e, &m.scenery, |t| {
++                    let pass = visible(&clip, t) && range(t, detail);
++                    #[cfg(all(test,target_os="macos"))]
++                    super::lod01::count(false, pass, (t.far.end - t.far.start) / 3);
++                    pass
++                });
+             }
+             }
+         }
+--- a/graphics/src/apple/trace.rs
++++ b/graphics/src/apple/trace.rs
+@@ -569,7 +569,11 @@
+         self.fit(self.cap);
+         let count = (self.terrain.len() + self.indices.len()) / 3;
+         let total = self.buildings();
+-        if count + total > self.cap {
++        #[cfg(all(test,target_os="macos"))]
++        let trial = super::lod01::ray_trial();
++        #[cfg(not(all(test,target_os="macos")))]
++        let trial = false;
++        if count + total > self.cap && !trial {
+             return Err(format!(
+                 "mandatory RT geometry {} exceeds budget {}",
+                 count + total,

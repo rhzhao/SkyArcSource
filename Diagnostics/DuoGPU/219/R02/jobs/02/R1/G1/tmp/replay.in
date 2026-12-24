@@ -1,0 +1,62 @@
+def replay(scene):
+    """Clone exactly the opaque submissions of 218. No stale snapshot, queue,
+    second stream advance, shadow work, AA/FX, blending, or mirror redraw."""
+    base = (D/'baseline/src218/graphics/src/apple/scene.rs').read_text()
+    if sha256(base.encode()).hexdigest() != '8a3f7a177bdb756bd42ed8cdd4945bd27b75303938ca0fc7313d3ce1910004cc':
+        raise ValueError('GP219 scene baseline drift')
+    main = '        let e = pass("Survey and flight", Some(&t.image), Some(&t.depth));'
+    start = base.index(main) + len(main)
+    town = base.index('        let town = &pipes.town;', start)
+    traffic = base.index('        let traffic = if map {', town)
+    city = base.rindex('        for m in &self.city {', town, traffic)
+    lights = base.index('        if let Some((batch, n)) = traffic.filter', traffic)
+    grove = base.index('        e.set_render_pipeline_state(&pipes.grove);', lights)
+    end = base.index('        if let Some(b) = &self.beacons', grove)
+    for a,b in ((start,town),(traffic,lights),(grove,end)):
+        if base[a:b] not in scene:
+            raise ValueError('GP219 opaque submission drift')
+    if '// V219 city end' not in scene:
+        raise ValueError('GP219 requires V1 baseline path')
+    # In GP, V1 submits the exact original full city subset.
+    normal = lambda t: ' '.join(t.split())
+    if normal(base[city:traffic]) not in normal(scene[scene.index(main):]):
+        raise ValueError('GP219 city submission drift')
+    draw = (base[start:town] + '        let town = &pipes.town;\n' +
+            base[city:lights] + base[grove:end])
+    draw = one(draw, '&mut self.poses,', '&mut gp_poses,')
+    draw = one(draw, '&mut self.car_upload,', '&mut gp_upload,')
+    # Only the GP scratch copy of direction.w changes. The renderer always
+    # initializes it to zero. This field has no other reader in opaque paths.
+    extra = """        if let (Some(gp), Some(pipes)) = (&t.gp219, pipes.gp219.as_deref()) {
+            #[cfg(any(target_os = "ios", test))]
+            let mixed_night = eligible_night && self.night_town.is_some();
+            #[cfg(not(any(target_os = "ios", test)))]
+            let mixed_night = false;
+            if gp.requested.get() && measured && !mixed_night && !map && !v.map && !v.preview
+                && !quad && !arc49 && hardware.is_some() && u.direction[3] == 0.
+            {
+                let mut u = u;
+                u.direction[3] = 219.;
+                let mut gp_poses = Vec::new();
+                let mut gp_upload = super::render::Uploads::default();
+                let sea = world::water::visible(&self.water,
+                    Vec3::new(eye.x, -s.p.y, eye.z), &clip, cutoff);
+                let e = begin_pass(cmd, "GP219 opaque", Some(&gp.primary), Some(&t.depth), false);
+""" + ''.join('        '+line if line.strip() else line for line in draw.splitlines(True)) + """
+                e.end_encoding();
+                gp.traffic.set(traffic.map_or(0, |(_, n)| n));
+            }
+        }
+"""
+    # No additional draw in the normal pass. Reject an allocation mismatch
+    # (including a missing car batch in both passes) before CPU readback.
+    scene = one(scene, main, extra + main)
+    key = '        if let Some((batch, n)) = traffic.filter(|_| night) {'
+    return one(scene, key, """        if let Some(gp) = &t.gp219 {
+            let n = traffic.as_ref().map_or(0, |(_, n)| *n);
+            gp.ready.set(measured && gp.requested.get() && gp.traffic.get() == n
+                && self.poses.len() as u64 == n);
+        }
+""" + key)
+
+

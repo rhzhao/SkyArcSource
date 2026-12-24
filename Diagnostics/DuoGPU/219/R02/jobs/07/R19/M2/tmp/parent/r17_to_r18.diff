@@ -1,0 +1,429 @@
+--- tmp/parent/patch.py	2026-12-20 07:19:16
++++ patch.py	2026-12-20 07:28:52
+@@ -1,4 +1,4 @@
+-"""07/M2 R17 aggregate patch (dev copy only). Binds the P1 two-level table
++"""07/M2 R18 aggregate patch (dev copy only). Binds the P1 two-level table
+ (DIR slot 8, POOL slot 9) and the host control block (slot 10) per
+ jobs/07/binding.md, adds separate day / dusk switches and keeps the original
+ hardware RT on every miss. Not for the public package. Static source: not
+@@ -836,7 +836,7 @@
+ 
+ 
+ def apply(root, s4=None, extra=True, work=None, post=None, post_name=None, pipeline=None, markers=None,
+-          embed=None, sources_manifest=None, target_name='plain218'):
++          embed=None, sources_manifest=None, target_name='plain218', s4_lean_page=None):
+     """work: test-only override of the allowed parent (default D/work).
+     post: optional callable applied to the on variants only (never split /
+     off / night); assemble() passes S5 `with_floor(…)` and/or the zero guard.
+@@ -856,8 +856,9 @@
+     msl.update({a / SPLIT_ARM / f'{lib}.metal': text for lib, text in split.items()})
+     src = a1_sources()
+     manifest = {
+-        'job': '07/M2 R17',
++        'job': '07/M2 R18',
+         'target': target_name,
++        's4_lean_page': s4_lean_page,  # R18: raw value handed to S4 (None = S4 auto)
+         'sources': sources_manifest,
+         'c02_header_sha256': _sha_text(embed[0]) if embed else None,
+         'abi': {'base': ABI_BASE, 'rows': ABI_ROWS if rows else None,
+@@ -1066,7 +1067,8 @@
+     'S1': ('apply', (), ('upper.rs',)),
+     'S2': ('apply', ('local_dusk', 'page_dusk'), ('lower.rs', 'sources.sha256')),
+     'S3': ('apply', ('score_cap',), ('index.rs',)),
+-    'S4': ('apply', ('tiered', 'mono_period', 'coalesce', 'wave'),  # + row_mask/order/shared/... when on
++    'S4': ('apply', ('tiered', 'mono_period', 'coalesce', 'wave', 'row_mask', 'order', 'shared', 'day_empty',
++                     'dusk_range', 'lean_page'),  # R18: always passed explicitly
+            ('coalesce07.metal', 'lookup07.metal', 'order07.metal', 'period07.metal', 'rows07.metal',
+             'shared07.metal', 'tiered07.metal')),
+     'S5': ('apply', (), ('residual07.metal', 'enumerate07.metal')),
+@@ -1352,7 +1354,15 @@
+     return {'work': work, 'src': _source(src), 'd': D}
+ 
+ 
+-def preflight(root, src=None, target='auto', pipeline=None, work=None, d=None, **keys):
++def _s4_opts(k, lean_page):
++    """R18: the ONE S4 option set, every key explicit (no truthy-only pack) and
++    lean_page raw, for both S4.validate_options and S4.apply."""
++    return dict(tiered=k['s4_tiered'], mono_period=k['mono_period'], coalesce=k['s4_coalesce'],
++                wave=k['s4_wave'], row_mask=k['s4_row_mask'], order=k['s4_order'], shared=k['s4_shared'],
++                day_empty=k['s4_day_empty'], dusk_range=k['s4_dusk_range'], lean_page=lean_page)
++
++
++def preflight(root, src=None, target='auto', pipeline=None, work=None, d=None, s4_lean_page=None, **keys):
+     """Read only. Every reason this assembly could not run cleanly, before
+     anything is written: key conflicts, target outside D/work, in packages or
+     the shared app tree, not a clean 218 / dev221c baseline, missing owners /
+@@ -1370,6 +1380,14 @@
+     except (RuntimeError, TypeError) as e:
+         return [str(e)]
+     problems += _conflicts(k)
++    # R18: S4 lean_page is passed raw (None or a strict bool). True must match
++    # S4's own auto combination (validated by S4). False would change the
++    # shader under the same assembly bits, and the 24 S07_ASSEMBLY bits are
++    # full, so it could not enter the S6 key: refused rather than colliding.
++    if s4_lean_page is not None and type(s4_lean_page) is not bool:
++        problems.append('s4_lean_page must be None or a strict bool (S4 R18)')
++    elif s4_lean_page is False:
++        problems.append('s4_lean_page=False has no assembly bit for the S6 key; not offered (S4 R18)')
+     r = Path(root)
+     if r.is_symlink():
+         problems.append(f'target is a symlink: {r}')
+@@ -1440,6 +1458,13 @@
+                 c02_embed(mod)
+             except Exception as e:  # noqa: BLE001
+                 problems.append(f'C02 embed point unusable: {e}')
++        if who == 'S4':
++            # R18: S4's own option validator with the RAW lean_page value (None =
++            # S4 auto: shared + mono_period + period bit), before any write.
++            try:
++                mod.validate_options(**_s4_opts(k, s4_lean_page))
++            except (AttributeError, TypeError, ValueError) as e:
++                problems.append(f'S4 invalid options: {e}')
+         if who == 'S5':
+             # R17: S5's own option validator (shared with its generator), BEFORE
+             # any write and before the use test; also for all-off requests.
+@@ -1478,7 +1503,7 @@
+              s4_coalesce=False, mono_period=False, zero_mul_guard=False, s4_tiered=False, s5_prune=False,
+              s2_local_dusk=False, s3_score_cap=False, s5_compact=False, s2_page_dusk=False,
+              s4_row_mask=False, s5_branch='off', s4_order=False, s5_live=False, s2_strip_reuse=False,
+-             s4_shared=False, s5_lazy=False, s4_day_empty=False, s4_dusk_range=False,
++             s4_shared=False, s5_lazy=False, s4_day_empty=False, s4_dusk_range=False, s4_lean_page=None,
+              target='auto', work=None, d=None, extra=True, pipeline=None, markers=None):
+     """R9 single assembly entry. Builds the 07 dev copy on a clean D/work clone
+     from ONE same-round frozen tree (`src`, default: this snapshot's parent):
+@@ -1515,7 +1540,7 @@
+               s4_day_empty=s4_day_empty, s4_dusk_range=s4_dusk_range)
+     # R14: pin every read file by direct path before preflight; recheck below.
+     pinned0, _ = pins(src)
+-    problems = preflight(root, src, target=target, pipeline=pipeline, work=work, d=d, **kw)
++    problems = preflight(root, src, target=target, pipeline=pipeline, work=work, d=d, s4_lean_page=s4_lean_page, **kw)
+     if problems:
+         raise RuntimeError('preflight refused:\n  ' + '\n  '.join(problems))
+     keys = _keys(**kw)
+@@ -1542,11 +1567,8 @@
+                 mod = _load(who, src=src)
+                 wk = _owner_kw(mod.apply, w, src)
+                 if who == 'S4':
+-                    sk = {n: True for n, on in (('row_mask', s4_row_mask), ('order', s4_order), ('day_empty', s4_day_empty),
+-                                                ('dusk_range', s4_dusk_range),
+-                                                ('shared', s4_shared)) if on}
+-                    mod.apply(r, tiered=s4_tiered, mono_period=mono_period, coalesce=s4_coalesce, wave=s4_wave,
+-                              **sk, **wk)
++                    # R18: every S4 key explicit and lean_page raw (same set as preflight).
++                    mod.apply(r, **_s4_opts(keys, s4_lean_page), **wk)
+                 elif who == 'S2':
+                     rk = {'strip_reuse': True} if s2_strip_reuse else {}
+                     mod.apply(r, local_dusk=s2_local_dusk, page_dusk=s2_page_dusk, **rk, **wk)
+@@ -1591,7 +1613,7 @@
+         # the variants and solar219/sun219.metal never diverge (N07-R3-06).
+         apply(r, s4=None, extra=extra, work=w, post=post if (use_s5 or zero_mul_guard) else None, post_name=keys,
+               pipeline=pipeline, markers=markers, embed=embed, sources_manifest=manifest_sources,
+-              target_name=chosen)
++              target_name=chosen, s4_lean_page=s4_lean_page)
+         _recheck(plan_steps)
+     except BaseException:
+         _restore(r, snap)
+--- tmp/parent/m2.rs	2026-12-20 07:19:16
++++ m2.rs	2026-12-20 07:28:39
+@@ -323,6 +323,15 @@
+     built_for: Option<admit07::SceneStamps07>,
+     /// R16: the canonical light this pair was admitted and issued for (C02).
+     canon: admit07::CanonLight07,
++    /// R18: this pair's clone of the scene's SceneUse; LAST field, so it
++    /// drops after the Solar Arc and every other resource of the pair.
++    scene_use: Option<dirty::SceneUse>,
++}
++
++/// R18: what a background rebuild owns. Resource first, SceneUse last.
++struct RebuildCarry {
++    solar: Shared,
++    scene_use: Option<dirty::SceneUse>,
+ }
+ 
+ struct Inner {
+@@ -345,12 +354,17 @@
+ pub(crate) struct Slot {
+     inner: Mutex<Inner>,
+     mask: u32,
+-    /// R16: admitted pair bytes charged to LIVE_BYTES until Drop (0 = none).
+-    charged: u64,
++    /// R18 (S6 SceneHold): this scene's checked budget reservation; taken and
++    /// sealed by Drop, refunded only by S6 after GPU receipts AND the last
++    /// SceneUse is gone. None = no budget (switch absent) or nothing held.
++    hold: Option<dirty::SceneHold>,
++    /// R18: root SceneUse. MUST stay the LAST field: fields drop in declaration
++    /// order, so it outlives `inner` (pairs, Solars) and every resource here.
++    scene_use: Option<dirty::SceneUse>,
+ }
+ 
+-/// R16: admitted bytes of all live Slots (an old Scene's pools stay alive
+-/// until its last reference ends); later admissions charge them in full.
++/// R16/R18: budget held by all live and escrowed scenes. M2 only READS it;
++/// the only writer is S6 `SceneHold` (checked reserve / shrink / release).
+ static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+ 
+ /// 218 preset gain and TimeOfDay index for a table period (use_daylight).
+@@ -387,7 +401,8 @@
+                     source: None,
+                 }),
+                 mask,
+-                charged: 0,
++                hold: None,
++                scene_use: None,
+             }
+         };
+         let cfg = config();
+@@ -430,36 +445,64 @@
+             .filter(|&p| cfg.mode.periods() & p != 0)
+             .map(|p| (p, if p == DAY { TimeOfDay::Day } else { TimeOfDay::Dusk }.sun().to_array()))
+             .collect();
+-        // R16 joint day + dusk admission through P2 only (candidate_split +
+-        // admit_pair_pools), BEFORE any Solar or ticket. Optional; no built-in
+-        // limit. Older live Slots' admitted bytes are charged as retained_old.
+-        settle_held(); // R17: count only what still lacks a GPU receipt
+-        let budget = (cfg.budget_mib != 0).then(|| Budget {
+-            limit: u64::from(cfg.budget_mib) << 20,
+-            stream: bytes as u64,
+-            share: cfg.share,
+-            retained_old: LIVE_BYTES.load(Ordering::Acquire),
+-        });
+-        let plan = match budget {
+-            Some(b) => admit_pair(&dirs, &cfg, total, b),
+-            None => vec![None; dirs.len()],
++        // R18 budget: freeze → admit → reserve (S6 SceneHold, the only writer of
++        // LIVE_BYTES, checked CAS against the observed value) → only then
++        // allocate. Optional; no built-in limit.
++        settle_held(); // count only what still lacks a refund proof
++        let zero = upload::PeakSplit::default();
++        let split_of = |pl: &[Option<(usize, Reserve)>], p: u32| {
++            dirs.iter().position(|x| x.0 == p).and_then(|k| pl[k]).map(|(_, r)| r.held()).unwrap_or(zero)
+         };
++        let mut hold: Option<dirty::SceneHold> = None;
++        let mut root_use: Option<dirty::SceneUse> = None;
++        let mut plan: Vec<Option<(usize, Reserve)>> = vec![None; dirs.len()];
++        // Re-admissions of later rungs stay INSIDE the reservation: limit =
++        // reserved bytes, nothing retained (the reservation already counts it).
++        let mut budget: Option<Budget> = None;
++        let budgeted = cfg.budget_mib != 0;
++        if budgeted {
++            let limit = u64::from(cfg.budget_mib) << 20;
++            for _ in 0..3 {
++                let observed = LIVE_BYTES.load(Ordering::Acquire);
++                let b = Budget { limit, stream: bytes as u64, share: cfg.share, retained_old: observed };
++                let pl = admit_pair(&dirs, &cfg, total, b);
++                if pl.iter().all(Option::is_none) {
++                    break; // nothing admissible: A
++                }
++                // Net new peak of this scene: both planned directions, the shared
++                // workspace once, the build-time point stream; never `observed`.
++                let Ok(want) = upload::pair_total(&split_of(&pl, DAY), &split_of(&pl, DUSK), cfg.share, bytes as u64, 0) else {
++                    break;
++                };
++                if let Some((h, u)) = dirty::SceneHold::reserve(&LIVE_BYTES, observed, want, limit) {
++                    hold = Some(h);
++                    root_use = Some(u);
++                    plan = pl;
++                    budget = Some(Budget { limit: want, stream: bytes as u64, share: cfg.share, retained_old: 0 });
++                    break;
++                }
++                // CAS lost: another scene reserved meanwhile; re-admit with the new value.
++            }
++            if hold.is_none() {
++                eprintln!("SkyArc 07 budget not reserved: original hardware RT for this scene");
++            }
++        }
+         // What each direction holds once built (for the other's re-admission).
+         let mut held: Vec<Option<Reserve>> = vec![None; dirs.len()];
+-        let mut admitted_total = 0u64;
+         for (k, &(period, sun)) in dirs.iter().enumerate() {
+             let time = if period == DAY { TimeOfDay::Day } else { TimeOfDay::Dusk };
+             let admit = match budget {
++                None if budgeted => {
++                    eprintln!("SkyArc 07 {time:?} not admitted under the budget: original hardware RT");
++                    continue;
++                }
+                 None => None,
+                 Some(b) => {
+                     let Some((start, first)) = plan.get(k).copied().flatten() else {
+                         eprintln!("SkyArc 07 {time:?} not admitted under the budget: original hardware RT");
+                         continue;
+                     };
+-                    // The other direction: held if already built, else its plan
+-                    // (the current direction is built first, so it reserves next
+-                    // to the other's planned recipe; the other then must fit
+-                    // beside what the current really holds).
++                    // The other direction: held if already built, else its plan.
+                     let j = 1 - k.min(1);
+                     let built = held.get(j).copied().flatten();
+                     let other = if dirs.len() < 2 { None } else { built.or(plan.get(j).copied().flatten().map(|(_, r)| r)) };
+@@ -468,9 +511,7 @@
+             };
+             let start = std::time::Instant::now();
+             match build_pair(d, tris, period, sun, snapshot, stamp, &cfg, shared.clone(), admit) {
+-                // R13 C02 init_decision: the initialisation uses the frame-start
+-                // scene rule; a pair built over mixed generations is never kept.
+-                // R14: plain match arm, no by-move binding inside a guard.
++                // R13 C02 init_decision; R14 plain arm (no by-move guard).
+                 Ok((mut p, reserve)) => {
+                     if admit07::init_decision(&scene_stamps(&p.frame)).committable() {
+                         eprintln!(
+@@ -486,29 +527,41 @@
+                         eprintln!("SkyArc 07 {time:?} table dropped: init_decision NoCommit (mixed generations), original hardware RT");
+                     }
+                 }
+-                // R16: a failed direction only drops itself; the other keeps its
+-                // admission (the current direction is never given up for it).
++                // A failed direction only drops itself; the current one keeps its admission.
+                 Err(e) => eprintln!("SkyArc 07 {time:?} table unavailable, original hardware RT: {e}"),
+             }
+         }
+-        // R16: charge this Slot's admitted pair total to later builds until Drop.
+-        if let Some(b) = budget {
+-            let d_split = |p: u32| dirs.iter().position(|x| x.0 == p).and_then(|k| held[k]).map(|r| r.held());
+-            let zero = upload::PeakSplit::default();
+-            if held.iter().any(Option::is_some) {
+-                admitted_total = upload::pair_total(
+-                    &d_split(DAY).unwrap_or(zero),
+-                    &d_split(DUSK).unwrap_or(zero),
+-                    b.share,
+-                    0, // the point stream belongs to the AS, not to this Slot
+-                    0,
+-                )
+-                .unwrap_or(u64::MAX);
+-                LIVE_BYTES.fetch_add(admitted_total.min(u64::MAX / 4), Ordering::AcqRel);
++        if let Some(mut h) = hold.take() {
++            if pairs.is_empty() {
++                // Nothing built: release the token first, then seal with no
++                // frames; S6 refunds only after every SceneUse is gone.
++                drop(root_use.take());
++                if !h.seal(0, 0) || !h.release() {
++                    lock_held().push(OldScene { hold: h, inflight: VecDeque::new() });
++                }
++            } else {
++                // Build-time temporaries and the point stream are out of this
++                // scene's held peak now; one positive shrink, before any
++                // SceneUse is cloned out (no frame registered, no job started).
++                let held_split = |p: u32| {
++                    dirs.iter().position(|x| x.0 == p).and_then(|k| held[k]).map(|r| r.held()).unwrap_or(zero)
++                };
++                if let Ok(actual) = upload::pair_total(&held_split(DAY), &held_split(DUSK), cfg.share, 0, 0) {
++                    if actual > 0 && actual < h.bytes() && !h.shrink_to(actual) {
++                        eprintln!("SkyArc 07 budget shrink refused; full reservation kept");
++                    }
++                }
++                hold = Some(h);
+             }
+         }
++        // Every Pair carries a clone of the scene's SceneUse (synchronous holders
++        // are covered by the Slot root; clones cover rebuild jobs).
++        for p in &mut pairs {
++            p.scene_use = root_use.clone();
++        }
+         let mut slot = empty(pairs, Some(stamp));
+-        slot.charged = admitted_total.min(u64::MAX / 4);
++        slot.hold = hold;
++        slot.scene_use = root_use;
+         slot
+     }
+ 
+@@ -861,28 +914,27 @@
+         }
+         release(s);
+         s.current = None;
+-        // R17 (S6 R17 SceneHold): the budget is NOT refunded here. Frames still
+-        // in flight keep DIR/POOL alive through Metal; the charge moves, with the
+-        // remaining command-buffer handles, into the old-scene escrow and is
+-        // refunded only after every serial has a GPU completion receipt
+-        // (Completed / Error, or an explicit abandon recorded before this drop).
+-        if self.charged != 0 {
++        // R18 (S6 SceneHold): take the hold, seal it with the frame range still
++        // owed, and escrow it with the remaining command buffers. The root
++        // SceneUse is NOT taken: it is the Slot's last field and drops after
++        // `inner` (pairs, Solars); pair clones and rebuild jobs hold theirs.
++        // S6 refunds only when every serial has a GPU receipt AND every
++        // SceneUse is gone. Seal refused ⇒ the charge stays (never refunded).
++        if let Some(mut hold) = self.hold.take() {
+             let last = s.serial;
+             let completed = s.inflight.front().map_or(last, |e| e.0.saturating_sub(1));
+-            match dirty::SceneHold::detach(&mut self.charged, last, completed) {
+-                Some(hold) => {
+-                    let inflight = std::mem::take(&mut s.inflight);
+-                    lock_held().push(OldScene { hold, inflight });
+-                }
+-                // detach refused: the charge stays where it is (never subtracted
+-                // without a receipt); it remains in LIVE_BYTES for good.
+-                None => eprintln!("SkyArc 07 scene hold refused; budget charge {} kept", self.charged),
++            if hold.seal(last, completed) {
++                let inflight = std::mem::take(&mut s.inflight);
++                lock_held().push(OldScene { hold, inflight });
++            } else {
++                eprintln!("SkyArc 07 scene hold seal refused; budget kept ({} B)", hold.bytes());
++                std::mem::forget(hold);
+             }
+         }
+     }
+ }
+ 
+-/// R17: one dropped Slot's escrowed budget and its not-yet-retired frames.
++/// R17/R18: one dropped Slot's sealed budget hold and its not-yet-retired frames.
+ struct OldScene {
+     hold: dirty::SceneHold,
+     /// (serial, buffer, no_commit); None = explicitly abandoned before drop.
+@@ -898,12 +950,12 @@
+     HELD.lock().unwrap_or_else(|e| e.into_inner())
+ }
+ 
+-/// R17: retire escrowed old scenes. Front entries only, in order: a GPU
++/// R18: retire escrowed old scenes. Front entries only, in order: a GPU
+ /// receipt (Completed / Error) or an explicit pre-drop abandon (None) lets
+ /// `complete_next(serial)` advance; a never-committed, never-abandoned entry
+-/// stops that scene forever (charge kept, conservative). When every serial is
+-/// in, the Solars are gone (dropped with the Slot) and Metal has finished with
+-/// the buffers, so `release(&LIVE_BYTES, true)` — the ONLY refund — runs.
++/// stops that scene (charge kept). When the queue is empty and S6 says
++/// `ready()` (sealed, contiguous to `last`, every SceneUse gone) `release()`
++/// — the ONLY refund — runs; a refusal keeps the entry.
+ fn settle_held() {
+     let mut held = lock_held();
+     held.retain_mut(|o| {
+@@ -917,11 +969,7 @@
+             }
+             o.inflight.pop_front();
+         }
+-        if o.inflight.is_empty() && o.hold.ready() {
+-            // Released ⇒ drop the escrow entry; refused ⇒ keep it (no refund).
+-            return !o.hold.release(&LIVE_BYTES, true);
+-        }
+-        true
++        !(o.inflight.is_empty() && o.hold.ready() && o.hold.release())
+     });
+ }
+ 
+@@ -1024,14 +1072,18 @@
+         let _ = p.tracker.abort(plan.ticket());
+         return Err("S6 issued a local grant; 218 re-activation is whole-build only".into());
+     }
+-    let solar = p.solar.clone();
++    // R18 (S6): the job carries ONE struct, resource first and the SceneUse
++    // last, so the scene's use token is the last thing this thread drops
++    // (also on failure / panic unwinding).
++    let carry = RebuildCarry { solar: p.solar.clone(), scene_use: p.scene_use.clone() };
+     let schedule = p.schedule;
+     let job_plan = plan.clone();
+     let spawned = std::thread::Builder::new().name("solar07-rebuild".into()).spawn(move || {
++        let carry = carry; // capture the struct whole (edition-2021 closures split fields)
+         let ticket = req.ticket().clone();
+         let live: Live = Arc::new(move || ticket.live());
+         let scope = req.coarse().map_or(Scope::All, Scope::Coarse);
+-        let cell: &Mutex<Solar<Mem, Key>> = &solar;
++        let cell: &Mutex<Solar<Mem, Key>> = &carry.solar;
+         let direct_plan = job_plan.clone();
+         job_plan.with_rebuilt_points(stamp, || source(), |tris| match backend {
+             Backend::Whole => {
+@@ -1783,5 +1835,6 @@
+         selector: admit07::Selector07::new(),
+         built_for: None,
+         canon: c,
++        scene_use: None, // set by Slot::build after the reservation is final
+     })
+ }

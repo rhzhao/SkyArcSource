@@ -1,0 +1,105 @@
+# LOD-01 experiment, not adopted: shadow rays that ignore the receiver's own source mesh
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/work/f231/graphics/src/apple/lighting.wgsl	2026-12-18 18:27:27
++++ /Volumes/SkyArcStorage/Diagnostics/LOD/01/work/lod/graphics/src/apple/lighting.wgsl	2026-12-21 15:30:39
+@@ -53,10 +53,20 @@
+  if shadow {
+     // town_sun only needs the closest distance in its outer fade band.
+     // A miss or ANY opaque hit in the inner 84% resolves the query.
+-    let first=nativeAny(p,ray,limit,.58);
++    // LOD-01: optics.x is 1 plus the drawn mesh error per metre of distance.
++    // Within that error a surface met from behind is the receiver's own
++    // source and is skipped (negative bias). Beyond it everything blocks.
++    var bias=.58;
++    let slack=(g.optics.x-1.)*distance(p,g.eye.xyz+g.origin.xyz);
++    if slack>bias {
++       let near=nativeAny(p,ray,slack,-bias);
++       if near.y>=0.{return CityHit(near.x,vec3f(0.),vec4f(0.));}
++       bias=slack;
++    }
++    let first=nativeAny(p,ray,limit,bias);
+     if first.y<0.{return miss;}
+     if first.x<=.84*limit{return CityHit(first.x,vec3f(0.),vec4f(0.));}
+-    let closest=nativeHit(p,ray,limit,.58);
++    let closest=nativeHit(p,ray,limit,bias);
+     return CityHit(closest.x,vec3f(0.),vec4f(0.));
+  }
+  let h=reflectedHit(p,ray,limit,.11);
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/work/f231/graphics/src/apple/intersection.metal	2026-12-17 10:50:30
++++ /Volumes/SkyArcStorage/Diagnostics/LOD/01/work/lod/graphics/src/apple/intersection.metal	2026-12-21 15:29:10
+@@ -2,9 +2,13 @@
+     ray r;
+     r.origin = rayStart;
+     r.direction = rayVector;
+-    r.min_distance = rayBias;
+-    r.max_distance = metal::max(rayBound, rayBias + 0.001f);
++    r.min_distance = metal::abs(rayBias);
++    r.max_distance = metal::max(rayBound, metal::abs(rayBias) + 0.001f);
+     intersector<triangle_data> tracer;
++    if (rayBias < 0.0f) {
++        tracer.set_triangle_front_facing_winding(metal::winding::clockwise);
++        tracer.set_triangle_cull_mode(triangle_cull_mode::back);
++    }
+     auto hit = tracer.intersect(r, nativeScene);
+     if (hit.type == intersection_type::none) return metal::float2(rayBound, -1.0f);
+     return metal::float2(hit.distance, float(hit.primitive_id));
+--- /Volumes/SkyArcStorage/Diagnostics/LOD/01/work/lod/graphics/src/apple/scene.rs	2026-12-21 15:32:45
++++ tmp/exp/scene-with-experiment.rs	2026-12-21 15:32:22
+@@ -878,6 +878,18 @@
+         &self.shadow
+     }
+     fn bind(&self, e: &Encoder, u: &Uniforms, targets: &Targets) {
++        #[cfg(all(test,target_os="macos"))]
++        {
++            let mut u = *u;
++            // Zero, hence the shipping value, unless simplified meshes are drawn.
++            if u.optics[0] == 1. {
++                let mirror = u.origin[3] > 0.5;
++                let size = if mirror { mirror_size(targets.size) } else { targets.size };
++                u.optics[0] += super::lod01::ray_slack(&Mat4::from_cols_array(&u.vp), size, mirror);
++            }
++            send(e, &u);
++        }
++        #[cfg(not(all(test,target_os="macos")))]
+         send(e, u);
+         let gp=targets.gp219.as_ref().filter(|x| x.requested.get());
+         let samples=self.inputs.gp219_bind(e,gp.is_some());
+--- /Volumes/SkyArcStorage/Diagnostics/LOD/01/work/lod/graphics/src/apple/lod01.rs	2026-12-21 15:32:22
++++ tmp/exp/lod01-with-experiment.rs	2026-12-21 15:32:22
+@@ -233,6 +233,16 @@
+ thread_local! {
+     static STATE: RefCell<State> = RefCell::default();
+     static RAYS: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
++}
++thread_local! {
++    /// Control arm: shadow rays meet both sides of every face.
++    static SHIPPING_RAYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++/// An arm is a mode, followed by "s" for the shipping shadow rays.
++fn arm(name: &str) {
++    let short = name.strip_suffix('s').filter(|n| n.parse::<f32>().is_ok() || n.starts_with('g'));
++    SHIPPING_RAYS.set(short.is_some());
++    set(Mode::parse(short.unwrap_or(name)));
+ }
+ fn set(mode: Mode) {
+     STATE.with(|s| {
+@@ -341,6 +351,20 @@
+         STATE.with(|s| s.borrow_mut().tally[usize::from(mirror)].triangles += u64::from(triangles));
+     }
+     pass
++}
++/// Rays meet the source meshes, the picture shows simplified ones. A drawn wall
++/// may lie behind its own source by the error allowed at its distance and would
++/// then stand in its own shadow. Such a ray leaves the source through the back
++/// of a face, a real blocker is entered through its front. So shadow rays skip
++/// backs over that first stretch. Metres per metre of distance, added to
++/// `optics.x`. The factor covers slanted light.
++pub(super) fn ray_slack(vp: &Mat4, size: [u32; 2], mirror: bool) -> f32 {
++    if SHIPPING_RAYS.get() {
++        return 0.;
++    }
++    let (Mode::Lod(a, b) | Mode::Gpu(a, b)) = mode() else { return 0. };
++    let tau = if mirror { b } else { a };
++    if tau > 0. { 2. / gpu::gain(vp, size, tau) } else { 0. }
+ }
+ pub(super) fn ray_trial() -> bool {
+     RAYS.get().is_some()

@@ -1,0 +1,26 @@
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/apple/trace.rs:277:
+             let Some(v) = corners(m, tri) else { continue };
+             let tier = trace_tier(class, self.cap, &v[0]);
+             #[cfg(all(test, target_os = "macos"))]
+-            let tier = if extra { fine_tier(class, tier, &v[0]) } else { tier };
++            let tier = if extra {
++                fine_tier(class, tier, &v[0])
++            } else {
++                tier
++            };
+             let class = tier;
+             if class >= self.open {
+                 continue;
+Diff in /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/apple/trace.rs:546:
+             let mut cells = vec![0u32; side * side];
+             for store in &self.classes {
+                 for t in store.points.chunks_exact(3) {
+-                    let c = crate::world::revision::census_cell(Vec3::from(t[0]), Vec3::from(t[1]), Vec3::from(t[2]));
++                    let c = crate::world::revision::census_cell(
++                        Vec3::from(t[0]),
++                        Vec3::from(t[1]),
++                        Vec3::from(t[2]),
++                    );
+                     cells[c as usize] += 1;
+                 }
+             }

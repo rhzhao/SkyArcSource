@@ -1,0 +1,124 @@
+def q20(values):
+    """Linear empirical quantile on all six independent controls per block."""
+    seq = sorted(values)
+    if not seq or any(not finite(v) or not v for v in seq):
+        return None
+    i, fraction = divmod(len(seq) - 1, 5)
+    return seq[i] if not fraction else seq[i] + (seq[i + 1] - seq[i]) * fraction / 5
+
+
+def kendall_ordinal(values):
+    """Kendall tau-b against the (strictly ordered) dispatch ordinal."""
+    signs = [(y > x) - (y < x) for x, y in combinations(values, 2)]
+    non_ties = sum(abs(s) for s in signs)
+    return sum(signs) / math.sqrt(len(signs) * non_ties) if non_ties else None
+
+
+def bracket_step(bracket):
+    # Normalize the two kinds of work separately. Only fit homogeneous
+    # relative deviations. No duration or control in the source is changed.
+    work = [s["gpu_ms"] for s in bracket if s["role"] == "sample"]
+    ref = [s["gpu_ms"] for s in bracket if s["role"] != "sample"]
+    centers = {True: math.log(median(work)), False: math.log(median(ref))}
+    values = [math.log(s["gpu_ms"]) - centers[s["role"] == "sample"] for s in bracket]
+
+    def sse(part):
+        avg = math.fsum(part) / len(part)
+        return math.fsum((x - avg) ** 2 for x in part)
+
+    # Select the minimum once, independently of the gaps. Do not move the
+    # split to a less optimal timestamp until it happens to match a gap.
+    fits = sorted((sse(values[:i]) + sse(values[i:]), i) for i in range(2, len(values) - 1))
+    score, k = fits[0]
+    if math.isclose(score, fits[1][0], rel_tol=1e-12, abs_tol=1e-15):
+        return None
+    gap = bracket[k]["_gap"]
+    change = median(values[k:]) - median(values[:k])
+    if gap is None or gap <= 5 or abs(change) + 1e-14 < math.log(1.25):
+        return None
+    return dict(command=bracket[k]["_id"], role=bracket[k]["role"],
+                ordinal=bracket[k]["ordinal"], gap_ms=gap, log_shift=change)
+
+
+def signature_v4(block, group, anchor, prior_slow):
+    """Observational labels only. Do not replace v3 classifications or warnings."""
+    diag = dict(drift_signature_v4=[], step_command=None, step=None, regime_coherence=None,
+                kendall_tau_b=None, prior_slow=prior_slow, reason=None, log_work_ratio=None,
+                log_control_ratio=None)
+    if block["thermal"] or block["run_thermal_drift"]:
+        diag["reason"] = "thermal_change"
+    elif not block["writes_drift"]:
+        diag["reason"] = "no_control_drift"
+    elif block["pstate_unsettled"]:
+        diag["reason"] = "unsettled_guard"
+    elif anchor is None or block["incomplete"] or block["bracket_max_gap_ms"] is None:
+        diag["reason"] = "incomplete_reference"
+    if diag["reason"]:
+        return diag
+    bracket = [s for s in group if s["role"] in ("before", "sample", "check", "after")]
+    if (not all(finite(s["gpu_ms"]) and s["gpu_ms"] > 0 for s in bracket)
+            or not all(y["_id"] == x["_id"] + 1 and finite(y["_gap"])
+                       for x, y in zip(bracket, bracket[1:]))):
+        diag["reason"] = "missing_or_discontinuous"
+        return diag
+    a, b = block["before_ms"], block["after_ms"]
+    labels = diag["drift_signature_v4"]
+    gap = block["pre_warmup_gap_ms"]
+    if a >= 1.8 * anchor and b <= 1.35 * anchor and (prior_slow or (gap is not None and gap > 5)):
+        labels.append("carryover_recovery")
+    work = [s["gpu_ms"] for s in bracket if s["role"] == "sample" and s["valid"]]
+    if len(work) < 4 or len(work) % 2 or len(bracket) != len(work) + 6:
+        diag["reason"] = "no_complete_measured_series"
+        return diag
+    step = bracket_step(bracket)
+    if step is not None:
+        labels.append("intra_bracket_step")
+        diag.update(step=step, step_command=step["command"])
+    tau = kendall_ordinal(work)
+    if tau is not None and abs(tau) >= .60 and (b - a) * tau > 0:
+        labels.append("subtier_trend_kendall")
+    half = len(work) // 2
+    work_log = math.log(median(work[half:])) - math.log(median(work[:half]))
+    ctrl_log = math.log(b) - math.log(a)
+    same = work_log * ctrl_log > 0 and abs(work_log - ctrl_log) <= .25
+    diag.update(kendall_tau_b=tau, log_work_ratio=work_log, log_control_ratio=ctrl_log,
+                regime_coherence="global_power_or_clock_signature" if same else "workload_divergent_shift")
+    return diag
+
+
+def diagnose_v4(out, items):
+    """Run-local, additive analysis, invoked only after the original validator."""
+    modern = out["drift_version"] == 3
+    background = dict(version=4, frequency="unknown", fps_adjusted=False,
+                      sample_selection=False, q20_reference_ms=None, controls=0,
+                      command_source="recorded" if modern else "inferred_after_blas",
+                      scope="serial meter only, descriptive evidence, no hardware attribution")
+    out["drift_diag"] = background
+    if out["status"] != "passed":
+        background.update(reason="outcome_only", command_source=None)
+        return
+    first = 3 if out["mode"] == "full" else 2
+    if out["submitted"] != len(items) + first - 1:
+        background.update(reason="unverified_order", command_source=None)
+        return
+    controls, groups = [], {}
+    for number, s in enumerate(items, first):
+        if s["role"] == "reference_warmup":
+            continue
+        key = s["block"], s["block_n"]
+        groups.setdefault(key, []).append(dict(s, _id=s.get("command", number)))
+        if s["role"] in ("before", "after"):
+            controls.append(s["gpu_ms"])
+    anchor = q20(controls)
+    background.update(q20_reference_ms=anchor, controls=len(controls))
+    previous = None
+    for block in out["blocks"]:
+        group = groups[block["test"], block["n"]]
+        linked = (previous is not None and group[0]["_gap"] is not None
+                  and not block["settle_count"] and group[0]["_id"] == previous[0] + 1)
+        block["drift_diag"] = signature_v4(block, group, anchor, previous[1] if linked else None)
+        usable = (anchor is not None and not block["thermal"] and not block["run_thermal_drift"]
+                  and not block["pstate_unsettled"] and block["bracket_max_gap_ms"] is not None)
+        previous = (group[-1]["_id"], block["after_ms"] >= 1.8 * anchor) if usable else None
+
+

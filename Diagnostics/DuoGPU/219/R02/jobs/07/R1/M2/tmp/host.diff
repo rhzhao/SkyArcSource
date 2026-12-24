@@ -1,0 +1,129 @@
+--- ../../../../baseline/src218/graphics/src/apple/pipeline.rs	2026-12-19 20:07:37
++++ tmp/work/clone/graphics/src/apple/pipeline.rs	2026-12-20 02:19:50
+@@ -158,11 +158,21 @@
+ impl Programs {
+     pub fn new(d: &DeviceRef, rt: bool) -> Result<Self, String> {
+         let src = if rt {
+-            if super::lab218::arm().terrain() { include_str!("bench218/hardware.metal") } else { include_str!(concat!(env!("OUT_DIR"), "/hardware.metal")) }
++            if super::lab218::arm().terrain() { include_str!("bench218/hardware.metal") } else { super::solar219::pick(super::solar219::Lib::Hardware, include_str!("bench219/S07/hardware.metal"), include_str!(concat!(env!("OUT_DIR"), "/hardware.metal"))) }
+         } else {
+             include_str!(concat!(env!("OUT_DIR"), "/apple.metal"))
+         };
+-        Self::compile(d, rt, src)
++        Self::compile_s07(d, rt, super::solar219::Lib::Hardware, src, if rt && !super::lab218::arm().terrain() { include_str!(concat!(env!("OUT_DIR"), "/hardware.metal")) } else { src })
++    }
++    /// 07/M2: a variant that fails to compile falls back to the original library.
++    fn compile_s07(d: &DeviceRef, rt: bool, lib: super::solar219::Lib, src: &'static str, original: &'static str) -> Result<Self, String> {
++        Self::compile(d, rt, src).or_else(|e| {
++            if std::ptr::eq(src, original) {
++                return Err(e);
++            }
++            super::solar219::compile_failed(lib, &e);
++            Self::compile(d, rt, original)
++        })
+     }
+ 
+     #[cfg(all(test, target_os = "macos"))]
+@@ -172,11 +182,11 @@
+     }
+ 
+     pub(super) fn clear_dusk(d: &DeviceRef) -> Result<Self, String> {
+-        Self::compile(d, true, if super::lab218::arm().terrain() { include_str!("bench218/clear_dusk.metal") } else { include_str!(concat!(env!("OUT_DIR"), "/clear_dusk.metal")) })
++        Self::compile_s07(d, true, super::solar219::Lib::ClearDusk, if super::lab218::arm().terrain() { include_str!("bench218/clear_dusk.metal") } else { super::solar219::pick(super::solar219::Lib::ClearDusk, include_str!("bench219/S07/clear_dusk.metal"), include_str!(concat!(env!("OUT_DIR"), "/clear_dusk.metal"))) }, include_str!(concat!(env!("OUT_DIR"), "/clear_dusk.metal")))
+     }
+ 
+     pub(super) fn daylight(d: &DeviceRef) -> Result<Self, String> {
+-        Self::compile(d, true, if super::lab218::arm().terrain() { include_str!("bench218/daylight.metal") } else { include_str!(concat!(env!("OUT_DIR"), "/daylight.metal")) })
++        Self::compile_s07(d, true, super::solar219::Lib::Daylight, if super::lab218::arm().terrain() { include_str!("bench218/daylight.metal") } else { super::solar219::pick(super::solar219::Lib::Daylight, include_str!("bench219/S07/daylight.metal"), include_str!(concat!(env!("OUT_DIR"), "/daylight.metal"))) }, include_str!(concat!(env!("OUT_DIR"), "/daylight.metal")))
+     }
+ 
+     #[cfg(any(target_os = "ios", test))]
+--- ../../../../baseline/src218/graphics/src/apple/scene.rs	2026-12-19 20:31:07
++++ tmp/work/clone/graphics/src/apple/scene.rs	2026-12-20 02:19:50
+@@ -595,6 +595,7 @@
+                 })
+             })
+             .collect::<Result<Vec<_>, _>>()?;
++        super::solar219::loader_mask(trace.as_ref().map_or(0, |t| t.s07_mask()));
+         let raster = Programs::new(d, false)?;
+         let rt = trace
+             .map(|trace| Programs::new(d, true).map(|pipes| (pipes, trace)))
+@@ -655,6 +656,7 @@
+                 }
+             }
+         });
++        super::solar219::loader_mask(0);
+         let sampler = SamplerDescriptor::new();
+         sampler.set_min_filter(MTLSamplerMinMagFilter::Linear);
+         sampler.set_mag_filter(MTLSamplerMinMagFilter::Linear);
+@@ -772,6 +774,9 @@
+     }
+     fn bind_rays(&self, e: &Encoder, u: &Uniforms) {
+         let mut sizes = [self.block_count as u32 * 16, 0, 0];
++        if let Some((_, accel)) = self.rt.as_ref() {
++            accel.bind_s07(e, &u.sun);
++        }
+         if let Some((_, accel)) = self.rt.as_ref().filter(|_| u.optics[0] > 0.5) {
+             let quad = u.flap[3] > 0.5;
+             // The per-type seat is in these uniforms (Arc49 z = -6.0,
+--- ../../../../baseline/src218/graphics/src/apple/mod.rs	2026-12-19 20:23:03
++++ tmp/work/clone/graphics/src/apple/mod.rs	2026-12-20 02:19:50
+@@ -22,6 +22,7 @@
+ mod route;
+ mod scene;
+ mod stages;
++mod solar219;
+ mod trace;
+ mod trial;
+ mod ui;
+@@ -295,6 +296,7 @@
+         };
+         let trial = trial::Trial::new(&args);
+         lab218::init(&args, trial.is_some());
++        solar219::init(&args, lab218::arm() == lab218::Arm::A);
+         let drone = trial.is_none() && args.iter().any(|s| s == "--drone");
+         let arc49 = cfg!(feature = "arc49") && !drone && trial.as_ref().map_or_else(
+             || args.iter().any(|s| s == "--arc49"), |t| t.inspecting_arc49());
+--- ../../../../baseline/src218/graphics/src/apple/trace.rs	2026-12-19 13:13:07
++++ tmp/work/clone/graphics/src/apple/trace.rs	2026-12-20 02:19:50
+@@ -100,6 +100,8 @@
+ }
+ 
+ pub(super) struct Trace {
++    // 07/M2: DIR/POOL pair built from this AS input, same generation.
++    s07: super::solar219::Slot,
+     rays: Rays,
+     terrain: Rays,
+     surfaces: Buffer,
+@@ -205,6 +207,13 @@
+         plane.rays.bind(enc, 6);
+         enc.set_fragment_buffer(7, Some(&plane.paint), 0);
+     }
++    /// 07/M2 slots 8/9/10, bound with the AS so every pass shares one snapshot.
++    pub(super) fn bind_s07(&self, enc: &RenderCommandEncoderRef, sun: &[f32; 4]) {
++        self.s07.bind(enc, sun);
++    }
++    pub(super) fn s07_mask(&self) -> u32 {
++        self.s07.mask()
++    }
+     pub fn triangles(&self) -> usize {
+         self.rays.triangles() + self.terrain.triangles()
+     }
+@@ -535,6 +544,9 @@
+                 .each_mut()
+                 .map(|v| std::mem::take(&mut v.points)),
+         )?;
++        // 07/M2: same immutable points and primitive order as the city AS, read
++        // before any GPU user. Any failure leaves no pair and the original RT.
++        let s07 = super::solar219::Slot::build(d, &points, total);
+         let rays = Rays::build_buffer(d, q, gate, points, total)?;
+         let surfaces = concatenate(d, total, self.classes.map(|v| v.surfaces))?;
+         let terrain = if self.cap >= 7_500_000 {
+@@ -557,6 +569,7 @@
+             .collect::<Result<Vec<_>, _>>()?;
+         let drone = Vehicle::new(d, q, gate, drone)?;
+         Ok(Trace {
++            s07,
+             rays,
+             terrain,
+             surfaces,

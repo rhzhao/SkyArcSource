@@ -1,0 +1,2 @@
+#[allow(private_interfaces)]mod cpu{include!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/D1/r3/scan.rs"); include!("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/D1/r5/full5.rs");}
+fn main(){cpu::run()}

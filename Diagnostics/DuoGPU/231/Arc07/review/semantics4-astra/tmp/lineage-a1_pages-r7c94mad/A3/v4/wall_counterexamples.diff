@@ -1,0 +1,114 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/A3/v3/wall_counterexamples.py	2026-12-21 02:42:16
++++ /Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/A3/v4/wall_counterexamples.py	2026-12-21 02:57:01
+@@ -30,8 +30,10 @@
+ import hashlib
+ import json
+ import math
++import os
+ import pathlib
+ import struct
++import sys
+ from dataclasses import dataclass, asdict, replace
+ from typing import Any
+ 
+@@ -956,13 +958,63 @@
+     }
+ 
+     return results
++
++
++def _guard_output_dir(out_dir: pathlib.Path, *, allow_author_in_v4: bool, target_files: tuple[str, ...]) -> None:
++    """Reject writing inside A3_ROOT (including APFS case-insensitive & symlink aliases) or overwriting existing outputs."""
++    a3_roots = {
++        os.path.realpath(str(JOBS_DIR / "A3")),
++        os.path.realpath(str(pathlib.Path(__file__).resolve().parent.parent)),
++    }
++    v4_dir = os.path.realpath(str(pathlib.Path(__file__).resolve().parent))
++    out_raw = os.path.abspath(str(out_dir))
++    out_real = os.path.realpath(out_raw)
++
++    def _same_or_under(cand: str, base: str) -> bool:
++        cur = cand
++        seen = set()
++        while cur and cur not in seen:
++            seen.add(cur)
++            if os.path.exists(cur):
++                try:
++                    if os.path.samefile(cur, base):
++                        return True
++                except OSError:
++                    pass
++            parent = os.path.dirname(cur)
++            if parent == cur:
++                break
++            cur = parent
++        c_cf, b_cf = cand.casefold(), base.casefold()
++        return c_cf == b_cf or c_cf.startswith(b_cf + os.sep)
++
++    in_a3 = any(_same_or_under(out_raw, r) or _same_or_under(out_real, r) for r in a3_roots)
++    if allow_author_in_v4:
++        if not (os.path.exists(out_real) and os.path.samefile(out_real, v4_dir)):
++            sys.stderr.write(f"ERROR: --author-build-in-v4 only allowed for exact {v4_dir}\n")
++            sys.exit(2)
++        return
++
++    if in_a3:
++        sys.stderr.write(f"ERROR: --out-dir must be OUTSIDE {sorted(a3_roots)} (case/symlink/ancestor rejected before mkdir)\n")
++        sys.exit(2)
++    for fname in target_files:
++        if os.path.lexists(os.path.join(out_real, fname)):
++            sys.stderr.write(f"ERROR: refusing to overwrite existing output {os.path.join(out_real, fname)}\n")
++            sys.exit(2)
+ 
+ 
+ def main() -> None:
+     ap = argparse.ArgumentParser()
+     ap.add_argument("--out-dir", type=pathlib.Path, required=True)
++    ap.add_argument("--author-build-in-v4", action="store_true", help="Internal author-only build flag for D/jobs/A3/v4")
+     args = ap.parse_args()
+     out_dir: pathlib.Path = args.out_dir
++    _guard_output_dir(
++        out_dir,
++        allow_author_in_v4=args.author_build_in_v4,
++        target_files=("wall27_counterexamples.csv", "wall27_summary.json"),
++    )
+     out_dir.mkdir(parents=True, exist_ok=True)
+ 
+     shader_check = verify_frozen_shaders()
+@@ -1063,17 +1115,17 @@
+         "m_fade_metal_far_45": eval_facade_wall_case(f32(45.0), tex, fp=f32(0.12)),
+         "m_fade_louver_far_42": eval_facade_wall_case(f32(42.0), tex, fp=f32(0.12)),
+     }
+-    expected_e2_r_hex = {
+-        "m_stagger40_x_face": "3f3194f8",
+-        "m_floor_projection_flat": "3f2abd92",
+-        "m_x_facing_38": "3ec253e5",
+-        "m_metal_flat_roof_45": "3e572d53",
+-        "m_fade_metal_far_45": "3eba21d5",
+-        "m_fade_louver_far_42": "3f207ce8",
++    expected_e2_rgb_hex = {
++        "m_stagger40_x_face": "3f3194f8,3f1aab0a,3f03c11b",
++        "m_floor_projection_flat": "3f2abd92,3f14b5a0,3efd5b5d",
++        "m_x_facing_38": "3ec253e5,3ea940d0,3e902dbb",
++        "m_metal_flat_roof_45": "3e572d53,3e45c4ad,3e2eba2e",
++        "m_fade_metal_far_45": "3eba21d5,3eab12c0,3e972471",
++        "m_fade_louver_far_42": "3f207ce8,3f0bc7a1,3eee24b3",
+     }
+-    for pname, exp_r in expected_e2_r_hex.items():
+-        got_r = e2_6_probes[pname].result_hex.split(",")[0]
+-        assert got_r == exp_r, f"E2 probe {pname}: got R={got_r}, expected {exp_r}"
++    for pname, exp_rgb in expected_e2_rgb_hex.items():
++        got_rgb = e2_6_probes[pname].result_hex
++        assert got_rgb == exp_rgb, f"E2 probe {pname}: got RGB={got_rgb}, expected {exp_rgb}"
+ 
+     summary = {
+         "shader_pins": shader_check,
+@@ -1103,7 +1155,7 @@
+     }
+     (out_dir / "wall27_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
+ 
+-    print(f"[PASS] wall_counterexamples.py (v3): 27 cases -> {csv_path}")
++    print(f"[PASS] wall_counterexamples.py (v4): 27 cases -> {csv_path}")
+     print(f"  - wall comparator negative controls rejected: {len(wall_negatives)}/{len(wall_negatives)} (incl. 6 gates.py fixes + true single-fault wood/brick)")
+     print("  - downstream A1(44 unique pairs) / B2(3-hunk whitelist + extra-hunk neg) / C1(4 .metal whitelist) passed")
+ 

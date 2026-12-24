@@ -1,0 +1,10 @@
+                if t.finished(now) {
+                    if matches!(lab218::arm(), lab218::Arm::VS | lab218::Arm::VO) {
+                        let v1_ok = geometry::v219::finish();
+                        lab218::close_part("V1", v1_ok);
+                        eprintln!("V219 closed valid={v1_ok}");
+                    }
+                    self.trial = None;
+                    lab218::trial_closed(); // C03 R4: last statement after all finalizers
+                    self.action(Action::Home);
+                }

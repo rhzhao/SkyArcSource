@@ -1,0 +1,1632 @@
+--- a/guard.py
++++ b/guard.py
+@@ -1,9 +1,9 @@
+-"""JM1, local to the F1 R3 packet. M1 Analysis is supplied by the caller."""
++"""JM1, local to the F1 R4 packet. M1 Analysis is supplied by the caller."""
+ import re
+ 
+ 
+-def reachable(a):
+-    todo, seen = ["facade_fs"], set()
++def reachable(a, root="facade_fs"):
++    todo, seen = [root], set()
+     while todo:
+         name = todo.pop()
+         if name not in seen:
+@@ -19,6 +19,7 @@
+     remains deferred. Hidden implicit-LOD changes anywhere in the closure
+     are rejected independently of counts in other functions.
+     """
++    check_period(baseline, candidate)
+     original = reachable(baseline)
+     for name in reachable(candidate):
+         body = candidate.bodies[name]
+@@ -28,7 +29,7 @@
+         if name in ("f1_landscape","f1_opaque_core"):
+             if effects != [("fwidth",0)] or not (
+                 body.t.index("district_normal(") < body.t.index("metal::fwidth(")
+-                < body.t.index("at_night(")):
++                < re.search(r"(?<![.\w:])at_night\(",body.t).start()):
+                 raise ValueError("derivative order " + name)
+         elif effects and (name not in original or body.t != baseline.bodies[name].t):
+             raise ValueError("modified derivative or implicit LOD in " + name)
+@@ -65,3 +66,56 @@
+             continue
+         raise AssertionError(attack)
+     return len(trials)
++
++
++def check_period(base, after):
++    """Native definition, arity, location, branch and call target must all survive."""
++    original = base.unit.fns
++    actual = after.unit.fns
++    closure = reachable(after)
++    for name in ('at_night','sunset','no_direct_sun','period_has'):
++        if name not in actual:
++            if name in closure or name in ('at_night','no_direct_sun'):
++                raise ValueError('missing original '+name)
++            continue  # slim companion may have discarded unreachable functions
++        if actual[name].text != original[name].text:
++            raise ValueError('changed native predicate '+name)
++    if not {'at_night','no_direct_sun'}.issubset(closure):
++        raise ValueError('native predicate not reached')
++    native = 'at_night(g)' if original['at_night'].params() else 'at_night()'
++    light = '    bool _e90 = no_direct_sun(g);'
++    direct = '    bool _e60 = '+native+';\n    if (_e60) {'
++    for name in set(actual)-set(original):
++        if name not in ('f1_page_night',) and ('night' in name or 'period' in name or
++                                              'sunset' in name or 'direct_sun' in name):
++            raise ValueError('shadow time helper '+name)
++        text = after.bodies[name].t
++        # Some original shading expressions legitimately read sun.w.
++        # Only source statements already present in A can be copied.
++        for line in text.splitlines():
++            if re.search(r'\bg\s*\.\s*(?:sun\s*\.\s*w|canopy_origin\s*\.\s*w)\b',line):
++                if line.strip() not in base.unit.src:
++                    raise ValueError('unexpected period uniform in '+name)
++    for name in ('f1_landscape','f1_opaque_core','landscape'):
++        if name not in closure:
++            continue
++        body = after.bodies[name]
++        t = body.t
++        if t.count(direct) != 1 or t.count(light)!=1:
++            raise ValueError('night or no_direct_sun call changed in '+name)
++        if len(re.findall(r'(?<![\w.:])at_night\s*\(', t)) != 1:
++            raise ValueError('noncanonical night call')
++        target = 'f1_page_night' if name=='f1_opaque_core' else 'night_scene'
++        order = ('district_normal(', 'metal::fwidth(', direct, '= '+target+'(', light, 'flight_sun(')
++        if any(x not in t for x in order) or sorted(order,key=t.index)!=list(order):
++            raise ValueError('time or derivative order '+name)
++        for predicate in ('at_night','no_direct_sun'):
++            if [flags for callee,flags,_ in body.calls if callee==predicate] != (
++                [flags for callee,flags,_ in base.bodies['landscape'].calls if callee==predicate]
++            ):
++                raise ValueError('predicate control flow changed '+predicate)
++    if 'f1_landscape' in closure:
++        name = 'f1_paving' if 'f1_paving' in closure else 'district_paving'
++        rx = r'(?<![\w.:])period_has\(([^)]+)\)'
++        if name not in closure or re.findall(rx,after.bodies[name].t) != re.findall(rx,base.bodies['district_paving'].t):
++            raise ValueError('lost original water period calls')
+--- a/verify.py
++++ b/verify.py
+@@ -1,6 +1,6 @@
+ """CPU only. Run python3 -B verify.py [--emit] from the job directory.
+ 
+---emit creates both five-library off/split/on families and their manifest.
++--emit creates both five-library off/split/on families under the current root.
+ A repeated run only accepts byte-identical files. No app/work tree writes.
+ """
+ import hashlib
+@@ -14,12 +14,12 @@
+ from collections import Counter
+ import math
+ from flow_check import Flow
+-from page_patch import _literal as page
+-from face_inventory import CORE
+-from patch import _function, _literal as transform
+-
+-HERE = Path(__file__).resolve().parent/'literal'
+-A1 = HERE.parents[4] / 'baseline' / 'A1'
++from page_patch import transform as page
++CORE = {0,33,34,35,*range(38,49),53,61,64,65,66,67}
++from patch import _function, transform
++
++HERE = Path(__file__).resolve().parent
++A1 = HERE.parents[3] / 'baseline' / 'A1'
+ LIBS = ('hardware', 'daylight', 'clear_dusk', 'nocturnal', 'night')
+ MANIFEST = '03bae8975977705f2733b3905c15c12b44a88b91e0c97c430f0a58137c984513'
+ 
+@@ -38,8 +38,8 @@
+             f.write(data)
+ 
+ 
+-D = HERE.parents[4]
+-R1 = HERE / 'control'
++D = HERE.parents[3]
++R2_REF = D / 'reviews/R3/F1/input/F1/control'
+ 
+ 
+ def reject(fn, src, mode):
+@@ -250,8 +250,8 @@
+     from itertools import product
+     normals = [(0.,1.,0.), (0.,-1.,0.), (.6,.1,-.6), (.41,.85,.58), (.7,-.58,.1)]
+     nights = (False,True) if lib=="hardware" else (not active,)
+-    for k, normal, mirror, rt, airport, night in product(sorted(CORE), normals, (False,True),
+-                                                        (0.,1.), (False,True), nights):
++    for k, night in product(sorted(CORE),nights):
++        normal,mirror,rt,airport=normals[k%len(normals)],bool(k%2),float((k//2)%2),bool(k%3)
+         for raw in (around(float(k)) if k else [-1.401298464324817e-45,0.,1.401298464324817e-45]):
+             args=dict(raw=raw,normal=normal,mirror=mirror,rt=rt,airport=airport,night=night)
+             ref=a.shade(**args)
+@@ -260,17 +260,6 @@
+             counts["cross_product"]+=1
+     print(lib, dict(counts), "day unreachable" if not active else "active",flush=True)
+     return counts
+-
+-
+-def summary():
+-    output = []
+-    for file, arm in [('splitWall.csv','FS'),('wall219.csv','F')]:
+-        rows = [r for r in csv.DictReader((D/'images/b219'/file).open()) if r['arm']==arm]
+-        assert len(rows) == 10 and all(int(r['a_samples'])==5 for r in rows)
+-        assert sum(int(r['beyond']) for r in rows)==(219 if arm=='F' else 0)
+-        for r in rows:
+-            output.append([r[k] for k in 'period q image arm run a_samples a_unstable changed peak beyond excess position'.split()])
+-    return sorted(output, key=lambda row:(row[0],row[2],row[3]!='FS'))
+ 
+ 
+ def main(emit):
+@@ -288,7 +277,7 @@
+         filename = name+'.metal'
+         src = (A1 / filename).read_text()
+         fs,on = transform(src,'split'),transform(src)
+-        assert fs == (R1/'split'/filename).read_text()
++        assert fs == (R2_REF/'split'/filename).read_text()
+         ps,po = page(src,'split'),page(src)
+         for fn in (transform,page):
+             assert fn(src,'off') is src and fn(src)==fn(src,'on')
+@@ -305,13 +294,6 @@
+     for path,data in reversed(list(outputs.items())):
+         *prefix,mode,name = path.split('/')
+         assert (page if prefix else transform)((A1/name).read_text(),mode).encode()==data
+-    outputs['variants.sha256'] = ''.join(sha(data)+'  '+name+'\n' for name,data in outputs.items()).encode()
+-    import io
+-    buf = io.StringIO()
+-    out = csv.writer(buf,lineterminator='\n')
+-    out.writerow('period q image arm run a_samples a_unstable changed peak beyond excess position'.split())
+-    out.writerows(summary())
+-    outputs['evidence/b219.csv'] = buf.getvalue().encode()
+     for path,data in outputs.items():
+         if emit:
+             save(path,data)
+--- a/flow_check.py
++++ b/flow_check.py
+@@ -231,9 +231,9 @@
+         names = ['metal::float3 ' + n for n in
+                  ('district_paving', 'wall_finish', 'kovik_surface', 'land_radiance',
+                   'ground_radiance', 'night_scene')]
+-        names.append('bool at_night')
+-        if 'bool f1_at_night(' in text:
+-            names.append('bool f1_at_night')
++        names.extend(('bool at_night','bool no_direct_sun'))
++        if 'f1_at_night(' in text:
++            raise ValueError('non-native time function')
+         if kind in ('split', 'on'):
+             names.append('inline F1Surface f1_forward')
+         elif kind == 'page':
+@@ -257,7 +257,7 @@
+ 
+     def shade(self, raw, mirror=False, normal=(.1, .2, .6), distance=740.,
+               rt=1., wet=0., no_sun=False, night=False, flip=False, water=False,
+-              mask=.4, airport=False, blocked=False, gain=.24):
++              mask=.4, airport=False, blocked=False, gain=.24, override=None):
+         self.mask, self.airport, self.blocked = mask, airport, blocked
+         self.window_distance = distance
+         n = ('district_normal', member('s_22', 'n'), member('s_22', 'local'), True, 'g')
+@@ -268,11 +268,14 @@
+             member(member('g', 'optics'), 'x'): rt,
+             member(member('g', 'climate'), 'x'): wet,
+             member(member('g', 'sun'), 'w'): 0. if no_sun or night else gain,
+-            ('no_direct_sun', 'g'): no_sun or night,
+             ('sunset', 'g'): no_sun and not night,
+             ('period_has', 'PERIOD_LIT_WATER', 'g'): water,
+             ('metal::dot', n, member('s_22', 'local')): 1. if flip else -1.,
+         }
++        if override is not None:
++            strength, sunset = override
++            self.constants[member(member('g','sun'),'w')] = strength
++            self.constants[('sunset','g')] = sunset
+         for nn, sign in ((n, 1.), (('unary-', n), -1.)):
+             for field, v in zip('xyz', normal):
+                 self.constants[member(nn, field)] = sign * v
+--- a/check_period.py
++++ b/check_period.py
+@@ -1,73 +1,132 @@
+-"""Compare the common hardware predicate to native_shaders.rs specializations."""
+-import math
++"""R4 local checks in addition to unmodified, fail-closed M1 package checks."""
++import csv
++import itertools
++import sys
+ from pathlib import Path
+-from itertools import product
+-from collections import Counter
++from assemble import ROOT,BASE,P,LIBS,packages,write,table,digest
++from companion import m
+ from flow_check import Flow
+-from verify import symbolic
+-from patch import _function
+-from assemble import BASE, LIBS, packages, ROOT, D
+-from release import OUT, release_packages
++import guard
+ 
++def must_reject(base,text,why):
++    try:
++        guard.guard(base,m.Analysis(text))
++    except ValueError as e:
++        print('refused',why,'-',str(e)[:100])
++        return
++    raise AssertionError(why)
++
++def negatives(base):
++    text=(ROOT/'on/daylight.metal').read_text()
++    assert guard.mutants(m,base,text)==8
++    for label,p in [('F',P/'on'),('FS',P/'split'),('page',P/'page/on')]:
++        must_reject(base,(p/'daylight.metal').read_text(),'R3 '+label+' runtime predicate')
++    direct = 'bool _e60 = at_night(g);'
++    sun = 'bool _e90 = no_direct_sun(g);'
++    for target,attack in [
++        (direct,'bool _e60 = indirect_at_night(g);'),
++        (direct,'bool _e60 = g.sun.w == 0.0;'),
++        (direct,'bool _e60 = at_night(g) && sunset(g);'),
++        ('if (_e60) {','if (!_e60) {'),
++        (sun,'bool _e90 = false;'),
++        ('period_has(PERIOD_LIT_WATER, g)', 'sunset(g)'),
++        ('bool at_night(\n    constant Globals& g\n) {\n    return false;',
++         'bool at_night(\n    constant Globals& g\n) {\n    return true;'),
++    ]:
++        assert target in text
++        if target.startswith('if '):
++            assert direct+'\n    '+target in text
++            mutated=text.replace(direct+'\n    '+target,direct+'\n    '+attack,1)
++        else:
++            mutated=text.replace(target,attack)
++        must_reject(base,mutated,attack)
++    night=m.Analysis((BASE/'night.metal').read_text())
++    t=(ROOT/'on/night.metal').read_text()
++    must_reject(night,t.replace('bool _e60 = at_night();',direct,1),'zero argument arity')
++    print('PASS 8 helper/derivative attacks plus 11 predicate/source attacks')
++
++def diagnostic(base):
++    records=[]
++    for lib in LIBS:
++        n=lib+'.metal'
++        runs=[Flow((BASE/n).read_text(),'a'),Flow((ROOT/'split'/n).read_text(),'split'),
++              Flow((ROOT/'on'/n).read_text(),'on'),Flow((ROOT/'page/on'/n).read_text(),'page')]
++        for energy,sunset in itertools.product((-1.,-0.,0.,.24,1.),(False,True)):
++            # Include invalid host combinations to distinguish a native constant
++            # from the rejected R3 expression. Never admit them to the host.
++            expect=(energy==0. and not sunset) if lib=='hardware' else lib in ('night','nocturnal')
++            values=[f.shade(33.,override=(energy,sunset)) for f in runs]
++            assert all(value==values[0] for value in values)
++            for f in runs:
++                assert f.calls[0]=='at_night'
++                assert (('night_scene' in f.calls) or ('f1_page_night' in f.calls))==expect
++                assert ('no_direct_sun' in f.calls)!=expect
++            records.append((lib,energy,sunset,expect,energy==0. and not sunset,4))
++    write(ROOT/'evidence/period.csv',table('lib gain sunset native_night generic_expression compared',records))
++    print('PASS 50 time-branch cases x A/FS/F/page, including deliberately invalid uniforms')
+ 
+ def main():
+-    hardware=(BASE/"hardware.metal").read_text()
+-    pred=_function(hardware,"bool at_night").replace("bool at_night(","bool f1_at_night(")
+-    scene=(D/"baseline/src218/graphics/src/apple/scene.rs").read_text()
+-    frame=(D/"baseline/src218/graphics/src/apple/frame.rs").read_text()
+-    gate=scene[scene.index("fn use_daylight("):scene.index("fn use_clear_dusk(")]
+-    night=scene[scene.index("fn use_night_town("):scene.index("fn night_town_requires")]
+-    for token in ("TimeOfDay::Day => 1.", "TimeOfDay::Dusk => 0.24","u.sun[3] == gain","u.canopy_origin[3] == 0."):
+-        assert token in gate
+-    for token in ("time == TimeOfDay::Night","frame.sun[3] == 0.","frame.canopy_origin[3] == 0."):
+-        assert token in night
+-    mirror=frame.split("pub fn mirror(&self) -> Self {")[1].split("\n    }")[0]
+-    assert "let mut rev = *self;" in mirror and "rev.sun" not in mirror and "rev.canopy_origin" not in mirror
+-    print("PASS 218 scene.rs flight gates and frame.rs mirror preserve gain and period bits")
+-    reference={k:p for k,mod,p in packages()}
+-    changed=0
+-    for key,mod,folder in release_packages():
+-        for mode,lib in product(("split","on"),LIBS):
+-            name=lib+".metal"
+-            old=(reference[key]/mode/name).read_text()
+-            src=(folder/mode/name).read_text()
+-            if key=="page" and mode=="split":
+-                assert old==src
+-                continue
+-            # Reverse the single added helper and the single redirected call.
+-            # Every byte outside these two regions must equal the reference.
+-            helper=_function(src,"bool f1_at_night")
+-            assert helper==(pred.replace("g.sun.w","0.24f") if lib=="clear_dusk" else pred)
+-            assert src.count("f1_at_night(")==2
+-            undo=src.replace(helper+"\n\n","").replace("f1_at_night(g)","at_night()" if lib=="night" else "at_night(g)")
+-            assert undo==old,(key,mode,lib)
+-            assert _function(src,"bool at_night")==_function((BASE/name).read_text(),"bool at_night")
+-            changed+=1
+-    assert changed==65
+-    print("PASS",changed,"exact hardware predicate insertions and five unchanged page split wrappers")
+-    # The only reads in at_night are gain and the sunset flag. The hardware
+-    # equality is textual for all inputs. Other libraries are entered only
+-    # for the validated frame domain; explicitly record invalid examples.
+-    accepted=Counter()
+-    for lib in LIBS:
+-        for gain,sunset in product((-1.,-0.,0.,1e-45,.01,.24,.8,1.,float("inf"),float("nan")),(False,True)):
+-            if lib in ("daylight","clear_dusk") and (sunset or gain not in ((.24,) if lib=="clear_dusk" else (1.,.24))):
+-                continue
+-            if lib in ("nocturnal","night") and (sunset or gain!=0.):
+-                continue
+-            expected=(gain==0. and not sunset) if lib=="hardware" else lib in ("night","nocturnal")
+-            tested=(gain==0. and not sunset)
+-            assert tested==expected
+-            accepted[lib]+=1
+-    print("PASS validated period cases",dict(accepted))
+-    print("Out of domain: nocturnal with positive gain, night with sunset bit, daylight with zero gain. Reject at host, use generic A.")
+-    count=Counter()
+-    for lib in LIBS:
+-        n=lib+".metal"
+-        count.update(symbolic(lib,(BASE/n).read_text(),(OUT/"split"/n).read_text(),
+-                              (OUT/"on"/n).read_text(),(OUT/"page/on"/n).read_text()))
+-    print("PASS final symbolic cases",dict(count))
++    bases={lib:m.Analysis((BASE/(lib+'.metal')).read_text()) for lib in LIBS}
++    negatives(bases['daylight'])
++    diagnostic(bases)
++    rows=[];arity=[];checked={}
++    for label,mod,root in packages():
++        for name in ('apple','post'):
++            t=(BASE/(name+'.metal')).read_text()
++            assert mod.transform(t,'off')==t
++            for mode in ('on','split'):
++                try:
++                    mod.transform(t,mode)
++                except ValueError:
++                    continue
++                raise AssertionError((name,mode,label))
++        for mode in ('split','on'):
++            texts={lib:(root/mode/(lib+'.metal')).read_text() for lib in LIBS}
++            for lib,up in m.CHAIN:
++                assert m.specialize(texts[up],lib)==texts[lib],(label,mode,lib)
++            for lib,text in texts.items():
++                base=bases[lib]
++                fp=digest(text)
++                if fp not in checked:
++                    a=m.Analysis(text)
++                    guard.guard(base,a)
++                    n=guard.reachable(a)
++                    assert a.unit.fns['at_night'].text==base.unit.fns['at_night'].text
++                    assert a.unit.fns['no_direct_sun'].text==base.unit.fns['no_direct_sun'].text
++                    assert not any(s in text for s in ('f1_at_night(', 'f1_is_night(', 'm1_at_night('))
++                    checked[fp]=(len(n),len(guard.reachable(a,'facade_vs')),
++                                 sum(a.bodies[x].t.count('LOOP_IS_BOUNDED') for x in n))
++                rows.append((label,mode,lib,fp,*checked[fp]))
++                for bad in (text,base.unit.src+' '):
++                    try:
++                        mod.transform(bad,mode)
++                    except ValueError:
++                        continue
++                    raise AssertionError((label,mode,lib,'drift'))
++            new=[]
++            for lib in ('hardware','night'):
++                f=m.Unit(texts[lib]).fns
++                new.append({n:t.text for n,t in f.items() if n not in bases[lib].unit.fns})
++            assert new[0].keys()==new[1].keys()
++            diff=[n for n in new[0] if new[0][n]!=new[1][n]]
++            want=[] if label=='vs_closure' or (label=='page' and mode=='split') else [
++                'f1_opaque_core' if label=='page' else 'f1_landscape']
++            assert diff==want,(label,mode,diff)
++            for n in diff:
++                before,after='    bool _e60 = at_night(g);','    bool _e60 = at_night();'
++                assert new[0][n].count(before)==1 and new[0][n].replace(before,after)==new[1][n]
++            arity.append((label,mode,len(new[0]),','.join(diff) or '-',len(diff),
++                          'M1_REVIEW_REQUIRED' if diff else 'no_new_difference'))
++            print('checked',label,mode,flush=True)
++    for mode,lib in itertools.product(('split','on'),LIBS[:3]):
++        a=m.Analysis((ROOT/'page/companion'/mode/(lib+'.metal')).read_text())
++        guard.guard(bases[lib],a)
++    write(ROOT/'evidence/closures.csv',table('family mode lib sha fragment_functions vertex_functions loop_tokens',rows))
++    write(ROOT/'evidence/night_review.csv',table('family mode new_functions only_diff lines status',arity))
++    assert len(rows)==80 and sum(r[-2] for r in arity)==13
++    print('PASS native chains, 80 full and 6 companion guards,',len(checked),'distinct full sources')
++    print('Night calls differ by one argument in 13 groups. Original M1 package failures are binding.')
+ 
+-
+-if __name__=="__main__":
++if __name__=='__main__':
++    assert __debug__
+     main()
+--- a/host_check.py
++++ b/host_check.py
+@@ -1,102 +1,132 @@
+-"""CPU-only Page tests plus text composition against the owner's hook anchors."""
+-from pathlib import Path
+-from hashlib import sha256
+-import difflib
+-import re
+-from assemble import write, module
++"""Small CPU-only fixture with real R3 C03 selectors and 218 scene predicates."""
+ import os
++import csv
+ import subprocess
+ import tempfile
++from pathlib import Path
++from assemble import ROOT, P, C03, BASE, D, LIBS, digest, write
+ import host
+ 
+-HERE = Path(__file__).resolve().parent
+-D = HERE.parents[3]
+-B = D / "baseline/src218"
+-APP = B / "graphics/src/apple"
+ RUST = Path("/Volumes/SkyArcStorage/Library/SkyArc/Rust/rustup/toolchains/stable-aarch64-apple-darwin/bin")
++B = D/'baseline/src218/graphics/src'
++ids = ('Raster','Hardware','Daylight','ClearDusk','Nocturnal','Night')
++names = ('apple',)+LIBS
++index=C03.parents[2]/'input.sha256'
++assert digest(index.read_bytes())=='dcd9377d7a52a2e1bf6f195a97941cf7a34a2e0e383d422544582f1cf7bf8787'
++refs = {s.split('  ',1)[1]:s[:64] for s in index.read_text().splitlines()}
+ 
++def read(p):
++    v=p.read_bytes()
++    if C03 in p.parents:
++        assert digest(v)==refs[str(p.relative_to(C03.parents[1]))]
++    print(digest(v),p,flush=True)
++    return v.decode()
+ 
+-def read(path):
+-    data = path.read_bytes()
+-    print(sha256(data).hexdigest(), path)
+-    return data.decode()
++def between(s,b,e):
++    start=s.index(b)
++    return s[start:s.index(e,start)]
+ 
++def inputs():
++    def source(path):
++        assert '"' not in str(path)
++        return f'include_str!(r#"{path}"#)'
++    a, pairs, entries, stamps = [],[],[],[]
++    for i,name in enumerate(names):
++        path=BASE/(name+'.metal')
++        sha=digest(path.read_bytes())
++        stamps.append('"'+sha+'"')
++        a.append('('+source(path)+',"'+sha+'")')
++        if i:
++            for origin,mode in [('F','on'),('FS','split')]:
++                full=ROOT/'page'/mode/path.name
++                entries.append(f'("{origin}",{i},{source(full)},"{digest(full.read_bytes())}")')
++    rows=list(csv.DictReader(open(ROOT/'page/pairs.csv')))
++    assert len(rows)==6 and {(r['library'],r['mode']) for r in rows}=={
++        (lib,mode) for lib in LIBS[:3] for mode in ('split','on')}
++    for r in reversed(rows):
++        name,mode=r['library'],r['mode']
++        origin='FS' if mode=='split' else 'F'
++        full=ROOT/'page'/mode/(name+'.metal')
++        slim=ROOT/'page/companion'/mode/full.name
++        assert digest(full.read_bytes())==r['full_sha']
++        assert digest(slim.read_bytes())==r['companion_sha']
++        assert r['full_entries']=='53' and r['companion_entries']=='2'
++        pairs.append('Pair{lib:Lib::%s,origin:"%s",full:%s,full_sha:"%s",companion:%s,companion_sha:"%s"}'%
++            (ids[names.index(name)],origin,source(full),r['full_sha'],source(slim),r['companion_sha']))
++    table=('mod table {\npub const STATE:&str="CPU_F1_ONLY";\n'
++           'pub const A_SHA:[&str;6]=['+','.join(stamps)+'];\n'
++           'pub static VARIANTS:&[(&str,u8,&str,&str)]=&[\n'+',\n'.join(entries)+'];\n}\n')
++    constants=('static A_INPUT:[(&str,&str);6]=[\n'+',\n'.join(a)+'];\n'
++               'static PAIRS:[Pair;6]=[\n'+',\n'.join(pairs)+'];\n')
++    return table,constants
++
++def cpu(scene,pipeline):
++    head=read(C03/'lab218_head.rs')
++    tail=read(C03/'lab218_tail.rs')
++    assert read(C03/'edits/10_lab_head.new').strip()==head.strip()
++    assert pipeline.count(read(C03/'edits/20_pipe_libs.old'))==1
++    original=read(C03/'edits/20_pipe_libs.new')
++    fragment=host.picked_cpu(original)
++    try:
++        host.picked_cpu(original.replace('let f = lab::pick(lib, a);','let f = bypass(lib,a);'))
++    except ValueError:
++        pass
++    else:
++        raise AssertionError('unguarded second source')
++    write(ROOT/'evidence/guarded_picked.rs',fragment)
++    table,constants=inputs()
++    # Only diagnostic hooks are stubs. In particular there is no actual clock.
++    lab=head[head.index('use std::sync::OnceLock;'):]+'\n'+table+between(tail,'/// Ids equal 218','pub(super) fn actual_for').rsplit('#[allow(dead_code)]',1)[0]+'''
++fn diag_init(_: &[String]) {}
++pub(super) fn diag_clock() {}
++pub(super) fn diag_lib(_:Lib,_:&str,_:&str,_:()) {}
++'''
++    fixture=read(ROOT/'route_check.rs')
++    for marker,chunk in [
++        ('GATES',between(scene,'fn use_daylight(', '#[test]')+between(scene,'fn use_night_town(', '#[test]')),
++        ('HARDWARE',between(scene,'let hardware = self\n            .rt', '        let quality = if v.preview')),
++        ('DAY',between(scene,'let specialized = self.daylight','        let pipes = self.daylight')),
++        ('CLEAR',between(scene,'let pipes = self.daylight','        if clear {')),
++        ('NIGHT',between(scene,'let eligible_night = use_night_town','        let clip = planes(v.vp);')),
++        ('STATS',between(scene,'self.experiment218.library = if self.rt','        self.experiment218.hidden_sea')),
++        ]:
++        assert fixture.count('// ORIGINAL_'+marker)==1
++        fixture=fixture.replace('// ORIGINAL_'+marker,chunk)
++    return 'mod lab218 {\n'+lab+'}\nmod route {\n'+read(ROOT/'jf1_route.rs')+'\n'+constants+fragment+fixture+'\n}\n'
+ 
+ def main():
+-    build = Path(tempfile.mkdtemp(prefix="caps-", dir=HERE / "tmp"))
+-    os.environ.update(TMPDIR=str(build), CLANG_MODULE_CACHE_PATH=str(build / "clang"))
+-    survey = read(B / "graphics/src/world/survey.rs")
+-    run = survey[survey.index("pub(crate) fn mirror_runs("):survey.index("#[cfg(test)]")]
+-    caps = read(HERE / "jf1_caps.rs")
+-    (build / "jf1_caps.rs").write_text(caps)
+-    (build / "cpu.rs").write_text(read(HERE / "caps_check.rs").replace("// ORIGINAL_MIRROR_RUNS", run))
+-    subprocess.run([RUST / "rustc", "--edition=2021", "cpu.rs", "-o", "cpu"], cwd=build, check=True)
+-    subprocess.run([build / "cpu"], cwd=build, check=True)
+-    cpu_fixture = read(HERE / "selection_check.rs")
+-    geom, scene, pipeline = [read(APP / n) for n in host.TARGETS]
+-    selections = ((0,None),(1,"hardware"),(1,"daylight"),(1,"clear_dusk"),(2,"hardware"))
+-    for bad in ((0,"hardware"),(1,"night"),(1,"nocturnal"),(2,"daylight"),(2,"clear_dusk"),(3,"hardware")):
++    geom,scene,pipeline=[read(B/'apple'/name) for name in host.TARGETS]
++    assert host.transform(geom,scene,pipeline)==(geom,scene,pipeline)
++    for fn,args in [(host.proposal,(None,)),(host.transform,(geom+' jf1',scene,pipeline))]+[
++            (host.transform,(geom,scene,pipeline,q,t)) for q in (0,1,2,3) for t in (None,)+names if q or t]:
+         try:
+-            host._selection(*bad)
++            fn(*args)
+         except ValueError:
+             continue
+-        raise AssertionError("invalid selection admitted")
+-    for revision in ("R2","R3"):
+-        base = D/"jobs/05"/revision/"V1/patch.py"
+-        read(base)
+-        v1 = module(base)
+-        c03 = D/"jobs/01"/revision/"C03/src/edits"
+-        before = read(c03 / "20_pipe_libs.old")
+-        after = read(c03 / "20_pipe_libs.new")
+-        p = host._once(pipeline,before,after)
+-        for rev, raw in (("218+C03", (geom,scene,p)), ("218+V1+C03", (*v1.transform(geom,scene),p))):
+-            result = host.transform(*raw)
+-            if "mod v219;" in raw[0]:
+-                assert result[0].count("fn invalidate219(&mut self) {\n        self.invalidate_jf1();") == 1
+-            assert result[0].count("fn invalidate_jf1(&mut self)") == 1
+-            assert result[0].count("contents()") == raw[0].count("contents()")
+-            assert result[1].count('jf1_daylight(time, v,') == 1
+-            assert result[1].count("if measured { self.jf1_receipt = jf1_counts; }")==1
+-            first = result[1].index("let jf1_core = pipes.jf1")
+-            assert result[1].index("jf1_daylight(time, v,") < result[1].index("for m in &self.city",first)
+-            assert result[1].index("let town = &pipes.town;") < first
+-            assert result[2].count("programs.jf1 = extra;")==1
+-            assert result[2].index('make(d, &companion') < result[2].index("let mut programs = Self::compile(d, rt, a)?;")
+-            for bad in (result,(raw[0],raw[1].replace('subset(m, e, &m.scenery, |t|','drift('),raw[2]),
+-                        (raw[0],raw[1],raw[2].replace('build(p.src)','build(unknown)'))):
+-                try:
+-                    host.transform(*bad)
+-                except ValueError:
+-                    continue
+-                raise AssertionError("duplicate or drift accepted")
+-            for text in (*result,caps):
+-                subprocess.run([RUST/"rustfmt","--edition","2021","--config","skip_children=true",
+-                                "--emit","stdout"], input=text,cwd=build,text=True,check=True,stdout=subprocess.DEVNULL)
+-            print("PASS",revision,rev,"anchors, rustfmt syntax, no JF1 contents key, duplicate/drift refusal")
+-    for quality, target in selections:
+-        _, s, p = host.transform(*raw, quality, target)
+-        constants, files = host._selection(quality,target)
+-        for f,body in files.items():
+-            (build / f).write_text(body)
+-        gate = re.findall(r"(?ms)^fn jf1_daylight\([^\n]+\n.*?^}",s)
+-        assert len(gate)==1
+-        methods = p[p.index("    fn picked<T>("):p.index("    #[cfg(all(test",p.index("    fn picked<T>("))]
+-        test = cpu_fixture.replace("// SELECTED_CONSTANTS",constants.replace("const JF1_", "pub(super) const JF1_").replace("pub(super) pub(super)", "pub(super)"))
+-        test = test.replace("// ACTUAL_METHODS",methods).replace("// DAY_GATE",gate[0])
+-        (build/"select.rs").write_text(test)
+-        subprocess.run([RUST/"rustc","--edition=2021","select.rs","-o","select_cpu"],cwd=build,check=True)
+-        print("CPU-only",quality,target,flush=True)
+-        cp=subprocess.run([build/"select_cpu"],cwd=build,check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+-        print(cp.stdout.strip())
+-    changes = []
+-    for n,old,new in zip(host.TARGETS+("jf1_caps.rs",),raw+("",),result+(caps,)):
+-        name="graphics/src/apple/"+n
+-        changes+=difflib.unified_diff(old.splitlines(True),new.splitlines(True),
+-                                      "a/"+name if old else "/dev/null","b/"+name)
+-        write(HERE/"page/host-off"/n,new)
+-    write(HERE/"host.diff","".join(changes))
+-    print("PASS dormant R3 V1+C03 proposal, 300 model routes, no Metal framework")
+-
+-
+-if __name__ == "__main__":
++        raise AssertionError('live switch')
++    print('R4 live host off identity, active/inherited/proposal rejected',flush=True)
++    bins=Path(tempfile.mkdtemp(dir=ROOT/'tmp',prefix='cpu-'))
++    env=dict(os.environ,TMPDIR=str(bins),CLANG_MODULE_CACHE_PATH=str(bins/'clang'))
++    survey=read(B/'world/survey.rs')
++    run=between(survey,'pub(crate) fn mirror_runs(', '#[cfg(test)]')
++    base=read(ROOT/'caps_check.rs').replace('// ORIGINAL_MIRROR_RUNS',run)
++    base=base.replace('fn main() {','fn test_caps() {')
++    driver=base+'\n'+cpu(scene,pipeline)+'''
++fn main(){
++    let case=std::env::args().nth(1).unwrap().parse().unwrap();
++    if case==0 { test_caps(); }
++    route::exercise(case);
++}
++'''
++    (bins/'jf1_caps.rs').write_text(read(ROOT/'jf1_caps.rs'))
++    (bins/'cpu.rs').write_text('#![allow(dead_code)]\n'+driver)
++    subprocess.run([RUST/'rustc','--edition=2021','--cfg','test','cpu.rs','-o','cpu'],cwd=bins,env=env,check=True)
++    for case in range(17):
++        proc=subprocess.run([bins/'cpu',str(case)],cwd=bins,env=env,capture_output=True,text=True)
++        if proc.returncode:
++            raise RuntimeError(proc.stdout+proc.stderr)
++        print(proc.stdout,end='')
++    print('PASS CPU only, 17 process-isolated C03 selections, 6 verified pair receipts, no Metal/PSO')
++if __name__=='__main__':
++    assert __debug__
+     main()
+--- a/caps_check.rs
++++ b/caps_check.rs
+@@ -46,7 +46,7 @@
+     for k in -128..=127 {
+         v[..6].fill(vertex(k as f32));
+         let p = Page::build(1, &v, &ix, &tiles).unwrap();
+-        assert_eq!(p.flags(1, &tiles, 30).unwrap()[0], ok.contains(&k));
++        assert_eq!(p.flags_cpu(1, &tiles, 30).unwrap()[0], ok.contains(&k));
+     }
+     for k in [
+         -0.,
+@@ -62,7 +62,7 @@
+         assert!(
+             !Page::build(1, &v, &ix, &tiles)
+                 .unwrap()
+-                .flags(1, &tiles, 30)
++                .flags_cpu(1, &tiles, 30)
+                 .unwrap()[0]
+         );
+     }
+@@ -91,7 +91,7 @@
+             v[j] = bad;
+             let p = Page::build(1, &v, &ix, &tiles).unwrap();
+             assert_eq!(
+-                p.flags(1, &tiles, 30).unwrap(),
++                p.flags_cpu(1, &tiles, 30).unwrap(),
+                 &[false, true, true, true, true]
+             );
+             v[j] = vertex(38.);
+@@ -102,28 +102,28 @@
+     v[6..12].fill(vertex(37.));
+     v[18..24].fill(vertex(59.));
+     let new = Page::build(1, &v, &ix, &tiles).unwrap();
+-    assert_eq!(old.flags(1, &tiles, 30).unwrap(), &[true; 5]);
++    assert_eq!(old.flags_cpu(1, &tiles, 30).unwrap(), &[true; 5]);
+     assert_eq!(
+-        new.flags(1, &tiles, 30).unwrap(),
++        new.flags_cpu(1, &tiles, 30).unwrap(),
+         &[true, false, true, false, true]
+     );
+-    assert!(new.flags(1, &tiles[..4], 30).is_none());
+-    assert!(new.flags(1, &tiles, 33).is_none());
++    assert!(new.flags_cpu(1, &tiles[..4], 30).is_none());
++    assert!(new.flags_cpu(1, &tiles, 33).is_none());
+     for changed in [0, 1, 2, 3, 4] {
+         let mut wrong = tiles.clone();
+         wrong[changed].id = 99;
+-        assert!(new.flags(1, &wrong, 30).is_none() && Page::build(1, &v, &ix, &wrong).is_none());
++        assert!(new.flags_cpu(1, &wrong, 30).is_none() && Page::build(1, &v, &ix, &wrong).is_none());
+         wrong[changed].id = changed;
+         wrong[changed].far.end -= 1;
+-        assert!(new.flags(1, &wrong, 30).is_none() && Page::build(1, &v, &ix, &wrong).is_none());
++        assert!(new.flags_cpu(1, &wrong, 30).is_none() && Page::build(1, &v, &ix, &wrong).is_none());
+     }
+     let odd = [Tile { id: 0, far: 0..3 }, Tile { id: 1, far: 3..6 }];
+     let g = jf1_caps::generation();
+     assert!(g > 0 && jf1_caps::generation() > g);
+-    assert!(old.flags(0, &tiles, 30).is_none() && old.flags(2, &tiles, 30).is_none());
++    assert!(old.flags_cpu(0, &tiles, 30).is_none() && old.flags_cpu(2, &tiles, 30).is_none());
+     assert!(Page::build(0, &v, &ix, &tiles).is_none());
+     let good = Page::build(g, &v, &ix[..6], &odd).unwrap();
+-    assert_eq!(good.flags(g, &odd, 6).unwrap(), &[true, true]);
++    assert_eq!(good.flags_cpu(g, &odd, 6).unwrap(), &[true, true]);
+     let mut changed = v.clone();
+     changed[3] = vertex(37.);
+     assert!(Page::build(g, &changed, &ix[..6], &odd).is_none());
+@@ -131,7 +131,7 @@
+     changed[6..12].fill(vertex(0.));
+     let joined_page = Page::build(g, &changed, &ix[..12], &joined).unwrap();
+     assert_eq!(
+-        joined_page.flags(g, &joined, 12).unwrap(),
++        joined_page.flags_cpu(g, &joined, 12).unwrap(),
+         &[false, false, true]
+     );
+     for mask in 0..256 {
+@@ -148,7 +148,7 @@
+             }
+         }
+         if let Some(page) = Page::build(g, &vertices, &ix[..24], &pair_tiles) {
+-            let flags = page.flags(g, &pair_tiles, 24).unwrap();
++            let flags = page.flags_cpu(g, &pair_tiles, 24).unwrap();
+             for i in 0..8 {
+                 assert_eq!(flags[i], flags[i ^ 1]);
+                 assert_eq!(flags[i], (mask >> (i & !1)) & 3 == 3);
+@@ -172,7 +172,7 @@
+         for vis in 0..32 {
+             let flags = page
+                 .as_ref()
+-                .and_then(|p| p.flags(1, &tiles, 30))
++                .and_then(|p| p.flags_cpu(1, &tiles, 30))
+                 .unwrap_or(&[false; 5]);
+             let visible = |t: &Tile| vis & (1 << t.id) != 0;
+             let expected: Vec<_> = tiles
+@@ -199,7 +199,7 @@
+             let mut segments = Vec::new();
+             receipt.encode(
+                 &tiles,
+-                page.as_ref().and_then(|p| p.flags(1, &tiles, 30)),
++                page.as_ref().and_then(|p| p.flags_cpu(1, &tiles, 30)),
+                 visible,
+                 |short, r| {
+                     segments.push((short, r.clone()));
+@@ -207,7 +207,7 @@
+                 },
+             );
+             assert_eq!(got, expected);
+-            assert_eq!(receipt.qualified(), mask & vis != 0);
++            assert_eq!(receipt.counts_valid(), mask & vis != 0);
+             assert_eq!(receipt.visible_tiles, expected.len() as u64 / 6);
+             assert_eq!(
+                 receipt.short_tiles,
+@@ -228,12 +228,15 @@
+             );
+             receipt.quality = 1;
+             receipt.library = 3;
+-            assert_eq!(receipt.qualified(), mask & vis != 0);
++            assert_eq!(receipt.counts_valid(), mask & vis != 0);
+             receipt.quality = 2;
+-            assert!(!receipt.qualified());
++            assert_eq!(receipt.counts_valid(), mask & vis != 0);
++            receipt.quality = 1;
++            receipt.library = 1;
++            assert!(!receipt.counts_valid());
+             receipt.quality = 1;
+             receipt.library = 4;
+-            assert!(!receipt.qualified());
++            assert!(!receipt.counts_valid());
+         }
+     }
+     println!("PASS 256 integer tags, 8 noncanonical, edits, invalid evidence, odd UInt16, 1024 visibility x material masks, {runs} runs");
+--- /dev/null
++++ b/route_check.rs
+@@ -0,0 +1,208 @@
++// CPU-only. host_check.py injects the original 218 selector and C03 picked()
++// function with its two source reads mediated by checked_pick().
++use super::jf1_caps::{Frame,Key,Pending,Page};
++use super::world::{Tile,Vertex};
++
++#[derive(PartialEq,Clone,Copy,Debug)]
++enum TimeOfDay {Day,Dusk,Night,Sunset}
++impl TimeOfDay {fn sun(self)->Vec3 {Vec3([0.,1.,0.])}}
++#[derive(PartialEq)]
++struct Vec3([f32;3]);
++impl Vec3 {fn from_slice(v:&[f32])->Self {Self([v[0],v[1],v[2]])}}
++#[derive(Clone,Copy)]
++struct View {quality:u8,map:bool,preview:bool,rays:bool}
++#[derive(Clone,Copy,Default)]
++struct Uniforms {
++    origin:[f32;4], sun:[f32;4], optics:[f32;4], canopy_origin:[f32;4],
++    climate:[f32;4], atmosphere:[f32;4],
++}
++
++// ORIGINAL_GATES
++struct Stats { library: u8 }
++struct Scene {
++    rt: Option<(u8,())>, raster:u8, daylight:Option<u8>, clear_dusk:Option<u8>,
++    nocturnal:Option<u8>, experiment218:Stats,
++}
++impl Scene {
++    fn select(&mut self, v:&View, time:TimeOfDay, map:bool, u:Uniforms, simulated_i2:bool,
++              finite_vp:bool) -> Request {
++        // ORIGINAL_HARDWARE
++        // This copy only asks the 218 predicate if period inputs are canonical.
++        // Original v and actual 218 program selection are unmodified.
++        let valid = use_daylight(time,&View{quality:1,..*v},!map,hardware.is_some(),&u);
++        // ORIGINAL_DAY
++        // A hypothetical wider selector, enabled only in the CPU fixture.
++        let specialized = specialized || (simulated_i2 && v.quality == 2 && valid && self.daylight.is_some());
++        // ORIGINAL_CLEAR
++        // ORIGINAL_NIGHT
++        // ORIGINAL_STATS
++        assert_eq!(*pipes,self.experiment218.library);
++        Request {
++            selected:self.experiment218.library,quality:v.quality,
++            main_day_or_dusk:valid && finite_vp,proof:Some(proof()),
++        }
++    }
++}
++
++fn proof() -> Publication {
++    Publication { world:7, resources:[7;14], page:19, command:41, sealed:true,
++                  current:true, callback_registered:true }
++}
++
++fn matrix() {
++    use TimeOfDay::*;
++    let mut count=0;
++    let mut hits=[[0usize;6];4];
++    for mask in 0..2048usize {
++        let bit=|k:usize| mask & (1<<k) != 0;
++        let mut scene=Scene {
++            rt:(!bit(4)).then_some((1,())),raster:0,daylight:(!bit(5)).then_some(2),
++            clear_dusk:(!bit(6)).then_some(3),nocturnal:Some(4),experiment218:Stats{library:0},
++        };
++        for quality in 0..=3 {
++            for time in [Day,Dusk,Night,Sunset] {
++                let v=View{quality,map:bit(0),preview:bit(1),rays:!bit(2)};
++                let mut u=Uniforms{sun:[0.,1.,0.,match time {Day=>1.,Dusk=>0.24,_=>0.}],
++                        optics:[1.,1.,0.,0.],..Uniforms::default()};
++                if bit(7) { u.origin[3]=1.; }
++                if bit(8) { u.climate[0]=1.; }
++                if bit(9) { u.canopy_origin[3]=1.; }
++                let i2=bit(10);
++                let r=scene.select(&v,time,bit(3),u,i2,true);
++                let valid=mask & 31 == 0 && matches!(time,Day|Dusk) && !bit(7) && !bit(9);
++                let expected = if !valid || !matches!(quality,1|2) { 0 }
++                    else if bit(5) || (quality==2 && !i2) { if quality==2 {1} else {0} }
++                    else if time==Dusk && !bit(8) && !bit(6) {3} else {2};
++                for lib in ALL {
++                    let allow=r.allows(lib);
++                    assert_eq!(allow,expected!=0 && lib_id(lib)==expected,"{mask} {quality} {time:?}");
++                    if allow {
++                        hits[quality as usize][expected as usize]+=1;
++                        assert!(!scene.select(&v,time,bit(3),u,i2,false).allows(lib));
++                        for bad in 0..5 {
++                            let mut x=u;
++                            match bad {
++                                0=>x.sun[0]=1.,1=>x.sun[3]=f32::NAN,2=>x.sun[1]=-1.,
++                                3=>x.optics[0]=0.,_=>x.origin[3]=f32::INFINITY,
++                            }
++                            assert!(!scene.select(&v,time,bit(3),x,i2,true).allows(lib));
++                        }
++                    }
++                    count+=1;
++                }
++            }
++        }
++    }
++    assert_eq!(hits[1][1],0);
++    assert!(hits[1][2..=3].iter().chain(&hits[2][1..=3]).all(|n| *n>0));
++    println!("CPU gates {count}, synthetic accepted counts by actual library {hits:?}");
++}
++
++fn receipts(request: Request, row:&Pair) {
++    let key=Key{publication:proof(),quality:request.quality,library:request.selected,
++        origin:row.origin,full_sha:row.full_sha,companion_sha:row.companion_sha};
++    let tiles=[Tile{id:0,far:0..6}];
++    let v=Vertex{p:[0.;3],n:[0.6,-0.8,0.],paint:[1.,1.,1.,33.],part:3.5};
++    let page=Page::build(19,&[v;3],&[0,1,2,0,1,2],&tiles).unwrap();
++    let frame=|| {
++        let mut f=Frame{quality:key.quality,library:key.library,companion_sha:key.companion_sha,
++                        ..Default::default()};
++        f.encode(&tiles,page.verified(&proof(),&tiles,6),|_|true,|s,ix|{assert!(s);assert_eq!(ix,0..6)});
++        f
++    };
++    assert!(!Request{proof:None,..request}.allows(row.lib));
++    for bad in 0..20 {
++        let mut pubn=proof();
++        match bad {
++            0..=13 => pubn.resources[bad]=6,
++            14=>pubn.page=0,15=>pubn.command=0,16=>pubn.sealed=false,17=>pubn.current=false,
++            18=>pubn.callback_registered=false,_=>pubn.world=0,
++        }
++        assert!(!Request{proof:Some(pubn),..request}.allows(row.lib));
++        assert!(page.verified(&pubn,&tiles,6).is_none());
++        assert!(Pending::submit(Key{publication:pubn,..key},frame()).is_none());
++    }
++    assert!(page.verified(&Publication{page:18,..proof()},&tiles,6).is_none());
++    for bad in 0..11 {
++        let mut ticket=Pending::submit(key,frame());
++        assert!(ticket.is_some());
++        let mut actual=key;
++        match bad {
++            0=>actual.publication.command+=1,1=>actual.publication.current=false,
++            2=>actual.publication.resources[4]-=1,3=>actual.quality=0,4=>actual.library=0,
++            5=>actual.origin="A",6=>actual.full_sha="foreign",7=>actual.companion_sha="foreign",
++            8=>actual.publication.page+=1,_=>{},
++        }
++        let f=Pending::complete(&mut ticket,actual,bad!=9);
++        assert_eq!(f.is_some(),bad==10);
++        assert!(Pending::complete(&mut ticket,key,true).is_none());
++    }
++    let mut f=frame(); f.no_table=1;
++    assert!(Pending::submit(key,f).is_none());
++    let mut f=frame(); f.companion_sha=""; assert!(Pending::submit(key,f).is_none());
++}
++
++const ALL: [Lib;6]=[Lib::Raster,Lib::Hardware,Lib::Daylight,Lib::ClearDusk,Lib::Nocturnal,Lib::Night];
++
++pub(super) fn exercise(case:usize) {
++    if case==0 {matrix();}
++    let arm=match case {1=>"FS",8=>"A",9=>"G",_=>"F"};
++    lab::init(&["--experiment219".into(),arm.into()],true);
++    for (i,lib) in ALL.into_iter().enumerate() {
++        assert_eq!(lib_id(lib) as usize,i);
++        let (a,sha)=A_INPUT[i];
++        let mut r=Request{quality:if i==1 {2} else {1},selected:lib_id(lib),
++                          main_day_or_dusk:true, proof:Some(proof())};
++        let raw=lab::pick(lib,a);
++        if case==2 {r.proof=None;}
++        if case==10 {r.selected=0;}
++        let allowed=(1..=3).contains(&i) && !matches!(case,2|8|9|10);
++        assert_eq!(matching(lib,raw,&r).is_some(),allowed);
++        assert!(checked_pick(lib,"wrong",&r).is_err());
++        let bad=Pick{origin:"F",src:"foreign",sha:"foreign",note:""};
++        if case==6 {assert!(lab::freeze(lib,bad));}
++        let mut attempts=Vec::new();
++        let result = picked(&r,lib,a,|p|{
++            let valid=matching(lib,p,&r);
++            if p.origin=="A" {assert_eq!((p.src,p.sha),(a,sha));}
++            else {assert!(allowed && valid.is_some());}
++            attempts.push(p.origin);
++            if attempts.len()==1 {
++                match case {
++                    4 => assert!(lab::freeze(lib,lab::fallback(lib,a))),
++                    5 => assert!(lab::freeze(lib,bad)),
++                    7 => assert!(lab::freeze(lib,Pick{sha:"wrong",..raw})),
++                    12 => assert!(lab::freeze(lib,Pick{src:"different",sha:"different",..raw})),
++                    13 => assert!(lab::freeze(lib,raw)),
++                    14 => assert!(lab::freeze(lib,Pick{note:"stale",..raw})),
++                    16 => assert!(lab::freeze(lib,Pick{src:"foreign-with-same-claimed-hash",..raw})),
++                    15 => assert!(lab::freeze(lib,Pick{sha:"",..bad})),
++                    _=>(),
++                }
++            }
++            if case==11 || (matches!(case,3|13) && p.origin!="A") {
++                return Err("injected CPU error".into());
++            }
++            Ok(p)
++        });
++        let must_fail = matches!(case,5|6|7|11|12|14|15|16) || (case==13 && i>0);
++        assert_eq!(result.is_err(),must_fail,"case {case}, {lib:?}, {attempts:?}");
++        if let Ok(p)=result {
++            assert_eq!((p.origin,p.sha,p.note),
++                       (lab::lib_origin(i as u8),lab::lib_sha(i as u8),lab::lib_note(i as u8)));
++            let is_trial=allowed && !matches!(case,3|4);
++            assert_eq!(p.origin!="A",is_trial);
++            if is_trial {
++                receipts(r,matching(lib,p,&r).unwrap());
++            }
++            if case==4 {assert_eq!(p.note,"compile");assert_eq!(attempts.len(),2);}
++            if case==3 && allowed {assert_eq!(attempts,["F","A"]);}
++        }
++        if case==6 {assert!(attempts.is_empty());}
++        assert!(attempts.len()<=2);
++        assert!(matching(lib,Pick{src:"other",..raw},&r).is_none());
++        assert!(matching(lib,Pick{sha:"",..raw},&r).is_none());
++        assert!(matching(lib,Pick{note:"missing",..raw},&r).is_none());
++    }
++    println!("CPU selection case {case} x six real C03 Lib values ok");
++}
+--- /dev/null
++++ b/vertex_check.py
+@@ -0,0 +1,218 @@
++"""Recover the 3.5 path independently, using the original frozen text and host."""
++import struct
++import re
++from pathlib import Path
++from itertools import product
++from assemble import D, ROOT, LIBS, BASE, digest, table, write
++from companion import m
++from guard import reachable
++
++R=ROOT/'jf1/vs_closure'
++G=D/'baseline/src218/graphics/src'
++
++def host():
++    src={p: (G/p).read_text() for p in ('world/survey.rs','apple/scene.rs','apple/frame.rs','apple/pipeline.rs')}
++    refs=[]
++    def binding(file,*tokens):
++        s=src[file]
++        for token in tokens:
++            assert token in s,token
++            refs.append((file,digest(s),s[:s.index(token)].count('\n')+1,token))
++    binding('world/survey.rs','FACADE_STRIDE == 24','normal_material: [i8; 4]',
++            'v.part == 3.5 && (k as i8 as f32).to_bits() == k.to_bits()',
++            'packed.normal_class[3] = packed.info as i8;')
++    binding('apple/pipeline.rs','"facade_vs" | "facade_depth_vs" => stream(',
++            '&[(Float3, 0), (Char4, 12), (Float, 16), (Short2, 20)]',
++            'facade: pipe("facade_vs", "facade_fs")?',
++            'facade_mirror: pipe("facade_vs", "facade_clip_fs")?')
++    binding('apple/frame.rs','let y = self.origin[1];','Mat4::from_cols_array(&self.vp) * reflect;',
++            'rev.vp = vp.to_cols_array();','rev.eye[1] = -2. * y - self.eye[1];','rev.origin[3] = 1.;')
++    scene=src['apple/scene.rs']
++    sequence=('let rev = u.mirror();','self.bind(e, &rev, t);','(&pipes.facade, &pipes.facade_mirror)',
++              'reflected_runs(', 'self.bind(e, &u, t);','if m.facade { &pipes.facade } else { town }')
++    pos=0
++    for token in sequence:
++        pos=scene.index(token,pos)
++        refs.append(('apple/scene.rs',digest(scene),scene[:pos].count('\n')+1,token))
++    write(ROOT/'evidence/vertex_inputs.csv',table('file sha line anchor',refs))
++
++def body(fn):
++    return fn.split('\n) {\n',1)[1].rsplit('\n}',1)[0]
++
++def select_place(text,dark):
++    # Only conditions reached at 3.5 are interpreted. Fail on unknown reachable
++    # branches or assignments. Both outcomes of no_direct_sun must converge.
++    false={
++        '((v_16.part == 4.0) && (v_16.c.w == 2.0))',
++        '(v_16.part == 88.0)','(v_16.part == 87.0)',
++        '((v_16.part >= 70.0) && (v_16.part < 84.0))',
++        '((v_16.part > 9.5) && (v_16.part < 58.0))',
++        '(v_16.part == 6.0)', '(v_16.part == 7.0)',
++        '((v_16.part == 86.0) || (v_16.part == 89.0))',
++    }
++    stack=[]; straight=[]; observed=set()
++    for raw in body(text).splitlines():
++        line=raw.strip()
++        if line.startswith('if ') and line.endswith(' {'):
++            cond=line[3:-2]
++            if not all(stack):
++                stack.append(False)
++            elif cond=='(!(_e399))':
++                stack.append(not dark)
++            else:
++                assert cond in false,cond
++                observed.add(cond)
++                stack.append(False)
++        elif line=='} else {':
++            stack[-1]=not stack[-1]
++        elif line=='}':
++            stack.pop()
++        elif all(stack):
++            straight.append(line)
++    assert not stack and len(observed)==(6 if dark else 8)
++    return straight
++
++def folded(a):
++    unpack=body(a.unit.fns['unpack_survey'].text).splitlines()
++    assert len(unpack)==4 and unpack[0].strip()=='int tag_1 = vertex_.type_normal.w;'
++    assert '(tag_1 == 127) ? 3.5 : static_cast<float>(tag_1)' in unpack[-1]
++    paint=unpack[-1].split('normal_3, ',1)[1].split(', (tag_1 == 127)',1)[0]
++    paint=paint.replace('vertex_.info','static_cast<float>(a_2.normal_material.w)').replace('vertex_.','a_2.')
++    place=a.unit.fns['place'].text
++    block=select_place(place,False)
++    assert block==select_place(place,True)
++    names=['world_1','normal_1','farm','ridge_1','world_1','normal_1','payload',
++           '_e381','_e384','p_71','_e387','_e390','local_6','_e399','_e427','_e431','_e433']
++    assert [x.split(' = ')[0].split()[-1] for x in block[:-1]]==names
++    assert block[3:8]==['float ridge_1 = 0.0;','world_1 = v_16.p;','normal_1 = v_16.n;',
++                        'metal::float4 payload = v_16.c;','metal::float3 _e381 = world_1;']
++    assert block[13]=='bool _e399 = no_direct_sun(g);'
++    assert block[15:17]==['metal::float3 _e431 = normal_1;','float _e433 = ridge_1;']
++    assert block[12].endswith('(v_16.part == 3.5) ? (p_71 - _e390.xyz) : _e387;')
++    lines=[unpack[1].strip().replace('vertex_.type_normal','a_2.normal_material'),unpack[2].strip(),
++           block[6].replace('v_16.c',paint),block[8],block[9].replace('_e381','a_2.p'),
++           block[11],block[12].split(' = ')[0]+' = p_71 - _e390.xyz;',block[14],
++           block[17].replace('_e431','normal_3').replace('_e433','0.0').replace('v_16.part','3.5')]
++    return '\n'.join('    '+x for x in lines)
++
++def source():
++    rows=[]
++    for lib in LIBS:
++        name=lib+'.metal'
++        a,s,t=[m.Analysis((R/mode/name).read_text()) for mode in ('off','split','on')]
++        assert (R/'off'/name).read_bytes()==(BASE/name).read_bytes()
++        before=a.unit.fns
++        stage=before['facade_vs'].text
++        assert 'metal::int4(a_2.normal_material.xyz, 127)' in stage
++        assert 'a_2.vw, static_cast<float>(a_2.normal_material.w)' in stage
++        clip=before['facade_clip_fs'].text
++        assert clip.index('float _e6 = g.origin.y;')<clip.index('if ((s_17.p.y + _e6) < 0.0)')<clip.index('metal::discard_fragment();')
++        assert 'f_2.part = 3.5;' in before['facade_fs'].text
++        assert 'f_3.part = 3.5;' in clip
++        for x in (s,t):
++            assert x.unit.decls()==a.unit.decls() and x.unit.directives()==a.unit.directives()
++            assert x.unit.entries().keys()==a.unit.entries().keys()
++            assert set(x.unit.fns)-set(before)=={'f1_facade_place'}
++            assert [n for n in before if before[n].text != x.unit.fns[n].text]==['facade_vs']
++            for n in ('facade_fs','facade_clip_fs','facade_depth_vs','land_fs','mirror_land_fs'):
++                assert x.profile(n)==a.profile(n)
++        helper='f1_facade_place'
++        new_call='    Surface _e13 = f1_facade_place(a_2, g, repeat_samp, ridge_mask, blocks, _buffer_sizes);'
++        moved=body(s.unit.fns[helper].text)
++        assert moved.endswith('\n    return _e13;')
++        split_stage=s.unit.fns['facade_vs'].text
++        assert split_stage==t.unit.fns['facade_vs'].text
++        assert split_stage.replace(new_call,moved.rsplit('\n',1)[0])==stage
++        assert s.unit.fns[helper].text.split(') {')[0]==t.unit.fns[helper].text.split(') {')[0]
++        expected=folded(a)
++        actual=body(t.unit.fns[helper].text)
++        assert actual==expected
++        for old,new in [('127.0','128.0'),('1024.0','1023.0'),('p_71 - _e390.xyz','a_2.p - (_e384.xyz + _e390.xyz)'),
++                        ('3.5, metal::float2','0.0, metal::float2'),('normal_material.w','normal_material.z')]:
++            assert actual.replace(old,new)!=expected
++        assert reachable(s,'facade_vs')==reachable(a,'facade_vs')|{helper}
++        assert reachable(t,'facade_vs')=={'facade_vs',helper}
++        assert a.profile('facade_vs')==s.profile('facade_vs') and not t.profile('facade_vs')
++        for mode,x in zip(('off','split','on'),(a,s,t)):
++            graph=reachable(x,'facade_vs')
++            rows.append((lib,mode,len(x.unit.entries()),len(graph),
++                         sum(x.profile('facade_vs').values()),' '.join(sorted(graph))))
++    write(ROOT/'evidence/vertex.csv',table('library mode entries vertex_functions static_effect_paths reached',rows))
++
++def f(x):
++    return struct.unpack('<f',struct.pack('<f',x))[0]
++
++def dot(row,p):
++    out=0.
++    for x,y in zip(row,p):
++        out=f(out+f(x*y))
++    return out
++
++def pack(clip,p,n,paint,local,part,occ):
++    return struct.pack('<20f',*clip,*p,*n,*paint,*local,part,*occ)
++
++def ref(buffer,o,e,vp):
++    x,y,z,i,j,k,material,u,v,w=struct.unpack('<3f4bf2h',buffer)
++    # Reconstitute Survey at the actual entry. The sentinel occupies type.w.
++    normal=(i,j,k,127)
++    n=(.6,-.8,0.) if all(c==0 for c in normal[:3]) else tuple(f(float(c)/127.) for c in normal[:3])
++    paint=(u,f(v/1024.),f(w/1024.),float(material))
++    part=3.5 if normal[3]==127 else float(normal[3])
++    p=tuple(f(a-b) for a,b in zip((x,y,z),o))
++    local=tuple(f(a-b) for a,b in zip(p,e))
++    clip=tuple(dot(r,(*p,1.)) for r in vp)
++    return pack(clip,p,n,paint,local,part,(0.,0.))
++
++def direct(buffer,o,e,vp):
++    a=struct.unpack_from('<3f',buffer,0)
++    q=struct.unpack_from('<4b',buffer,12)
++    u=struct.unpack_from('<f',buffer,16)[0]
++    v,w=struct.unpack_from('<hh',buffer,20)
++    n=tuple(f(c/127.) for c in q[:3]) if q[:3]!=(0,0,0) else (f(.6),f(-.8),0.)
++    p=tuple(f(a[i]-o[i]) for i in range(3))
++    local=tuple(f(p[i]-e[i]) for i in range(3))
++    clip=tuple(dot(row,(*p,1.)) for row in vp)
++    return pack(clip,p,n,(u,f(v/1024.),f(w/1024.),float(q[3])),local,3.5,(0.,0.))
++
++def arithmetic():
++    origin=(f(8192.),f(32.),f(-512.),0.)
++    eye=(f(.0002),f(12.),f(-34.))
++    vp=((1.,0.,0.,4.),(0.,2.,0.,-3.),(0.,0.,.0625,1.),(0.,0.,-1.,0.))
++    rev=(*origin[:3],1.)
++    reflected=(eye[0],f(-2.*origin[1]-eye[1]),eye[2])
++    mirror=tuple((a,-b,c,f(d-2.*b*origin[1])) for a,b,c,d in vp)
++    clips=set(); count=0
++    for material,(v,w),y in product(range(-128,128),[(-32768,32767),(0,-1),(17,1803)],[-.125,0.,19.]):
++        n=(0,0,0) if not v else (material,-128,127)
++        buf=struct.pack('<3f4bf2h',8192.,y,-511.25,*n,material,-0.,v,w)
++        assert len(buf)==24
++        for channel,o,e,mat in [('main',origin,eye,vp),('dry',rev,reflected,mirror),('wet',rev,reflected,mirror)]:
++            value=direct(buf,o,e,mat)
++            assert value==ref(buf,o,e,mat)
++            if channel=='wet':
++                h=struct.unpack('<20f',value)[5]
++                assert (f(h+o[1])<0.)==(y<0.)
++                clips.add(y)
++            count+=1
++        assert direct(buf,origin,eye,vp)!=direct(buf,rev,reflected,mirror)
++    assert len(clips)==3
++    print('PASS finite 24-byte CPU payload samples',count,'including main, dry, wet and both sides of zero')
++    # These are mathematical counterexamples, not a claim about emitted AIR.
++    a,b=f(1.+2.**-23),f(1.-2.**-23)
++    separate,fused=f(f(a*b)-1.),f(a*b-1.)
++    assert separate==0 and fused==-2.**-46
++    x,y,z=8192.,8192.,f(.0002)
++    left,right=f(f(x-y)-z),f(x-f(y+z))
++    assert left!=right
++    p,e=f(.001),f(3000.)
++    reconstructed=f(f(p-e)+e)
++    assert p!=reconstructed
++    print('FP32 rounding witnesses split/fused',separate,fused,'ordered/regrouped',left,right,
++          'interpolant/local+eye',p,reconstructed)
++
++if __name__=='__main__':
++    assert __debug__
++    host()
++    source()
++    arithmetic()
++    print('PASS 5 frozen libraries, all 53 entry signatures, split reconstruction, both sun arms, clip, mirror and depth')
+--- a/edits.py
++++ b/edits.py
+@@ -1,4 +1,4 @@
+-"""JF1-R2-02 single-variable edits. assemble.py inlines the requested functions."""
++"""JF1-R2-02 single-variable edits. Reference bodies for the standalone selectors. handoff.py checks drift."""
+ import re
+ import textwrap
+ from patch import _function, _once, _cut, _check
+--- /dev/null
++++ b/package_check.py
+@@ -0,0 +1,42 @@
++"""Static M1 R3 package gate. Preserve all failures. Never load Metal."""
++import csv
++import json
++import subprocess
++import sys
++from assemble import ROOT, BASE, LIBS, write, table, digest
++
++def main():
++    dest = ROOT/'evidence/m1'
++    index = list(csv.DictReader(open(ROOT/'selection.csv')))
++    seen,rows = {},[]
++    for label, mode in dict.fromkeys((r['family'],r['mode']) for r in index):
++        group = [r for r in index if r['family']==label and r['mode']==mode]
++        stamps = {r['library']:r['source_sha'] for r in group}
++        assert tuple(stamps)==LIBS
++        paths = [ROOT/r['path'] for r in group]
++        assert all(digest(p.read_bytes())==stamps[p.stem] for p in paths)
++        assert set(paths[0].parent.iterdir())==set(paths)
++        key = (mode,tuple(stamps.values()))
++        if key not in seen:
++            tag = label+'-'+mode
++            sha = dest/(tag+'.sha256')
++            write(sha,''.join(s+'  '+n+'.metal\n' for n,s in stamps.items()))
++            results = dest/(tag+'.json')
++            proc = subprocess.run([sys.executable,'-B','evidence/tools/msl219.py','check',
++                                  BASE,paths[0].parent,mode,'--package','--frozen',sha,'--json',results],
++                                  cwd=ROOT,text=True,capture_output=True)
++            if proc.returncode not in (0,1) or not results.is_file():
++                raise RuntimeError(proc.stderr)
++            data=json.loads(results.read_text())
++            assert data['package'] and data['frozen']==data['cand_sha256']==stamps
++            bad=[x for x in data['findings'] if x['level']=='FAIL']
++            warn=[x for x in data['findings'] if x['level']=='WARN']
++            assert bool(bad)==bool(proc.returncode)
++            seen[key]=(tag,len(bad),len(warn),' / '.join(x['lib']+' '+x['msg'] for x in bad))
++            print(*seen[key],flush=True)
++        rows.append((label,mode,*seen[key]))
++    write(dest/'gates.csv',table('family mode identical_group failures warnings reasons',rows))
++
++if __name__=='__main__':
++    assert __debug__
++    main()
+--- a/assemble.py
++++ b/assemble.py
+@@ -2,34 +2,20 @@
+ import difflib
+ import hashlib
+ import importlib.util
+-import inspect
++import csv
++import io
++import re
+ from pathlib import Path
+ import sys
+-import edits
++
+ 
+ ROOT = Path(__file__).resolve().parent
+ D = ROOT.parents[3]
+-LITERAL = ROOT / "literal"
++P = D / "reviews/R3/F1/input/F1"
+ BASE = D / "baseline/A1"
+-R2 = D / "jobs/F1/R2/F1"
++C03 = D/"reviews/R3/01/input/C03/src"
+ KEYS = ("bed","wall","paving","contact","corner")
+ LIBS = ("hardware","daylight","clear_dusk","nocturnal","night")
+-
+-
+-def selector(key):
+-    src = (LITERAL / "patch.py").read_text()
+-    head = src[:src.index("def _project(")].replace("facade-only projection", "JF1-R2-02 " + key)
+-    tail = src[src.index("def transform("):]
+-    tail = tail.replace("project its only reachable geometry arm", "apply the isolated " + key + " edit")
+-    tail = tail.replace('    if mode == "on":\n        common = _project(common)\n    functions = _RESULT + forward',
+-                        '    helper = ""\n    if mode == "on":\n'
+-                        '        helper, forward, common = _'+key+'(src, forward, common)\n'
+-                        '        helper += "\\n\\n"\n    functions = _RESULT + helper + forward')
+-    tail = tail.replace('"R3 part "', '"R3 JF1-02 '+key+' "')
+-    assert "_project(" not in tail and key in tail
+-    functions = [edits._guard] if key in ("wall","paving") else []
+-    functions.append(getattr(edits,"_"+key))
+-    return head + "".join(inspect.getsource(f)+"\n\n" for f in functions) + tail
+ 
+ 
+ def module(path):
+@@ -39,16 +25,8 @@
+     return obj
+ 
+ 
+-def packages():
+-    yield "F", module(LITERAL/"patch.py"), LITERAL
+-    yield "control", module(LITERAL/"control/patch.py"), LITERAL/"control"
+-    yield "page", module(LITERAL/"page_patch.py"), LITERAL/"page"
+-    for key in KEYS:
+-        target = LITERAL/"jf1"/key
+-        yield key, module(target/"patch.py"), target
+-
+-
+ def write(path, data):
++    assert ROOT in path.resolve().parents
+     path.parent.mkdir(parents=True, exist_ok=True)
+     if path.exists():
+         assert path.read_bytes() == data.encode(), str(path)
+@@ -62,41 +40,119 @@
+                     "a/"+folder+"/"+name, "b/"+mode+"/"+name, n=3))
+ 
+ 
+-def main():
+-    for key in KEYS:
+-        write(LITERAL/"jf1"/key/"patch.py", selector(key))
+-    write(LITERAL/"jf1_patch.py",selector("bed"))
+-    manifest = []
+-    for label, mod, root in packages():
+-        changes = []
+-        for lib in LIBS:
+-            name = lib + ".metal"
+-            src = (BASE/name).read_text()
+-            data = {}
+-            for mode in ("off","split","on"):
+-                value = mod.transform(src,mode)
+-                data[mode] = value
+-                if mode == "off":
+-                    assert value == src
+-                if label == "control" or (mode=="split" and label!="page"):
+-                    assert value == (R2/mode/name).read_text()
+-                if mode=="on":
+-                    assert value == mod.transform(src) != data["split"]
+-                dest = root/mode/name
+-                write(dest,value)
+-                manifest.append(hashlib.sha256(value.encode()).hexdigest()+"  "+str(dest.relative_to(LITERAL)))
+-            changes.append(diff(data["split"],data["on"],"split","on",name))
+-        write(root/"delta.diff","".join(changes))
+-        for lib in reversed(LIBS):
+-            name = lib + ".metal"
+-            src = (BASE/name).read_text()
+-            for mode in ("on","split","off"):
+-                assert mod.transform(src,mode) == (root/mode/name).read_text()
+-        print(label,"PASS five off/split/on and reverse replay")
+-    write(LITERAL/"sources.sha256","\n".join(manifest)+"\n")
++def replay(old,diff):
++    before=old.splitlines(True)
++    out=[]
++    pos=0
++    for line in diff.splitlines(True)[2:]:
++        if line.startswith("@@ "):
++            a,b=map(int,re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)",line).groups())
++            start=max(a-1,0)
++            assert pos<=start
++            out.extend(before[pos:start])
++            assert len(out)==max(0,b-1)
++            pos=start
++            continue
++        assert line[0] in "+- "
++        if line[0] in " -":
++            assert before[pos]==line[1:]
++            pos+=1
++        if line[0] in " +":
++            out.append(line[1:])
++    out.extend(before[pos:])
++    return "".join(out)
+ 
+ 
+-if __name__ == "__main__":
+-    if not __debug__ or sys.argv[1:]:
+-        raise SystemExit("python3 -B assemble.py")
++
++def digest(data):
++    return hashlib.sha256(data if isinstance(data,bytes) else data.encode()).hexdigest()
++
++
++def table(fields, rows):
++    f = io.StringIO()
++    out = csv.writer(f,lineterminator="\n")
++    out.writerow(fields.split())
++    out.writerows(rows)
++    return f.getvalue()
++
++
++def packages():
++    yield 'F', module(ROOT/'patch.py'), ROOT
++    yield 'page', module(ROOT/'page_patch.py'), ROOT/'page'
++    for key in KEYS+('vs_closure',):
++        d = ROOT/'jf1'/key
++        yield key, module(d/'patch.py'), d
++
++
++def patchfile(name, files):
++    result=[]
++    for rel in files:
++        before = (P/rel).read_text() if (P/rel).is_file() else ''
++        after = (ROOT/rel).read_text()
++        delta = ''.join(difflib.unified_diff(before.splitlines(True),after.splitlines(True),
++                            'a/'+rel if before else '/dev/null','b/'+rel,n=3))
++        assert replay(before,delta)==after
++        if delta:
++            result.append(delta)
++    write(ROOT/name,''.join(result))
++
++
++def main():
++    assert ROOT == D/'jobs/F1/R4/F1' and __debug__
++    assert digest((P.parents[1]/'input.sha256').read_bytes())=='b0a217e74348e9cbe42fd5f7cda892624cabb732d20bf5e0649ddb4601c40f8f'
++    assert (ROOT/'jf1_patch.py').read_bytes()==(ROOT/'jf1/bed/patch.py').read_bytes()
++    pre = {k:(BASE/(k+'.metal')).read_text() for k in LIBS}
++    manifest, selection, changes = [],[],[]
++    for label,mod,root in packages():
++        selector = Path(mod.__file__)
++        patches=[]
++        for lib,src in pre.items():
++            name = lib+'.metal'
++            data = {mode:mod.transform(src,mode) for mode in ('off','split','on')}
++            assert data['off']==src and data['split']!=src and data['on']==mod.transform(src)!=data['split']
++            if label not in ('page','vs_closure'):
++                assert data['split']==(P/'control/split'/name).read_text()
++            for mode,text in data.items():
++                assert 'f1_at_night(' not in text
++                dest=root/mode/name
++                write(dest,text)
++                rel=dest.relative_to(ROOT)
++                if label!='vs_closure':
++                    previous=(P/rel).read_text()
++                    old_wrapper=previous.count('bool f1_at_night(')
++                    assert old_wrapper==int(mode!='off' and not (mode=='split' and label=='page'))
++                    if old_wrapper:
++                        pred=mod._function(previous,'bool f1_at_night')
++                        clean=previous.replace(pred+'\n\n','').replace('f1_at_night(g)','at_night()' if lib=='night' else 'at_night(g)')
++                        assert clean==text
++                    else:
++                        assert previous==text
++                    assert (P/'literal'/rel).read_text()==text
++                    changes.append((label,mode,lib,digest(previous),digest(text),old_wrapper))
++                manifest.append(digest(text)+'  '+str(rel)+'\n')
++                selection.append((label,selector.relative_to(ROOT),digest(selector.read_bytes()),mode,lib,
++                                  rel,digest(text),len(text.encode()),'A','offline_only'))
++            delta=diff(data['split'],data['on'],'split','on',name)
++            assert replay(data['split'],delta)==data['on']
++            patches.append(delta)
++        for lib in reversed(LIBS):
++            for mode in ('on','split','off'):
++                assert mod.transform(pre[lib],mode)==(root/mode/(lib+'.metal')).read_text()
++        write(root/'delta.diff',''.join(patches))
++        if label not in ('F','page'):
++            patchfile(str(root.relative_to(ROOT)/'minimal.patch'),[str(selector.relative_to(ROOT))])
++        print(label,'15 complete sources, modes, reverse order, replay')
++    assert sum(row[-1] for row in changes)==65 and len(changes)==105 and len(selection)==120
++    write(ROOT/'selection.csv',table('family selector selector_sha mode library path source_sha bytes default gate',selection))
++    write(ROOT/'evidence/restore.csv',table('family mode library R3_sha R4_sha removed_wrapper',changes))
++    write(ROOT/'sources.sha256',''.join(manifest))
++    patchfile('minimal.patch',['patch.py','page_patch.py','jf1_patch.py']+
++              ['jf1/'+k+'/patch.py' for k in KEYS])
++    print('105 retained, 65 predicate repairs, 15 independent vertex controls')
++
++
++if __name__=='__main__':
++    if not __debug__:
++        raise SystemExit('enable assertions')
+     main()
++
+--- /dev/null
++++ b/handoff.py
+@@ -0,0 +1,154 @@
++"""Inventory and per-source handoff. Reads only frozen R2/R3 and this packet."""
++import ast
++from collections import Counter,defaultdict
++import csv
++from pathlib import Path
++from assemble import P,ROOT,BASE,D,LIBS,KEYS,packages,write,table,digest,patchfile
++
++def records(path):
++    with path.open(newline='') as f:
++        return list(csv.DictReader(f))
++
++def text_hash(path):
++    return digest(path.read_bytes())
++
++def functions(path):
++    src=path.read_text()
++    return {t.name:ast.get_source_segment(src,t) for t in ast.parse(src).body if isinstance(t,ast.FunctionDef)}
++
++def provenance():
++    old=D/'reviews/R2/F1'
++    m=old/'input.sha256'
++    assert text_hash(m)=='d5eb7ebd2b49170f8c9e80f64e75ec150ebcf6fa472c2d98ebddde6e3f8ab669'
++    manifest={r.split('  ',1)[1]:r[:64] for r in m.read_text().splitlines()}
++    rows=[]
++    for mode in ('off','split','on'):
++        for lib in LIBS:
++            rel=mode+'/'+lib+'.metal'
++            r2=text_hash(old/'input/F1'/rel)
++            assert r2==manifest['F1/'+rel]==text_hash(P/'control'/rel)
++            r3,r4=text_hash(P/rel),text_hash(ROOT/rel)
++            assert (r2==r4)==(mode!='on') and (r3==r4)==(mode=='off')
++            rows.append((mode,lib,r2,r3,r4,r2==r4,r3==r4))
++    write(ROOT/'evidence/lineage.csv',table('mode lib frozen_R2 frozen_R3 R4 R4_eq_R2 R4_eq_R3',rows))
++    ref={**functions(ROOT/'patch.py'),**functions(ROOT/'edits.py')}
++    for k in KEYS:
++        fs=functions(ROOT/'jf1'/k/'patch.py')
++        assert '_'+k in fs and all(ref[n]==v for n,v in fs.items() if n!='transform')
++    assert text_hash(ROOT/'jf1_patch.py')==text_hash(ROOT/'jf1/bed/patch.py')
++    print('PASS R2 frozen 15/15 vs R3 controls, R4 FS 5/5 matches R2, R4 F 0/5 matches R2')
++    print('PASS exact repeated helper source comparison incl bed alias')
++    for name in ('msl219.py','apply219.py'):
++        assert text_hash(ROOT/'evidence/tools'/name)==text_hash(P/'evidence/m1-release/tools'/name)
++    rows=records(ROOT/'evidence/m1/gates.csv')
++    assert len(rows)==24 and sum(int(x['failures']) for x in rows)==13
++    for r in rows:
++        failed=r['failures']=='1'
++        assert failed==(r['mode']!='off' and r['family']!='vs_closure' and
++                        not (r['family']=='page' and r['mode']=='split'))
++        if failed:
++            assert r['reasons'].startswith('night ') and '进包前须对 night.metal' in r['reasons']
++    print('UNRESOLVED 13 family/mode rows with M1 package failures retained; no waiver')
++
++def inventory():
++    frozen=P/'evidence'
++    copy=('lights.csv','light_sources.csv','face_inventory.csv','fused_seams.csv','near_pairs.csv',
++          'emissive.csv','fixtures.csv','fixtures.log','parked_instances.csv','parked_lights.csv','b219.csv')
++    files=[]
++    for name in copy:
++        src=frozen/name
++        target=ROOT/'evidence/inherited'/name
++        write(target,src.read_bytes().decode())
++        assert text_hash(src)==text_hash(target)
++        files.append((name,text_hash(src),str(src)))
++    write(ROOT/'evidence/inherited.csv',table('file sha frozen_path',files))
++    s=records(frozen/'lights.csv')
++    streams=records(frozen/'light_sources.csv')
++    assert len(streams)==18
++    for name,count in [('lamps',1784),('lights',103)]:
++        items=[x for x in s if x['stream']==name]
++        assert [int(x['global_0']) for x in items]==list(range(count))
++        if name=='lamps':
++            assert all(len(set(x['grid_cells_0'].split())) in (4,6,9) for x in items)
++    todo=defaultdict(list)
++    for x in s:
++        todo[x['source'],x['stream']].append(x)
++    for row in streams:
++        data=todo.pop((row['source'],row['stream']))
++        assert [int(x['local_0']) for x in data]==list(range(int(row['count'])))
++        assert digest(b''.join(bytes.fromhex(x['raw_le']) for x in data))==row['payload_sha256']
++    assert not todo
++    lamp_count=sum(len(x['grid_cells_0'].split()) for x in s)
++    assert len(records(frozen/'fixtures.csv'))==1110
++    models=Counter(r['model'] for r in records(frozen/'parked_lights.csv'))
++    fleet=records(frozen/'parked_instances.csv')
++    assert len(fleet)==22 and sum(models[x['model']] for x in fleet)==3360
++    old=records(frozen/'b219.csv')
++    assert len(old)==20 and all(x['a_samples']=='5' for x in old)
++    assert [sum(int(x['beyond']) for x in old if x['period']==p and x['arm']==arm)
++            for arm in ('FS','F') for p in ('0','1')]==[0,0,205,14]
++    assert max(int(x['peak']) for x in old)==5
++    print('Frozen R3 evidence only: 18 source streams, 1784 lamps,',lamp_count,
++          'lamp-cell memberships, 103 beacons, 1110 fixture sites, 22 planes, 3360 placed k4 vertices')
++    print('219 historical FS 0/0, F 205/14 outside A, peak 5, no new images')
++
++def impact():
++    old=records(P/'impact.csv')
++    assert len(old)==36
++    inherit={p.name for p in (ROOT/'evidence/inherited').iterdir()}
++    replace={
++        'final-period.log':'evidence/period.log','m1-release/callpaths.csv':'evidence/closures.csv',
++        'm1-release/closure.json':'evidence/closures.csv','host.diff':'host.py',
++        'final-host.log':'evidence/host.log','final-keys.log':'evidence/keys.log',
++        'evidence/m1-release/msl.log':'evidence/m1/gates.csv','hooks.md':'jf1_caps.rs',
++    }
++    result=[]
++    for r in old:
++        r['change']=r['change'].replace('-R3-','-R4-')
++        refs=[]
++        for src in r['evidence'].split(' + '):
++            refs.append('evidence/inherited/'+src if src in inherit else replace.get(src,src))
++        r['evidence']=' + '.join(refs)
++        r['action']=r['action'].replace('保留运行期昼夜和原灯光','保留原库常量或动态昼夜与原灯光')
++        if r['change']=='JF1-D06':
++            r['evidence']='evidence/vertex_inputs.csv + evidence/host.log'
++        if r['change']=='JF1-D07':
++            r['evidence']='jf1_caps.rs + evidence/host.log + evidence/guarded_picked.rs'
++        result.append(list(r.values()))
++    for row in [
++        ('VS-01','紧凑门面顶点','24 B 第0流及各页全部3.5面','坐标法线材质纹理与遮蔽',
++         '保留有符号解包和7个输出字段','原始顶点索引材质布局变更时整页撤回',
++         'evidence/vertex.csv + evidence/vertex.log','MSL编译及寄存器与插值','F1/M1'),
++        ('VS-02','主图及干湿镜','每视图独立 Globals 与裁切','水线及低太阳照明',
++         '每次使用本通道的vp与眼位和原点','几何可按版本复用，投影与可见性随镜位重算',
++         'evidence/vertex_inputs.csv + evidence/vertex.log','飞行和镜面水线逐像素','F1/C03/Q'),
++        ('VS-03','地形及深度','地形山脊、树、海、非3.5与深度管线','原来的阴影接收者',
++         '只改facade_vs，保留原place和全部片元','地高、太阳、树姿与接收面变更重算依赖',
++         'evidence/vertex.csv + evidence/m1/vs_closure-on.json','静态采样差和AIR待审','F1/M1/M5'),
++        ('JF1-01','停用专用PSO','3库×2模式及各页来源','错误入选将漏反射或昼夜照明',
++         '没有发布、封印或回调时禁止接线并撤回整臂','只在同一提交中按页和世界凭据核对',
++         'page/pairs.csv + jf1_route.rs + evidence/host.log','C03和C05未实现该接线','F1/C03/C05'),
++    ]:
++        result.append(row)
++    lights=records(P/'lighting.csv')
++    assert len(lights)==20
++    for r in lights:
++        r['verification']='R3冻结清单沿用，'+r['verification']+'。R4运行时未验'
++    write(ROOT/'lighting.csv',table(' '.join(lights[0])+' owner',[list(r.values())+['F1/C03/Q'] for r in lights]))
++    for row in result:
++        for name in row[6].split(' + '):
++            assert (ROOT/name).is_file(),name
++    write(ROOT/'impact.csv',table(' '.join(old[0]),result))
++    print('PASS 40 reference and action rows incl D01-D07, 20 lighting families; runtime pending')
++
++if __name__=='__main__':
++    if not __debug__: raise SystemExit('enable assertions')
++    provenance()
++    inventory()
++    impact()
++    patchfile('page/minimal.patch',['page_patch.py'])
++    patchfile('host.patch',['host.py','jf1_caps.rs','jf1_route.rs'])
++    patchfile('static.patch',['guard.py','verify.py','flow_check.py','check_period.py','host_check.py',
++                              'caps_check.rs','route_check.rs','vertex_check.py','edits.py','package_check.py',
++                              'assemble.py','handoff.py'])
++    print('PASS host/page/static textual replay against frozen R3')

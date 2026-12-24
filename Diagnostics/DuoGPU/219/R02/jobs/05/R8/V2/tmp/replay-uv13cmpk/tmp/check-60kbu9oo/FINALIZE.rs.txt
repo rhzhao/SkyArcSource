@@ -1,0 +1,20 @@
+    pub(super) fn finalize_v3(&mut self,v1_ok:bool) {
+        use super::lab218::{arm, Arm};
+        if !matches!(arm(),Arm::VO|Arm::VS){return;}
+        let mut valid=v1_ok && !super::v3::launched();
+        if super::v3::requested() {
+            if let Some(scene)=self.scene.as_mut() {
+                if let Some(mut probe)=scene.v3_probe.take() {
+                    match probe.publish(v1_ok) {
+                        Ok(())=>valid=true,
+                        Err(why)=>probe.fail(&why),
+                    }
+                }
+                scene.v3_close("missing final proof");
+            }else{super::v3::abort("no scene at finalization");}
+        }
+        eprintln!("V219 closed valid={valid}");
+        if super::v3::launched() {
+            super::lab218::close_part("V3", valid);
+        }
+    }

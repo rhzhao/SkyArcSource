@@ -1,0 +1,93 @@
+--- bench219/F/clear_dusk.metal
++++ C1/n02_null/clear_dusk.metal
+@@ -3107,6 +3107,80 @@
+ }
+ 
+ metal::float3 wall_finish(
++    float k_2,
++    metal::float3 colour,
++    metal::float3 p_43,
++    metal::float3 n_13,
++    float fp_7,
++    metal::texture2d<float, metal::access::sample> noise_tex,
++    metal::sampler repeat_samp
++) {
++    metal::float2 span_1 = metal::float2(1.44, 0.68);
++    float horizontal = (metal::abs(n_13.x) > metal::abs(n_13.z)) ? p_43.z : p_43.x;
++    metal::float2 q_18 = (metal::abs(n_13.y) > 0.71) ? p_43.xz : metal::float2(horizontal, p_43.y);
++    if ((k_2 == 43.0) || (k_2 == 44.0)) {
++        metal::float2 wood = (k_2 == 44.0) ? q_18.yx : q_18;
++        float spacing_1 = (k_2 == 44.0) ? 0.208 : 0.169;
++        float row = wood.x / spacing_1;
++        float offset_3 = metal::abs(metal::fract(row) - 0.5);
++        float fade_2 = 1.0 - metal::smoothstep(0.17, 0.87, fp_7 / spacing_1);
++        float gap_4 = metal::smoothstep(0.405, 0.495, offset_3);
++        float bevel = 1.0 - metal::smoothstep(0.013, 0.061, metal::abs(offset_3 - 0.376));
++        float _e62 = noise(wood * metal::float2(45.0, 1.73), noise_tex, repeat_samp);
++        float fibre = _e62 - 0.5;
++        float _e72 = noise(metal::float2(metal::floor(row) * 7.1, wood.y * 0.2), noise_tex, repeat_samp);
++        float board = _e72 - 0.5;
++        float _e79 = noise(wood * metal::float2(0.94, 0.27), noise_tex, repeat_samp);
++        float wear = _e79 - 0.5;
++        return colour * ((1.0 + (0.094 * wear)) + (fade_2 * ((((0.15 * board) - (0.36 * gap_4)) + (0.124 * bevel)) + (0.13 * fibre))));
++    }
++    if (k_2 == 45.0) {
++        float lateral_1 = (metal::abs(n_13.y) > 0.999) ? ((metal::abs(n_13.x) > 0.001) ? p_43.z : p_43.x) : horizontal;
++        float rib = metal::abs(metal::fract(lateral_1 / 0.515) - 0.5);
++        float fold = 1.0 - metal::smoothstep(0.01, 0.054, rib);
++        float gleam = 1.0 - metal::smoothstep(0.01, 0.044, metal::abs(rib - 0.057));
++        float _e136 = noise(p_43.xz * 0.13, noise_tex, repeat_samp);
++        float _e143 = noise(metal::float2(metal::floor(p_43.y * 0.27), 0.32), noise_tex, repeat_samp);
++        metal::float3 patina = metal::mix(colour, metal::float3(0.135, 0.147, 0.143), 0.24 + (0.38 * _e143));
++        float _e160 = noise(p_43.xz * 0.4, noise_tex, repeat_samp);
++        return patina * (((0.79 + (0.21 * _e136)) + (0.14 * _e160)) + (((0.28 * gleam) - (0.52 * fold)) * (1.0 - metal::smoothstep(0.04, 0.275, fp_7))));
++    }
++    if (k_2 == 42.0) {
++        float fins = metal::cos(q_18.y * 29.4) * (1.0 - metal::smoothstep(0.04, 0.21, fp_7));
++        return colour * (0.78 + (0.46 * fins));
++    }
++    if (k_2 == 39.0) {
++        span_1 = metal::float2(2.7, 1.65);
++    }
++    if (k_2 == 40.0) {
++        span_1 = metal::float2(0.356, 0.132);
++    }
++    if (k_2 == 41.0) {
++        span_1 = metal::float2(0.84, 1.21);
++    }
++    float _e215 = span_1.y;
++    float y_5 = q_18.y / _e215;
++    float stagger = ((k_2 == 38.0) || (k_2 == 40.0)) ? ((0.5 * metal::fract(metal::floor(y_5) * 0.5)) * 2.0) : 0.0;
++    float _e234 = span_1.x;
++    metal::float2 cell_3 = metal::float2((q_18.x / _e234) + stagger, y_5);
++    metal::float2 local_4 = metal::abs(metal::fract(cell_3) - metal::float2(0.5));
++    float _e247 = span_1.x;
++    float _e253 = span_1.y;
++    float seam_1 = metal::min((0.5 - local_4.x) * _e247, (0.5 - local_4.y) * _e253);
++    float _e259 = span_1.y;
++    float clarity = 1.0 - metal::smoothstep(0.23, 0.98, fp_7 / _e259);
++    float _e269 = curb_line(seam_1, (k_2 == 40.0) ? 0.008 : 0.019, fp_7);
++    float joint_2 = _e269 * clarity;
++    float _e275 = noise(metal::floor(cell_3) + metal::float2(0.23), noise_tex, repeat_samp);
++    float lime = (k_2 == 40.0) ? 0.44 : -0.39;
++    float _e287 = noise(metal::float2(horizontal * 1.31, q_18.y * 0.078), noise_tex, repeat_samp);
++    float _e290 = noise(q_18 * 11.0, noise_tex, repeat_samp);
++    float variation_2 = (1.0 + (((0.31 * (_e275 - 0.5)) + (0.084 * (_e290 - 0.5))) * clarity)) + (0.12 * (_e287 - 0.5));
++    return colour * (variation_2 + (lime * joint_2));
++}
++
++// duo231 C1 N02_NULL (same-logic copy for f1_forward only)
++metal::float3 wall_finish_n02(
+     float k_2,
+     metal::float3 colour,
+     metal::float3 p_43,
+@@ -5015,7 +5089,7 @@
+         if (((s_22.paint.w >= 38.0) && (s_22.paint.w <= 45.0)) || (material_1 == 64.0)) {
+             metal::float3 _e2387 = c_23;
+             metal::float3 _e2388 = n_27;
+-            metal::float3 _e2389 = wall_finish((material_1 == 64.0) ? 39.0 : s_22.paint.w, _e2387, p_72, _e2388, footprint_1, noise_tex, repeat_samp);
++            metal::float3 _e2389 = wall_finish_n02((material_1 == 64.0) ? 39.0 : s_22.paint.w, _e2387, p_72, _e2388, footprint_1, noise_tex, repeat_samp);
+             metal::float3 _e2390 = n_27;
+             float _e2391 = vis_3;
+             metal::float3 _e2394 = c_23;
+

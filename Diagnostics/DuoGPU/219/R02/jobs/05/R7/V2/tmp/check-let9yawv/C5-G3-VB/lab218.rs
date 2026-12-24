@@ -1,0 +1,183 @@
+//! Read once before renderer construction. No preferences, assets or session data are changed.
+//! Trials run one arm per process. The normal application always uses A.
+use crate::world::{Tile, Vertex};
+use glam::{Mat4, Vec3, Vec4};
+use std::sync::OnceLock;
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
+pub(super) enum Arm {
+    #[default]
+    A,
+    M03,
+    SEA,
+    B,
+    C,
+    BC,
+}
+impl Arm {
+    pub(super) fn terrain(self) -> bool { matches!(self, Self::M03 | Self::B | Self::BC) }
+    pub(super) fn sea(self) -> bool { matches!(self, Self::SEA | Self::B | Self::BC) }
+    pub(super) fn city(self) -> bool { matches!(self, Self::C | Self::BC) }
+    fn from_args(args: &[String], trial: bool) -> Self {
+        let mut a=args.iter().enumerate().filter(|(_,v)| v.as_str()=="--experiment218");
+        let Some((i,_))=a.next() else{return Self::A};
+        if !trial || a.next().is_some(){return Self::A}
+        match args.get(i+1).map(String::as_str) {
+            Some("M03") => Self::M03, Some("SEA") => Self::SEA,
+            Some("B") => Self::B, Some("C") => Self::C, Some("BC") => Self::BC,
+            _ => Self::A
+        }
+    }
+}
+static ACTIVE: OnceLock<Arm> = OnceLock::new();
+pub(super) fn init(args:&[String], trial:bool) {
+    let arm=*ACTIVE.get_or_init(||Arm::from_args(args,trial));
+    if trial { eprintln!("Duo218 arm={arm:?} terrain={} sea={} city={}",arm.terrain(),arm.sea(),arm.city()); }
+}
+pub(super) fn arm()->Arm { ACTIVE.get().copied().unwrap_or_default() }
+
+#[derive(Debug,Default,Clone,Copy)]
+pub(super) struct Stats {
+    pub library: u8,
+    pub hidden_sea: bool,
+    pub batches: u32,
+    pub rejected: u32,
+    pub triangles: u64,
+    pub selected: u64,
+}
+
+pub(super) fn reject(b:&[f32;6], origin:Vec3, planes:&[Vec4;6])->bool {
+    let lo=Vec3::new(b[0],b[1],b[2]);
+    let hi=Vec3::new(b[3],b[4],b[5]);
+    // The range restriction also bounds loss of precision in the world -> view subtraction.
+    lo.is_finite() && hi.is_finite() && origin.is_finite() && !lo.cmpgt(hi).any()
+        && lo.abs().max(hi.abs()).max(origin.abs()).max_element() < 65536.
+        && outside(planes,lo-origin,hi-origin,PLANE_MARGIN).is_some()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn normal_launch_cannot_override() {
+        let args = |name:&str| vec!["--experiment218".into(),name.into()];
+        for (name,t,s,c) in [("A",false,false,false),("M03",true,false,false),
+            ("SEA",false,true,false),("B",true,true,false),("C",false,false,true),
+            ("BC",true,true,true),("??",false,false,false)] {
+            let a=args(name);
+            assert_eq!(Arm::from_args(&a,false),Arm::A);
+            let x=Arm::from_args(&a,true);
+            assert_eq!((x.terrain(),x.sea(),x.city()),(t,s,c));
+            assert_eq!(Arm::from_args(&[a.clone(),a].concat(),true),Arm::A);
+        }
+        assert_eq!(Arm::from_args(&["--experiment218".into()],true),Arm::A);
+    }
+    #[test]
+    fn reject_only_the_separated_static_box() {
+        let p=[Vec4::new(1.,0.,0.,0.);6];
+        assert!(reject(&[-11.,0.,0.,-1.,1.,1.],Vec3::ZERO,&p));
+        assert!(!reject(&[-11.,0.,0.,-0.3,1.,1.],Vec3::ZERO,&p));
+        assert!(!reject(&[-11.,0.,0.,-1.,1.,1.],Vec3::new(-5.,0.,0.),&p));
+        assert!(!reject(&UNKNOWN,Vec3::ZERO,&p));
+        assert!(!reject(&[-600000.,0.,0.,-592000.,1.,1.],Vec3::ZERO,&p));
+    }
+}
+
+pub(super) const UNKNOWN: [f32; 6] = [f32::NAN; 6];
+
+/// The part value `place()` sees after SurveyVertex or FacadeVertex packing
+/// (class byte 127 unpacks to 3.5; facade_vs always passes 127).
+fn shader_part(v: &Vertex, facade: bool) -> f32 {
+    if facade || v.part == 3.5 {
+        return 3.5;
+    }
+    let class = v.part as i8;
+    if class == 127 {
+        3.5
+    } else {
+        f32::from(class)
+    }
+}
+
+/// Parts whose position place() leaves at the stored vertex. Same list as
+/// world::survey::static_dry. place() moves 4 (lamps), 6, 10..57 (parks),
+/// 70..83 (boats), 87 and 88; patch.py verifies those branches in the WGSL
+/// and check_msl() in every loaded MSL library.
+fn static_part(p: f32) -> bool {
+    matches!(p, 0. | 1. | 3. | 3.5 | 7. | 8. | 9. | 85. | 86. | 89. | 90.)
+}
+
+pub(crate) fn tile_boxes(
+    vertices: &[Vertex],
+    indices: &[u32],
+    tiles: &[Tile],
+    facade: bool,
+) -> Vec<[f32; 6]> {
+    if !arm().city() || tiles.is_empty() {
+        return Vec::new();
+    }
+    boxes_for(vertices, indices, tiles, facade)
+}
+
+pub(super) fn boxes_for(
+    vertices: &[Vertex],
+    indices: &[u32],
+    tiles: &[Tile],
+    facade: bool,
+) -> Vec<[f32; 6]> {
+    tiles
+        .iter()
+        .map(|t| {
+            let (a, b) = (t.far.start as usize, t.far.end as usize);
+            if a >= b || b > indices.len() {
+                return UNKNOWN;
+            }
+            let mut lo = Vec3::splat(f32::INFINITY);
+            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+            for &i in &indices[a..b] {
+                let Some(v) = vertices.get(i as usize) else {
+                    return UNKNOWN;
+                };
+                let p = Vec3::from_array(v.p);
+                if !p.is_finite() || !static_part(shader_part(v, facade)) {
+                    return UNKNOWN;
+                }
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+            [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z]
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Tier 1 · frustum. Metal clips to -w<=x<=w, -w<=y<=w, 0<=z<=w. The four
+// side planes are Scene's `planes(vp)`; near and far are added here. A box
+// entirely outside one plane has every vertex outside it, so no triangle of
+// the tile can produce a fragment.
+
+/// Metres. Covers f32 rounding of positions tens of kilometres from origin.
+pub(super) const PLANE_MARGIN: f32 = 0.5;
+
+/// Near (z <= w) and far (z >= 0) planes of `vp`, normalised like Scene's.
+pub(super) fn depth_planes(vp: Mat4) -> [Vec4; 2] {
+    let m = vp.transpose();
+    [m.w_axis - m.z_axis, m.z_axis].map(|p| p / p.truncate().length().max(1e-5))
+}
+
+/// Index of a plane that has the whole box strictly outside, if any. `lo`
+/// and `hi` are in the planes' frame (world minus pose origin).
+pub(super) fn outside(planes: &[Vec4], lo: Vec3, hi: Vec3, margin: f32) -> Option<usize> {
+    for (k, p) in planes.iter().enumerate() {
+        if !p.is_finite() {
+            continue;
+        }
+        let n = p.truncate();
+        let far = Vec3::select(n.cmpge(Vec3::ZERO), hi, lo);
+        if n.dot(far) + p.w < -margin {
+            return Some(k);
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------

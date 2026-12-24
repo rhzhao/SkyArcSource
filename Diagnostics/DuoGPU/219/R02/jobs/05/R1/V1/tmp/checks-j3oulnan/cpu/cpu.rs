@@ -1,0 +1,430 @@
+// CPU unit fixture. Extracts run the real insertions against a recording
+// encoder; there is no Metal library, device, application or thread pool.
+#![allow(dead_code)]
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
+
+mod world {
+    use super::*;
+    #[derive(Clone, Debug)]
+    pub struct Vertex {
+        pub p: [f32; 3],
+        pub part: f32,
+        pub paint: [f32; 4],
+    }
+    #[derive(Clone, Debug)]
+    pub struct Tile {
+        pub far: Range<u32>,
+        pub visible: bool,
+        pub detail: bool,
+    }
+    #[derive(Default, Clone)]
+    pub struct Mesh {
+        pub vertices: Vec<Vertex>,
+        pub indices: Vec<u32>,
+        pub scenery: Vec<Tile>,
+        pub tiles: Vec<Tile>,
+        pub glass_start: u32,
+        pub cut: u32,
+        pub casters: Range<u32>,
+    }
+    impl Mesh {
+        pub fn blocks(&mut self, x: f32, y: f32, z: f32, n: usize) {
+            for i in 0..n {
+                let a = self.vertices.len() as u32;
+                for (dx, dy) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.)] {
+                    self.vertices.push(Vertex {
+                        p: [x + dx, y + dy, z],
+                        part: 3.5,
+                        paint: [0., 0., 0., i as f32 % 100.],
+                    });
+                }
+                self.indices.extend([a, a + 1, a + 2, a, a + 2, a + 3]);
+            }
+        }
+        pub fn parent(&mut self, visible: bool, detail: bool) {
+            let start = self.scenery.last().map_or(0, |t| t.far.end);
+            self.scenery.push(Tile {
+                far: start..self.indices.len() as u32,
+                visible,
+                detail,
+            });
+        }
+    }
+}
+use world::{Mesh, Tile, Vertex};
+
+mod lab218 {
+    use super::*;
+    #[derive(PartialEq, Copy, Clone)]
+    pub enum Arm {
+        A,
+        VS,
+        VO,
+        V,
+        G,
+    }
+    thread_local! { pub static ARM: Cell<Arm> = const {Cell::new(Arm::A)}; }
+    pub fn arm() -> Arm {
+        ARM.with(Cell::get)
+    }
+    #[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct Stats {
+        pub batches: u32,
+        pub rejected: u32,
+        pub selected: u64,
+        pub triangles: u64,
+    }
+}
+use lab218::{Arm, Stats, ARM};
+
+struct DeviceRef;
+struct MirrorFlags;
+impl MirrorFlags {
+    fn new(_: &Mesh, _: bool) -> Self {
+        Self
+    }
+}
+struct FacadeVertex;
+impl FacadeVertex {
+    fn supports(m: &Mesh) -> bool {
+        m.vertices
+            .iter()
+            .all(|v| v.part == 3.5 && (v.paint[3] as i8 as f32).to_bits() == v.paint[3].to_bits())
+    }
+    fn encode(_: &Vertex) -> Self {
+        Self
+    }
+}
+struct SurveyVertex;
+impl SurveyVertex {
+    fn quantize(_: &Vertex) -> Self {
+        Self
+    }
+}
+struct Buffer(Box<u8>);
+impl Buffer {
+    fn contents(&self) -> *const u8 {
+        &*self.0
+    }
+}
+fn pack<S, T>(_: &DeviceRef, _: &[S], _: impl Fn(&S) -> T) -> Result<Buffer, String> {
+    Ok(Buffer(Box::new(8)))
+}
+fn store<S>(_: &DeviceRef, _: &[S]) -> Result<Buffer, String> {
+    Ok(Buffer(Box::new(8)))
+}
+#[derive(Clone, Copy)]
+enum MTLIndexType {
+    UInt16,
+    UInt32,
+}
+enum MTLPrimitiveType {
+    Triangle,
+}
+#[derive(Default)]
+struct RenderCommandEncoderRef(RefCell<Vec<Range<u32>>>);
+type Encoder = RenderCommandEncoderRef;
+impl Encoder {
+    fn set_vertex_buffer(&self, _: u64, _: Option<&Buffer>, _: u64) {}
+    fn set_render_pipeline_state(&self, _: &u8) {}
+    fn draw_indexed_primitives(
+        &self,
+        _: MTLPrimitiveType,
+        count: u64,
+        ty: MTLIndexType,
+        _: &Buffer,
+        offset: u64,
+    ) {
+        let width = match ty {
+            MTLIndexType::UInt16 => 2,
+            MTLIndexType::UInt32 => 4,
+        };
+        assert_eq!(offset % width, 0);
+        let i = (offset / width) as u32;
+        assert_eq!((i % 3, count % 3), (0, 0));
+        self.0.borrow_mut().push(i..i + count as u32);
+    }
+}
+mod geometry;
+use geometry::{
+    v219::{Page, Record, View as CoreView},
+    Geometry,
+};
+const VP: [f32; 16] = [
+    1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., -1., 0., 0., 0.5, 0.,
+];
+#[derive(Clone, Copy, Default)]
+struct View {
+    map: bool,
+    preview: bool,
+}
+struct Pipes {
+    facade: u8,
+}
+#[derive(Clone, Copy)]
+struct Uniforms {
+    vp: [f32; 16],
+    origin: [f32; 4],
+}
+const U: Uniforms = Uniforms {
+    vp: VP,
+    origin: [0.; 4],
+};
+mod scene;
+use scene::Scene;
+
+fn scene(arm: Arm, m: Mesh) -> Scene {
+    ARM.with(|x| x.set(arm));
+    Scene {
+        city: vec![Geometry::district(&DeviceRef, m).unwrap()],
+        experiment218: Stats::default(),
+    }
+}
+fn run(s: &mut Scene, u: Uniforms, map: bool, v: View) -> (Vec<Range<u32>>, Stats) {
+    let e = Encoder::default();
+    s.experiment218 = Stats::default();
+    s.draw(u, &e, map, v);
+    (e.0.into_inner(), s.experiment218)
+}
+fn records(s: &Scene, u: Uniforms) -> Vec<Record> {
+    let mut out = vec![];
+    for (page, m) in s.city.iter().enumerate() {
+        m.visit219(
+            page,
+            &u.vp,
+            &u.origin,
+            |t| t.visible && t.detail,
+            |parent, r| {
+                assert_eq!(parent, m.scenery[r.tile].far);
+                assert!(parent.start <= r.first && parent.end >= r.first + r.count);
+                assert_eq!(page, r.page);
+                out.push(r);
+            },
+        );
+    }
+    out
+}
+fn simple() -> Mesh {
+    let mut m = Mesh::default();
+    for x in [-50., 0., 44., 4.] {
+        m.blocks(x, 0., -10., 192);
+    }
+    m.parent(true, true);
+    m.blocks(0., 33., -10., 192);
+    m.parent(true, true);
+    m.blocks(15., 10., -10., 192);
+    m.parent(true, false);
+    m.blocks(0., 0., -10., 192);
+    m.parent(false, true);
+    m.blocks(1., 0., -10., 193);
+    m.parent(true, true);
+    m
+}
+#[test]
+fn exact_order_and_parent_lod() {
+    let m = simple();
+    let (a, empty) = run(&mut scene(Arm::A, m.clone()), U, false, View::default());
+    assert_eq!(a, [0..5760, 8064..9222]);
+    assert_eq!(empty, Stats::default());
+    for other in [Arm::A, Arm::G] {
+        let mut s = scene(other, m.clone());
+        assert!(s.city[0].cuts219().is_none());
+        assert_eq!(run(&mut s, U, false, View::default()), (a.clone(), empty));
+    }
+    let mut s = scene(Arm::VS, m.clone());
+    let (vs, stats) = run(&mut s, U, false, View::default());
+    assert_eq!(vs.len(), 6);
+    assert_eq!(
+        vs.into_iter().flatten().collect::<Vec<_>>(),
+        a.clone().into_iter().flatten().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        stats,
+        Stats {
+            batches: 6,
+            rejected: 0,
+            selected: 2306,
+            triangles: 0
+        }
+    );
+    let mut s = scene(Arm::VO, m.clone());
+    let (vo, stats) = run(&mut s, U, false, View::default());
+    assert_eq!(vo, a);
+    assert_eq!(
+        stats,
+        Stats {
+            batches: 6,
+            rejected: 2,
+            selected: 2306,
+            triangles: 768
+        }
+    );
+    let r = records(&s, U);
+    assert_eq!(
+        r.iter().map(|s| s.plane).collect::<Vec<_>>(),
+        [1, 0, 0, 0, 4, 0]
+    ); // small inner gap retained
+    let mut s = scene(Arm::V, m);
+    let (v, actual) = run(&mut s, U, false, View::default());
+    assert_eq!(v, [1152..4608, 8064..9222]);
+    assert_eq!(actual, stats);
+    assert_eq!(
+        v.into_iter().flatten().collect::<Vec<_>>(),
+        r.iter()
+            .filter(|r| r.plane == 0)
+            .flat_map(|r| r.first..r.first + r.count)
+            .collect::<Vec<_>>()
+    );
+}
+#[test]
+fn middle_gap_prefix_suffix_and_one_draw_for_adjacent_parents() {
+    let mut m = Mesh::default();
+    m.blocks(-31., 0., -10., 192);
+    m.blocks(1., 0., -10., 192);
+    m.blocks(35., 0., -10., 384);
+    m.blocks(-40., 0., -10., 192);
+    m.blocks(1., 0., -10., 192);
+    m.parent(true, true);
+    m.blocks(2., 1., -10., 192);
+    m.blocks(35., 0., -10., 192);
+    m.parent(true, true);
+    let mut s = scene(Arm::V, m);
+    let r = records(&s, U);
+    assert_eq!(
+        r.iter().map(|s| s.plane).collect::<Vec<_>>(),
+        [1, 0, 2, 1, 0, 0, 2]
+    );
+    let (v, c) = run(&mut s, U, false, View::default());
+    assert_eq!(v, [1152..2304, 5760..8064]);
+    assert_eq!(c.triangles, 1920);
+}
+#[test]
+fn exact_quad_corners_and_camera_guards() {
+    let mut m = Mesh::default();
+    m.blocks(31., 0., -10., 1);
+    m.vertices[3].p[0] = 0.;
+    m.parent(true, true);
+    let mut s = scene(Arm::V, m);
+    assert_eq!(records(&s, U)[0].bounds, [0., 0., -10., 32., 1., -10.]);
+    assert_eq!(run(&mut s, U, false, View::default()).0, [0..6]);
+    for (x, y, z, expected) in [
+        (-40., 0., -10., 1),
+        (40., 0., -10., 2),
+        (0., -40., -10., 3),
+        (0., 40., -10., 4),
+        (10., 0., -10., 0),
+        (10.5, 0., -10., 0),
+        (40., 0., -0.5, 0),
+        (40., 0., 0., 0),
+        (40., 0., 10., 0),
+    ] {
+        let mut m = Mesh::default();
+        m.blocks(x, y, z, 1);
+        m.parent(true, true);
+        assert_eq!(records(&scene(Arm::V, m), U)[0].plane, expected);
+    }
+    let mut m = Mesh::default();
+    m.blocks(100., 5., -100., 1);
+    m.vertices[3].p[2] = 1.;
+    m.parent(true, true);
+    assert_eq!(records(&scene(Arm::V, m), U)[0].plane, 0);
+}
+#[test]
+fn stale_page_and_invalid_input_always_keep_original() {
+    for arm in [Arm::VS, Arm::VO, Arm::V] {
+        let mut s = scene(arm, simple());
+        let full = (vec![0..5760, 8064..9222], Stats::default());
+        for (map, preview, vmap) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert_eq!(run(&mut s, U, map, View { preview, map: vmap }), full);
+        }
+        for v in [f32::NAN, f32::INFINITY, 40000.] {
+            let mut u = U;
+            u.origin[0] = v;
+            assert_eq!(run(&mut s, u, false, View::default()), full);
+        }
+        for (i, x) in [
+            (0, f32::NAN),
+            (0, 1e10),
+            (3, f32::INFINITY),
+            (2, 1.),
+            (11, 0.),
+            (14, 0.),
+        ] {
+            let mut u = U;
+            u.vp[i] = x;
+            assert_eq!(run(&mut s, u, false, View::default()), full);
+        }
+        let mut rev = U;
+        rev.origin[3] = 1.;
+        assert_eq!(run(&mut s, rev, false, View::default()), full);
+        s.city[0].scenery[0].far.end -= 6;
+        assert!(s.city[0].cuts219().is_none());
+        s.city[0].scenery[0].far.end += 6;
+        s.city[0].v = Buffer(Box::new(9));
+        assert!(s.city[0].cuts219().is_none());
+        assert_eq!(run(&mut s, U, false, View::default()), full);
+    }
+    let mut m = simple();
+    m.vertices[0].part = 88.;
+    let mut s = scene(Arm::V, m);
+    assert!(s.city[0].cuts219().is_none());
+    assert_eq!(run(&mut s, U, false, View::default()).1, Stats::default());
+}
+#[test]
+fn mutation_move_delete_undo_and_camera_turn() {
+    let mut a = Mesh::default();
+    a.blocks(30., 0., -10., 1);
+    a.parent(true, true);
+    let mut b = a.clone();
+    for v in &mut b.vertices {
+        v.p[0] -= 30.;
+    }
+    let mut sa = scene(Arm::V, a.clone());
+    let mut sb = scene(Arm::V, b);
+    let mut removed = scene(Arm::V, Mesh::default());
+    let mut undo = scene(Arm::V, a);
+    let mut turn = U;
+    turn.origin[0] = 30.;
+    for _ in 0..3 {
+        assert!(run(&mut sa, U, false, View::default()).0.is_empty());
+        assert_eq!(run(&mut sb, U, false, View::default()).0, [0..6]);
+        assert!(run(&mut removed, U, false, View::default()).0.is_empty());
+        assert_eq!(run(&mut sa, turn, false, View::default()).0, [0..6]);
+        assert!(run(&mut undo, U, false, View::default()).0.is_empty());
+    }
+}
+#[test]
+fn malformed_geometry_and_alignment_rejected() {
+    let bad = |m: &Mesh| Page::build(&m.vertices, &m.indices, &m.scenery).is_none();
+    let mut m = simple();
+    m.scenery[1].far.start += 3;
+    assert!(bad(&m));
+    m.scenery[1].far.start -= 3;
+    m.scenery[1].far.end -= 1;
+    assert!(bad(&m));
+    m.scenery[1].far.end += 1;
+    m.vertices[1].p[0] = f32::NAN;
+    assert!(bad(&m));
+    m.vertices[1].p[0] = 0.;
+    m.vertices[1].part = 4.;
+    assert!(bad(&m));
+    m.vertices[1].part = 3.5;
+    m.indices[1] = u32::MAX;
+    assert!(bad(&m));
+    let mut m = Mesh::default();
+    m.blocks(4., 0., -10., 2);
+    m.indices = vec![0, 1, 2];
+    m.parent(true, true);
+    m.indices.extend([4, 5, 6]);
+    m.parent(true, true);
+    assert!(bad(&m));
+    m.vertices.resize(65537, m.vertices[0].clone());
+    assert!(!bad(&m));
+}
+
+mod district;

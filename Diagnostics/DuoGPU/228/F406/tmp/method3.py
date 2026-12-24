@@ -1,0 +1,28 @@
+from pathlib import Path
+s=(Path('review/summary-start')/'review-ui.html').read_text()
+s=s.replace("const change=(x)=>","const change=(x)=>x.better===null?dif(x.delta):")
+s=s.replace("tag(D.photos.length+' 张原图')","tag(D.photos.length+' 张原图 · '+D.unique_pictures+' 份不同内容')")
+s=s.replace("'+dif(m.delta)+' <span", "'+(b.kind==='same_code'?fmt(m.abs_delta):dif(m.delta))+' <span")
+s=s.replace("首个有效组 · '+b.new+' 对 '+b.ref+'，去首秒", "'+(b.kind==='same_code'?'同码绝对波动':b.kind==='calibration'?'旧 F 对 A 的校准':b.new+' 对 '+b.ref+' 的筛选')+' · 去首秒")
+s=s.replace("repeats[i]>1?j.tag:j.new", "repeats[i]>1?j.tag:j.kind==='calibration'?'A→F 校准':j.kind==='same_code'?'同码':j.new")
+s=s.replace("'差值','改善率'", "r===n?'绝对差':'差值',r===n?'相对波动':'改善率'")
+s=s.replace("change(t),dif(t.relative,1)+'%'", "r===n?fmt(t.abs_delta):change(t),r===n?fmt(t.abs_relative,2)+'%':dif(t.relative,1)+'%'")
+s=s.replace("""write('readout','差值按右列减左列。FPS 与最慢秒帧数越大越好，耗时越小越好。地标行使用独立固定时窗。本组老城 GPU 至少需省 '+fmt(b.gate)+' ms，再与同码波动比较。');""","""write('readout',(r===n?'同码首尾与中间两趟的绝对波动仅用于校准。':'差值按右列减左列。FPS 与最慢秒帧数越大越好，耗时越小越好。')+'地标行采用独立时窗。'+(b.kind==='candidate'?'本组老城 GPU 至少需省 '+fmt(b.gate)+' ms，还要核对帧率与尾帧。':b.kind==='calibration'?'A 对旧 F 只校准这一包，不计入新稿收益。':'首尾相对波动取绝对差除以首尾均值。'));""")
+s=s.replace("'<p>组内空闲 '+b.gaps", "'<p>首趟前空闲 '+fmt(b.first_idle,1)+' 秒。组内空闲 '+b.gaps")
+s=s.replace("+' 秒　'+b.ref+' '+fmt(x[focus])+'　'+b.new+' '+fmt(y[focus])+'　差 '+dif(y[focus]-x[focus])", "+' 秒　'+(b.ref===b.new?'首尾':b.ref)+' '+fmt(x[focus])+'　'+(b.ref===b.new?'中间':b.new)+' '+fmt(y[focus])+(b.ref===b.new?'　波动 '+fmt(Math.abs(y[focus]-x[focus])):'　差 '+dif(y[focus]-x[focus]))")
+s=s.replace("t.equal_bytes+'/5 同图'", "t.equal_bytes+'/5 同文件'")
+s=s.replace("+' 像素差异':'仅核画面',true)", "+' 像素差异':'仅核画面',true)+(t.status?'<small>'+esc(t.status)+'</small>':'')")
+s=s.replace("write('holds',D.holds[sun]);","""const rr=D.pixels.filter(z=>z.day===(sun?'黄昏':'白天'));
+ const counts=D.rounds.map(o=>'R'+o.k+' '+rr.filter(z=>Math.floor((+z.scene-1)/10)+4===o.k).reduce((n,i)=>n+i.different_pixels,0).toLocaleString('zh-CN')+' 处');
+ write('holds',D.holds[sun]+' 按机位内坐标去重后，'+counts.join('、')+'。');""")
+s=s.replace("+' 本组各图按 A、F、候选顺序列出。'", "+(c.identical_to?' 与 '+c.identical_to+' 文件相同。':'')+' 同一位置只计一次。'")
+s=s.replace("show('files',D.files.map(([f,l])=>'<a href=\"'+esc(f)+'\">'+esc(l)+'</a>').join(''));","""show('files',D.files.map(([f,l])=>'<a href="'+esc(f)+'">'+esc(l)+'</a>').join('')+D.overlaps.map(t=>pathLink(t.file.slice(D.root.length+1),t.file.split('/').pop())).join(''));""")
+Path('review-ui.html').write_text(s)
+p=Path('corroborate.py')
+s=p.read_text().replace("        require(math.isclose", "        require(math.isclose")
+s=s.replace("""            for v in ['ref','new','delta','better']:close(val[v],float(q[v]))""","""            for v in ['ref','new','delta','better','relative','abs_delta','abs_relative']:
+                if val[v] is None:require(q[v]=='','empty metric')
+                else:close(val[v],float(q[v]))
+            if k in ['uploads','charged_bytes']or block['kind']=='same_code':require(val['better'] is None and val['relative']is None,'interpretation')""")
+s=s.replace("    links=re.findall", "    links=re.findall")
+p.write_text(s)

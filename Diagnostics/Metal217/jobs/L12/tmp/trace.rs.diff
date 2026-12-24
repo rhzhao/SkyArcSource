@@ -1,0 +1,52 @@
+--- /Volumes/SkyArcStorage/Diagnostics/Metal217/dynextraLights09/graphics/src/apple/trace.rs	2026-12-19 17:28:46
++++ /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/apple/trace.rs	2026-12-19 20:54:52
+@@ -107,6 +107,14 @@
+     // at 1 when present) plus the quadcopter. Selected per bind, no global.
+     jets: Vec<Vehicle>,
+     drone: Vehicle,
++    // L12 (Metal217 offscreen test): building trace set by 64 m cell, the
++    // classes still open after the budget, and the device cap.
++    #[cfg(all(test, target_os = "macos"))]
++    pub(super) census: Vec<u32>,
++    #[cfg(all(test, target_os = "macos"))]
++    pub(super) open: usize,
++    #[cfg(all(test, target_os = "macos"))]
++    pub(super) cap: usize,
+ }
+ 
+ struct Vehicle {
+@@ -531,6 +539,21 @@
+         if total > (1 << 24) {
+             return Err(format!("trace: {total} triangles exceed Metal limits"));
+         }
++        // L12: census of exactly the soup that goes into the BLAS.
++        #[cfg(all(test, target_os = "macos"))]
++        let census = {
++            let side = crate::world::revision::CENSUS_SIDE;
++            let mut cells = vec![0u32; side * side];
++            for store in &self.classes {
++                for t in store.points.chunks_exact(3) {
++                    let c = crate::world::revision::census_cell(Vec3::from(t[0]), Vec3::from(t[1]), Vec3::from(t[2]));
++                    cells[c as usize] += 1;
++                }
++            }
++            cells
++        };
++        #[cfg(all(test, target_os = "macos"))]
++        let (open, cap) = (self.open, self.cap);
+         // Build the largest AS before any other structures are resident.
+         // Each input class is consumed in the original primitive order.
+         let points = concatenate(
+@@ -567,6 +590,12 @@
+             surfaces,
+             jets,
+             drone,
++            #[cfg(all(test, target_os = "macos"))]
++            census,
++            #[cfg(all(test, target_os = "macos"))]
++            open,
++            #[cfg(all(test, target_os = "macos"))]
++            cap,
+         })
+     }
+ }

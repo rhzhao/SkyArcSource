@@ -1,0 +1,18 @@
+metal::float3 brdf(
+    metal::float3 n_17,
+    metal::float3 v_15,
+    metal::float3 l_1,
+    float rough_1,
+    metal::float3 f0_
+) {
+    const metal::float3 h = metal::normalize(v_15 + l_1);
+    const float nh = sat(metal::dot(n_17, h));
+    const float nv = metal::max(0.001, metal::dot(n_17, v_15));
+    const float nl = metal::max(0.001, metal::dot(n_17, l_1));
+    const float a2 = sq(rough_1 * rough_1);
+    const float k = sq(rough_1 + 1.0) * 0.125;
+    const float d = a2 / (PI * sq(nh * nh * (a2 - 1.0) + 1.0));
+    const float vh = sat(metal::dot(v_15, h));
+    const metal::float3 f = f0_ + (metal::float3(1.0) - f0_) * metal::pow(1.0 - vh, 5.0);
+    return (f * d) / metal::float3(4.0 * metal::mix(nv, 1.0, k) * metal::mix(nl, 1.0, k));
+}

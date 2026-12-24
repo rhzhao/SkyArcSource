@@ -1,0 +1,85 @@
+Diff in /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/05/R1/C04/src/c04b219.rs:279:
+ }
+ 
+ /// Whole page. None means: keep every parent of this page on the A path.
+-pub(crate) fn table(vertices: &[Vertex], indices: &[u32], tiles: &[Tile], p: Params) -> Option<Table> {
++pub(crate) fn table(
++    vertices: &[Vertex],
++    indices: &[u32],
++    tiles: &[Tile],
++    p: Params,
++) -> Option<Table> {
+     let len = u32::try_from(indices.len()).ok()?;
+     if tiles.is_empty() || len == 0 {
+         return None;
+Diff in /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/05/R1/C04/src/c04b219.rs:330:
+     fn block(vs: &mut Vec<Vertex>, ix: &mut Vec<u32>, p: Vec3, d: Vec3, k: f32) {
+         let (x, y, z) = (Vec3::X * d.x * 0.5, Vec3::Y * d.y, Vec3::Z * d.z * 0.5);
+         for (a, b) in [(x, z), (-z, x), (-x, -z), (z, -x)] {
+-            quad(vs, ix, [p + a + b, p + a - b, p + a - b + y, p + a + b + y], k);
++            quad(
++                vs,
++                ix,
++                [p + a + b, p + a - b, p + a - b + y, p + a + b + y],
++                k,
++            );
+         }
+-        quad(vs, ix, [p + y - x - z, p + y - x + z, p + y + x + z, p + y + x - z], k);
++        quad(
++            vs,
++            ix,
++            [p + y - x - z, p + y - x + z, p + y + x + z, p + y + x - z],
++            k,
++        );
+     }
+     fn tile(far: Range<u32>) -> Tile {
+         Tile {
+Diff in /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/05/R1/C04/src/c04b219.rs:346:
+     fn street(n: usize, gap: f32, y: f32, k: f32) -> (Vec<Vertex>, Vec<u32>) {
+         let (mut vs, mut ix) = (vec![], vec![]);
+         for i in 0..n {
+-            block(&mut vs, &mut ix, Vec3::new(i as f32 * gap, y, 0.), Vec3::new(8., 12., 8.), k);
++            block(
++                &mut vs,
++                &mut ix,
++                Vec3::new(i as f32 * gap, y, 0.),
++                Vec3::new(8., 12., 8.),
++                k,
++            );
+         }
+         (vs, ix)
+     }
+Diff in /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/05/R1/C04/src/c04b219.rs:372:
+         for p in [DEFAULT, FINE, ONE] {
+             let r = runs(&vs, &ix, parent.clone(), false, p).unwrap();
+             assert!(check(&r, &parent));
+-            let joined: Vec<u32> = r.iter().flat_map(|r| ix[r.ix.start as usize..r.ix.end as usize].to_vec()).collect();
++            let joined: Vec<u32> = r
++                .iter()
++                .flat_map(|r| ix[r.ix.start as usize..r.ix.end as usize].to_vec())
++                .collect();
+             assert_eq!(joined, ix);
+             for run in &r {
+-                let mut b = [f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
++                let mut b = [
++                    f32::INFINITY,
++                    f32::INFINITY,
++                    f32::INFINITY,
++                    f32::NEG_INFINITY,
++                    f32::NEG_INFINITY,
++                    f32::NEG_INFINITY,
++                ];
+                 for &i in &ix[run.ix.start as usize..run.ix.end as usize] {
+                     grow(&mut b, vs[i as usize].p);
+                 }
+Diff in /Volumes/SkyArcStorage/Diagnostics/DuoGPU/219/R02/jobs/05/R1/C04/src/c04b219.rs:390:
+         // except possibly a single run per parent.
+         let (vs, ix) = street(80, 11., 3., 1.);
+         let r = runs(&vs, &ix, 0..ix.len() as u32, false, DEFAULT).unwrap();
+-        assert!(r.iter().all(|r| r.ix.len() / 3 >= 384 || r.ix.len() == ix.len()));
++        assert!(r
++            .iter()
++            .all(|r| r.ix.len() / 3 >= 384 || r.ix.len() == ix.len()));
+         let f = runs(&vs, &ix, 0..ix.len() as u32, false, FINE).unwrap();
+         assert!(f.len() >= r.len());
+     }

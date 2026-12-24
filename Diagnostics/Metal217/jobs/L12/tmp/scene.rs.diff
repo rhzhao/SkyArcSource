@@ -1,0 +1,12 @@
+--- /Volumes/SkyArcStorage/Diagnostics/Metal217/dynextraLights09/graphics/src/apple/scene.rs	2026-12-19 17:28:46
++++ /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/L12/tmp/dry/dynextraLightsDry/graphics/src/apple/scene.rs	2026-12-19 20:54:52
+@@ -549,7 +549,8 @@
+         let ledger = match revision {
+             None => None,
+             Some(rev) => {
+-                let mut plan = rev.resolve(&city)?;
++                // L12: the held pages let a Lit target read face materials.
++                let mut plan = rev.resolve_with(&city, &held)?;
+                 for m in held.drain(..) {
+                     let m = plan.page(m);
+                     if let Some(b) = builder.as_mut() {

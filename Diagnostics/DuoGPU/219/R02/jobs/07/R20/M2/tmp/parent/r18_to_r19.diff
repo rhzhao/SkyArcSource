@@ -1,0 +1,267 @@
+--- tmp/parent/patch.py	2026-12-20 07:33:38
++++ patch.py	2026-12-20 07:38:54
+@@ -1,4 +1,4 @@
+-"""07/M2 R18 aggregate patch (dev copy only). Binds the P1 two-level table
++"""07/M2 R19 aggregate patch (dev copy only). Binds the P1 two-level table
+ (DIR slot 8, POOL slot 9) and the host control block (slot 10) per
+ jobs/07/binding.md, adds separate day / dusk switches and keeps the original
+ hardware RT on every miss. Not for the public package. Static source: not
+@@ -583,7 +583,7 @@
+     return sum(1 << i for i, k in enumerate(ASSEMBLY_KEYS) if keys.get(k))
+ 
+ 
+-def module_rs(solar, extra, assembly=0):
++def module_rs(solar, extra, assembly=0, lean_page=None):
+     for f in REQUIRED:
+         if not (solar / f).is_file():
+             raise RuntimeError('missing sibling module ' + f)
+@@ -596,7 +596,9 @@
+              f'pub(crate) const S07_SCORE_CAP: bool = {"true" if assembly >> ASSEMBLY_KEYS.index("s3_score_cap") & 1 else "false"};',
+              '/// R7: the 07 libraries accept the MAGIC_ROWS control version (S4 row_mask);',
+              '/// without it the host never builds a COL_ROWS table (base ABI only).',
+-             f'pub(crate) const S07_ROW_MASK: bool = {"true" if assembly >> ASSEMBLY_KEYS.index("s4_row_mask") & 1 else "false"};']
++             f'pub(crate) const S07_ROW_MASK: bool = {"true" if assembly >> ASSEMBLY_KEYS.index("s4_row_mask") & 1 else "false"};',
++             '/// R19: S4 lean_page choice for the S6 key (Inputs.quality bits 16..23).',
++             f'pub(crate) const S07_LEAN_PAGE: u8 = {0 if lean_page is None else (1 if lean_page else 2)};']
+     if (solar / 'light07.rs').is_file():
+         lines.append('pub(crate) mod light07;')
+     elif (solar.parent / 'solar07/light07.rs').is_file():
+@@ -646,7 +648,7 @@
+     return p
+ 
+ 
+-def plan(root, extra=True, work=None, assembly=0, pipeline=None):
++def plan(root, extra=True, work=None, assembly=0, pipeline=None, lean_page=None):
+     r = Path(root).resolve()
+     work = Path(work or D / 'work').resolve()
+     if work not in r.parents:
+@@ -827,7 +829,7 @@
+             '        lab218::init(&args, trial.is_some());\n'
+             '        solar219::init(&args, lab218::arm() == lab218::Arm::A);\n')
+     files[a / 'mod.rs'] = m
+-    files[solar / 'mod.rs'] = module_rs(solar, extra, assembly)
++    files[solar / 'mod.rs'] = module_rs(solar, extra, assembly, lean_page)
+     files[solar / 'm2.rs'] = (HERE / 'm2.rs').read_text()
+     files[solar / 'm2core.rs'] = (HERE / 'm2core.rs').read_text()
+     return files
+@@ -844,7 +846,7 @@
+     split arm = <ARM>S): ON_ARM and SPLIT_ARM; nothing but .metal inside them.
+     Every emitted library is frozen in solar219/s07_manifest.json."""
+     root = Path(root)
+-    files = plan(root, extra, work, assembly_bits(post_name), pipeline)
++    files = plan(root, extra, work, assembly_bits(post_name), pipeline, s4_lean_page)
+     markers = {**HOOK_MARKERS, **(markers or {})}
+     a = Path(root).resolve() / 'graphics/src/apple'
+     if s4 is None:
+@@ -856,7 +858,7 @@
+     msl.update({a / SPLIT_ARM / f'{lib}.metal': text for lib, text in split.items()})
+     src = a1_sources()
+     manifest = {
+-        'job': '07/M2 R18',
++        'job': '07/M2 R19',
+         'target': target_name,
+         's4_lean_page': s4_lean_page,  # R18: raw value handed to S4 (None = S4 auto)
+         'sources': sources_manifest,
+@@ -1098,6 +1100,11 @@
+                 continue
+             if p.resolve().parent != base.resolve():
+                 problems.append(f'pinned file escapes its owner directory: {who}/{name}')
++                continue
++            # R19 (N07-R4-04): hard-linked sources are refused for all ten
++            # owners up front, before any owner script runs.
++            if p.stat().st_nlink != 1:
++                problems.append(f'pinned file is hard-linked: {who}/{name} (st_nlink != 1)')
+                 continue
+             out[f'{who}/{name}'] = _sha(p)
+     return out, problems
+@@ -1380,17 +1387,20 @@
+     except (RuntimeError, TypeError) as e:
+         return [str(e)]
+     problems += _conflicts(k)
+-    # R18: S4 lean_page is passed raw (None or a strict bool). True must match
+-    # S4's own auto combination (validated by S4). False would change the
+-    # shader under the same assembly bits, and the 24 S07_ASSEMBLY bits are
+-    # full, so it could not enter the S6 key: refused rather than colliding.
++    # R18/R19: S4 lean_page is passed raw (None or a strict bool); True must
++    # match S4's own auto combination (validated by S4). The choice enters the
++    # S6 key through solar219::S07_LEAN_PAGE (0 auto, 1 on, 2 off) in
++    # Inputs.quality bits 16..23, not an assembly bit (the 24 are full).
+     if s4_lean_page is not None and type(s4_lean_page) is not bool:
+         problems.append('s4_lean_page must be None or a strict bool (S4 R18)')
+-    elif s4_lean_page is False:
+-        problems.append('s4_lean_page=False has no assembly bit for the S6 key; not offered (S4 R18)')
+     r = Path(root)
+     if r.is_symlink():
+         problems.append(f'target is a symlink: {r}')
++    # R19: no link anywhere on the target path (writable destination).
++    if os.path.realpath(os.path.abspath(r)) != os.path.abspath(r):
++        problems.append(f'target path goes through a link: {r}')
++    if Path(__file__).is_symlink():
++        problems.append('M2 patch.py itself is a link; load the real file of the frozen tree')
+     r = r.resolve()
+     problems += _target_problems(r, work)
+     try:
+@@ -1401,12 +1411,17 @@
+     for f in BASE_FILES:
+         p = a / f
+         if p.is_symlink() or not p.is_file():
+-            problems.append(f'target lacks graphics/src/apple/{f}')
++            problems.append(f'target lacks graphics/src/apple/{f} (or it is a link)')
+             continue
++        # R19 (N07-R4-04): a hard link here would write into another tree.
++        if p.stat().st_nlink != 1:
++            problems.append(f'target graphics/src/apple/{f} is hard-linked (st_nlink != 1)')
+         text = p.read_text()
+         hit = [m for m in HOOK_MARKERS.get(f'graphics/src/apple/{f}', ()) if m in text]
+         if hit:
+             problems.append(f'target {f} already carries 07 markers: {hit[:2]}')
++    if (a / 'solar219').is_symlink():
++        problems.append('target solar219/ is a link')
+     if (a / 'solar219').exists() and any((a / 'solar219').iterdir()):
+         problems.append('target solar219/ not empty (not a clean clone)')
+     try:
+--- tmp/parent/m2.rs	2026-12-20 07:33:38
++++ m2.rs	2026-12-20 07:38:54
+@@ -224,6 +224,8 @@
+     NoCommit,
+     /// R11: a 07 variant failed to compile; the original library may be bound.
+     Library,
++    /// R19: C02 frame_scene OriginalOnly: the pair is not of the current world.
++    OtherWorld,
+ }
+ 
+ /// The frozen per-command-buffer selection; every pass binds this one value.
+@@ -629,14 +631,24 @@
+     #[allow(dead_code)]
+     pub(crate) fn invalidate_before(&self, snapshot: u32) {
+         let mut s = self.lock();
++        let mut changed = false;
+         for p in &mut s.pairs {
+-            if let Err(e) = p.tracker.invalidate_before(snapshot) {
+-                eprintln!("SkyArc 07 invalidate_before({snapshot}) refused: {e:?}");
++            // R19 (N07-R4-02): only a change S6 ACCEPTED revokes the pair. A
++            // refused notice (InvalidInput / Stale: old or zero snapshot) changes
++            // nothing, so a valid table is never switched off for good.
++            match p.tracker.invalidate_before(snapshot) {
++                Ok(()) => {
++                    p.revoked = true;
++                    p.memo = None;
++                    p.selector.revoke();
++                    changed = true;
++                }
++                Err(e) => eprintln!("SkyArc 07 invalidate_before({snapshot}) refused, table unchanged: {e:?}"),
+             }
+-            p.revoked = true;
+-            p.memo = None;
+-            p.selector.revoke();
+         }
++        if changed {
++            release(&mut s); // in-flight old frames keep retiring by the contiguous watermark
++        }
+     }
+ 
+     /// Host re-activation after a cancel (default off): a full rebuild of the
+@@ -716,10 +728,38 @@
+         // R11 C02: whole-frame scene consistency on EVERY command buffer, before
+         // any binding decision (also when no table would be bound). In 218 all
+         // four stamps are the one Scene snapshot, so this is NoCommit only if a
+-        // future producer mixes generations; then the frame is isolated, never
+-        // "flags 0" over mixed data.
+-        let scene = admit07::scene_decision(&scene_stamps(&p.frame));
+-        if !scene.committable() {
++        // future producer mixes generations; then the frame is isolated (never
++        // "flags 0" over mixed data).
++        //
++        // R19 C02 frame_scene: the WORLD first, then the pair. `current` = the
++        // actual AS this Slot registered (one Scene::build: publisher, accel,
++        // blocks and lights share that snapshot); None when nothing registered.
++        let current = s.stamp.as_ref().map(|st| admit07::SceneStamps07 {
++            publisher: st.snapshot,
++            accel: st.snapshot,
++            blocks: st.snapshot,
++            lights: st.snapshot,
++        });
++        let pair_stamps = scene_stamps(&p.frame);
++        let world = admit07::frame_scene(current.as_ref(), Some(&pair_stamps));
++        if let admit07::FrameScene07::OriginalOnly(why) = world {
++            // Committable A: the pair is not of the current world (or the world
++            // is unknown with no table): flags 0 over REAL buffers, never a stale table.
++            let frame = Frame07 {
++                dir: p.dir.clone(),
++                pool: p.pool.clone(),
++                control: Control { version: core::ABI_BASE, ..Control::default() },
++                reason: Reason::OtherWorld,
++                stamp: [p.key.snapshot, p.key.epoch],
++            };
++            if s.last != Some((frame.reason, frame.stamp)) {
++                eprintln!("SkyArc 07 frame flags 0: original query, pair not of the current world ({why:?})");
++                s.last = Some((frame.reason, frame.stamp));
++            }
++            s.current = Some(frame);
++            return;
++        }
++        if let admit07::FrameScene07::NoCommit(_) = world {
+             let frame = Frame07 {
+                 dir: p.dir.clone(),
+                 pool: p.pool.clone(),
+@@ -807,6 +847,9 @@
+                 let control = core::control(cfg.mode, p.revoked, &bound, *sun, optics);
+                 let reason = match (blocked, admit, binding, control.flags) {
+                     _ if no_commit => Reason::NoCommit,
++                    // R19 (N07-R4-02): a scene that must hold its previous frame is
++                    // reported as such, never hidden behind a revocation.
++                    (Some(Reason::Route(Route::HoldPreviousScene)), _, _, _) => Reason::Route(Route::HoldPreviousScene),
+                     _ if p.revoked => Reason::Revoked,
+                     (Some(r), _, _, _) => r,
+                     (None, Some(r), _, _) => Reason::Admit(r),
+@@ -1664,7 +1707,9 @@
+             projection: Projection::of(&view).map_err(|e| format!("projection {e:?}"))?,
+             resource: Resource { id: 0x07, version: 1 },
+             algorithm,
+-            quality,
++            // R19: S4 lean_page choice (0 auto, 1 on, 2 off) in bits 16..23; the
++            // base quality is 1..3, so the three choices never share a key.
++            quality: quality | u64::from(super::S07_LEAN_PAGE) << 16,
+             selection: u64::from(PAGE_CAP) | u64::from(flags) << 32,
+         },
+         world: u64::from(snapshot),
+--- tmp/parent/m2core.rs	2026-12-20 07:33:38
++++ m2core.rs	2026-12-20 07:39:05
+@@ -1,9 +1,9 @@
+-//! 07/M2 R3 pure control logic for the solar219 binding. No Metal, no I/O.
++//! 07/M2 R19 pure control logic for the solar219 binding. No Metal, no I/O.
+ //! Slots per jobs/07/binding.md: DIR 8, POOL 9, control 10. The frame key
+ //! (AS snapshot, S6 epoch, real DIR words, real POOL words) comes only from S6
+ //! `Tracker::checked_binding`; M2 adds the per-period, per-frame switch. Every
+ //! float gate is decided on IEEE bit patterns, the same rule the shader uses.
+-//! Static source only (R3–R5): not compiled, tests not run.
++//! Static source only (R3–R19): not compiled, tests not run.
+ 
+ pub const DIR_SLOT: u64 = 8;
+ pub const POOL_SLOT: u64 = 9;
+@@ -415,8 +415,14 @@
+ }
+ 
+ /// Mirrors the shader selector on bits: ray.y positive normal, day above 0.5.
++/// R19 (N07-R4-06): a horizontal component is ±0 or normal finite (C02 comp_ok).
++pub fn comp_ok(x: f32) -> bool {
++    let b = x.to_bits() & ABS;
++    b == 0 || (MIN_NORMAL..INF).contains(&b)
++}
+ pub fn period_of(sun: [f32; 3]) -> Option<u32> {
+-    if !pos_normal(sun[1]) {
++    // Full direction (N07-R4-06): y positive normal, x / z ±0 or normal finite.
++    if !pos_normal(sun[1]) || !comp_ok(sun[0]) || !comp_ok(sun[2]) {
+         return None;
+     }
+     Some(if sun[1].to_bits() > HALF { DAY } else { DUSK })
+@@ -593,6 +599,9 @@
+         assert_eq!(period_of([0.0, 0.8, 0.6]), Some(DAY));
+         assert_eq!(period_of([0.0, 0.5, 0.86]), Some(DUSK));
+         assert_eq!(period_of([0.0, f32::NAN, 1.0]), None);
++        assert_eq!(period_of([f32::NAN, 0.8, 0.6]), None); // R19: x checked
++        assert_eq!(period_of([0.0, 0.8, f32::MIN_POSITIVE / 2.0]), None); // subnormal z
++        assert_eq!(period_of([-0.0, 0.8, 0.6]), Some(DAY));
+         assert!(depth_ok(65535.99) && !depth_ok(65536.0) && !depth_ok(f32::NAN));
+     }
+     #[test]

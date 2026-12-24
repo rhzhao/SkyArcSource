@@ -1,0 +1,15 @@
+
+def differences(obj,path):
+    import csv
+    with path.open("x",encoding="utf-8",newline="") as f:
+        w=csv.writer(f,lineterminator="\n")
+        w.writerow(["build","run","source","R8_selection","R9_selection","R10_selection","R8_grade",
+                    "R9_grade","R10_grade","R10_class","R10_check_sha256","R10_first_sha256",
+                    "R10_pair_failure","R10_issue","R9_to_R10_field_text_changes","locked"])
+        for row in obj["rows"]:
+            current=row["R10"]
+            w.writerow([row["build"],row["run"],row["label"],
+                        *[row[f"R{i}"][field] for field in ("selection","grade") for i in (8,9,10)],
+                        current["category"],current["check_sha256"],current["first_read_sha256"],
+                        current["pair_failed"],current["issue"],"|".join(row["changed_fields"]),
+                        row["locked_status"]])

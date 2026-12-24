@@ -1,0 +1,78 @@
+--- a/group_gate.py
++++ b/group_gate.py
+@@ -1,5 +1,6 @@
+ """Offline all-or-A verdict. Actual atomic pipeline publication belongs to C03."""
+ from hashlib import sha256
++import json
+ import re
+ import patch
+ 
+@@ -162,7 +163,8 @@
+     if type(registration) is not list or not registration:
+         return False
+     run_id=None
+-    previous=-1
++    previous=None
++    previous_scene=0
+     submissions=set()
+     command_ids=set()
+     for ticket in registration:
+@@ -171,11 +173,12 @@
+         run,frame,sub,scene,commands=(ticket[k] for k in
+             ("run_id","frame_index","submission_id","scene_epoch","commands"))
+         if (not _id(run) or (run_id is not None and run!=run_id) or type(frame) is not int
+-                or frame<=previous or not _id(sub) or sub in submissions
+-                or type(scene) is not int or scene<=0 or type(commands) is not list or not commands):
++                or frame<0 or (previous is not None and frame!=previous+1)
++                or not _id(sub) or sub in submissions or type(scene) is not int
++                or scene<=0 or scene<previous_scene or type(commands) is not list or not commands):
+             return False
+         submissions.add(sub)
+-        run_id,previous=run,frame
++        run_id,previous,previous_scene=run,frame,scene
+         covered=set()
+         for c in commands:
+             if type(c) is not dict or set(c)!={"command_id","passes"}:
+@@ -189,6 +192,20 @@
+         if not {"main","shadow","mirror"}<=covered:
+             return False
+     return True
++
++
++def _sealed(registration, registration_sha256):
++    # The expected digest is mandatory trusted input from the pre-run registrar.
++    # Never accept a digest inside observed or derive the expected value here.
++    if (type(registration_sha256) is not str
++            or not re.fullmatch(r"[0-9a-f]{64}",registration_sha256)):
++        return False
++    try:
++        wire=json.dumps(registration,sort_keys=True,separators=(",",":"),
++                        ensure_ascii=True,allow_nan=False).encode("ascii")
++    except (TypeError, ValueError, OverflowError):
++        return False
++    return sha256(wire).hexdigest()==registration_sha256
+ 
+ 
+ def _bindings(ticket, row, *, epoch, platform, variant, mode, expected_seal, plan, expected):
+@@ -226,8 +243,9 @@
+ 
+ 
+ def decide(requested, expected, observed, *, epoch, platform, variant, mode, expected_seal=None,
+-           source_failures=None, plan=None, scene_epoch=None, required_id=None, registration=None):
+-    """Offline whole-run gate. The collector must supply the full sealed registration.
++           source_failures=None, plan=None, scene_epoch=None, required_id=None, registration=None,
++           registration_sha256=None):
++    """Offline whole-run gate. C03 supplies the pre-run digest independently of the collector.
+     A single unbound status or a partial run can never attest a valid frame.
+     """
+     errors=[]
+@@ -238,6 +256,9 @@
+                     accepted_frames=0 if errors else len(registration),reasons=errors)
+     if not _schedule(registration):
+         errors.append("registration")
++        return verdict()
++    if not _sealed(registration,registration_sha256):
++        errors.append("registration_sha256")
+         return verdict()
+     if (type(observed) is not dict or set(observed)!={"run_id","closed","frames"}
+             or observed["closed"] is not True or not same(registration[0]["run_id"],observed["run_id"])

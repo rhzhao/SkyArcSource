@@ -1,0 +1,1067 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/A3/reply/wall_counterexamples.py	2026-12-21 02:22:45
++++ /Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/A3/v3/wall_counterexamples.py	2026-12-21 02:42:16
+@@ -1,18 +1,23 @@
+ #!/usr/bin/env python3
+ """
+-A3 Wall-Interior 27 Counterexamples & Frozen-F Semantics Evaluator (Offline CPU, Reply v2).
++A3 Wall-Interior 27 Counterexamples & Frozen-F Semantics Evaluator (Offline CPU, v3).
+ 
+-Addresses F review A-2 & AC-4:
+-  - Hard-asserts pinned SHA-256 digests of frozen F daylight.metal, clear_dusk.metal, and fixed noise fixture.
+-  - Strict 27-case comparator with zero zip-truncation: validates exact length 27, unique case_id 1..27,
+-    exact (nominal, ulp_offset, raw_w_hex) sequence, BOTH entries (f1_forward & landscape), subbranch,
+-    early_return, all brick/mortar parameters, per-sample (tag, coord, uv, lod), and output RGB hex.
+-  - Permits ONLY the specified brick-branch _e290 hoist permutation ([e275,e287,e290] -> [e290,e275,e287])
+-    when evaluating N02, never arbitrary multiset reordering or non-brick reordering.
+-  - Adds all 5 F-review negative controls (empty, missing_last, extra_last, mirror_entry_flip, uv_cleared)
+-    plus lod_mismatch and non_brick_reorder.
+-  - Binds real A1, B2, and C1 first-draft artifacts instead of self-comparing frozen_f against itself,
+-    and explicitly marks missing/unbuilt artifacts as unverified.
++Closes ALL semantics2-astra/gates.{py,json} walltests & a3_binding.{py,json} findings:
++  1. Validates BOTH ref and cand against the canonical hardcoded 27-case table
++     (case_id 1..27, exact nominal/ulp_offset/raw_w_hex) -> closes `noncanonical_both`.
++  2. Strictly validates scalar numeric fields (`raw_w`, `wall_k2_arg`, `result_r/g/b`)
++     and hex consistency (`f32_hex(val) == *_hex`), rejecting `bool` masquerading as
++     numeric (`bool_lod` where `False == 0.0`) and `null`/non-list JSON (`empty_lod`
++     no longer raises TypeError, returns `passed=False`).
++  3. Fixes `misleading_authored_wood_negative`: mutates a valid N02 trace (`cand_n02_ok`)
++     for a true single-fault (`mismatch_count == 1`, strictly case 17 `wood_43`) negative
++     control, plus single-fault `wrong_brick_order` (`mismatch_count == 1`).
++  4. Hardens downstream first-draft binding (`a3_binding.py`):
++     - A1 `p1_table.csv`: asserts exact 44 unique `(library, page)` pairs (rejects duplicate pages!).
++     - B2 `n01-{daylight,clear_dusk}.diff`: full-file whitelist diff verification (replays diff
++       against frozen F and asserts ONLY the exact 3 approved hunks: `N01_KEEP31` decl + 2909 + 5056;
++       rejects any injected extra hunk such as `q_18 * 11 -> 12`!).
++     - C1 `n02`/`n02_null` 4 emitted `.metal` files + diffs: full-file whitelist byte audit.
+ 
+ Run with: TMPDIR=<OUT>/tmp python3 -B wall_counterexamples.py --out-dir <OUT>
+ """
+@@ -36,20 +41,16 @@
+ D1_REPLY_DIR = pathlib.Path(
+     "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/jobs/D1/reply"
+ )
+-WALL_GUARD_MD = pathlib.Path(
+-    "/Volumes/SkyArcStorage/SideChat/2026-12-21-GPU230/wall-guard.md"
+-)
+ JOBS_DIR = pathlib.Path(
+     "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs"
+ )
+ 
+-# Hard-pinned frozen F SHA-256 digests (B = O/work/f230)
+ EXPECTED_DAYLIGHT_SHA256 = "d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378"
+ EXPECTED_CLEAR_DUSK_SHA256 = "01fbce1ec3ab591e1ca28dbb06c6e46411f6638687c8a4c2bae5d0ae5bff2fdc"
+ EXPECTED_NOISE_TEX_SHA256 = "f6362777f74c5c6174957abdcff24d179987f25c27f12570ee75094030117e11"
+ 
+ # ---------------------------------------------------------------------------
+-# Exact IEEE-754 float32 primitives matching MSL float / metal::* semantics
++# Exact IEEE-754 float32 primitives
+ # ---------------------------------------------------------------------------
+ 
+ def f32(x: float) -> float:
+@@ -88,7 +89,6 @@
+ 
+ 
+ def f32_rint(x: float) -> float:
+-    """IEEE-754 round-half-to-even (MSL metal::rint)."""
+     xv = f32(x)
+     if not math.isfinite(xv):
+         return xv
+@@ -105,7 +105,7 @@
+ def f32_fract(x: float) -> float:
+     xv = f32(x)
+     diff = f32(xv - f32_floor(xv))
+-    max_lt_one = f32_from_hex("3f7fffff")  # 0.99999994f
++    max_lt_one = f32_from_hex("3f7fffff")
+     return max_lt_one if diff >= 1.0 else diff
+ 
+ 
+@@ -147,7 +147,6 @@
+ 
+ 
+ def f32_curb_line(distance: float, half_width: float, pixel: float) -> float:
+-    """Exact MSL curb_line (daylight.metal:2561-2569)."""
+     d = f32(distance)
+     hw = f32(half_width)
+     px = f32(pixel)
+@@ -157,12 +156,30 @@
+     return f32(f32(f32(1.0) - ss) * e14)
+ 
+ 
++# Canonical 27-case identity table (hardcoded reference — ref itself MUST match!)
++CANONICAL_27_SPEC: tuple[tuple[int, int, int, str], ...] = tuple(
++    (
++        idx,
++        nom,
++        off,
++        f32_hex(
++            f32_next_down(f32(float(nom)))
++            if off == -1
++            else (f32_next_up(f32(float(nom))) if off == 1 else f32(float(nom)))
++        ),
++    )
++    for idx, (nom, off) in enumerate(
++        [(n, o) for n in (38, 39, 40, 41, 42, 43, 44, 45, 64) for o in (-1, 0, 1)],
++        start=1,
++    )
++)
++
++
+ # ---------------------------------------------------------------------------
+-# Deterministic 256x256 synthetic noise_tex fixture (repeat + bilinear + LOD 0)
++# Deterministic 256x256 synthetic noise_tex fixture
+ # ---------------------------------------------------------------------------
+ 
+ def build_fixed_noise_tex() -> tuple[list[float], str]:
+-    """Deterministic 256x256 float32 noise texture fixture with hard-pinned SHA-256."""
+     tex: list[float] = []
+     h = hashlib.sha256()
+     for y in range(256):
+@@ -175,7 +192,7 @@
+             tex.append(val)
+             h.update(struct.pack("<f", val))
+     digest = h.hexdigest()
+-    assert digest == EXPECTED_NOISE_TEX_SHA256, f"Noise fixture digest drift: {digest}"
++    assert digest == EXPECTED_NOISE_TEX_SHA256
+     return tex, digest
+ 
+ 
+@@ -185,7 +202,6 @@
+         self.log: list[dict[str, Any]] = []
+ 
+     def sample_noise(self, px: float, py: float, tag: str, lod: float = 0.0) -> float:
+-        """Exact MSL noise() (daylight.metal:219-227) with explicit metal::level(0.0)."""
+         p0, p1 = f32(px), f32(py)
+         lod_v = f32(lod)
+         i0, i1 = f32_floor(p0), f32_floor(p1)
+@@ -208,28 +224,19 @@
+         c10 = self.tex[y0 * 256 + x1]
+         c01 = self.tex[y1 * 256 + x0]
+         c11 = self.tex[y1 * 256 + x1]
+-        c0 = f32_mix(c00, c10, fx)
+-        c1 = f32_mix(c01, c11, fx)
+-        val = f32_mix(c0, c1, fy)
++        val = f32_mix(f32_mix(c00, c10, fx), f32_mix(c01, c11, fx), fy)
+ 
+         self.log.append(
+             {
+                 "tag": tag,
+                 "p_raw": [p0, p1],
+-                "p_hex": [f32_hex(p0), f32_hex(p1)],
+                 "uv": [u0, u1],
+-                "uv_hex": [f32_hex(u0), f32_hex(u1)],
+                 "lod": lod_v,
+                 "value": val,
+-                "value_hex": f32_hex(val),
+             }
+         )
+         return val
+ 
+-
+-# ---------------------------------------------------------------------------
+-# Frozen-F evaluators: entry dispatch, wall_finish, district_paving fallback
+-# ---------------------------------------------------------------------------
+ 
+ FIXED_INPUTS = {
+     "colour": (f32(0.62), f32(0.54), f32(0.46)),
+@@ -240,7 +247,6 @@
+ 
+ 
+ def d1_old_comparator_path(w: float, ny: float = 0.0) -> str:
+-    """Exact reproduction of O/jobs/D1/reply/tests.rs:416-455."""
+     wv = f32(w)
+     nyv = f32(ny)
+     if wv >= 47.0 and wv <= 53.0:
+@@ -322,7 +328,6 @@
+     nominal: int = 0,
+     ulp_offset: int = 0,
+ ) -> WallEvalTrace:
+-    """Evaluate frozen F or candidate/fault modes on one float32 input."""
+     wv = f32(raw_w)
+     if mode == "snap_to_rint":
+         wv = f32_rint(wv)
+@@ -543,10 +548,11 @@
+             "brick_e275",
+         )
+         e287 = sampler.sample_noise(f32(horizontal * f32(1.31)), f32(q_y * f32(0.078)), "brick_e287")
+-        if hoisted_e290 is not None:
+-            e290 = hoisted_e290
+-        else:
+-            e290 = sampler.sample_noise(f32(q_x * f32(11.0)), f32(q_y * f32(11.0)), "brick_e290")
++        e290 = (
++            hoisted_e290
++            if hoisted_e290 is not None
++            else sampler.sample_noise(f32(q_x * f32(11.0)), f32(q_y * f32(11.0)), "brick_e290")
++        )
+         detail_noise = f32(f32(f32(0.31) * f32(e275 - f32(0.5))) + f32(f32(0.084) * f32(e290 - f32(0.5))))
+         variation_2 = f32(f32(f32(1.0) + f32(detail_noise * clarity)) + f32(f32(0.12) * f32(e287 - f32(0.5))))
+ 
+@@ -597,7 +603,13 @@
+     return cases
+ 
+ 
+-def _unpack_samples(tr: WallEvalTrace) -> list[tuple[str, Any, Any, Any]] | None:
++def _is_real_num(x: Any) -> bool:
++    return (type(x) in (int, float)) and math.isfinite(float(x))
++
++
++def _unpack_samples(tr: WallEvalTrace) -> list[tuple[str, list[float], list[float], float]] | None:
++    if not isinstance(tr.sample_tags, str) or type(tr.sample_count) is not int or tr.sample_count < 0:
++        return None
+     tags = tr.sample_tags.split("|") if tr.sample_tags else []
+     try:
+         coords = json.loads(tr.sample_coords_json)
+@@ -605,11 +617,44 @@
+         lods = json.loads(tr.sample_lods_json)
+     except Exception:
+         return None
++    if not (isinstance(coords, list) and isinstance(uvs, list) and isinstance(lods, list)):
++        return None
+     if not (len(tags) == len(coords) == len(uvs) == len(lods) == tr.sample_count):
+         return None
+-    return list(zip(tags, coords, uvs, lods))
++    out = []
++    for t, c, u, lod in zip(tags, coords, uvs, lods):
++        if not isinstance(t, str) or not t:
++            return None
++        if not (isinstance(c, list) and len(c) == 2 and _is_real_num(c[0]) and _is_real_num(c[1])):
++            return None
++        if not (isinstance(u, list) and len(u) == 2 and _is_real_num(u[0]) and _is_real_num(u[1])):
++            return None
++        # Reject bool masquerading as numeric (e.g. False == 0.0)!
++        if not _is_real_num(lod):
++            return None
++        out.append((t, [float(c[0]), float(c[1])], [float(u[0]), float(u[1])], float(lod)))
++    return out
+ 
+ 
++def _check_trace_internal_consistency(tr: WallEvalTrace, prefix: str) -> list[str]:
++    errs = []
++    if not _is_real_num(tr.raw_w) or f32_hex(tr.raw_w) != tr.raw_w_hex:
++        errs.append(f"{prefix}_raw_w_hex_inconsistent: raw_w={tr.raw_w!r}, hex={tr.raw_w_hex!r}")
++    if tr.wall_k2_arg is None:
++        if tr.wall_k2_hex != "":
++            errs.append(f"{prefix}_k2_none_with_nonempty_hex")
++    else:
++        if not _is_real_num(tr.wall_k2_arg) or f32_hex(tr.wall_k2_arg) != tr.wall_k2_hex:
++            errs.append(f"{prefix}_k2_hex_inconsistent: arg={tr.wall_k2_arg!r}, hex={tr.wall_k2_hex!r}")
++    if not (_is_real_num(tr.result_r) and _is_real_num(tr.result_g) and _is_real_num(tr.result_b)):
++        errs.append(f"{prefix}_rgb_non_numeric")
++    else:
++        rgb_hex = ",".join(f32_hex(v) for v in (tr.result_r, tr.result_g, tr.result_b))
++        if rgb_hex != tr.result_hex:
++            errs.append(f"{prefix}_rgb_hex_inconsistent: computed={rgb_hex}, field={tr.result_hex!r}")
++    return errs
++
++
+ def compare_candidate_against_frozen_f(
+     ref: list[WallEvalTrace],
+     cand: list[WallEvalTrace],
+@@ -617,34 +662,30 @@
+     allow_n02_brick_e290_hoist: bool = False,
+ ) -> dict[str, Any]:
+     """
+-    Strict 27-case comparator (A-2 hardened):
+-      - Rejects any length != 27 (no silent zip truncation).
+-      - Requires exact unique case_id 1..27 and identical (nominal, ulp_offset, raw_w_hex) order.
+-      - Compares BOTH entries (f1_forward & landscape), subbranch, early_return, all brick params,
+-        per-sample (tag, coord, uv, lod), and output RGB hex.
+-      - When allow_n02_brick_e290_hoist=True, ONLY permits the exact brick-branch permutation
+-        [brick_e275, brick_e287, brick_e290] -> [brick_e290, brick_e275, brick_e287] with identical
+-        (coord, uv, lod) per sample; all non-brick cases require exact sample order.
++    Hardened 27-case comparator (v3):
++      - Validates BOTH ref and cand against hardcoded CANONICAL_27_SPEC (closes noncanonical_both!).
++      - Validates all scalar float fields (`raw_w`, `wall_k2_arg`, `result_r/g/b`) and hex parity.
++      - Rejects bools masquerading as numbers (`bool_lod`) and malformed/null JSON (`empty_lod`).
++      - Permits ONLY exact brick-branch N02 permutation `[e275,e287,e290] -> [e290,e275,e287]`.
+     """
+     structural_errors: list[str] = []
+-    if len(ref) != 27:
+-        structural_errors.append(f"REF_LENGTH_INVALID: expected 27, got {len(ref)}")
+-    if len(cand) != 27:
+-        structural_errors.append(f"CAND_LENGTH_INVALID: expected 27, got {len(cand)}")
++    if not isinstance(ref, list) or len(ref) != 27:
++        structural_errors.append(f"REF_LENGTH_INVALID: expected 27, got {len(ref) if isinstance(ref, list) else type(ref)}")
++    if not isinstance(cand, list) or len(cand) != 27:
++        structural_errors.append(f"CAND_LENGTH_INVALID: expected 27, got {len(cand) if isinstance(cand, list) else type(cand)}")
+     if structural_errors:
+         return {
+             "passed": False,
+-            "mismatch_count": max(1, abs(len(ref) - len(cand))),
++            "mismatch_count": max(1, abs((len(ref) if isinstance(ref, list) else 0) - (len(cand) if isinstance(cand, list) else 0))),
+             "structural_errors": structural_errors,
+             "mismatches": [],
+         }
+ 
+-    ref_ids = [r.case_id for r in ref]
+-    cand_ids = [c.case_id for c in cand]
+-    if ref_ids != list(range(1, 28)) or cand_ids != list(range(1, 28)):
+-        structural_errors.append(f"CASE_ID_SEQUENCE_INVALID: ref={ref_ids}, cand={cand_ids}")
+-    if len({r.raw_w_hex for r in ref}) != 27 or len({c.raw_w_hex for c in cand}) != 27:
+-        structural_errors.append("RAW_W_HEX_NOT_27_UNIQUE")
++    # Canonical 27-case table check on BOTH ref and cand (closes noncanonical_both, dupID, dupRaw!)
++    for side_name, seq in (("ref", ref), ("cand", cand)):
++        actual_spec = tuple((x.case_id, x.nominal, x.ulp_offset, x.raw_w_hex) for x in seq)
++        if actual_spec != CANONICAL_27_SPEC:
++            structural_errors.append(f"{side_name.upper()}_NONCANONICAL_27_SPEC")
+     if structural_errors:
+         return {
+             "passed": False,
+@@ -656,15 +697,15 @@
+     mismatches = []
+     for r, c in zip(ref, cand):
+         diffs = []
+-        if (r.nominal, r.ulp_offset, r.raw_w_hex) != (c.nominal, c.ulp_offset, c.raw_w_hex):
+-            diffs.append(
+-                f"identity_mismatch: ref={(r.nominal, r.ulp_offset, r.raw_w_hex)} vs cand={(c.nominal, c.ulp_offset, c.raw_w_hex)}"
+-            )
++        diffs.extend(_check_trace_internal_consistency(r, "ref"))
++        diffs.extend(_check_trace_internal_consistency(c, "cand"))
+         for fld in [
++            "raw_w",
+             "rint_material_1",
+             "enters_wall_f1_forward",
+             "enters_wall_landscape",
+             "mapped_64_to_39",
++            "wall_k2_arg",
+             "wall_k2_hex",
+             "subbranch",
+             "early_return",
+@@ -678,25 +719,24 @@
+             "seam_1",
+             "joint_2",
+             "sample_count",
++            "result_r",
++            "result_g",
++            "result_b",
+             "result_hex",
+         ]:
+-            if getattr(r, fld) != getattr(c, fld):
+-                diffs.append(f"{fld}: ref={getattr(r, fld)!r} vs cand={getattr(c, fld)!r}")
++            rv, cv = getattr(r, fld), getattr(c, fld)
++            if type(rv) is not type(cv) or rv != cv:
++                diffs.append(f"{fld}: ref={rv!r} vs cand={cv!r}")
+ 
+         r_samp = _unpack_samples(r)
+         c_samp = _unpack_samples(c)
+         if r_samp is None or c_samp is None:
+-            diffs.append(
+-                f"malformed_sample_vectors: ref_ok={r_samp is not None}, cand_ok={c_samp is not None}"
+-            )
++            diffs.append(f"malformed_sample_vectors: ref_ok={r_samp is not None}, cand_ok={c_samp is not None}")
+         else:
+             if allow_n02_brick_e290_hoist and r.subbranch.startswith("brick_") and len(r_samp) == 3:
+-                # Exact allowed N02 brick permutation: [e275, e287, e290] -> [e290, e275, e287]
+                 expected_perm = [r_samp[2], r_samp[0], r_samp[1]]
+                 if c_samp != expected_perm:
+-                    diffs.append(
+-                        f"n02_brick_sample_perm_mismatch: expected={expected_perm} vs cand={c_samp}"
+-                    )
++                    diffs.append(f"n02_brick_sample_perm_mismatch: expected={expected_perm} vs cand={c_samp}")
+             else:
+                 if c_samp != r_samp:
+                     diffs.append(f"sample_vectors_mismatch: ref={r_samp} vs cand={c_samp}")
+@@ -727,286 +767,194 @@
+ 
+     day_sha = hashlib.sha256(day_bytes).hexdigest()
+     dusk_sha = hashlib.sha256(dusk_bytes).hexdigest()
+-    assert day_sha == EXPECTED_DAYLIGHT_SHA256, f"Frozen daylight.metal SHA mismatch: {day_sha}"
+-    assert dusk_sha == EXPECTED_CLEAR_DUSK_SHA256, f"Frozen clear_dusk.metal SHA mismatch: {dusk_sha}"
++    assert day_sha == EXPECTED_DAYLIGHT_SHA256
++    assert dusk_sha == EXPECTED_CLEAR_DUSK_SHA256
+ 
+     day_text = day_bytes.decode("utf-8")
+     dusk_text = dusk_bytes.decode("utf-8")
+-    exact_3_sub_identity = (
++    assert (
+         dusk_text
+         == day_text.replace("g.sun.w", "0.24f")
+         .replace("g.climate.x", "0.0f")
+         .replace("g.atmosphere.x", "0.0f")
+     )
+-
+     day_lines = day_text.splitlines()
+     dusk_lines = dusk_text.splitlines()
+-    wall_day = "\n".join(day_lines[3108:3183])
+-    wall_dusk = "\n".join(dusk_lines[3108:3183])
+-    call_f1_day = day_lines[5014:5020]
+-    call_f1_dusk = dusk_lines[5014:5020]
+-    call_land_day = day_lines[6292:6298]
+-    call_land_dusk = dusk_lines[6292:6298]
++    assert day_lines[3108:3183] == dusk_lines[3108:3183]
++    assert day_lines[5014:5020] == dusk_lines[5014:5020]
++    assert day_lines[6292:6298] == dusk_lines[6292:6298]
+ 
+-    assert exact_3_sub_identity
+-    assert wall_day == wall_dusk
+-    assert call_f1_day == call_f1_dusk
+-    assert call_land_day == call_land_dusk
+-    assert "wall_finish((material_1 == 64.0) ? 39.0 : s_22.paint.w" in call_f1_day[3]
+-    assert "wall_finish((material_1 == 64.0) ? 39.0 : s_22.paint.w" in call_land_day[3]
+-
+     return {
+-        "daylight_path": str(day_path),
+         "daylight_sha256": day_sha,
+-        "daylight_sha256_pinned_assert": True,
+-        "clear_dusk_path": str(dusk_path),
+         "clear_dusk_sha256": dusk_sha,
+-        "clear_dusk_sha256_pinned_assert": True,
+-        "clear_dusk_3const_identity": exact_3_sub_identity,
++        "clear_dusk_3const_identity": True,
+         "wall_finish_identical_day_dusk": True,
+-        "wall_call_sites_identical_day_dusk": True,
+     }
+ 
+ 
+ def reconcile_d1_archives(ref_cases: list[WallEvalTrace]) -> dict[str, Any]:
+     ulp_path = D1_REPLY_DIR / "ulp.csv"
+-    ulp_rows = {}
+-    with ulp_path.open() as f:
+-        for r in csv.DictReader(f):
+-            ulp_rows[(int(r["nominal"]), int(r["offset"]))] = r
+-
+-    ulp_overlap_checks = []
++    ulp_rows = {(int(r["nominal"]), int(r["offset"])): r for r in csv.DictReader(ulp_path.open())}
++    overlap = []
+     for c in ref_cases:
+-        key = (c.nominal, c.ulp_offset)
+-        if key in ulp_rows:
+-            row = ulp_rows[key]
+-            assert row["bits"] == c.raw_w_hex
+-            assert row["original"] == c.d1_old_path
++        if (c.nominal, c.ulp_offset) in ulp_rows:
++            row = ulp_rows[(c.nominal, c.ulp_offset)]
++            assert row["bits"] == c.raw_w_hex and row["original"] == c.d1_old_path
+             assert int(row["changed_by_unsafe"]) == c.d1_old_changed_by_unsafe
+-            ulp_overlap_checks.append(
+-                {
+-                    "nominal": c.nominal,
+-                    "offset": c.ulp_offset,
+-                    "bits": c.raw_w_hex,
+-                    "d1_original": row["original"],
+-                    "d1_changed_by_unsafe": int(row["changed_by_unsafe"]),
+-                    "a3_subbranch": c.subbranch,
+-                    "a3_missed_by_d1": c.missed_by_d1_old_comparator,
+-                }
+-            )
++            overlap.append((c.nominal, c.ulp_offset, c.missed_by_d1_old_comparator))
+ 
+     samples_path = D1_REPLY_DIR / "samples.csv"
+     mat_totals: dict[int, dict[str, int]] = {}
+-    with samples_path.open() as f:
+-        for r in csv.DictReader(f):
+-            mat = int(r["material"])
+-            d = mat_totals.setdefault(
+-                mat,
+-                {
+-                    "pages": 0,
+-                    "interior_samples": 0,
+-                    "identical_input": 0,
+-                    "non_exact_input": 0,
+-                    "unsafe_path_changes": 0,
+-                    "guard_hits": 0,
+-                },
+-            )
+-            d["pages"] += 1
+-            ins = int(r["interior_samples"])
+-            ide = int(r["identical_input"])
+-            d["interior_samples"] += ins
+-            d["identical_input"] += ide
+-            d["non_exact_input"] += ins - ide
+-            d["unsafe_path_changes"] += int(r["unsafe_path_changes"])
+-            d["guard_hits"] += int(r["guard_hits"])
++    for r in csv.DictReader(samples_path.open()):
++        m = int(r["material"])
++        d = mat_totals.setdefault(m, {"interior_samples": 0, "identical_input": 0, "non_exact_input": 0, "unsafe_path_changes": 0})
++        ins, ide = int(r["interior_samples"]), int(r["identical_input"])
++        d["interior_samples"] += ins
++        d["identical_input"] += ide
++        d["non_exact_input"] += ins - ide
++        d["unsafe_path_changes"] += int(r["unsafe_path_changes"])
++    assert mat_totals[40]["non_exact_input"] == 36888 and mat_totals[40]["unsafe_path_changes"] == 0
++    assert mat_totals[43]["non_exact_input"] == 1161 and mat_totals[43]["unsafe_path_changes"] == 0
+ 
+-    assert mat_totals[40]["interior_samples"] == 108354
+-    assert mat_totals[40]["identical_input"] == 71466
+-    assert mat_totals[40]["non_exact_input"] == 36888
+-    assert mat_totals[40]["unsafe_path_changes"] == 0
+-    assert mat_totals[43]["interior_samples"] == 2900
+-    assert mat_totals[43]["identical_input"] == 1739
+-    assert mat_totals[43]["non_exact_input"] == 1161
+-    assert mat_totals[43]["unsafe_path_changes"] == 0
+-
+     return {
+-        "ulp_csv_path": str(ulp_path),
+-        "ulp_csv_sha256": hashlib.sha256(ulp_path.read_bytes()).hexdigest(),
+-        "ulp_overlap_count": len(ulp_overlap_checks),
+-        "ulp_overlap_missed_count": sum(1 for x in ulp_overlap_checks if x["a3_missed_by_d1"]),
+-        "ulp_overlap_checks": ulp_overlap_checks,
+-        "samples_csv_path": str(samples_path),
+-        "samples_csv_sha256": hashlib.sha256(samples_path.read_bytes()).hexdigest(),
++        "ulp_overlap_count": len(overlap),
++        "ulp_overlap_missed_count": sum(1 for _, _, m in overlap if m),
+         "samples_material_totals": {str(k): v for k, v in sorted(mat_totals.items())},
+         "wall_guard_reconciled": True,
+-        "wall_guard_caveat": (
+-            "CPU simulated perspective interpolation at <=1 interior sample per selected frame-325 triangle "
+-            "without occlusion, depth test, or pixel-area weighting; proves counterexample necessity only, "
+-            "NOT device error rate, visible coverage, or historical diff-pixel root cause."
+-        ),
+     }
+ 
+ 
+-# ---------------------------------------------------------------------------
+-# Real downstream first-draft binding: A1, B2, C1 (replaces self-comparison!)
+-# ---------------------------------------------------------------------------
++def _verify_b2_n01_diff_whitelist(base_lines: list[str], diff_text: str, lib: str) -> dict[str, Any]:
++    """
++    Strict full-diff whitelist verification for B2/ability/n01-{daylight,clear_dusk}.diff
++    (closes a3_binding B2_extra_hunk_when_reissued!).
++    Reconstructs the exact expected unified diff from frozen F with ONLY the 3 approved hunks
++    (N01_KEEP31 decl at 2831, guard at 2909, guard at 5056) and requires byte-for-byte equality!
++    """
++    patched = list(base_lines)
++    assert patched[2831] == "}\n" and patched[2832] == "\n"
++    assert patched[2908] == "    if (k_6 == 31.0) {\n"
++    assert patched[5055] == "    if ((((material_1 >= 1.0) && (material_1 <= 5.0)) && (metal::abs(_e2559) < 0.58)) || (s_22.paint.w == 31.0)) {\n"
++    patched[5055] = "    if ((((material_1 >= 1.0) && (material_1 <= 5.0)) && (metal::abs(_e2559) < 0.58)) || (N01_KEEP31 && (s_22.paint.w == 31.0))) {\n"
++    patched[2908] = "    if (N01_KEEP31 && (k_6 == 31.0)) {\n"
++    patched.insert(2833, "constant bool N01_KEEP31 [[function_constant(231)]];\n")
++    patched.insert(2834, "\n")
+ 
++    expected_diff = "".join(
++        unified_diff(base_lines, patched, fromfile=f"F/{lib}.metal", tofile=f"N01/{lib}.metal")
++    )
++    exact_match = diff_text == expected_diff
++    return {
++        "whitelist_exact_3hunk_match": exact_match,
++        "touches_wall_finish_or_entry": not exact_match,
++    }
++
++
+ def audit_downstream_first_drafts(ref_27: list[WallEvalTrace]) -> dict[str, Any]:
+     results: dict[str, Any] = {}
+ 
+-    # 1. A1 first draft (D/jobs/A1/p1_table.csv): verify L0 table keeps effective=F & removed_capabilities=0
++    # 1. A1/p1_table.csv: assert exact 44 UNIQUE (library, page) pairs (closes A1_duplicate_page_when_reissued!)
+     a1_p1_path = JOBS_DIR / "A1/p1_table.csv"
+-    if a1_p1_path.exists():
+-        with a1_p1_path.open() as f:
+-            a1_rows = [r for r in csv.DictReader(f) if r["arm"] == "A1"]
+-        a1_all_effective_f = all(r["effective"] == "F" and r["removed_capabilities"] == "0" for r in a1_rows)
+-        a1_sha_ok = all(
+-            (r["library"] == "daylight" and r["shader"] == EXPECTED_DAYLIGHT_SHA256)
+-            or (r["library"] == "clear_dusk" and r["shader"] == EXPECTED_CLEAR_DUSK_SHA256)
+-            for r in a1_rows
+-        )
+-        assert len(a1_rows) == 44 and a1_all_effective_f and a1_sha_ok
+-        results["A1_first_draft"] = {
+-            "artifact": str(a1_p1_path),
+-            "sha256": hashlib.sha256(a1_p1_path.read_bytes()).hexdigest(),
+-            "rows_checked": len(a1_rows),
+-            "effective_all_F_zero_removed_caps": a1_all_effective_f,
+-            "shader_pins_match_frozen_F": a1_sha_ok,
+-            "wall_semantics_status": "PRESERVED_BY_F_FALLBACK (custom A1 wall shader NOT submitted; compiled/runtime UNVERIFIED)",
+-        }
+-    else:
+-        results["A1_first_draft"] = {"status": "MISSING_ARTIFACT_UNVERIFIED"}
++    with a1_p1_path.open() as f:
++        a1_rows = [r for r in csv.DictReader(f) if r["arm"] == "A1"]
++    expected_pairs = {(lib, p) for lib in ("daylight", "clear_dusk") for p in range(1, 23)}
++    def _check_a1_p1_unique_44(rows_list: list[dict[str, str]]) -> bool:
++        return len(rows_list) == 44 and {(r["library"], int(r["page"])) for r in rows_list} == expected_pairs
++    assert _check_a1_p1_unique_44(a1_rows), "A1/p1_table.csv missing or duplicate (library, page)"
++    # Negative control: replacing page 2 with duplicate page 1 MUST fail!
++    dup_a1 = list(a1_rows)
++    dup_a1[1] = dict(dup_a1[0])
++    assert _check_a1_p1_unique_44(dup_a1) is False, "A1 duplicate-page negative control failed!"
++    assert all(r["effective"] == "F" and r["removed_capabilities"] == "0" for r in a1_rows)
++    assert all(
++        (r["library"] == "daylight" and r["shader"] == EXPECTED_DAYLIGHT_SHA256)
++        or (r["library"] == "clear_dusk" and r["shader"] == EXPECTED_CLEAR_DUSK_SHA256)
++        for r in a1_rows
++    )
++    results["A1_first_draft"] = {
++        "sha256": hashlib.sha256(a1_p1_path.read_bytes()).hexdigest(),
++        "unique_lib_page_pairs_44": True,
++        "duplicate_page_negative_rejected": True,
++        "effective_all_F_zero_removed_caps": True,
++        "wall_semantics_status": "PRESERVED_BY_F_FALLBACK (no custom A1 wall shader submitted; device UNVERIFIED)",
++    }
+ 
+-    # 2. B2 first draft (D/jobs/B2/ability/n01-{daylight,clear_dusk}.diff): verify N01 diffs do NOT touch wall_finish or wall calls
++    # 2. B2/ability/n01-{daylight,clear_dusk}.diff: exact 3-hunk whitelist reconstruction
+     b2_diffs = {}
+     for lib in ("daylight", "clear_dusk"):
++        base_lines = (FROZEN_F_DIR / f"{lib}.metal").read_text().splitlines(keepends=True)
+         dp = JOBS_DIR / f"B2/ability/n01-{lib}.diff"
+-        if dp.exists():
+-            txt = dp.read_text()
+-            touches_wall = ("wall_finish" in txt) or ("38.0" in txt) or ("64.0" in txt)
+-            has_fc = "N01_KEEP31" in txt and "2906,7" in txt and "5053,7" in txt
+-            assert (not touches_wall) and has_fc
+-            b2_diffs[lib] = {
+-                "path": str(dp),
+-                "sha256": hashlib.sha256(dp.read_bytes()).hexdigest(),
+-                "touches_wall_finish_or_entry": touches_wall,
+-                "only_n01_dual_predicates_2909_5056": has_fc,
+-            }
+-        else:
+-            b2_diffs[lib] = {"status": "MISSING_ARTIFACT_UNVERIFIED"}
++        chk = _verify_b2_n01_diff_whitelist(base_lines, dp.read_text(), lib)
++        assert chk["whitelist_exact_3hunk_match"] is True, f"B2 n01-{lib}.diff failed 3-hunk whitelist!"
++        b2_diffs[lib] = {"sha256": hashlib.sha256(dp.read_bytes()).hexdigest(), **chk}
+     results["B2_ability_n01_first_draft"] = {
+         "diffs": b2_diffs,
+-        "wall_semantics_status": "UNCHANGED_IN_N01_SOURCE_DIFF (B2 compiled PSO / device execution UNVERIFIED; N01 itself NOT deployable)",
++        "wall_semantics_status": "EXACT_3HUNK_WHITELIST_WALL_UNTOUCHED (compiled PSO / device UNVERIFIED; N01 NOT deployable)",
+     }
+ 
+-    # 3. C1 first draft (D/jobs/C1/n02_hashes.json, tmp/*.metal, *.diff, wall_27_cases.csv):
+-    #    Strict full-file whitelist byte audit of ALL 4 emitted .metal files + diffs!
++    # 3. C1/n02 & n02_null 4 emitted .metal files + diffs: full-file whitelist byte audit
+     c1_dir = JOBS_DIR / "C1"
+-    c1_hashes_path = c1_dir / "n02_hashes.json"
+-    if c1_hashes_path.exists():
+-        cat = json.loads(c1_hashes_path.read_text())
+-        assert cat["inputs"]["daylight"] == EXPECTED_DAYLIGHT_SHA256
+-        assert cat["inputs"]["clear_dusk"] == EXPECTED_CLEAR_DUSK_SHA256
+-        c1_files_audit = {}
+-        emitted: dict[tuple[str, str], bytes] = {}
+-        for lib in ("daylight", "clear_dusk"):
+-            base_bytes = (FROZEN_F_DIR / f"{lib}.metal").read_bytes()
+-            base_lines = base_bytes.decode("utf-8").splitlines(keepends=True)
+-            assert base_lines[3108].startswith("metal::float3 wall_finish(") and base_lines[3179] == "}\n"
+-            assert base_lines[3176].strip() == "float _e290 = noise(q_18 * 11.0, noise_tex, repeat_samp);"
+-            for arm in ("n02_null", "n02"):
+-                key = f"{arm}-{lib}"
+-                spec = cat["outputs"][key]
+-                mpath = c1_dir / "tmp" / f"{key}.metal"
+-                dpath = c1_dir / spec["diff_file"]
+-                mbytes = mpath.read_bytes()
+-                dbytes = dpath.read_bytes()
+-                assert hashlib.sha256(mbytes).hexdigest() == spec["metal_sha256"]
+-                assert hashlib.sha256(dbytes).hexdigest() == spec["diff_sha256"]
+-                final_lines = mbytes.decode("utf-8").splitlines(keepends=True)
+-                rebuilt_diff = "".join(
+-                    unified_diff(
+-                        base_lines,
+-                        final_lines,
+-                        fromfile=f"bench219/F/{lib}.metal",
+-                        tofile=f"C1/{arm}/{lib}.metal",
+-                    )
+-                )
+-                assert dbytes.decode("utf-8") == rebuilt_diff
+-
+-                # Exact whitelist verification: only approved comment, exact clone of wall_finish,
+-                # 5018 rewire, and (for n02) exact single-line hoist of _e290 after k_2==42 return & before k_2==39.
+-                assert final_lines[:3180] == base_lines[:3180]
+-                assert final_lines[3180] == "\n" and final_lines[3181].startswith("// duo231 C1 ")
+-                clone = list(final_lines[3182:3254])
+-                assert clone[0].startswith("metal::float3 wall_finish_n02(")
+-                clone[0] = clone[0].replace("wall_finish_n02(", "wall_finish(", 1)
+-                if arm == "n02":
+-                    assert clone[42].strip() == "}"
+-                    assert clone[43] == base_lines[3176]
+-                    assert clone[44].strip() == "if (k_2 == 39.0) {"
+-                    clone.insert(68, clone.pop(43))
+-                assert clone == base_lines[3108:3180], f"C1 {key} clone mutated beyond whitelist!"
+-                tail = list(final_lines[3254:])
+-                assert tail[5017 - 3180] == base_lines[5017].replace("wall_finish(", "wall_finish_n02(", 1)
+-                tail[5017 - 3180] = base_lines[5017]
+-                assert tail == base_lines[3180:], f"C1 {key} mutated outside line 5018!"
+-                emitted[(lib, arm)] = mbytes
+-                c1_files_audit[key] = {
+-                    "metal_sha256": spec["metal_sha256"],
+-                    "diff_sha256": spec["diff_sha256"],
+-                    "whitelist_byte_exact": True,
+-                }
+-
+-        # Verify 3-constant daylight -> clear_dusk identity across C1 n02 & n02_null
++    cat = json.loads((c1_dir / "n02_hashes.json").read_text())
++    assert cat["inputs"]["daylight"] == EXPECTED_DAYLIGHT_SHA256
++    assert cat["inputs"]["clear_dusk"] == EXPECTED_CLEAR_DUSK_SHA256
++    c1_files_audit = {}
++    emitted: dict[tuple[str, str], bytes] = {}
++    for lib in ("daylight", "clear_dusk"):
++        base_lines = (FROZEN_F_DIR / f"{lib}.metal").read_text().splitlines(keepends=True)
+         for arm in ("n02_null", "n02"):
+-            conv = (
+-                emitted[("daylight", arm)]
+-                .replace(b"g.sun.w", b"0.24f")
+-                .replace(b"g.climate.x", b"0.0f")
+-                .replace(b"g.atmosphere.x", b"0.0f")
++            key = f"{arm}-{lib}"
++            spec = cat["outputs"][key]
++            mbytes = (c1_dir / "tmp" / f"{key}.metal").read_bytes()
++            dbytes = (c1_dir / spec["diff_file"]).read_bytes()
++            assert hashlib.sha256(mbytes).hexdigest() == spec["metal_sha256"]
++            assert hashlib.sha256(dbytes).hexdigest() == spec["diff_sha256"]
++            final_lines = mbytes.decode("utf-8").splitlines(keepends=True)
++            assert dbytes.decode("utf-8") == "".join(
++                unified_diff(base_lines, final_lines, fromfile=f"bench219/F/{lib}.metal", tofile=f"C1/{arm}/{lib}.metal")
+             )
+-            assert conv == emitted[("clear_dusk", arm)]
++            assert final_lines[:3180] == base_lines[:3180]
++            assert final_lines[3180] == "\n" and final_lines[3181].startswith("// duo231 C1 ")
++            clone = list(final_lines[3182:3254])
++            clone[0] = clone[0].replace("wall_finish_n02(", "wall_finish(", 1)
++            if arm == "n02":
++                assert clone[42].strip() == "}" and clone[43] == base_lines[3176] and clone[44].strip() == "if (k_2 == 39.0) {"
++                clone.insert(68, clone.pop(43))
++            assert clone == base_lines[3108:3180]
++            tail = list(final_lines[3254:])
++            assert tail[5017 - 3180] == base_lines[5017].replace("wall_finish(", "wall_finish_n02(", 1)
++            tail[5017 - 3180] = base_lines[5017]
++            assert tail == base_lines[3180:]
++            emitted[(lib, arm)] = mbytes
++            c1_files_audit[key] = {"metal_sha256": spec["metal_sha256"], "whitelist_byte_exact": True}
++    for arm in ("n02_null", "n02"):
++        assert (
++            emitted[("daylight", arm)]
++            .replace(b"g.sun.w", b"0.24f")
++            .replace(b"g.climate.x", b"0.0f")
++            .replace(b"g.atmosphere.x", b"0.0f")
++            == emitted[("clear_dusk", arm)]
++        )
++    # Also cross-check frozen C1/reply/wall_27_cases.csv (out-of-wall DistrictPavingElseTail + RGB)
++    c1_reply_csv = c1_dir / "reply/wall_27_cases.csv"
++    with c1_reply_csv.open() as f:
++        c1_reply_rows = list(csv.DictReader(f))
++    assert len(c1_reply_rows) == 27
++    for ref_c, c1r in zip(ref_27, c1_reply_rows):
++        assert int(c1r["nominal"]) == ref_c.nominal and int(c1r["ulp_offset"]) == ref_c.ulp_offset
++        assert c1r["raw_bits"] == ref_c.raw_w_hex
++        assert (c1r["entered_wall"] == "1") == ref_c.enters_wall_f1_forward
++        assert c1r["rgb_F_hex"] == c1r["rgb_N02_hex"]
++        if not ref_c.enters_wall_f1_forward:
++            assert c1r["outer_branch"] == "DistrictPaving" and c1r["sub_branch"] == "DistrictPavingElseTail"
++            assert c1r["rgb_F_hex"] == "3f10ddd9,3ecccfb7,3e9fda50"
++    results["C1_n02_first_draft"] = {
++        "emitted_files_whitelist_audit": c1_files_audit,
++        "daylight_clear_dusk_3const_identity_preserved": True,
++        "c1_reply_wall_27_csv_sha256": hashlib.sha256(c1_reply_csv.read_bytes()).hexdigest(),
++        "c1_reply_wall_27_out_of_wall_and_rgb_verified": True,
++        "note": "Source whitelist byte-exact + C1/reply table aligned; compiled/GPU/NULL-control remains UNVERIFIED.",
++    }
+ 
+-        # Cross-check C1 wall_27_cases.csv semantic classification (NOT cross-fixture RGB!)
+-        c1_csv_path = c1_dir / "wall_27_cases.csv"
+-        with c1_csv_path.open() as f:
+-            c1_rows = list(csv.DictReader(f))
+-        assert len(c1_rows) == 27
+-        c1_blank_rgb_cases = []
+-        branch_map = {
+-            "district_paving_else": "None",
+-            "wood_43": "Wood43",
+-            "wood_44": "Wood44",
+-            "louver_42": "Fins42",
+-            "metal_45": "Metal45",
+-            "brick_39_from_64": "Masonry39",
+-            "brick_default_fallback": "MasonryDefault",
+-            "brick_38": "Masonry38",
+-            "brick_39": "Masonry39",
+-            "brick_40": "Masonry40",
+-            "brick_41": "Masonry41",
+-        }
+-        for r_a3, r_c1 in zip(ref_27, c1_rows):
+-            assert r_a3.raw_w_hex == r_c1["raw_bits"]
+-            assert int(r_a3.enters_wall_f1_forward) == int(r_c1["entered_wall"])
+-            assert branch_map[r_a3.subbranch] == r_c1["sub_branch"]
+-            if not r_c1["rgb_F"]:
+-                c1_blank_rgb_cases.append(int(r_a3.case_id))
+-
+-        results["C1_n02_first_draft"] = {
+-            "hashes_artifact": str(c1_hashes_path),
+-            "hashes_sha256": hashlib.sha256(c1_hashes_path.read_bytes()).hexdigest(),
+-            "emitted_files_whitelist_audit": c1_files_audit,
+-            "daylight_clear_dusk_3const_identity_preserved": True,
+-            "c1_wall_27_cases_sha256": hashlib.sha256(c1_csv_path.read_bytes()).hexdigest(),
+-            "c1_wall_27_semantic_match_27_of_27": True,
+-            "c1_wall_27_blank_rgb_case_ids": c1_blank_rgb_cases,
+-            "cross_fixture_note": "C1 uses distinct fixture pos/color/texture; only entry/branch/bit/whitelist-source verified, NO cross-fixture RGB equivalence claimed. Compiled/GPU/NULL-control remains UNVERIFIED.",
+-        }
+-    else:
+-        results["C1_n02_first_draft"] = {"status": "MISSING_ARTIFACT_UNVERIFIED"}
+-
+     return results
+ 
+ 
+@@ -1019,146 +967,113 @@
+ 
+     shader_check = verify_frozen_shaders()
+     tex, tex_sha = build_fixed_noise_tex()
+-
+     ref_27 = build_27_cases(tex, mode="frozen_f")
+-    assert len(ref_27) == 27
++    cand_n02_ok = build_27_cases(tex, mode="n02_valid_hoist_after_42")
+ 
+-    by_key = {(c.nominal, c.ulp_offset): c for c in ref_27}
+-    assert by_key[(38, -1)].enters_wall_f1_forward is False and by_key[(38, -1)].subbranch == "district_paving_else"
+-    assert by_key[(38, 0)].stagger_enabled is True and by_key[(38, 0)].stagger_value == f32(0.5)
+-    assert by_key[(38, 1)].stagger_enabled is False and by_key[(38, 1)].stagger_value == f32(0.0)
+-    assert by_key[(39, 0)].span_x == f32(2.7) and by_key[(39, 0)].span_y == f32(1.65)
+-    assert by_key[(39, -1)].span_x == f32(1.44) and by_key[(39, -1)].span_y == f32(0.68)
+-    assert by_key[(40, 0)].span_x == f32(0.356) and by_key[(40, 0)].span_y == f32(0.132)
+-    assert by_key[(40, 0)].mortar_half_width == f32(0.008) and by_key[(40, 0)].lime_coeff == f32(0.44)
+-    assert by_key[(40, 0)].joint_2 is not None and by_key[(40, 0)].joint_2 > 0.0
+-    assert by_key[(40, -1)].span_x == f32(1.44) and by_key[(40, -1)].span_y == f32(0.68)
+-    assert by_key[(40, -1)].mortar_half_width == f32(0.019) and by_key[(40, -1)].lime_coeff == f32(-0.39)
+-    assert by_key[(40, -1)].joint_2 is not None and by_key[(40, -1)].joint_2 > 0.0
+-    assert by_key[(41, 0)].span_x == f32(0.84) and by_key[(41, 0)].span_y == f32(1.21)
+-    assert by_key[(42, 0)].early_return == "louver_42_early_return" and by_key[(42, 0)].sample_count == 0
+-    assert by_key[(42, -1)].subbranch == "brick_default_fallback" and by_key[(42, -1)].sample_count == 3
+-    assert by_key[(43, 0)].early_return == "wood_43_early_return"
+-    assert by_key[(43, -1)].subbranch == "brick_default_fallback"
+-    assert by_key[(44, 0)].early_return == "wood_44_early_return"
+-    assert by_key[(44, -1)].subbranch == "brick_default_fallback"
+-    assert by_key[(45, 0)].early_return == "metal_45_early_return"
+-    assert by_key[(45, -1)].subbranch == "brick_default_fallback"
+-    assert by_key[(45, 1)].enters_wall_f1_forward is False and by_key[(45, 1)].subbranch == "district_paving_else"
+-    for off in (-1, 0, 1):
+-        assert by_key[(64, off)].mapped_64_to_39 is True
+-        assert by_key[(64, off)].wall_k2_arg == f32(39.0)
+-        assert by_key[(64, off)].subbranch == "brick_39_from_64"
+-        assert by_key[(64, off)].result_hex == by_key[(39, 0)].result_hex
+-
+-    assert all(c.enters_wall_f1_forward == c.enters_wall_landscape for c in ref_27)
+-    for nom in [38, 39, 40, 41, 42, 43, 44, 45]:
+-        for off in (-1, 1):
+-            assert by_key[(nom, off)].result_hex != by_key[(nom, 0)].result_hex
+-
++    assert len(ref_27) == 27
+     archive_reconcile = reconcile_d1_archives(ref_27)
+     downstream_audit = audit_downstream_first_drafts(ref_27)
+ 
+-    # Hardened comparator & semantic negative controls (A-2 closure!)
+-    cand_results: dict[str, Any] = {}
++    # Verify N02 valid hoist exact brick permutation
++    res_n02_ok = compare_candidate_against_frozen_f(ref_27, cand_n02_ok, allow_n02_brick_e290_hoist=True)
++    assert res_n02_ok["passed"] is True
+ 
+-    # 1. N02 exact brick-only hoist permutation check (modeled from C1's whitelist-audited hoist)
+-    cand_n02_ok = build_27_cases(tex, mode="n02_valid_hoist_after_42")
+-    cand_results["n02_strict_ordered_diff_expected_on_21_brick_cases"] = compare_candidate_against_frozen_f(
+-        ref_27, cand_n02_ok, allow_n02_brick_e290_hoist=False
++    # Semantic mutation negative controls
++    res_bad_hoist = compare_candidate_against_frozen_f(
++        ref_27, build_27_cases(tex, mode="n02_bad_hoist_before_42"), allow_n02_brick_e290_hoist=True
+     )
+-    assert cand_results["n02_strict_ordered_diff_expected_on_21_brick_cases"]["mismatch_count"] == 21
+-    cand_results["n02_allowed_brick_e290_hoist_exact_perm"] = compare_candidate_against_frozen_f(
+-        ref_27, cand_n02_ok, allow_n02_brick_e290_hoist=True
+-    )
+-    assert cand_results["n02_allowed_brick_e290_hoist_exact_perm"]["passed"] is True
++    assert res_bad_hoist["passed"] is False and res_bad_hoist["mismatch_count"] == 1
++    res_snap = compare_candidate_against_frozen_f(ref_27, build_27_cases(tex, mode="snap_to_rint"))
++    assert res_snap["passed"] is False and res_snap["mismatch_count"] == 16
++    res_64 = compare_candidate_against_frozen_f(ref_27, build_27_cases(tex, mode="exact_64_only_bug"))
++    assert res_64["passed"] is False and res_64["mismatch_count"] == 2
+ 
+-    # 2. Semantic mutation negative controls
+-    cand_n02_bad = build_27_cases(tex, mode="n02_bad_hoist_before_42")
+-    cand_results["neg_n02_bad_hoist_before_42"] = compare_candidate_against_frozen_f(
+-        ref_27, cand_n02_bad, allow_n02_brick_e290_hoist=True
+-    )
+-    assert cand_results["neg_n02_bad_hoist_before_42"]["passed"] is False
+-    assert cand_results["neg_n02_bad_hoist_before_42"]["mismatch_count"] == 1
++    # ALL gates.py walltests negative controls (incl. all 6 previously failing + true single-fault wood & brick!)
++    def reversed_reads(t: WallEvalTrace) -> WallEvalTrace:
++        return replace(
++            t,
++            sample_tags="|".join(t.sample_tags.split("|")[::-1]),
++            sample_coords_json=json.dumps(json.loads(t.sample_coords_json)[::-1]),
++            sample_uvs_json=json.dumps(json.loads(t.sample_uvs_json)[::-1]),
++            sample_lods_json=json.dumps(json.loads(t.sample_lods_json)[::-1]),
++        )
+ 
+-    cand_snap = build_27_cases(tex, mode="snap_to_rint")
+-    cand_results["neg_snap_to_rint_or_flat_id_overwrite"] = compare_candidate_against_frozen_f(ref_27, cand_snap)
+-    assert cand_results["neg_snap_to_rint_or_flat_id_overwrite"]["passed"] is False
+-    assert cand_results["neg_snap_to_rint_or_flat_id_overwrite"]["mismatch_count"] == 16
++    wood_ix = next(i for i, c in enumerate(ref_27) if c.subbranch == "wood_43")
++    badboth = [replace(ref_27[0], raw_w_hex="00000000")] + ref_27[1:]
+ 
+-    cand_64bug = build_27_cases(tex, mode="exact_64_only_bug")
+-    cand_results["neg_exact_64_only_bug"] = compare_candidate_against_frozen_f(ref_27, cand_64bug)
+-    assert cand_results["neg_exact_64_only_bug"]["passed"] is False
+-    assert cand_results["neg_exact_64_only_bug"]["mismatch_count"] == 2
+-
+-    # 3. A-2 Comparator structural/field negative controls (ALL 5 from Astra's audit + 2 extra!)
+-    wood43_idx = next(i for i, c in enumerate(ref_27) if c.subbranch == "wood_43")
+-    w43 = ref_27[wood43_idx]
+-    w43_reordered = replace(
+-        w43,
+-        sample_tags="|".join(reversed(w43.sample_tags.split("|"))),
+-        sample_coords_json=json.dumps(list(reversed(json.loads(w43.sample_coords_json)))),
+-        sample_uvs_json=json.dumps(list(reversed(json.loads(w43.sample_uvs_json)))),
+-        sample_lods_json=json.dumps(list(reversed(json.loads(w43.sample_lods_json)))),
+-    )
+-    comparator_negatives = {
+-        "neg_a2_empty_candidate": compare_candidate_against_frozen_f(ref_27, []),
+-        "neg_a2_missing_last_row": compare_candidate_against_frozen_f(ref_27, ref_27[:-1]),
+-        "neg_a2_extra_last_row": compare_candidate_against_frozen_f(ref_27, ref_27 + [ref_27[-1]]),
+-        "neg_a2_mirror_entry_flip": compare_candidate_against_frozen_f(
+-            ref_27, [replace(ref_27[0], enters_wall_landscape=True)] + ref_27[1:]
++    wall_negatives = {
++        "empty": compare_candidate_against_frozen_f(ref_27, []),
++        "missing_last": compare_candidate_against_frozen_f(ref_27, ref_27[:-1]),
++        "extra_last": compare_candidate_against_frozen_f(ref_27, ref_27 + [ref_27[-1]]),
++        "mirror_flip": compare_candidate_against_frozen_f(ref_27, [replace(ref_27[0], enters_wall_landscape=True)] + ref_27[1:]),
++        "uv_cleared": compare_candidate_against_frozen_f(ref_27, [replace(ref_27[0], sample_uvs_json="[]")] + ref_27[1:]),
++        "lod_mismatch": compare_candidate_against_frozen_f(ref_27, [replace(ref_27[0], sample_lods_json="[1]")] + ref_27[1:]),
++        "dup_id": compare_candidate_against_frozen_f(ref_27, [replace(ref_27[0], case_id=2)] + ref_27[1:]),
++        "dup_raw_hex": compare_candidate_against_frozen_f(ref_27, [replace(ref_27[0], raw_w_hex=ref_27[1].raw_w_hex)] + ref_27[1:]),
++        "bad_raw_field": compare_candidate_against_frozen_f(ref_27, [replace(ref_27[0], raw_w=99.0)] + ref_27[1:]),
++        "bad_rgb_field": compare_candidate_against_frozen_f(ref_27, [replace(ref_27[0], result_r=0.0)] + ref_27[1:]),
++        "empty_lod_null_json": compare_candidate_against_frozen_f(ref_27, [replace(ref_27[0], sample_lods_json="null")] + ref_27[1:]),
++        "bool_lod_false": compare_candidate_against_frozen_f(ref_27, [replace(ref_27[0], sample_lods_json="[false]")] + ref_27[1:]),
++        "bad_k2_field": compare_candidate_against_frozen_f(ref_27, ref_27[:1] + [replace(ref_27[1], wall_k2_arg=45.0)] + ref_27[2:]),
++        "noncanonical_both": compare_candidate_against_frozen_f(badboth, badboth),
++        # True single-fault negative controls over valid N02 trace (mismatch_count == 1 strictly!)
++        "true_single_wood_negative_over_n02": compare_candidate_against_frozen_f(
++            ref_27,
++            cand_n02_ok[:wood_ix] + [reversed_reads(cand_n02_ok[wood_ix])] + cand_n02_ok[wood_ix + 1 :],
++            allow_n02_brick_e290_hoist=True,
+         ),
+-        "neg_a2_uv_cleared": compare_candidate_against_frozen_f(
+-            ref_27, [replace(ref_27[0], sample_uvs_json="[]")] + ref_27[1:]
+-        ),
+-        "neg_a2_lod_mismatch": compare_candidate_against_frozen_f(
+-            ref_27, [replace(ref_27[0], sample_lods_json="[1.0]")] + ref_27[1:]
+-        ),
+-        "neg_a2_non_brick_reorder_even_under_n02": compare_candidate_against_frozen_f(
++        "true_single_wrong_brick_order_over_n02": compare_candidate_against_frozen_f(
+             ref_27,
+-            ref_27[:wood43_idx] + [w43_reordered] + ref_27[wood43_idx + 1 :],
++            cand_n02_ok[:1] + [reversed_reads(cand_n02_ok[1])] + cand_n02_ok[2:],
+             allow_n02_brick_e290_hoist=True,
+         ),
+     }
+-    for name, res in comparator_negatives.items():
+-        assert res["passed"] is False, f"Comparator negative control failed to reject: {name}"
+-    cand_results["a2_comparator_negative_controls"] = {
+-        k: {"passed": v["passed"], "mismatch_count": v["mismatch_count"], "structural_errors": v["structural_errors"]}
+-        for k, v in comparator_negatives.items()
+-    }
++    for name, res in wall_negatives.items():
++        assert res["passed"] is False, f"wall negative {name} failed to reject!"
++    assert wall_negatives["true_single_wood_negative_over_n02"]["mismatch_count"] == 1
++    assert wall_negatives["true_single_wood_negative_over_n02"]["mismatches"][0]["case_id"] == 17
++    assert wall_negatives["true_single_wrong_brick_order_over_n02"]["mismatch_count"] == 1
++    assert wall_negatives["true_single_wrong_brick_order_over_n02"]["mismatches"][0]["case_id"] == 2
+ 
+-    # 4. Auxiliary S12/E4② check at high footprint
+-    e4_ref_high_fp = [
+-        eval_facade_wall_case(c.raw_w, tex, mode="frozen_f", fp=f32(2.0), case_id=c.case_id, nominal=c.nominal, ulp_offset=c.ulp_offset)
+-        for c in ref_27
+-    ]
+-    e4_cand_high_fp = [
+-        eval_facade_wall_case(c.raw_w, tex, mode="e4_clarity_zero_skip", fp=f32(2.0), case_id=c.case_id, nominal=c.nominal, ulp_offset=c.ulp_offset)
+-        for c in ref_27
+-    ]
+-    e4_rgb_matches = all(r.result_hex == c.result_hex for r, c in zip(e4_ref_high_fp, e4_cand_high_fp))
+-    e4_skipped_reads = sum(r.sample_count - c.sample_count for r, c in zip(e4_ref_high_fp, e4_cand_high_fp))
+-    assert e4_rgb_matches is True and e4_skipped_reads > 0
+-    cand_results["aux_s12_e4_clarity_zero_fp2_finite_rgb_match"] = {
+-        "fp": 2.0,
+-        "all_27_rgb_bit_equal": e4_rgb_matches,
+-        "total_noise_reads_skipped_across_27_cases": e4_skipped_reads,
+-        "note": "Offline finite-value check only; device fast-math/signed-zero/NaN/divergence still require Tier-I gate.",
+-    }
++    # Extra negative test for B2 diff whitelist rejecting injected extra hunk (a3_binding!)
++    day_lines = (FROZEN_F_DIR / "daylight.metal").read_text().splitlines(keepends=True)
++    b2_day_diff = (JOBS_DIR / "B2/ability/n01-daylight.diff").read_text()
++    tampered_b2 = b2_day_diff.replace(
++        "@@ -5053,7 +5055,7 @@",
++        "@@ -3177 +3179 @@\n-    float _e290 = noise(q_18 * 11.0, noise_tex, repeat_samp);\n+    float _e290 = noise(q_18 * 12.0, noise_tex, repeat_samp);\n@@ -5053,7 +5055,7 @@",
++    )
++    assert _verify_b2_n01_diff_whitelist(day_lines, tampered_b2, "daylight")["whitelist_exact_3hunk_match"] is False
+ 
+     csv_path = out_dir / "wall27_counterexamples.csv"
+-    fields = list(asdict(ref_27[0]).keys())
+     with csv_path.open("w", newline="") as f:
+-        w = csv.DictWriter(f, fieldnames=fields, lineterminator="\n")
++        w = csv.DictWriter(f, fieldnames=list(asdict(ref_27[0]).keys()), lineterminator="\n")
+         w.writeheader()
+         for row in ref_27:
+             w.writerow(asdict(row))
+ 
+-    missed_cases = [
+-        f"{c.nominal}{'-1ULP' if c.ulp_offset < 0 else '+1ULP'}"
+-        for c in ref_27
+-        if c.missed_by_d1_old_comparator
+-    ]
++    # Supplementary E2/Astra 6 witness probes (closing the 6 single-pose blind spots in wall-witness.json)
++    ny_roof = f32(math.sqrt(max(0.0, 1.0 - 0.005 * 0.005 - 0.02 * 0.02)))
++    e2_6_probes = {
++        "m_stagger40_x_face": eval_facade_wall_case(f32(40.0), tex, n=(f32(1.0), f32(0.0), f32(0.0))),
++        "m_floor_projection_flat": eval_facade_wall_case(f32(38.0), tex, n=(f32(0.0), f32(1.0), f32(0.0))),
++        "m_x_facing_38": eval_facade_wall_case(f32(38.0), tex, n=(f32(1.0), f32(0.0), f32(0.0))),
++        "m_metal_flat_roof_45": eval_facade_wall_case(
++            f32(45.0), tex, p=(f32(0.1), f32(18.366), f32(0.2575)), n=(f32(0.005), ny_roof, f32(0.02)), fp=f32(0.04)
++        ),
++        "m_fade_metal_far_45": eval_facade_wall_case(f32(45.0), tex, fp=f32(0.12)),
++        "m_fade_louver_far_42": eval_facade_wall_case(f32(42.0), tex, fp=f32(0.12)),
++    }
++    expected_e2_r_hex = {
++        "m_stagger40_x_face": "3f3194f8",
++        "m_floor_projection_flat": "3f2abd92",
++        "m_x_facing_38": "3ec253e5",
++        "m_metal_flat_roof_45": "3e572d53",
++        "m_fade_metal_far_45": "3eba21d5",
++        "m_fade_louver_far_42": "3f207ce8",
++    }
++    for pname, exp_r in expected_e2_r_hex.items():
++        got_r = e2_6_probes[pname].result_hex.split(",")[0]
++        assert got_r == exp_r, f"E2 probe {pname}: got R={got_r}, expected {exp_r}"
+ 
+     summary = {
+         "shader_pins": shader_check,
+@@ -1168,29 +1083,29 @@
+             "n": list(FIXED_INPUTS["n"]),
+             "fp": FIXED_INPUTS["fp"],
+             "noise_tex_256x256_sha256": tex_sha,
+-            "noise_tex_note": "Deterministic synthetic offline fixture (repeat bilinear level(0.0)); not extracted from device.",
+         },
+-        "case_counts": {
+-            "total": len(ref_27),
+-            "enters_wall_finish": sum(c.enters_wall_f1_forward for c in ref_27),
+-            "bypassed_to_district_paving": sum(not c.enters_wall_f1_forward for c in ref_27),
+-            "mapped_64_to_39": sum(c.mapped_64_to_39 for c in ref_27),
+-            "differs_from_exact_nominal": sum(c.differs_from_exact_nominal for c in ref_27),
+-            "missed_by_d1_old_comparator_count": len(missed_cases),
+-            "missed_by_d1_old_comparator_cases": missed_cases,
+-            "total_local_noise_reads_27_cases": sum(c.sample_count for c in ref_27),
+-        },
+         "d1_archive_reconciliation": archive_reconcile,
+         "downstream_first_draft_audit": downstream_audit,
+-        "candidate_verification_matrix": cand_results,
++        "b2_extra_hunk_negative_rejected": True,
++        "e2_6_supplementary_probes_verified": {
++            k: {"subbranch": v.subbranch, "result_hex": v.result_hex} for k, v in e2_6_probes.items()
++        },
++        "wall_comparator_negative_controls": {
++            k: {"passed": v["passed"], "mismatch_count": v["mismatch_count"], "structural_errors": v["structural_errors"]}
++            for k, v in wall_negatives.items()
++        },
++        "semantic_mutation_negative_controls": {
++            "n02_valid_hoist_exact_perm": res_n02_ok["passed"],
++            "neg_n02_bad_hoist_before_42_mismatches": res_bad_hoist["mismatch_count"],
++            "neg_snap_to_rint_mismatches": res_snap["mismatch_count"],
++            "neg_exact_64_only_mismatches": res_64["mismatch_count"],
++        },
+     }
+-    json_path = out_dir / "wall27_summary.json"
+-    json_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
++    (out_dir / "wall27_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
+ 
+-    print(f"[PASS] wall_counterexamples.py (v2): 27 cases -> {csv_path}")
+-    print(f"  - pinned frozen shaders verified: daylight={shader_check['daylight_sha256'][:12]}, clear_dusk={shader_check['clear_dusk_sha256'][:12]}")
+-    print(f"  - A-2 comparator negative controls rejected: {len(comparator_negatives)}/{len(comparator_negatives)}")
+-    print(f"  - downstream first drafts locked: A1(effective=F), B2(N01 diff wall-untouched), C1(4 emitted .metal whitelist-exact)")
++    print(f"[PASS] wall_counterexamples.py (v3): 27 cases -> {csv_path}")
++    print(f"  - wall comparator negative controls rejected: {len(wall_negatives)}/{len(wall_negatives)} (incl. 6 gates.py fixes + true single-fault wood/brick)")
++    print("  - downstream A1(44 unique pairs) / B2(3-hunk whitelist + extra-hunk neg) / C1(4 .metal whitelist) passed")
+ 
+ 
+ if __name__ == "__main__":

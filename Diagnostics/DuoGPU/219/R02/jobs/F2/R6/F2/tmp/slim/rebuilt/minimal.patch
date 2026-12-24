@@ -1,0 +1,60 @@
+--- a/hardware.metal
++++ b/hardware.metal
+@@ -2993,8 +2993,8 @@
+         F2Environment sky = f2_environment(p_41, ray_9, n_11, light, g, noise_tex, repeat_samp, height_tex, twilight_map);
+         return f2_finish(p_41, n_11, tint_3, light, fp_5, framed, g, _e169, ray_9, sky.noSun, sky.exposure, sky.blend, sky.sky);
+     }
++    metal::float4 hit = f2_probe(p_41, n_11, ray_9, fp_5, dist_15, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     F2Environment sky = f2_environment(p_41, ray_9, n_11, light, g, noise_tex, repeat_samp, height_tex, twilight_map);
+-    metal::float4 hit = f2_probe(p_41, n_11, ray_9, fp_5, dist_15, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     metal::float3 _e166 = metal::mix(sky.sky, hit.xyz, hit.w);
+     return f2_finish(p_41, n_11, tint_3, light, fp_5, framed, g, _e169, ray_9, sky.noSun, sky.exposure, sky.blend, _e166);
+ }
+--- a/daylight.metal
++++ b/daylight.metal
+@@ -2989,8 +2989,8 @@
+         F2Environment sky = f2_environment(p_41, ray_9, n_11, light, g, noise_tex, repeat_samp, height_tex, twilight_map);
+         return f2_finish(p_41, n_11, tint_3, light, fp_5, framed, g, _e169, ray_9, sky.noSun, sky.exposure, sky.blend, sky.sky);
+     }
++    metal::float4 hit = f2_probe(p_41, n_11, ray_9, fp_5, dist_15, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     F2Environment sky = f2_environment(p_41, ray_9, n_11, light, g, noise_tex, repeat_samp, height_tex, twilight_map);
+-    metal::float4 hit = f2_probe(p_41, n_11, ray_9, fp_5, dist_15, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     metal::float3 _e166 = metal::mix(sky.sky, hit.xyz, hit.w);
+     return f2_finish(p_41, n_11, tint_3, light, fp_5, framed, g, _e169, ray_9, sky.noSun, sky.exposure, sky.blend, _e166);
+ }
+--- a/clear_dusk.metal
++++ b/clear_dusk.metal
+@@ -2989,8 +2989,8 @@
+         F2Environment sky = f2_environment(p_41, ray_9, n_11, light, g, noise_tex, repeat_samp, height_tex, twilight_map);
+         return f2_finish(p_41, n_11, tint_3, light, fp_5, framed, g, _e169, ray_9, sky.noSun, sky.exposure, sky.blend, sky.sky);
+     }
++    metal::float4 hit = f2_probe(p_41, n_11, ray_9, fp_5, dist_15, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     F2Environment sky = f2_environment(p_41, ray_9, n_11, light, g, noise_tex, repeat_samp, height_tex, twilight_map);
+-    metal::float4 hit = f2_probe(p_41, n_11, ray_9, fp_5, dist_15, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     metal::float3 _e166 = metal::mix(sky.sky, hit.xyz, hit.w);
+     return f2_finish(p_41, n_11, tint_3, light, fp_5, framed, g, _e169, ray_9, sky.noSun, sky.exposure, sky.blend, _e166);
+ }
+--- a/nocturnal.metal
++++ b/nocturnal.metal
+@@ -2990,8 +2990,8 @@
+         F2Environment sky = f2_environment(p_41, ray_9, n_11, light, g, noise_tex, repeat_samp, height_tex, twilight_map);
+         return f2_finish(p_41, n_11, tint_3, light, fp_5, framed, g, _e169, ray_9, sky.noSun, sky.exposure, sky.blend, sky.sky);
+     }
++    metal::float4 hit = f2_probe(p_41, n_11, ray_9, fp_5, dist_15, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     F2Environment sky = f2_environment(p_41, ray_9, n_11, light, g, noise_tex, repeat_samp, height_tex, twilight_map);
+-    metal::float4 hit = f2_probe(p_41, n_11, ray_9, fp_5, dist_15, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     metal::float3 _e166 = metal::mix(sky.sky, hit.xyz, hit.w);
+     return f2_finish(p_41, n_11, tint_3, light, fp_5, framed, g, _e169, ray_9, sky.noSun, sky.exposure, sky.blend, _e166);
+ }
+--- a/night.metal
++++ b/night.metal
+@@ -2990,8 +2990,8 @@
+         F2Environment sky = f2_environment(p_41, ray_9, n_11, light, g, noise_tex, repeat_samp, height_tex, twilight_map);
+         return f2_finish(p_41, n_11, tint_3, light, fp_5, framed, g, _e169, ray_9, sky.noSun, sky.exposure, sky.blend, sky.sky);
+     }
++    metal::float4 hit = f2_probe(p_41, n_11, ray_9, fp_5, dist_15, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     F2Environment sky = f2_environment(p_41, ray_9, n_11, light, g, noise_tex, repeat_samp, height_tex, twilight_map);
+-    metal::float4 hit = f2_probe(p_41, n_11, ray_9, fp_5, dist_15, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+     metal::float3 _e166 = metal::mix(sky.sky, hit.xyz, hit.w);
+     return f2_finish(p_41, n_11, tint_3, light, fp_5, framed, g, _e169, ray_9, sky.noSun, sky.exposure, sky.blend, _e166);
+ }

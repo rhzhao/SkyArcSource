@@ -1,0 +1,232 @@
+--- a/patch.py
++++ b/patch.py
+@@ -1,4 +1,4 @@
+-"""Build 218 A1 -> F2 R5. No generated MSL is loaded at import time."""
++"""Build 218 A1 -> F2 R6. No generated MSL is loaded at import time."""
+ import tempfile
+ import json
+ from hashlib import sha256
+@@ -196,7 +196,6 @@
+     # writes inside unreachable arms. No newly inserted assignment is allowed.
+     if sha256(a.encode()).hexdigest() not in (
+         "3d3a093901313dcc55c99d74038f40b51e7feaa8a823d15c6ea2896b7f9dcc9b",
+-        "b3300a8f0614dba463daf955b247e7c93c931691a42acd7fbc404ac640f36ad4",  # M1 in-memory chain
+         "a15b4440b5ac93020562ec288137879cffded4c6edecc33a0b10490fdcf915d2",
+     ):
+         raise ValueError("unreviewed landscape body")
+@@ -264,13 +263,10 @@
+         direct += _between(a,"        float _e131 =","        if ((((((base_5").replace("(landing_1 ? 1.0 : _e128)","_e128")
+         direct += _between(a,"        float _e163 =", "        if (((s_22.part == 7.0)")
+         direct += _between(a,"        bool _e199 =","    c_23 = s_22.paint.xyz;")
+-        direct += _between(a,"    float _e226 = fbm(", "    if (s_22.part == 7.0)")
+-        materials = "".join(l[32:] for l in arm.splitlines(True))
+-        at = materials.index("    float material_1 =")
+-        unlit,lit = materials[:at],materials[at:]
+-        if any(t in unlit for t in ("vis_3","light_5","dist_16","_e90")) or unlit.count("return ")!=4:
+-            raise ValueError("unlit dispatch no longer independent")
+-        entry += "    c_23 = s_22.paint.xyz;\n" + unlit + direct + lit
++        # Preserve the active mask of every direct-light comparison and
++        # the original noise/visibility chain before any paint-dependent exit.
++        direct += _between(a,"    c_23 = s_22.paint.xyz;", "    if (s_22.part == 7.0)")
++        entry += direct + "".join(l[32:] for l in arm.splitlines(True))
+         entry += a[a.index("    metal::float3 _e3031 = c_23;"):]
+     out = _replace(src,a,a+"\n\n"+entry)
+     for id_,value in (("2","_e4"),("3","_e13")):
+@@ -280,7 +276,7 @@
+     return out
+ 
+ 
+-def _build(src, mode, variant, *, m1_chain=False):
++def _build(src, mode, variant):
+     if mode=="off":
+         return src
+     builders={"probe":_probe,"strict":_strict,"power":_power,"entry":_entry,"fog":_fog}
+@@ -290,7 +286,7 @@
+         raise ValueError("F2 requires unmodified A1 input")
+     # ID 5 is an independently generated A1 fallback. No experimental
+     # entry or fog code in this library, including in split controls.
+-    if not m1_chain and variant in ("entry","fog") and sha256(src.encode()).hexdigest()==_SHA[4]:
++    if variant in ("entry","fog") and sha256(src.encode()).hexdigest()==_SHA[4]:
+         return src
+     return builders[variant](src,mode)
+ 
+@@ -318,7 +314,7 @@
+     return p
+ 
+ 
+-PIN = "f85a2a8714c9ba12ea594da86112a999f4fdc9e809f95da9265374242f41c252"
++PIN = "f9c44e62d8cd195c362354c45665f7a8029362e988c399d55f43280f4c274e29"
+ 
+ 
+ def reference(variant, mode):
+--- a/group_gate.py
++++ b/group_gate.py
+@@ -79,7 +79,7 @@
+     return want==got
+ 
+ 
+-def decide(requested, expected, observed, *, epoch, platform, variant, mode, expected_seal=None,
++def _inspect(requested, expected, observed, *, epoch, platform, variant, mode, expected_seal=None,
+            source_failures=None, plan=None, scene_epoch=None, required_id=None):
+     """Offline only. A failed verdict cannot attest that A is loaded."""
+     failures = list(source_failures) if type(source_failures) in (list, tuple) else ["sources_not_checked"]
+@@ -113,15 +113,14 @@
+     except (ValueError,TypeError,KeyError):
+         required_id=None
+         failures.append("plan")
+-    # Source receipts alone cannot establish that this frame ran to completion.
+-    if not same(dict(completed=True, foreground=True, cancelled=False, gpu_error=False),
+-                observed.get("execution")):
+-        failures.append("execution")
++    # A1 fallback night alongside candidate hardware is never an eligible night run.
++    if variant in ("entry","fog") and type(plan) is dict and plan.get("period")==3:
++        failures.append("night_lock")
+     if not same(FROZEN,observed.get("fixed_sha256")):
+         failures.append("raster_post")
+     if (type(scene_epoch) is not int or scene_epoch<=0
+             or not same(scene_epoch,observed.get("scene_epoch"))
+-            or not same(dict.fromkeys(SCENE,scene_epoch),observed.get("snapshot"))
++            or not same(dict.fromkeys(SCENE,scene_epoch),observed.get("snapshot_versions"))
+             or any(observed.get(k) is not True for k in ("atomic","late_rejected","retire_after_last_use"))):
+         failures.append("snapshot")
+     if (type(required_id) is not int or not 1 <= required_id <= len(states) or states[required_id-1] != "ok"
+@@ -151,7 +150,117 @@
+                 or row.get("origin") != (requested if loaded else "-")
+                 or row.get("sha256") != (expected.get(name) if loaded else "")):
+             failures.append(name)
+-    return {"requested": requested, "reported": observed.get("actual"),
+-            "publish": "A" if failures else requested, "group_failed": bool(failures),
+-            "invalidated_ids": list(LIBRARY) if failures else [],
+-            "valid_sample": not failures, "reasons": failures}
++    return failures
++
++
++def _id(value):
++    return type(value) is str and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}",value) is not None
++
++
++def _schedule(registration):
++    """One sealed run, in frame order. One command can cover multiple passes."""
++    if type(registration) is not list or not registration:
++        return False
++    run_id=None
++    previous=-1
++    submissions=set()
++    command_ids=set()
++    for ticket in registration:
++        if type(ticket) is not dict or set(ticket)!={"run_id","frame_index","submission_id","scene_epoch","commands"}:
++            return False
++        run,frame,sub,scene,commands=(ticket[k] for k in
++            ("run_id","frame_index","submission_id","scene_epoch","commands"))
++        if (not _id(run) or (run_id is not None and run!=run_id) or type(frame) is not int
++                or frame<=previous or not _id(sub) or sub in submissions
++                or type(scene) is not int or scene<=0 or type(commands) is not list or not commands):
++            return False
++        submissions.add(sub)
++        run_id,previous=run,frame
++        covered=set()
++        for c in commands:
++            if type(c) is not dict or set(c)!={"command_id","passes"}:
++                return False
++            uid,passes=c["command_id"],c["passes"]
++            if (not _id(uid) or uid in command_ids or type(passes) is not list or not passes
++                    or not all(_id(role) for role in passes) or len(set(passes))!=len(passes)):
++                return False
++            command_ids.add(uid)
++            covered.update(passes)
++        if not {"main","shadow","mirror"}<=covered:
++            return False
++    return True
++
++
++def _bindings(ticket, row, *, epoch, platform, variant, mode, expected_seal, plan, expected):
++    # Derive the required route from the registered inputs, never the callback.
++    try:
++        lib,frame=preset(platform,**plan)
++        digest=expected[LIBRARY[lib]]
++    except (KeyError,TypeError,ValueError):
++        return ["binding_plan"]
++    key={k:ticket[k] for k in ("run_id","frame_index","submission_id","scene_epoch")}
++    key.update(epoch=epoch,arm="F2",platform=platform,variant=variant,mode=mode,
++               seal=expected_seal,lib_id=lib,active_sha256=digest,plan=plan)
++    errors=[]
++    if not same(dict(binding=key,frame=frame),row.get("route")):
++        errors.append("route_binding")
++    if not same(dict(binding=key,versions=dict.fromkeys(SCENE,ticket["scene_epoch"])),row.get("snapshot")):
++        errors.append("snapshot_binding")
++    required={cmd["command_id"]:cmd["passes"] for cmd in ticket["commands"]}
++    callbacks=row.get("execution")
++    if type(callbacks) is not list or len(callbacks)!=len(required):
++        return errors+["completion_count"]
++    for cb in callbacks:
++        if type(cb) is not dict or not _id(cb.get("command_id")):
++            return errors+["completion_record"]
++        uid=cb["command_id"]
++        if uid not in required:
++            return errors+["duplicate_or_unknown_command"]
++        wanted=dict(binding=key,command_id=uid,passes=required.pop(uid),
++                    completed=True,foreground=True,cancelled=False,gpu_error=False,late=False)
++        if not same(wanted,cb):
++            errors.append("completion:"+uid)
++    if required:
++        errors.append("missing_command")
++    return errors
++
++
++def decide(requested, expected, observed, *, epoch, platform, variant, mode, expected_seal=None,
++           source_failures=None, plan=None, scene_epoch=None, required_id=None, registration=None):
++    """Offline whole-run gate. The collector must supply the full sealed registration.
++    A single unbound status or a partial run can never attest a valid frame.
++    """
++    errors=[]
++    def verdict():
++        return dict(requested=requested, reported="F2" if not errors else None,
++                    publish="A" if errors else requested,group_failed=bool(errors),
++                    invalidated_ids=list(LIBRARY) if errors else [],valid_sample=not errors,
++                    accepted_frames=0 if errors else len(registration),reasons=errors)
++    if not _schedule(registration):
++        errors.append("registration")
++        return verdict()
++    if (type(observed) is not dict or set(observed)!={"run_id","closed","frames"}
++            or observed["closed"] is not True or not same(registration[0]["run_id"],observed["run_id"])
++            or type(observed["frames"]) is not list or len(observed["frames"])!=len(registration)):
++        errors.append("run_incomplete")
++        return verdict()
++    if not isinstance(expected,dict):
++        errors.append("reference")
++        return verdict()
++    for ticket,row in zip(registration,observed["frames"]):
++        index=ticket["frame_index"]
++        if type(row) is not dict or any(not same(ticket[k],row.get(k)) for k in
++                                      ("run_id","frame_index","submission_id","scene_epoch")):
++            errors.append(f"{index}:frame_identity")
++            continue
++        if scene_epoch is not None and not same(ticket["scene_epoch"],scene_epoch):
++            errors.append(f"{index}:scene_epoch")
++        reasons=_bindings(ticket,row,epoch=epoch,platform=platform,variant=variant,mode=mode,
++                          expected_seal=expected_seal,plan=plan,expected=expected)
++        versions=row.get("snapshot")
++        row=dict(row,snapshot_versions=versions.get("versions") if type(versions) is dict else None)
++        reasons+=_inspect(requested,expected,row,epoch=epoch,platform=platform,variant=variant,mode=mode,
++                          expected_seal=expected_seal,source_failures=source_failures,plan=plan,
++                          scene_epoch=ticket["scene_epoch"],required_id=required_id)
++        errors.extend(f"{index}:{reason}" for reason in reasons)
++    return verdict()
+--- a/groups.json
++++ b/groups.json
+@@ -1,11 +1,11 @@
+ {
+   "entry": {
+     "on": {
+-      "clear_dusk.metal": "a4c039b7f9a91c648ae5227b42281cb9581f28b03f1d505205021e11e85dd379",
+-      "daylight.metal": "dc7cb22a4bd5676af453d068feecd60950d5b19ac6763171c30ad4b54e865299",
+-      "hardware.metal": "7f36653d0fb6a971205feab3da3e548a5000fc488b3598352cd3a6b1a50dd63d",
++      "clear_dusk.metal": "8f3aeeea592f5391cb3d247170f8f08872c6b8e7bd723acd10a46740da1d39dd",
++      "daylight.metal": "e5f7918a8af97de91a9e0fb82e4f0031f69db4edea15d7cdd869ab749fd7251b",
++      "hardware.metal": "fefc80e7334f8221e99420ea336009e9c5117dbb79f2c995381218c9f5ab035f",
+       "night.metal": "231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6",
+-      "nocturnal.metal": "e43eee900599ea7d2b6dd8bb6820f6dac47d2b1290a3ad9ffb9427a94d775320"
++      "nocturnal.metal": "1432d6e60d83fa8682a63e90e000bb5e5e8d6dfe6d3d2e8f992db6fe237bffbd"
+     },
+     "split": {
+       "clear_dusk.metal": "dbc23850de4ad055557cfbed689a5d5ca679ad5a2ed41e42b37734b5dbef43ba",

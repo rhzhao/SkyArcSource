@@ -1,0 +1,29 @@
+--- F/daylight.metal
++++ N01/daylight.metal
+@@ -2831,6 +2831,8 @@
+     return metal::mix(glass_2, metal::float3(0.024, 0.036, 0.051), (0.67 * mullion) * (1.0 - metal::smoothstep(0.15, 0.56, fp_5)));
+ }
+ 
++constant bool N01_KEEP31 [[function_constant(231)]];
++
+ metal::float3 district_paving(
+     metal::float4 a_8,
+     metal::float3 p_42,
+@@ -2906,7 +2908,7 @@
+         metal::float3 _e188 = district_road(k_6, _e187, p_42, fp_6, noise_tex, repeat_samp);
+         return _e188;
+     }
+-    if (k_6 == 31.0) {
++    if (N01_KEEP31 && (k_6 == 31.0)) {
+         float _e197 = g.eye.w;
+         float _e203 = g.eye.w;
+         float _e209 = noise((p_42.xz * 0.092) + metal::float2(_e197 * 0.094, -(_e203) * 0.15), noise_tex, repeat_samp);
+@@ -5053,7 +5055,7 @@
+         c_23 = _e2551 * _e2549.x;
+     }
+     float _e2559 = n_27.y;
+-    if ((((material_1 >= 1.0) && (material_1 <= 5.0)) && (metal::abs(_e2559) < 0.58)) || (s_22.paint.w == 31.0)) {
++    if ((((material_1 >= 1.0) && (material_1 <= 5.0)) && (metal::abs(_e2559) < 0.58)) || (N01_KEEP31 && (s_22.paint.w == 31.0))) {
+         metal::float3 _e2569 = c_23;
+         metal::float3 _e2571 = fog(_e2569, s_22.p, g, noise_tex, repeat_samp, twilight_map, sky_volume);
+         metal::float4 _e2572 = tonemap(_e2571);

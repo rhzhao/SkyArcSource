@@ -1,0 +1,43 @@
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/work/f231/graphics/src/apple/lighting.wgsl	2026-12-18 18:27:27
++++ /Volumes/SkyArcStorage/Diagnostics/LOD/01/work/lod/graphics/src/apple/lighting.wgsl	2026-12-21 15:30:39
+@@ -53,10 +53,20 @@
+  if shadow {
+     // town_sun only needs the closest distance in its outer fade band.
+     // A miss or ANY opaque hit in the inner 84% resolves the query.
+-    let first=nativeAny(p,ray,limit,.58);
++    // LOD-01: optics.x is 1 plus the drawn mesh error per metre of distance.
++    // Within that error a surface met from behind is the receiver's own
++    // source and is skipped (negative bias). Beyond it everything blocks.
++    var bias=.58;
++    let slack=(g.optics.x-1.)*distance(p,g.eye.xyz+g.origin.xyz);
++    if slack>bias {
++       let near=nativeAny(p,ray,slack,-bias);
++       if near.y>=0.{return CityHit(near.x,vec3f(0.),vec4f(0.));}
++       bias=slack;
++    }
++    let first=nativeAny(p,ray,limit,bias);
+     if first.y<0.{return miss;}
+     if first.x<=.84*limit{return CityHit(first.x,vec3f(0.),vec4f(0.));}
+-    let closest=nativeHit(p,ray,limit,.58);
++    let closest=nativeHit(p,ray,limit,bias);
+     return CityHit(closest.x,vec3f(0.),vec4f(0.));
+  }
+  let h=reflectedHit(p,ray,limit,.11);
+--- /Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/work/f231/graphics/src/apple/intersection.metal	2026-12-17 10:50:30
++++ /Volumes/SkyArcStorage/Diagnostics/LOD/01/work/lod/graphics/src/apple/intersection.metal	2026-12-21 15:29:10
+@@ -2,9 +2,13 @@
+     ray r;
+     r.origin = rayStart;
+     r.direction = rayVector;
+-    r.min_distance = rayBias;
+-    r.max_distance = metal::max(rayBound, rayBias + 0.001f);
++    r.min_distance = metal::abs(rayBias);
++    r.max_distance = metal::max(rayBound, metal::abs(rayBias) + 0.001f);
+     intersector<triangle_data> tracer;
++    if (rayBias < 0.0f) {
++        tracer.set_triangle_front_facing_winding(metal::winding::clockwise);
++        tracer.set_triangle_cull_mode(triangle_cull_mode::back);
++    }
+     auto hit = tracer.intersect(r, nativeScene);
+     if (hit.type == intersection_type::none) return metal::float2(rayBound, -1.0f);
+     return metal::float2(hit.distance, float(hit.primitive_id));

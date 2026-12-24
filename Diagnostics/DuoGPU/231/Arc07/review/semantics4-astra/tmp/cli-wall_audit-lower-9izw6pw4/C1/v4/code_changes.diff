@@ -1,0 +1,961 @@
+--- v3/n02_candidate.py
++++ v4/n02_candidate.py
+@@ -1,4 +1,4 @@
+-"""Minimal, strictly SHA-256-gated experimental patch generator for T1 / N02 (C1 reply).
++"""Minimal, strictly SHA-256-gated experimental patch generator for T1 / N02 (C1 v4).
+ 
+ Baseline: frozen B (f230) bench219/F daylight.metal & clear_dusk.metal.
+ Arms:
+@@ -9,8 +9,13 @@
+                 to immediately after the `k_2 == 42.0` early-return block and before
+                 `if (k_2 == 39.0)`).
+ 
+-AC-4 compliance: `emit_artifacts(out_dir)` only writes to an explicit caller-provided
+-directory and never overwrites frozen baseline or original C1 files.
++AC-4 safety (v4):
++  - Shared `validate_safe_out_dir()` rejects overwrites, non-empty directories, nested
++    self-writes, symlinks, and APFS case-insensitive aliases BEFORE creating any
++    directory or writing any byte.
++  - Shared `write_text_exclusive()` uses POSIX exclusive creation (`mode="x"`), making
++    file overwrite impossible even under APFS case collisions.
++  - Zero destructive removal operations anywhere in the toolset.
+ """
+ 
+ from __future__ import annotations
+@@ -19,10 +24,20 @@
+ import difflib
+ import hashlib
+ import json
++import os
+ import pathlib
+-
++import sys
++
++HERE = pathlib.Path(__file__).resolve().parent
+ F_SHADERS = pathlib.Path(
+     "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/work/f230/graphics/src/apple/bench219/F"
++)
++
++# Immutable production directories that --out-dir / --probe-cli / --test-safety may never target
++IMMUTABLE_PRODUCTION_ROOTS = (
++    pathlib.Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/C1"),
++    pathlib.Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/work/f230"),
++    pathlib.Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/jobs/D1"),
+ )
+ 
+ FROZEN_SHA256 = {
+@@ -32,6 +47,138 @@
+ 
+ PASSTHROUGH_LIBS = {"hardware", "night", "nocturnal"}
+ VALID_ARMS = {"N02_NULL", "N02"}
++
++
++# ---------- AC-4 Hardened Output Path Guard (shared across all C1 v4 scripts) ----------
++def _casefold_parts(p: pathlib.Path) -> tuple[str, ...]:
++    return tuple(part.casefold() for part in p.parts)
++
++
++def _is_same_or_nested_casefold(cand_path: pathlib.Path, prot_path: pathlib.Path) -> bool:
++    cp = _casefold_parts(cand_path)
++    pp = _casefold_parts(prot_path)
++    return len(cp) >= len(pp) and cp[: len(pp)] == pp
++
++
++def _existing_ancestors(p: pathlib.Path) -> list[pathlib.Path]:
++    """Return all existing paths from deepest existing ancestor up to filesystem root."""
++    cur = p
++    chain: list[pathlib.Path] = []
++    # First walk up to deepest existing path
++    while not os.path.lexists(cur):
++        parent = cur.parent
++        if parent == cur:
++            break
++        cur = parent
++    # Then collect all existing ancestors up to root
++    while True:
++        if os.path.lexists(cur):
++            chain.append(cur)
++        parent = cur.parent
++        if parent == cur:
++            break
++        cur = parent
++    return chain
++
++
++def validate_safe_out_dir(
++    out_dir: pathlib.Path,
++    protected_roots: list[pathlib.Path] | tuple[pathlib.Path, ...] = (),
++    flag_name: str = "--out-dir",
++) -> pathlib.Path:
++    """Validate that `out_dir` is a safe, non-aliased, new or strictly empty directory
++    outside all protected roots (defeating self-write, nested self-write, symlinks,
++    and APFS case-insensitive aliases) BEFORE any mkdir or file write.
++
++    Raises ValueError on any violation without creating or modifying anything on disk.
++    """
++    raw = pathlib.Path(os.path.abspath(os.fspath(out_dir)))
++
++    # 1. Never allow a symlink directly at the target path (even dangling or pointing to empty dir)
++    if os.path.islink(raw):
++        raise ValueError(f"{flag_name} must not be a symlink: {out_dir}")
++
++    # 2. Check existing ancestors for broken symlinks or non-directory components
++    ancestors = _existing_ancestors(raw)
++    if not ancestors:
++        raise ValueError(f"{flag_name} has no existing ancestor: {out_dir}")
++    deepest = ancestors[0]
++    if deepest != raw:
++        if os.path.islink(deepest) and not os.path.exists(deepest):
++            raise ValueError(f"{flag_name} traverses broken symlink: {deepest}")
++        if not os.path.isdir(deepest):
++            raise ValueError(f"{flag_name} ancestor is not a directory: {deepest}")
++
++    # 3. Canonicalize deepest existing ancestor + non-existent tail via realpath
++    tail_rel = raw.relative_to(deepest)
++    real_deepest = pathlib.Path(os.path.realpath(deepest))
++    real_target = real_deepest / tail_rel
++
++    # Build full protected root list (script dir + caller protected dirs + immutable production roots)
++    all_protected: list[pathlib.Path] = [HERE, *protected_roots, *IMMUTABLE_PRODUCTION_ROOTS]
++    seen_prot: set[tuple[str, ...]] = set()
++    uniq_protected: list[pathlib.Path] = []
++    for pr in all_protected:
++        if pr is None:
++            continue
++        rp = pathlib.Path(os.path.realpath(os.path.abspath(os.fspath(pr))))
++        key = _casefold_parts(rp)
++        if key not in seen_prot:
++            seen_prot.add(key)
++            uniq_protected.append(rp)
++
++    # 4. Containment & alias checks (OS kernel inode samefile + casefolded realpath prefix)
++    for prot in uniq_protected:
++        # 4a. Case-insensitive realpath prefix check (catches APFS case aliases & resolved symlinks)
++        if _is_same_or_nested_casefold(real_target, prot):
++            raise ValueError(
++                f"{flag_name} must be OUTSIDE protected directory {prot} (rejected before mkdir): {out_dir}"
++            )
++        # 4b. Kernel inode check across EVERY existing ancestor of raw (catches APFS case-alias
++        #     prefixes and directory symlinks pointing to/into prot even when realpath retains case)
++        if os.path.exists(prot):
++            for anc in ancestors:
++                if os.path.exists(anc):
++                    try:
++                        if os.path.samefile(anc, prot):
++                            raise ValueError(
++                                f"{flag_name} resolves inside protected directory {prot} via alias {anc} "
++                                f"(rejected before mkdir): {out_dir}"
++                            )
++                    except OSError:
++                        pass
++
++    # 5. Refuse overwrite or non-empty target directory
++    if os.path.lexists(raw) or os.path.lexists(real_target):
++        check_p = real_target if os.path.lexists(real_target) else raw
++        if os.path.islink(check_p) or not os.path.isdir(check_p):
++            raise ValueError(f"{flag_name} already exists and is not a directory: {out_dir}")
++        with os.scandir(check_p) as it:
++            first_entry = next(it, None)
++            if first_entry is not None:
++                raise ValueError(
++                    f"{flag_name} must be EMPTY (refusing overwrite; found {first_entry.name!r}): {out_dir}"
++                )
++
++    return real_target
++
++
++def ensure_empty_out_dir(validated_dir: pathlib.Path) -> pathlib.Path:
++    """Create validated_dir only if absent (exist_ok=False when creating) and confirm empty."""
++    if not os.path.exists(validated_dir):
++        os.makedirs(validated_dir, exist_ok=False)
++    else:
++        with os.scandir(validated_dir) as it:
++            if next(it, None) is not None:
++                raise ValueError(f"Output directory became non-empty before write: {validated_dir}")
++    return validated_dir
++
++
++def write_text_exclusive(path: pathlib.Path, content: str) -> None:
++    """Write UTF-8 text using exclusive creation (O_CREAT | O_EXCL); never overwrites."""
++    with open(path, "x", encoding="utf-8") as fp:
++        fp.write(content)
++
+ 
+ WALL_FINISH_ORIG = """metal::float3 wall_finish(
+     float k_2,
+@@ -236,27 +383,35 @@
+     return meta, metals, diffs
+ 
+ 
+-def emit_artifacts(out_dir: pathlib.Path) -> dict:
+-    """Write diffs, tmp/*.metal, and n02_hashes.json into caller-specified out_dir."""
+-    out_dir = out_dir.resolve()
+-    tmp_dir = out_dir / "tmp"
+-    out_dir.mkdir(parents=True, exist_ok=True)
+-    tmp_dir.mkdir(parents=True, exist_ok=True)
+-
++def emit_artifacts(
++    out_dir: pathlib.Path,
++    protected_roots: list[pathlib.Path] | tuple[pathlib.Path, ...] = (),
++) -> dict:
++    """Safely write diffs, tmp/*.metal, and n02_hashes.json into a validated empty out_dir."""
++    safe_dir = validate_safe_out_dir(out_dir, protected_roots=protected_roots, flag_name="--out-dir")
+     meta, metals, diffs = compute_artifacts_in_memory()
++
++    ensure_empty_out_dir(safe_dir)
++    tmp_dir = safe_dir / "tmp"
++    os.makedirs(tmp_dir, exist_ok=False)
++
+     for key, text in metals.items():
+-        (tmp_dir / f"{key}.metal").write_text(text)
++        write_text_exclusive(tmp_dir / f"{key}.metal", text)
+     for fname, dtext in diffs.items():
+-        (out_dir / fname).write_text(dtext)
+-    (out_dir / "n02_hashes.json").write_text(json.dumps(meta, indent=2) + "\n")
++        write_text_exclusive(safe_dir / fname, dtext)
++    write_text_exclusive(safe_dir / "n02_hashes.json", json.dumps(meta, indent=2) + "\n")
+     return meta
+ 
+ 
+ def main():
+-    ap = argparse.ArgumentParser(description="Emit N02_NULL / N02 shader diffs to an explicit directory.")
+-    ap.add_argument("--out-dir", type=pathlib.Path, required=True, help="Explicit output directory")
++    ap = argparse.ArgumentParser(description="Emit N02_NULL / N02 shader diffs to a validated empty external directory.")
++    ap.add_argument("--out-dir", type=pathlib.Path, required=True, help="New or strictly empty external output directory")
+     args = ap.parse_args()
+-    info = emit_artifacts(args.out_dir)
++    try:
++        info = emit_artifacts(args.out_dir)
++    except (ValueError, FileExistsError) as exc:
++        print(f"ERROR: {exc}", file=sys.stderr)
++        sys.exit(2)
+     print("N02_EMIT_OK")
+     print(json.dumps(info, indent=2))
+ 
+--- v3/wall_audit.py
++++ v4/wall_audit.py
+@@ -1,13 +1,14 @@
+ """Independent CPU audit of wall_finish call graph, static/window submitted burden,
+-and frame-325 interpolation boundary records (C1 v3, bidirectional manifest & pinned input check).
++and frame-325 interpolation boundary records (C1 v4, AC-4 safe --out-dir).
+ 
+ Modes:
+   - Default (--verify-only): strictly read-only. Verifies pinned fixed inputs and
+-    bidirectional completeness of inputs.sha256, code.sha256, outputs.sha256, then
+-    recomputes all 4 audit tables in memory and verifies byte-exact equality and
+-    hash cross-binding against frozen artifacts in --frozen-dir. Writes ZERO files.
+-  - --out-dir <DIR>: writes freshly computed CSV/JSON artifacts into an explicit
+-    caller-provided directory without touching frozen directories.
++    bidirectional completeness of inputs.sha256, outputs.sha256, then recomputes
++    all 4 audit tables in memory and verifies byte-exact equality and hash
++    cross-binding against frozen artifacts in --frozen-dir. Writes ZERO files.
++  - --out-dir <DIR>: validates target via `validate_safe_out_dir` (refusing author
++    dirs, nested self-writes, symlinks, APFS case aliases, and non-empty dirs BEFORE
++    mkdir) and writes freshly computed CSV/JSON artifacts using exclusive creation.
+ 
+ Does NOT estimate visible pixels, GPU time, or cache speedup.
+ """
+@@ -24,7 +25,10 @@
+ import pathlib
+ import re
+ import struct
++import sys
+ import zlib
++
++from n02_candidate import ensure_empty_out_dir, validate_safe_out_dir, write_text_exclusive
+ 
+ HERE = pathlib.Path(__file__).resolve().parent
+ B_DIR = pathlib.Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/work/f230")
+@@ -42,7 +46,6 @@
+     pathlib.Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/223/Solar01/work/solar225/graphics/assets/atlas154/08.z"),
+ ]
+ 
+-# Authoritative pinned SHA-256 of fixed inputs consumed by wall_audit.py
+ PINNED_AUDIT_INPUTS = {
+     "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/work/f230/graphics/src/apple/bench219/F/daylight.metal": "d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378",
+     "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/work/f230/graphics/src/apple/bench219/F/clear_dusk.metal": "01fbce1ec3ab591e1ca28dbb06c6e46411f6638687c8a4c2bae5d0ae5bff2fdc",
+@@ -561,18 +564,31 @@
+ 
+ def main():
+     ap = argparse.ArgumentParser(description="Independent CPU wall audit (read-only verify by default).")
+-    ap.add_argument("--out-dir", type=pathlib.Path, default=None, help="Write outputs into this explicit directory.")
++    ap.add_argument("--out-dir", type=pathlib.Path, default=None, help="Write outputs into this validated empty external directory.")
+     ap.add_argument("--frozen-dir", type=pathlib.Path, default=HERE, help="Frozen directory to compare against in read-only mode.")
+     args = ap.parse_args()
+ 
+-    outputs = compute_all_outputs()
+     if args.out_dir is not None:
+-        out_dir = args.out_dir.resolve()
+-        out_dir.mkdir(parents=True, exist_ok=True)
+-        for name, text in outputs.items():
+-            (out_dir / name).write_text(text)
+-        print(f"WALL_AUDIT_EMIT_OK out_dir={out_dir}")
++        try:
++            safe_dir = validate_safe_out_dir(
++                args.out_dir,
++                protected_roots=[HERE, args.frozen_dir],
++                flag_name="--out-dir",
++            )
++        except ValueError as exc:
++            print(f"ERROR: {exc}", file=sys.stderr)
++            sys.exit(2)
++        outputs = compute_all_outputs()
++        try:
++            ensure_empty_out_dir(safe_dir)
++            for name, text in outputs.items():
++                write_text_exclusive(safe_dir / name, text)
++        except (ValueError, FileExistsError) as exc:
++            print(f"ERROR: {exc}", file=sys.stderr)
++            sys.exit(2)
++        print(f"WALL_AUDIT_EMIT_OK out_dir={safe_dir}")
+     else:
++        outputs = compute_all_outputs()
+         frozen_dir = args.frozen_dir.resolve()
+         in_entries = parse_manifest_strict(frozen_dir / "inputs.sha256")
+         out_entries = parse_manifest_strict(frozen_dir / "outputs.sha256")
+--- v3/test_n02.py
++++ v4/test_n02.py
+@@ -1,28 +1,24 @@
+-"""Independent CPU self-test & read-only verifier for T1 / N02 (C1 v3).
+-
+-Fixes the blocking finding in D/review/semantics2-astra/c1-integrity.json:
+-1. Bidirectional manifest completeness (`verify_manifest_bidirectional`):
+-   - Enforces exact set equality between manifest entries and the authoritative required
+-     file sets for `inputs.sha256`, `code.sha256`, and `outputs.sha256`.
+-   - Rejects missing rows, extra rows, duplicate rows, blank/malformed lines, missing
+-     on-disk files, and untracked regular files in `frozen_dir` / `frozen_dir/tmp`.
+-   - Pins authoritative SHA-256 hashes for all 35 fixed inputs in `PINNED_INPUT_SHA256`,
+-     so synchronized tampering of a fixed input + its `inputs.sha256` row is rejected.
+-2. Direct byte-for-byte reconstructed verification of ALL on-disk deliverables:
+-   - Reads ALL 4 on-disk `tmp/*.metal` files AND ALL 4 on-disk `*.diff` files from
+-     `frozen_dir`, runs `verify_whitelist_output()` directly on the on-disk bytes,
+-     compares byte-for-byte against fresh reconstruction from frozen B inputs, and
+-     cross-binds SHA-256 across disk, `outputs.sha256`, `n02_hashes.json`, and
+-     in-memory reconstruction.
+-   - Synchronized tampering (`refresh_row`), omitted rows (`omit_row`), missing metal
+-     + omitted row (`no_metal_no_row`), stale files (`stale`), tampered diffs, tampered
+-     inputs, duplicate/extra rows, and untracked files are ALL rejected in default
+-     read-only CLI mode (`rc != 0`).
+-   - Also verifies on-disk `n02_hashes.json`, `wall_27_cases.csv`, `selftest.json`, and
+-     `code_changes.diff` byte-for-byte against fresh reconstruction.
+-3. Offline replayable CLI negative-control harness (`--probe-cli <scratch_dir>`):
+-   - Reproduces all 4 Astra `c1_integrity.py` CLI attack modes plus 5 additional
+-     integrity tamper modes in an isolated caller-provided scratch directory.
++"""Independent CPU self-test & read-only verifier for T1 / N02 (C1 v4).
++
++Fixes AC-4 tool safety findings in D/review/semantics3-astra/handoff-results.json:
++1. All three `--out-dir` entrypoints (`n02_candidate.py`, `wall_audit.py`, `test_n02.py`)
++   AND `--probe-cli` / `--test-safety` call `validate_safe_out_dir()` BEFORE any `mkdir`
++   or file write, rejecting:
++   - Author / script / frozen / production directories and nested subdirectories
++   - Existing non-empty external directories or colliding files
++   - Symlinks pointing to or nested inside protected or non-empty directories
++   - APFS case-insensitive path aliases (checked via OS kernel `os.path.samefile` on
++     every existing ancestor + casefolded realpath prefix)
++   All file writes use exclusive creation (`open(..., "x")`).
++2. Removes ALL active deletion calls (`rmtree`, `unlink`, `remove`, `rmdir`) from the
++   entire v4 toolset (`--probe-cli` uses `copytree(..., dirs_exist_ok=False)` and
++   `ignore_patterns` for missing-file cases; never deletes pre-existing files/dirs).
++3. Adds `--test-safety <empty_scratch_dir>` running all AC-4 safety negative controls
++   (including APFS case-insensitive aliases, symlinks, nested self-writes, non-empty
++   overwrite attempts, and `--probe-cli` preservation of pre-existing `stale/` dir)
++   exclusively on brand-new private fixtures, plus 15/15 byte-identical empty-dir replay.
++4. Preserves all v1–v3 semantic, whitelist, 27-case (75+6 / 3+3), and bidirectional
++   manifest/disk integrity verifications unchanged.
+ 
+ Pure CPU Python (-B). No GPU, no Metal compiler, no device access.
+ """
+@@ -36,7 +32,9 @@
+ import io
+ import json
+ import math
++import os
+ import pathlib
++import re
+ import shutil
+ import struct
+ import subprocess
+@@ -46,9 +44,9 @@
+ 
+ HERE = pathlib.Path(__file__).resolve().parent
+ F_SHADERS = cand.F_SHADERS
+-PREV_REPLY_DIR = pathlib.Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/C1/reply")
+-
+-# Authoritative pinned SHA-256 for all 35 fixed read-only inputs (inputs.sha256)
++PREV_V3_DIR = pathlib.Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/C1/v3")
++
++# Authoritative pinned SHA-256 for all 45 fixed read-only inputs (inputs.sha256)
+ PINNED_INPUT_SHA256: dict[str, str] = {
+     "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/work/f230/graphics/src/apple/bench219/F/daylight.metal": "d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378",
+     "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/work/f230/graphics/src/apple/bench219/F/clear_dusk.metal": "01fbce1ec3ab591e1ca28dbb06c6e46411f6638687c8a4c2bae5d0ae5bff2fdc",
+@@ -73,6 +71,9 @@
+     "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/review/semantics-astra/audit.py": "49cbff969064695542cc673d167d5116ccbede7650ede965b2db7b5f57252bb7",
+     "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/review/semantics2-astra/c1-integrity.json": "911696aa76337f234b69e7e7146e464fbdc362b216469ce2e27c6a6e37bd5761",
+     "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/review/semantics2-astra/c1_integrity.py": "6650426a2d2f3566331a794f8f25f9c766c272930ec25efe171b06770ec2e6a4",
++    "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/review/semantics3-astra/handoff-results.json": "f284a61ad9fb94595d11710f5d055d2d629651dd34518c67b4ed01fbd9b55b6e",
++    "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/review/semantics3-astra/handoff_replay.py": "c8af28e2727b5b54274624d8b2a5f55adbbde69c305dd250a7a44f51f96598d9",
++    "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/review/semantics3-astra/c1_replay.py": "770b11a3e8e36dfd61f6caa0be394387cd1fd891d58c3b3a265338e4ff0a5440",
+     "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/C1/report.md": "240faae082a1b49c6df919870b37f9e75a5e29107d3b63327443e801f95194cb",
+     "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/C1/wall_audit.py": "544a2fb45b99be283d2dcae5f1bb49e5b7d11ab6a25c15ec51161d8659f818ff",
+     "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/C1/n02_candidate.py": "e38a047e0251134f6f24e9ae5a1c5a31358bbbf97afaafc9ab87debb28672cd6",
+@@ -85,6 +86,13 @@
+     "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/C1/reply/inputs.sha256": "69686ca8e1267efdc141c0ccfcbc53a838d521a20ca7a1378ff90ca94f1670f1",
+     "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/C1/reply/code.sha256": "22f8fd354281d4269b474ad450fa58584e9a9e7f0b18be26d9ef155b38441e62",
+     "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/C1/reply/outputs.sha256": "8d59419d365f31f19b6ae62644a4684f01a67984c0ace5342d850a14c7927cd1",
++    "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/C1/v3/report.md": "2d9f0e699b2da5f2f09837841ddb2d44705e720d05cc2ef822af5ec4aa4d14eb",
++    "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/C1/v3/wall_audit.py": "5fc3691454547ceb60aab65b1bda1c9f03522e3da4d4aa3fbcc589812e2c7499",
++    "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/C1/v3/n02_candidate.py": "974c112c4926472267109bd66c06b07a7ac0d09c2fe6824bc38a8b2be75157b2",
++    "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/C1/v3/test_n02.py": "a43a39c7eb3123d9b591f3be9487f3bfe23dd9f23ecbbbfb469b5d63a6ee4b1e",
++    "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/C1/v3/inputs.sha256": "62ddcd986def4174008ffedd7e3238a6986b5082cc21aba9a062055fffec76fe",
++    "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/C1/v3/code.sha256": "9fb92921b5a992d1abf7ac8b43cbf07b352b222b432f5ae3391b9dda54aecba6",
++    "/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/C1/v3/outputs.sha256": "0cf098eddacaa38e3098a364bf873a14580754b0ed897edcde2bde7516640183",
+ }
+ 
+ EXPECTED_MANIFEST_FILES = frozenset({"inputs.sha256", "code.sha256", "outputs.sha256"})
+@@ -522,7 +530,7 @@
+     return errors
+ 
+ 
+-# ---------- Bidirectional manifest & full on-disk integrity verification (v3 fix) ----------
++# ---------- Bidirectional manifest & full on-disk integrity verification ----------
+ def parse_manifest_text(text: str, label: str) -> tuple[dict[str, str], list[str]]:
+     errors: list[str] = []
+     entries: dict[str, str] = {}
+@@ -590,7 +598,6 @@
+ 
+ 
+ def check_directory_tree_completeness(frozen_dir: pathlib.Path) -> None:
+-    """Reject any untracked regular file inside frozen_dir or frozen_dir/tmp."""
+     allowed_rel = set(EXPECTED_MANIFEST_FILES) | set(EXPECTED_CODE_FILES) | set(EXPECTED_OUTPUT_FILES)
+     found_rel: set[str] = set()
+     for p in frozen_dir.rglob("*"):
+@@ -606,10 +613,10 @@
+ 
+ 
+ def compute_expected_code_changes_diff(frozen_dir: pathlib.Path) -> str:
+-    """Deterministic unified diff between pinned reply/*.py and frozen_dir/*.py."""
++    """Deterministic unified diff between pinned v3/*.py and frozen_dir/*.py."""
+     chunks: list[str] = []
+     for fname in ("n02_candidate.py", "wall_audit.py", "test_n02.py"):
+-        old_p = PREV_REPLY_DIR / fname
++        old_p = PREV_V3_DIR / fname
+         new_p = frozen_dir / fname
+         old_lines = old_p.read_text().splitlines(keepends=True)
+         new_lines = new_p.read_text().splitlines(keepends=True)
+@@ -617,13 +624,29 @@
+             difflib.unified_diff(
+                 old_lines,
+                 new_lines,
+-                fromfile=f"reply/{fname}",
+-                tofile=f"v3/{fname}",
++                fromfile=f"v3/{fname}",
++                tofile=f"v4/{fname}",
+                 n=3,
+             )
+         )
+         chunks.append(diff)
+     return "".join(chunks)
++
++
++def check_zero_destructive_calls(code_dir: pathlib.Path) -> dict[str, str]:
++    """Static AST-free line check confirming no active file/directory deletion calls exist in code."""
++    forbidden = re.compile(r"\b(?:shutil\.rmtree|os\.remove|os\.unlink|os\.rmdir|os\.removedirs|\.unlink\(|\.rmdir\()")
++    verified: dict[str, str] = {}
++    for fname in sorted(EXPECTED_CODE_FILES):
++        p = code_dir / fname
++        assert p.is_file(), f"Missing code file: {p}"
++        for lineno, line in enumerate(p.read_text().splitlines(), start=1):
++            stripped = line.strip()
++            if stripped.startswith("#") or "forbidden = re.compile(" in stripped:
++                continue
++            assert not forbidden.search(line), f"Forbidden destructive call in {fname}:{lineno}: {stripped}"
++        verified[fname] = "ZERO_DESTRUCTIVE_CALLS"
++    return verified
+ 
+ 
+ def fmt_rgb_hex(rgb: tuple[float, float, float] | None) -> str:
+@@ -836,29 +859,30 @@
+         "post_gen_mutation_rejections": {},
+         "mixing_ban_rejections": {},
+         "manifest_integrity_rejections": {},
++        "static_tool_safety_checks": {},
+     }
+ 
+-    def expect_raises(name: str, fn):
++    def expect_raises(cat_name: str, name: str, fn):
+         try:
+             fn()
+         except ValueError as e:
+-            cats["input_gate_rejections"][name] = f"REJECTED: {e}"
++            cats[cat_name][name] = f"REJECTED: {e}"
+             return
+-        raise AssertionError(f"Input-gate negative control {name} failed to raise ValueError")
++        raise AssertionError(f"Negative control {name} failed to raise ValueError")
+ 
+     # 1. Input gate rejections (12)
+-    expect_raises("empty_src", lambda: cand.transform("", "daylight", "N02"))
+-    expect_raises("non_str_src", lambda: cand.transform(None, "daylight", "N02"))  # type: ignore[arg-type]
+-    expect_raises("empty_lib", lambda: cand.transform(day_src, "", "N02"))
+-    expect_raises("dot_metal_suffix", lambda: cand.transform(day_src, "daylight.metal", "N02"))
+-    expect_raises("unknown_lib", lambda: cand.transform(day_src, "apple", "N02"))
+-    expect_raises("unknown_arm", lambda: cand.transform(day_src, "daylight", "E4"))
+-    expect_raises("cross_lib_day_to_dusk", lambda: cand.transform(day_src, "clear_dusk", "N02"))
+-    expect_raises("cross_lib_dusk_to_day", lambda: cand.transform(dusk_src, "daylight", "N02"))
+-    expect_raises("truncated_daylight", lambda: cand.transform(day_src[:-100], "daylight", "N02"))
+-    expect_raises("truncated_clear_dusk", lambda: cand.transform(dusk_src[:-100], "clear_dusk", "N02"))
+-    expect_raises("mutated_e290_input", lambda: cand.transform(day_src.replace("q_18 * 11.0", "q_18 * 12.0"), "daylight", "N02"))
+-    expect_raises("double_apply_daylight", lambda: cand.transform(metals["n02-daylight"], "daylight", "N02"))
++    expect_raises("input_gate_rejections", "empty_src", lambda: cand.transform("", "daylight", "N02"))
++    expect_raises("input_gate_rejections", "non_str_src", lambda: cand.transform(None, "daylight", "N02"))  # type: ignore[arg-type]
++    expect_raises("input_gate_rejections", "empty_lib", lambda: cand.transform(day_src, "", "N02"))
++    expect_raises("input_gate_rejections", "dot_metal_suffix", lambda: cand.transform(day_src, "daylight.metal", "N02"))
++    expect_raises("input_gate_rejections", "unknown_lib", lambda: cand.transform(day_src, "apple", "N02"))
++    expect_raises("input_gate_rejections", "unknown_arm", lambda: cand.transform(day_src, "daylight", "E4"))
++    expect_raises("input_gate_rejections", "cross_lib_day_to_dusk", lambda: cand.transform(day_src, "clear_dusk", "N02"))
++    expect_raises("input_gate_rejections", "cross_lib_dusk_to_day", lambda: cand.transform(dusk_src, "daylight", "N02"))
++    expect_raises("input_gate_rejections", "truncated_daylight", lambda: cand.transform(day_src[:-100], "daylight", "N02"))
++    expect_raises("input_gate_rejections", "truncated_clear_dusk", lambda: cand.transform(dusk_src[:-100], "clear_dusk", "N02"))
++    expect_raises("input_gate_rejections", "mutated_e290_input", lambda: cand.transform(day_src.replace("q_18 * 11.0", "q_18 * 12.0"), "daylight", "N02"))
++    expect_raises("input_gate_rejections", "double_apply_daylight", lambda: cand.transform(metals["n02-daylight"], "daylight", "N02"))
+ 
+     # 2. Passthrough libraries (3)
+     for lib_name, src_txt in (("hardware", hw_src), ("nocturnal", noct_src), ("night", night_src)):
+@@ -974,6 +998,23 @@
+     assert e_in_tamper
+     cats["manifest_integrity_rejections"]["refresh_pinned_input_row"] = f"CAUGHT: {e_in_tamper[0]}"
+ 
++    # 7. Zero-write static tool safety checks (path-independent messages so selftest.json is portable across copies)
++    cats["static_tool_safety_checks"].update(check_zero_destructive_calls(HERE))
++    for cname, target_p in (
++        ("reject_self_here", HERE),
++        ("reject_nested_here", HERE / "nested_sub"),
++        (
++            "reject_case_alias_production_c1",
++            pathlib.Path("/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/c1/V4/nested_case"),
++        ),
++    ):
++        try:
++            cand.validate_safe_out_dir(target_p)
++        except ValueError:
++            cats["static_tool_safety_checks"][cname] = "REJECTED_BEFORE_MKDIR"
++        else:
++            raise AssertionError(f"Static safety check {cname} failed to reject {target_p}")
++
+     counts = {k: len(v) for k, v in cats.items()}
+     return {"counts_by_category": counts, "details": cats}
+ 
+@@ -987,13 +1028,8 @@
+     csv_27_text: str,
+     selftest_text: str,
+ ) -> None:
+-    """Strict read-only verification of frozen_dir with bidirectional completeness and
+-    direct byte-for-byte reconstructed comparison of all 4 metals, 4 diffs, JSON/CSVs,
+-    code_changes.diff, and pinned inputs."""
+-    # 1. Verify exact directory tree (no missing required files, no unexpected untracked files)
+     check_directory_tree_completeness(frozen_dir)
+ 
+-    # 2. Bidirectional manifest checks (exact sets, no duplicates, disk SHA match, pinned input SHAs)
+     in_entries = verify_manifest_on_disk(
+         frozen_dir / "inputs.sha256",
+         frozen_dir,
+@@ -1014,7 +1050,6 @@
+     )
+     print(f"MANIFEST_OK outputs.sha256 entries={len(out_entries)}")
+ 
+-    # 3. Direct on-disk byte-for-byte + whitelist + cross-bound hash verification for ALL 4 metals & 4 diffs
+     disk_hashes_text = (frozen_dir / "n02_hashes.json").read_text()
+     assert disk_hashes_text == hashes_text, "On-disk n02_hashes.json mismatch vs reconstructed"
+     disk_hashes = json.loads(disk_hashes_text)
+@@ -1037,21 +1072,16 @@
+             disk_metal = metal_path.read_text()
+             disk_diff = diff_path.read_text()
+ 
+-            # Whitelist check directly on ACTUAL ON-DISK BYTES
+             wl_errs = verify_whitelist_output(orig_src, disk_metal, lib, arm, disk_diff)
+             assert not wl_errs, f"On-disk whitelist failure for {key}: {wl_errs}"
+-
+-            # Byte-for-byte equality with freshly reconstructed outputs
+             assert disk_metal == metals[key], f"On-disk metal byte mismatch vs reconstruction: {metal_rel}"
+             assert disk_diff == diffs[diff_rel], f"On-disk diff byte mismatch vs reconstruction: {diff_rel}"
+ 
+-            # Cross-bind SHA-256 across disk, outputs.sha256, n02_hashes.json, and reconstruction
+             m_sha = hashlib.sha256(disk_metal.encode("utf-8")).hexdigest()
+             d_sha = hashlib.sha256(disk_diff.encode("utf-8")).hexdigest()
+             assert m_sha == out_entries[metal_rel] == disk_hashes["outputs"][key]["metal_sha256"] == emit_meta["outputs"][key]["metal_sha256"]
+             assert d_sha == out_entries[diff_rel] == disk_hashes["outputs"][key]["diff_sha256"] == emit_meta["outputs"][key]["diff_sha256"]
+ 
+-    # 4. Byte-for-byte reconstructed verification of CSV, JSON, and code_changes.diff on disk
+     for fname, expected_txt in (
+         ("n02_hashes.json", hashes_text),
+         ("wall_27_cases.csv", csv_27_text),
+@@ -1064,26 +1094,35 @@
+         assert actual_txt == expected_txt, f"On-disk output mismatch vs reconstruction: {fname}"
+         assert hashlib.sha256(actual_txt.encode("utf-8")).hexdigest() == out_entries[fname]
+ 
+-    # 5. Report file presence & non-emptiness (hash already verified in outputs.sha256)
+     rep = frozen_dir / "report.md"
+     assert rep.is_file() and rep.stat().st_size > 0
+ 
+ 
+ def run_cli_tamper_probe(frozen_dir: pathlib.Path, scratch_root: pathlib.Path) -> dict:
+-    """Reproduce all 4 Astra c1_integrity.py CLI attacks + 5 extra manifest/disk attacks
+-    in isolated copies under scratch_root, asserting non-zero exit code for every attack."""
+-    scratch_root = scratch_root.resolve()
+-    scratch_root.mkdir(parents=True, exist_ok=True)
++    """Reproduce all 9 CLI integrity attacks inside a validated empty external scratch_root.
++
++    ZERO destructive removal: never calls rmtree/unlink/rmdir. Uses dirs_exist_ok=False
++    and ignore_patterns so pre-existing directories or files can never be deleted.
++    """
++    safe_root = cand.validate_safe_out_dir(
++        scratch_root,
++        protected_roots=[HERE, frozen_dir],
++        flag_name="--probe-cli",
++    )
++    cand.ensure_empty_out_dir(safe_root)
+     results: dict[str, dict] = {}
+ 
+     def sha_bytes(b: bytes) -> str:
+         return hashlib.sha256(b).hexdigest()
+ 
+-    def run_case(name: str, mutate_fn):
+-        case_dir = scratch_root / name
+-        if case_dir.exists():
+-            shutil.rmtree(case_dir)
+-        shutil.copytree(frozen_dir, case_dir, ignore=shutil.ignore_patterns("_probe*", "_repro*", "__pycache__"))
++    def run_case(name: str, mutate_fn, extra_ignore: tuple[str, ...] = ()):
++        case_dir = safe_root / name
++        shutil.copytree(
++            frozen_dir,
++            case_dir,
++            dirs_exist_ok=False,
++            ignore=shutil.ignore_patterns("__pycache__", *extra_ignore),
++        )
+         mutate_fn(case_dir)
+         proc = subprocess.run(
+             [sys.executable, "-B", str(case_dir / "test_n02.py")],
+@@ -1103,33 +1142,27 @@
+         p.write_text(bad)
+         return old_sha, sha_bytes(p.read_bytes())
+ 
+-    # 1. Astra stale
+     run_case("stale", lambda d: mutate_n02_metal(d))
+ 
+-    # 2. Astra refresh_row (tamper metal + refresh outputs.sha256 simultaneously)
+     def m_refresh_row(d: pathlib.Path):
+         old_sha, new_sha = mutate_n02_metal(d)
+         mf = d / "outputs.sha256"
+         mf.write_text(mf.read_text().replace(old_sha, new_sha, 1))
+     run_case("refresh_row", m_refresh_row)
+ 
+-    # 3. Astra omit_row (tamper metal + delete its row from outputs.sha256)
+     def m_omit_row(d: pathlib.Path):
+         old_sha, _ = mutate_n02_metal(d)
+         mf = d / "outputs.sha256"
+         mf.write_text("".join(s for s in mf.read_text().splitlines(keepends=True) if not s.startswith(old_sha)))
+     run_case("omit_row", m_omit_row)
+ 
+-    # 4. Astra no_metal_no_row (delete metal file + delete its row from outputs.sha256)
++    # Uses copytree ignore_patterns instead of unlink()
++    metal_orig_sha = sha_bytes((frozen_dir / "tmp/n02-daylight.metal").read_bytes())
+     def m_no_metal_no_row(d: pathlib.Path):
+-        p = d / "tmp/n02-daylight.metal"
+-        old_sha = sha_bytes(p.read_bytes())
+-        p.unlink()
+         mf = d / "outputs.sha256"
+-        mf.write_text("".join(s for s in mf.read_text().splitlines(keepends=True) if not s.startswith(old_sha)))
+-    run_case("no_metal_no_row", m_no_metal_no_row)
+-
+-    # 5. Synchronized refresh of metal + outputs.sha256 + n02_hashes.json
++        mf.write_text("".join(s for s in mf.read_text().splitlines(keepends=True) if not s.startswith(metal_orig_sha)))
++    run_case("no_metal_no_row", m_no_metal_no_row, extra_ignore=("n02-daylight.metal",))
++
+     def m_refresh_metal_and_catalog(d: pathlib.Path):
+         old_sha, new_sha = mutate_n02_metal(d)
+         cat = d / "n02_hashes.json"
+@@ -1137,11 +1170,9 @@
+         cat.write_text(cat.read_text().replace(old_sha, new_sha, 1))
+         new_cat_sha = sha_bytes(cat.read_bytes())
+         mf = d / "outputs.sha256"
+-        txt = mf.read_text().replace(old_sha, new_sha, 1).replace(old_cat_sha, new_cat_sha, 1)
+-        mf.write_text(txt)
++        mf.write_text(mf.read_text().replace(old_sha, new_sha, 1).replace(old_cat_sha, new_cat_sha, 1))
+     run_case("refresh_metal_and_catalog", m_refresh_metal_and_catalog)
+ 
+-    # 6. Tamper diff + refresh outputs.sha256
+     def m_refresh_diff_row(d: pathlib.Path):
+         p = d / "n02-daylight.diff"
+         old_sha = sha_bytes(p.read_bytes())
+@@ -1151,61 +1182,248 @@
+         mf.write_text(mf.read_text().replace(old_sha, new_sha, 1))
+     run_case("refresh_diff_row", m_refresh_diff_row)
+ 
+-    # 7. Omit a pinned input row from inputs.sha256
+     def m_omit_input_row(d: pathlib.Path):
+         mf = d / "inputs.sha256"
+         lines = mf.read_text().splitlines(keepends=True)
+         mf.write_text("".join(lines[1:]))
+     run_case("omit_input_row", m_omit_input_row)
+ 
+-    # 8. Duplicate row in outputs.sha256
+     def m_duplicate_output_row(d: pathlib.Path):
+         mf = d / "outputs.sha256"
+         lines = mf.read_text().splitlines(keepends=True)
+         mf.write_text("".join(lines + [lines[0]]))
+     run_case("duplicate_output_row", m_duplicate_output_row)
+ 
+-    # 9. Untracked extra file dropped into frozen_dir/tmp
+     def m_extra_untracked_file(d: pathlib.Path):
+-        (d / "tmp/stray.metal").write_text("// stray\n")
++        cand.write_text_exclusive(d / "tmp/stray.metal", "// stray\n")
+     run_case("extra_untracked_file", m_extra_untracked_file)
+ 
++    return results
++
++
++def run_private_safety_controls(frozen_dir: pathlib.Path, scratch_root: pathlib.Path) -> dict:
++    """Run all AC-4 path-safety negative controls & clean empty-dir positive replay
++    exclusively on brand-new private fixtures inside a validated empty scratch_root.
++
++    Covers: self-write, nested self-write, external non-empty same-named overwrite,
++    APFS case-insensitive aliases (self & nested), symlinks (self, nested, non-empty),
++    and --probe-cli non-empty preservation (proving zero rmtree).
++    """
++    safe_root = cand.validate_safe_out_dir(
++        scratch_root,
++        protected_roots=[HERE, frozen_dir],
++        flag_name="--test-safety",
++    )
++    cand.ensure_empty_out_dir(safe_root)
++
++    def digest(p: pathlib.Path) -> str:
++        return hashlib.sha256(p.read_bytes()).hexdigest()
++
++    def tree_snap(p: pathlib.Path) -> dict[str, str]:
++        return {q.relative_to(p).as_posix(): digest(q) for q in sorted(p.rglob("*")) if q.is_file()}
++
++    def run_py(script: pathlib.Path, *cli_args: str) -> dict:
++        proc = subprocess.run(
++            [sys.executable, "-B", str(script), *cli_args],
++            cwd=safe_root,
++            text=True,
++            capture_output=True,
++        )
++        line = ((proc.stderr if proc.returncode else proc.stdout).strip().splitlines() or [""])[-1]
++        return {"rc": proc.returncode, "summary": line[:240]}
++
++    # Create brand-new private sandbox copy of frozen_dir with mixed-case name for APFS case-alias tests
++    author_box = safe_root / "AuthorBox"
++    shutil.copytree(frozen_dir, author_box, dirs_exist_ok=False, ignore=shutil.ignore_patterns("__pycache__"))
++    author_before = tree_snap(author_box)
++
++    # Check whether the underlying filesystem is APFS case-insensitive
++    lower_alias = safe_root / "authorbox"
++    is_case_insensitive_fs = lower_alias.exists() and os.path.samefile(lower_alias, author_box)
++
++    # Symlink to private AuthorBox
++    sym_author = safe_root / "link_to_author"
++    sym_author.symlink_to(author_box, target_is_directory=True)
++
++    results: dict = {
++        "filesystem_case_insensitive": is_case_insensitive_fs,
++        "out_dir_negative_controls": {},
++        "probe_cli_negative_controls": {},
++        "positive_empty_external_replay": {},
++    }
++
++    # 1. All 3 scripts x all invalid --out-dir scenarios
++    scripts = [
++        ("test_n02", "wall_27_cases.csv"),
++        ("n02_candidate", "tmp/n02-daylight.metal"),
++        ("wall_audit", "wall_windows.csv"),
++    ]
++    for stem, sentinel_rel in scripts:
++        script = author_box / f"{stem}.py"
++
++        # Non-empty external dir containing a same-named sentinel file
++        ext_nonempty = safe_root / f"nonempty_{stem}"
++        os.makedirs(ext_nonempty, exist_ok=False)
++        sentinel = ext_nonempty / sentinel_rel
++        os.makedirs(sentinel.parent, exist_ok=True)
++        cand.write_text_exclusive(sentinel, "previous evidence\n")
++        sentinel_sha = digest(sentinel)
++
++        sym_nonempty = safe_root / f"link_nonempty_{stem}"
++        sym_nonempty.symlink_to(ext_nonempty, target_is_directory=True)
++
++        cases: list[tuple[str, pathlib.Path, bool]] = [
++            ("self", author_box, False),
++            ("nested_inside_self", author_box / f"nested_{stem}", True),
++            ("external_nonempty", ext_nonempty, False),
++            ("symlink_to_self", sym_author, False),
++            ("symlink_nested_inside_self", sym_author / f"nested_link_{stem}", True),
++            ("symlink_to_nonempty", sym_nonempty, False),
++        ]
++        if is_case_insensitive_fs:
++            cases.extend(
++                [
++                    ("apfs_case_alias_self", lower_alias, False),
++                    ("apfs_case_alias_nested", lower_alias / f"nested_case_{stem}", True),
++                ]
++            )
++
++        for cname, target_dir, must_not_exist_after in cases:
++            r = run_py(script, "--out-dir", str(target_dir))
++            assert r["rc"] == 2, f"{stem}/{cname} expected rc=2, got {r}"
++            if must_not_exist_after:
++                assert not os.path.lexists(target_dir), f"{stem}/{cname} created forbidden dir {target_dir}"
++            assert digest(sentinel) == sentinel_sha, f"{stem}/{cname} overwrote external sentinel"
++            assert tree_snap(author_box) == author_before, f"{stem}/{cname} modified private author box"
++            results["out_dir_negative_controls"][f"{stem}/{cname}"] = {
++                "rc": r["rc"],
++                "preserved": True,
++                "summary": r["summary"].replace(str(safe_root), "PRIVATE"),
++            }
++
++    # 2. --probe-cli negative controls (including non-empty pre-existing stale/ dir preservation!)
++    probe_nonempty = safe_root / "nonempty_probe"
++    os.makedirs(probe_nonempty / "stale", exist_ok=False)
++    probe_sentinel = probe_nonempty / "stale/keep_me.txt"
++    cand.write_text_exclusive(probe_sentinel, "do not delete\n")
++    probe_sentinel_sha = digest(probe_sentinel)
++
++    probe_cases: list[tuple[str, pathlib.Path, bool]] = [
++        ("probe_self", author_box, False),
++        ("probe_nested", author_box / "probe_sub", True),
++        ("probe_symlink_nested", sym_author / "probe_link", True),
++        ("probe_nonempty_preserves_stale", probe_nonempty, False),
++    ]
++    if is_case_insensitive_fs:
++        probe_cases.append(("probe_apfs_case_alias_nested", lower_alias / "probe_case", True))
++
++    for cname, target_dir, must_not_exist_after in probe_cases:
++        r = run_py(author_box / "test_n02.py", "--probe-cli", str(target_dir))
++        assert r["rc"] == 2, f"{cname} expected rc=2, got {r}"
++        if must_not_exist_after:
++            assert not os.path.lexists(target_dir), f"{cname} created forbidden dir {target_dir}"
++        assert probe_sentinel.is_file() and digest(probe_sentinel) == probe_sentinel_sha, f"{cname} deleted/modified pre-existing stale sentinel!"
++        assert tree_snap(author_box) == author_before
++        results["probe_cli_negative_controls"][cname] = {
++            "rc": r["rc"],
++            "preserved": True,
++            "summary": r["summary"].replace(str(safe_root), "PRIVATE"),
++        }
++
++    # 3. Positive clean empty external directory replay (15/15 byte-identical!)
++    fresh_counts = {}
++    for stem, expected_count in (("test_n02", 11), ("wall_audit", 4)):
++        fresh_dir = safe_root / f"fresh_{stem}"
++        r = run_py(author_box / f"{stem}.py", "--out-dir", str(fresh_dir))
++        assert r["rc"] == 0, f"Positive empty-dir replay failed for {stem}: {r}"
++        emitted = tree_snap(fresh_dir)
++        assert len(emitted) == expected_count, f"{stem} emitted {len(emitted)} != {expected_count}"
++        for rel, h in emitted.items():
++            assert h == digest(frozen_dir / rel), f"Byte mismatch on {stem}/{rel}"
++        fresh_counts[stem] = len(emitted)
++    assert tree_snap(author_box) == author_before
++    results["positive_empty_external_replay"] = {
++        "counts": fresh_counts,
++        "total_matched": sum(fresh_counts.values()),
++        "all_byte_identical": True,
++    }
+     return results
+ 
+ 
+ def main():
+     ap = argparse.ArgumentParser(description="Independent CPU self-test for T1/N02 (read-only verify by default).")
+-    ap.add_argument("--out-dir", type=pathlib.Path, default=None, help="Emit outputs into this explicit directory.")
++    ap.add_argument("--out-dir", type=pathlib.Path, default=None, help="Emit outputs into this validated empty external directory.")
+     ap.add_argument("--frozen-dir", type=pathlib.Path, default=HERE, help="Frozen directory to verify in read-only mode.")
+-    ap.add_argument("--probe-cli", type=pathlib.Path, default=None, help="Run real subprocess CLI tamper negative controls in this scratch dir.")
++    ap.add_argument("--probe-cli", type=pathlib.Path, default=None, help="Run real subprocess 9-case integrity tamper controls in this empty external dir.")
++    ap.add_argument("--test-safety", type=pathlib.Path, default=None, help="Run all AC-4 path-safety negative controls on brand-new private fixtures in this empty external dir.")
+     args = ap.parse_args()
+ 
+     if args.probe_cli is not None:
+-        res = run_cli_tamper_probe(args.frozen_dir.resolve(), args.probe_cli.resolve())
++        try:
++            res = run_cli_tamper_probe(args.frozen_dir.resolve(), args.probe_cli)
++        except (ValueError, FileExistsError) as exc:
++            print(f"ERROR: {exc}", file=sys.stderr)
++            sys.exit(2)
+         print("CLI_TAMPER_PROBE_ALL_REJECTED", f"cases={len(res)}")
+         print(json.dumps(res, indent=2))
+         return
+ 
+-    emit_meta, metals, diffs = cand.compute_artifacts_in_memory()
+-    audit_27, csv_27_text = run_27_case_audit()
+-    controls = run_categorized_controls(metals, diffs)
+-
+-    result = {
+-        "status": "PASS",
+-        "emit": emit_meta,
+-        "wall_27_case_audit": audit_27,
+-        "controls_by_category": controls,
+-    }
+-    selftest_text = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
+-    hashes_text = json.dumps(emit_meta, indent=2) + "\n"
++    if args.test_safety is not None:
++        try:
++            res = run_private_safety_controls(args.frozen_dir.resolve(), args.test_safety)
++        except (ValueError, FileExistsError) as exc:
++            print(f"ERROR: {exc}", file=sys.stderr)
++            sys.exit(2)
++        print(
++            "PRIVATE_SAFETY_CONTROLS_PASS",
++            f"out_dir_neg={len(res['out_dir_negative_controls'])}",
++            f"probe_neg={len(res['probe_cli_negative_controls'])}",
++            f"fresh_pos={res['positive_empty_external_replay']['total_matched']}",
++        )
++        print(json.dumps(res, indent=2))
++        return
+ 
+     if args.out_dir is not None:
+-        out_dir = args.out_dir.resolve()
+-        cand.emit_artifacts(out_dir)
+-        (out_dir / "wall_27_cases.csv").write_text(csv_27_text)
+-        (out_dir / "selftest.json").write_text(selftest_text)
+-        print(f"TEST_N02_EMIT_OK out_dir={out_dir}")
++        try:
++            safe_dir = cand.validate_safe_out_dir(
++                args.out_dir,
++                protected_roots=[HERE, args.frozen_dir],
++                flag_name="--out-dir",
++            )
++        except ValueError as exc:
++            print(f"ERROR: {exc}", file=sys.stderr)
++            sys.exit(2)
++
++        emit_meta, metals, diffs = cand.compute_artifacts_in_memory()
++        audit_27, csv_27_text = run_27_case_audit()
++        controls = run_categorized_controls(metals, diffs)
++        result = {
++            "status": "PASS",
++            "emit": emit_meta,
++            "wall_27_case_audit": audit_27,
++            "controls_by_category": controls,
++        }
++        selftest_text = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
++        try:
++            cand.emit_artifacts(safe_dir, protected_roots=[HERE, args.frozen_dir])
++            cand.write_text_exclusive(safe_dir / "wall_27_cases.csv", csv_27_text)
++            cand.write_text_exclusive(safe_dir / "selftest.json", selftest_text)
++        except (ValueError, FileExistsError) as exc:
++            print(f"ERROR: {exc}", file=sys.stderr)
++            sys.exit(2)
++        print(f"TEST_N02_EMIT_OK out_dir={safe_dir}")
+     else:
++        emit_meta, metals, diffs = cand.compute_artifacts_in_memory()
++        audit_27, csv_27_text = run_27_case_audit()
++        controls = run_categorized_controls(metals, diffs)
++        result = {
++            "status": "PASS",
++            "emit": emit_meta,
++            "wall_27_case_audit": audit_27,
++            "controls_by_category": controls,
++        }
++        selftest_text = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
++        hashes_text = json.dumps(emit_meta, indent=2) + "\n"
+         frozen_dir = args.frozen_dir.resolve()
+         verify_frozen_directory(frozen_dir, emit_meta, metals, diffs, hashes_text, csv_27_text, selftest_text)
+         print(f"TEST_N02_READONLY_VERIFY_OK frozen_dir={frozen_dir}")

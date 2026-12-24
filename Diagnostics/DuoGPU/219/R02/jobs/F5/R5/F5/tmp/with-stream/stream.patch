@@ -1,0 +1,33 @@
+--- a/hardware.metal
++++ b/hardware.metal
+@@ -4904,4 +4904,19 @@
+ }
+ 
++// duo219 F5 R5 stream on
++inline metal::float2 f5_stream_uv(metal::float2 p_2) {
++    metal::float2 i_17 = metal::floor(p_2);
++    metal::float2 v_22 = metal::fract(p_2);
++    return ((i_17 + ((v_22 * v_22) * (metal::float2(3.0) - (2.0 * v_22)))) + metal::float2(0.5)) / metal::float2(256.0);
++}
++
++inline bool f5_same_request(metal::float2 a, metal::float2 b) {
++    metal::uint2 x = as_type<metal::uint2>(a);
++    metal::uint2 y = as_type<metal::uint2>(b);
++    return (x.x == y.x) && (x.y == y.y) &&
++           ((x.x & 0x7f800000u) != 0x7f800000u) &&
++           ((x.y & 0x7f800000u) != 0x7f800000u);
++}
++
+ metal::float4 landscape(
+     Surface s_22,
+@@ -5026,6 +5041,8 @@
+         metal::float2 next = (current * (metal::fract(phase_3 + 0.5) - 0.5)) * 4.16667;
+         float weight_1 = metal::abs((phase_3 * 2.0) - 1.0);
+-        float _e315 = noise((p_72.xz - advect) * 0.115, noise_tex, repeat_samp);
+-        float _e320 = noise((p_72.xz - next) * 0.115, noise_tex, repeat_samp);
++        metal::float2 f5_uv0 = f5_stream_uv((p_72.xz - advect) * 0.115);
++        float _e315 = noise_tex.sample(repeat_samp, f5_uv0, metal::level(0.0)).x;
++        metal::float2 f5_uv1 = f5_stream_uv((p_72.xz - next) * 0.115);
++        float _e320 = f5_same_request(f5_uv0, f5_uv1) ? _e315 : noise_tex.sample(repeat_samp, f5_uv1, metal::level(0.0)).x;
+         float stream = metal::mix(_e315, _e320, weight_1);
+         float _e329 = g.eye.w;

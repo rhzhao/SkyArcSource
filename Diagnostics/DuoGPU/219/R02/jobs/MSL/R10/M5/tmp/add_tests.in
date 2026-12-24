@@ -1,0 +1,60 @@
+
+def full_plan():
+    """Two synthetic builds, one F intake each, all 20 receipt pairs and 46 statuses."""
+    prefix="evidence/regrade-test/"
+    raw={}
+    enrolled={}
+    names=set()
+    for b in (220,221):
+        for arm,plane in ([(x,None) for x in sorted(contract.FORMAL)]+[("GP",p) for p in sorted(contract.PLANES)]):
+            case=fixture(arm,plane,b)
+            raw.update(case[-1])
+            names.add(case[3][0]["receipt"][:-5])
+            if arm=="F":
+                ticket=contract.binding(*case)
+        extra=fixture("GP",b=b,diagnostic=True)
+        raw.update({k.replace(f"adm{b}-GP",f"diag{b}-GP"):v for k,v in extra[-1].items()})
+        names.add(f"diag{b}-GP")
+        row,item=example()
+        row.update(build=b,dir=str(D/f"frames/b{b}/images/aa"),run=f"test{b}")
+        row["fields"]["M1 静审"]["text"]=row["fields"]["M1 静审"]["text"].replace("adm220",f"adm{b}")
+        enrolled[b]={row["run"]:dict(item,ticket=ticket)}
+        raw[prefix+f"planes{b}.log"]=b"synthetic build"
+        raw[prefix+f"verify-{b}.log"]="一致：1 个运行，其中拒收 0".encode()
+        raw[prefix+f"intake-{b}/intake.json"]=encode(dict(tool="intake R10",grade_py=grade.FINAL,runs=[row]))
+    plan=attempts.tasks(names,enrolled,True)
+    check(len(plan)==46,"synthetic inventory")
+    raw[prefix+"expected.txt"]=raw[prefix+"ran.txt"]="".join(x+"\n" for x in sorted(plan)).encode()
+    raw[prefix+"status.txt"]="".join("正常 "+x+" rc=0\n" for x in plan).encode()
+    def run(label,updates,code,count):
+        data=dict(raw)
+        for key,v in updates.items():
+            if v is None:
+                del data[prefix+key]
+            else:
+                data[prefix+key]=v
+        obj=attempts.ledger(data,names,enrolled,verify=True,revision=10)
+        check(obj["planned"]==46 and obj["exit_code"]==code and obj["actual_success"]==count
+              and not obj["adoption_authorized"],label+" "+str(obj["child_outcomes"]))
+        print("OK R10 46-step ledger",label,code,count,obj["child_outcomes"])
+    run("complete",{},0,46)
+    run("lost verify",{"verify-221.log":None},2,45)
+    run("omitted status",{"status.txt":raw[prefix+"status.txt"].split(b"\n",1)[1]},2,45)
+    run("extra same status",{"status.txt":raw[prefix+"status.txt"]+"正常 planes220 rc=0\n".encode()},2,45)
+    run("changed pass",{"read-adm221-F.json":raw[prefix+"read-adm220-F.json"]},2,45)
+    key="intake-221/intake.json"
+    doc=json.loads(raw[prefix+key])
+    row=doc["runs"][0]
+    row.update(status="有违例",grade="拒收",**{"class":"不可达"})
+    row["fields"]["库来源"]["state"]="违例"
+    report=encode(doc)
+    line=raw[prefix+"status.txt"].replace("正常 intake-221 rc=0".encode(),"拒收 intake-221 rc=10".encode())
+    count="一致：1 个运行，其中拒收 1".encode()
+    run("true rejection",{key:report,"status.txt":line,"verify-221.log":count},10,45)
+    run("false zero",{key:report,"verify-221.log":count},2,45)
+    run("false ten",{"status.txt":line},2,45)
+    run("truncated",{key:report[:-1]},2,44)
+    run("missing plans",{"expected.txt":None,"ran.txt":None},2,46)
+    doc=json.loads(raw[prefix+key])
+    del doc["runs"][0]["fields"]["诊断平面"]
+    run("dropped field",{key:encode(doc)},2,45)

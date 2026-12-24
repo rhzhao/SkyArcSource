@@ -1,0 +1,149 @@
+--- tmp/parent/patch.py	2026-12-20 07:06:06
++++ patch.py	2026-12-20 07:10:39
+@@ -1,4 +1,4 @@
+-"""07/M2 R16 aggregate patch (dev copy only). Binds the P1 two-level table
++"""07/M2 R17 aggregate patch (dev copy only). Binds the P1 two-level table
+ (DIR slot 8, POOL slot 9) and the host control block (slot 10) per
+ jobs/07/binding.md, adds separate day / dusk switches and keeps the original
+ hardware RT on every miss. Not for the public package. Static source: not
+@@ -856,7 +856,7 @@
+     msl.update({a / SPLIT_ARM / f'{lib}.metal': text for lib, text in split.items()})
+     src = a1_sources()
+     manifest = {
+-        'job': '07/M2 R16',
++        'job': '07/M2 R17',
+         'target': target_name,
+         'sources': sources_manifest,
+         'c02_header_sha256': _sha_text(embed[0]) if embed else None,
+@@ -1166,6 +1166,12 @@
+         out.append('s4_tiered, s4_wave and s4_coalesce are mutually exclusive')
+     if k['s4_row_mask'] and (k['s4_wave'] or k['s4_coalesce']):
+         out.append('s4_row_mask is not offered with s4_wave / s4_coalesce (S4 R7: base drafts only)')
++    # R17 (S5 R17): the old large context is forbidden outright, and floor
++    # (near evidence) cannot be stacked on the full branch.
++    if k['s5_ctx']:
++        out.append('s5_ctx (old large context) is forbidden (S5 R17)')
++    if k['floor'] and k['s5_full']:
++        out.append('floor needs the near branch; it cannot be stacked on s5_branch="full" (S5 R17)')
+     if k['s5_ctx'] and not k['floor']:
+         out.append('s5_ctx only changes the floor evidence source; enable floor')
+     if k['s5_ctx'] and k['s4_row_mask']:
+@@ -1435,6 +1441,19 @@
+             except Exception as e:  # noqa: BLE001
+                 problems.append(f'C02 embed point unusable: {e}')
+         if who == 'S5':
++            # R17: S5's own option validator (shared with its generator), BEFORE
++            # any write and before the use test; also for all-off requests.
++            # Missing function or a refusal rejects the assembly.
++            try:
++                resolved = mod.validate_options(
++                    enabled=k['floor'], outline_fence=k['outline_fence'], s5_ctx=k['s5_ctx'],
++                    s5_prune=k['s5_prune'], s5_compact=k['s5_compact'],
++                    s5_branch=keys.get('s5_branch', 'off'), live=k['s5_live'],
++                    lazy=k['s5_lazy'], zero_mul_guard=k['zero_mul_guard'])
++                if resolved not in S5_BRANCHES:
++                    problems.append(f'S5 validate_options returned an unknown branch {resolved!r}')
++            except (AttributeError, TypeError, ValueError) as e:
++                problems.append(f'S5 invalid options: {e}')
+             use = (k['floor'] or k['outline_fence'] or k['s5_prune'] or k['s5_split'] or k['s5_near']
+                    or k['s5_full'] or k['s5_live'] or k['s5_lazy'])
+             wf = getattr(mod, 'with_floor', None)
+--- tmp/parent/m2.rs	2026-12-20 07:06:06
++++ m2.rs	2026-12-20 07:10:39
+@@ -433,6 +433,7 @@
+         // R16 joint day + dusk admission through P2 only (candidate_split +
+         // admit_pair_pools), BEFORE any Solar or ticket. Optional; no built-in
+         // limit. Older live Slots' admitted bytes are charged as retained_old.
++        settle_held(); // R17: count only what still lacks a GPU receipt
+         let budget = (cfg.budget_mib != 0).then(|| Budget {
+             limit: u64::from(cfg.budget_mib) << 20,
+             stream: bytes as u64,
+@@ -618,6 +619,7 @@
+ 
+     /// Completion-side reclamation outside frame begin (every Renderer::poll).
+     pub(crate) fn poll(&self) {
++        settle_held(); // R17: old-scene refunds need GPU receipts
+         let faults: Vec<u32> = {
+             let mut s = self.lock();
+             release(&mut s);
+@@ -632,6 +634,7 @@
+     /// Once per command buffer, after `u` is final and before the first pass.
+     /// `period` is the frame's actual 218 TimeOfDay index (C02 bind).
+     pub(crate) fn begin(&self, sun: &[f32; 4], optics: f32, period: u32, cmd: &CommandBufferRef) {
++        settle_held(); // R17
+         let mut guard = self.lock();
+         let s = &mut *guard;
+         // R12 (S6 R12): no inferred abandonment. A command buffer is released
+@@ -858,13 +861,68 @@
+         }
+         release(s);
+         s.current = None;
+-        // R16: conservative — the charge is released when this Slot (and its
+-        // Solars) is dropped; frames still in flight keep DIR/POOL alive through
+-        // Metal references, which later admissions cannot see (documented gap).
++        // R17 (S6 R17 SceneHold): the budget is NOT refunded here. Frames still
++        // in flight keep DIR/POOL alive through Metal; the charge moves, with the
++        // remaining command-buffer handles, into the old-scene escrow and is
++        // refunded only after every serial has a GPU completion receipt
++        // (Completed / Error, or an explicit abandon recorded before this drop).
+         if self.charged != 0 {
+-            LIVE_BYTES.fetch_sub(self.charged.min(LIVE_BYTES.load(Ordering::Acquire)), Ordering::AcqRel);
++            let last = s.serial;
++            let completed = s.inflight.front().map_or(last, |e| e.0.saturating_sub(1));
++            match dirty::SceneHold::detach(&mut self.charged, last, completed) {
++                Some(hold) => {
++                    let inflight = std::mem::take(&mut s.inflight);
++                    lock_held().push(OldScene { hold, inflight });
++                }
++                // detach refused: the charge stays where it is (never subtracted
++                // without a receipt); it remains in LIVE_BYTES for good.
++                None => eprintln!("SkyArc 07 scene hold refused; budget charge {} kept", self.charged),
++            }
+         }
+     }
++}
++
++/// R17: one dropped Slot's escrowed budget and its not-yet-retired frames.
++struct OldScene {
++    hold: dirty::SceneHold,
++    /// (serial, buffer, no_commit); None = explicitly abandoned before drop.
++    inflight: VecDeque<(u64, Option<CommandBuffer>, bool)>,
++}
++// SAFETY: CommandBuffer handles are retained Metal objects; status() is a
++// thread-safe query; the escrow is only touched under its Mutex.
++unsafe impl Send for OldScene {}
++
++static HELD: Mutex<Vec<OldScene>> = Mutex::new(Vec::new());
++
++fn lock_held() -> MutexGuard<'static, Vec<OldScene>> {
++    HELD.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// R17: retire escrowed old scenes. Front entries only, in order: a GPU
++/// receipt (Completed / Error) or an explicit pre-drop abandon (None) lets
++/// `complete_next(serial)` advance; a never-committed, never-abandoned entry
++/// stops that scene forever (charge kept, conservative). When every serial is
++/// in, the Solars are gone (dropped with the Slot) and Metal has finished with
++/// the buffers, so `release(&LIVE_BYTES, true)` — the ONLY refund — runs.
++fn settle_held() {
++    let mut held = lock_held();
++    held.retain_mut(|o| {
++        while let Some(front) = o.inflight.front() {
++            let done = match front.1.as_ref().map(|c| c.status()) {
++                None | Some(MTLCommandBufferStatus::Completed) | Some(MTLCommandBufferStatus::Error) => true,
++                _ => false,
++            };
++            if !done || !o.hold.complete_next(front.0) {
++                break;
++            }
++            o.inflight.pop_front();
++        }
++        if o.inflight.is_empty() && o.hold.ready() {
++            // Released ⇒ drop the escrow entry; refused ⇒ keep it (no refund).
++            return !o.hold.release(&LIVE_BYTES, true);
++        }
++        true
++    });
+ }
+ 
+ /// R13: the four scene stamps of a pair's frame (218: one Scene snapshot;

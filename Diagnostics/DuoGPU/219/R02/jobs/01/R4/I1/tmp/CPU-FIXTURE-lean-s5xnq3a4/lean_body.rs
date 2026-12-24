@@ -1,0 +1,621 @@
+#[derive(Default)]
+struct Life {
+    stop: Option<&'static str>,
+    backgrounded: bool,
+    scheduling: bool,
+    pending: Option<CommandBuffer>,
+    closed: bool,
+    submissions_sealed: bool,
+}
+#[derive(Default)]
+pub(super) struct Control(Mutex<Life>, Condvar);
+
+struct Stamp {
+    start: f64,
+    end: f64,
+    submit_us: f64,
+    wall_ms: f64,
+    h0: isize,
+    h1: isize,
+}
+impl Control {
+    pub(super) fn cancel(&self, reason: &'static str) {
+        // Serialize with commit, including a BLAS build. No next command
+        // can slip in after cancellation. Wait only for scheduling on suspend.
+        let mut life = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if life.closed {
+            return;
+        }
+        life.stop.get_or_insert(reason);
+        if reason != "background" || life.backgrounded {
+            return;
+        }
+        // Suspension is independent of whichever event stopped the run first.
+        life.backgrounded = true;
+        let Some(cmd) = life.pending.clone() else {
+            return;
+        };
+        life.scheduling = true;
+        drop(life);
+        cmd.wait_until_scheduled();
+        drop(cmd);
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).scheduling = false;
+        self.1.notify_all();
+    }
+    pub(super) fn backgrounded(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .backgrounded
+    }
+    pub(super) fn drain_after_panic(&self) {
+        let pending = {
+            let mut life = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            life.closed = true;
+            life.pending.take()
+        };
+        if let Some(cmd) = pending {
+            cmd.wait_until_completed()
+        }
+    }
+    pub(super) fn stopped(&self) -> Option<&'static str> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).stop
+    }
+    fn check(&self) -> Result<(), String> {
+        if self.stopped().is_some() {
+            Err("cancelled".into())
+        } else {
+            Ok(())
+        }
+    }
+    fn seal_submissions(&self) -> Result<(), String> {
+        let mut life = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if life.stop.is_some() {
+            return Err("cancelled".into());
+        }
+        if life.closed || life.submissions_sealed || life.pending.is_some() || life.scheduling {
+            return Err("cannot seal an active or closed queue".into());
+        }
+        life.submissions_sealed = true;
+        Ok(())
+    }
+    fn close(&self) -> Option<&'static str> {
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        state.closed = true;
+        // Do not certify retirement while a suspension call still owns its
+        // temporary command reference. No lock is held while it schedules.
+        let state = self
+            .1
+            .wait_while(state, |life| life.scheduling)
+            .unwrap_or_else(|p| p.into_inner());
+        state.stop
+    }
+}
+#[derive(Default)]
+struct Ledger {
+    created: Cell<u64>,
+    live: Cell<u64>,
+    peak: Cell<u64>,
+}
+struct Owned<T> {
+    value: Option<T>,
+    ledger: Rc<Ledger>,
+}
+impl Ledger {
+    fn keep<T>(self: &Rc<Self>, value: T) -> Owned<T> {
+        self.created.set(self.created.get() + 1);
+        self.live.set(self.live.get() + 1);
+        self.peak.set(self.peak.get().max(self.live.get()));
+        Owned {
+            value: Some(value),
+            ledger: self.clone(),
+        }
+    }
+}
+impl<T> Deref for Owned<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.value.as_ref().expect("owned while in scope")
+    }
+}
+impl<T> Drop for Owned<T> {
+    fn drop(&mut self) {
+        drop(self.value.take());
+        self.ledger.live.set(self.ledger.live.get() - 1);
+    }
+}
+
+impl Gpu<'_> {
+    fn prepare(&self, job: Job, seed: bool) -> Result<Buffers, String> {
+        self.gate.check()?;
+        let slot = if seed || self.seeds.is_empty() {
+            None
+        } else {
+            fixture_slot(&self.seeds, job)?
+        };
+        let mut b = Buffers {
+            job,
+            slot,
+            capture: (slot.is_some() && job.kind == Kind::Alu).then(verify::Capture::default),
+            dst: None,
+            src: None,
+            tex: None,
+            rays: Vec::new(),
+            last: None,
+        };
+        if !seed && job.words() != 0 {
+            b.dst = Some(
+                self.ledger
+                    .keep(render::shared(self.d, (job.words() * 16) as u64)?),
+            );
+        }
+        self.gate.check()?;
+        if slot.is_some() {
+            return Ok(b);
+        }
+        match job.kind {
+            Kind::Alu | Kind::Contiguous | Kind::Scattered => {
+                let src = self
+                    .ledger
+                    .keep(render::shared(self.d, (job.n * 16) as u64)?);
+                let out =
+                    unsafe { std::slice::from_raw_parts_mut(src.contents().cast::<Word>(), job.n) };
+                for (i, v) in out.iter_mut().enumerate() {
+                    if i % (1 << 16) == 0 {
+                        self.gate.check()?;
+                    }
+                    *v = verify::source(i)
+                }
+                b.src = Some(src);
+            }
+            Kind::Texlin | Kind::Texrand => {
+                let td = TextureDescriptor::new();
+                td.set_width(1024);
+                td.set_height((job.n / 1024) as u64);
+                td.set_pixel_format(MTLPixelFormat::RGBA32Uint);
+                td.set_usage(MTLTextureUsage::ShaderRead);
+                td.set_storage_mode(MTLStorageMode::Shared);
+                let tex = self
+                    .ledger
+                    .keep(render::allocate_texture(self.d, &td).ok_or("texture allocation")?);
+                let mut block = vec![[0u32; 4]; 1 << 16];
+                for i in (0..job.n).step_by(block.len()) {
+                    self.gate.check()?;
+                    for (k, v) in block.iter_mut().enumerate() {
+                        *v = verify::source(i + k)
+                    }
+                    tex.replace_region(
+                        MTLRegion::new_2d(0, (i / 1024) as u64, 1024, 64),
+                        0,
+                        block.as_ptr().cast(),
+                        16384,
+                    )
+                }
+                b.tex = Some(tex);
+            }
+            Kind::Layers(spread) => {
+                b.rays = verify::rays(spread);
+                b.src = Some(
+                    self.ledger.keep(
+                        render::buffer(self.d, bytemuck::cast_slice(&b.rays))
+                            .ok_or("O01 ray buffer")?,
+                    ),
+                )
+            }
+            _ => {}
+        }
+        Ok(b)
+    }
+}
+
+struct Buffers {
+    job: Job,
+    slot: Option<usize>,
+    capture: Option<verify::Capture>,
+    dst: Option<Owned<Buffer>>,
+    src: Option<Owned<Buffer>>,
+    tex: Option<Owned<Texture>>,
+    rays: Vec<[f32; 4]>,
+    last: Option<String>,
+}
+impl Buffers {
+    fn poison(&mut self) {
+        // The previous callback retired the only possible user of this buffer.
+        if let Some(dst) = &self.dst {
+            let out = unsafe {
+                std::slice::from_raw_parts_mut(dst.contents().cast::<Word>(), self.job.words())
+            };
+            verify::poison(self.job, out);
+        }
+    }
+    fn inspect(
+        &mut self,
+        alu: &[Word],
+        grid: Option<&Board>,
+        inject: bool,
+    ) -> Result<Check, String> {
+        let out = match &self.dst {
+            None => &[][..],
+            Some(dst) => unsafe {
+                std::slice::from_raw_parts(dst.contents().cast::<Word>(), self.job.words())
+            },
+        };
+        if let Some(capture) = self.capture.as_mut() {
+            return capture.observe(out);
+        }
+        let mut check = verify::verify(
+            self.job,
+            out,
+            alu,
+            grid.map(|b| (self.rays.as_slice(), b)),
+            inject,
+        );
+        if !check.gated_sig.is_empty() {
+            if self.last.as_ref().is_some_and(|s| *s != check.gated_sig) {
+                check.bad(0, "deterministic digest changed")
+            }
+            self.last = Some(check.gated_sig.clone());
+        }
+        Ok(check)
+    }
+    fn inputs(&self, gate: &Control) -> Result<(), String> {
+        // Recreate the seed independently, including for the 64 MiB working set.
+        if let Some(src) = &self.src {
+            if !self.rays.is_empty() {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(src.contents().cast::<u8>(), self.rays.len() * 16)
+                };
+                if bytes != bytemuck::cast_slice::<[f32; 4], u8>(&self.rays) {
+                    return Err("ray input mutated".into());
+                }
+            } else {
+                let data = unsafe {
+                    std::slice::from_raw_parts(src.contents().cast::<Word>(), self.job.n)
+                };
+                for (page, chunk) in data.chunks(1 << 16).enumerate() {
+                    gate.check()?;
+                    if chunk
+                        .iter()
+                        .enumerate()
+                        .any(|(i, v)| *v != verify::source((page << 16) + i))
+                    {
+                        return Err("buffer input mutated".into());
+                    }
+                }
+            }
+        }
+        if let Some(t) = &self.tex {
+            let mut chunk = vec![[0u32; 4]; 1 << 16];
+            for i in (0..self.job.n).step_by(chunk.len()) {
+                gate.check()?;
+                t.get_bytes(
+                    chunk.as_mut_ptr().cast(),
+                    16384,
+                    MTLRegion::new_2d(0, (i / 1024) as u64, 1024, 64),
+                    0,
+                );
+                if chunk
+                    .iter()
+                    .enumerate()
+                    .any(|(j, v)| *v != verify::source(i + j))
+                {
+                    return Err("texture input mutated".into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// The slot is tied to this exact run and device. No mutable output, O01
+// ray buffer, or world object is ever stored in the read-only set.
+fn fixture_plan(jobs: &[Job]) -> Result<Vec<Job>, String> {
+    let src = jobs
+        .iter()
+        .copied()
+        .filter(|j| j.kind == Kind::Contiguous)
+        .max_by_key(|j| j.n)
+        .ok_or("missing contiguous fixture")?;
+    let mut seeds = vec![src];
+    seeds.extend(jobs.iter().copied().filter(|j| j.kind == Kind::Texlin));
+    for job in jobs {
+        fixture_slot(&seeds, *job)?;
+    }
+    Ok(seeds)
+}
+
+fn fixture_slot(seeds: &[Job], job: Job) -> Result<Option<usize>, String> {
+    let slot = match job.kind {
+        Kind::Alu | Kind::Contiguous | Kind::Scattered => seeds
+            .iter()
+            .position(|s| s.kind == Kind::Contiguous && job.n <= s.n),
+        Kind::Texlin | Kind::Texrand => seeds
+            .iter()
+            .position(|s| s.kind == Kind::Texlin && job.n == s.n),
+        _ => return Ok(None),
+    };
+    slot.map(Some)
+        .ok_or_else(|| format!("missing read-only input {} {}", job.label, job.n))
+}
+
+impl Gpu<'_> {
+    fn prepare_fixtures(&mut self, jobs: &[Job], r: &mut Report) -> Result<(), String> {
+        let seeds = fixture_plan(jobs)?;
+        let sizes: Vec<_> = seeds.iter().skip(1).map(|s| s.n).collect();
+        let words = seeds[0].n + sizes.iter().sum::<usize>();
+        let readers = jobs
+            .iter()
+            .filter(|job| {
+                matches!(
+                    job.kind,
+                    Kind::Contiguous | Kind::Scattered | Kind::Alu | Kind::Texlin | Kind::Texrand
+                )
+            })
+            .count();
+        r.fixture_audit = json!({"schema":1,"source_words":seeds[0].n,"texture_words":sizes,
+            "source_count":1,"readers":readers,"planned_input_bytes":words*16,
+            "input_words_checked":0,"alu_words_checked":0,"alu_outputs":0,
+            "sealed_at":null,"max_abs":null,"first_error":null,"errors":0});
+        for &seed in &seeds {
+            self.gate.check()?;
+            let fixture = self.prepare(seed, true)?;
+            self.fixtures.push(fixture);
+            r.peak_bytes = r.peak_bytes.max(self.d.current_allocated_size());
+        }
+        self.seeds = seeds;
+        Ok(())
+    }
+
+    // Only called after every submitted GPU command has retired. The worker
+    // is the sole submitter. Seal it before the first deferred read.
+    fn audit(&self, r: &mut Report) -> Result<(), String> {
+        self.gate.seal_submissions()?;
+        if r.submitted == 0
+            || r.completed != r.submitted
+            || r.metal_error.is_some()
+            || r.missing_callback.is_some()
+            || self.seeds.len() != self.fixtures.len()
+        {
+            return Err("incomplete fixture retirement".into());
+        }
+        r.fixture_audit["sealed_at"] = json!(r.submitted);
+        let mut words = 0usize;
+        for b in &self.fixtures {
+            self.gate.check()?;
+            b.inputs(self.gate)?;
+            words += b.job.n;
+            r.fixture_audit["input_words_checked"] = json!(words);
+        }
+        if r.fixture_audit["planned_input_bytes"] != json!(words * 16) {
+            return Err("fixture coverage mismatch".into());
+        }
+        let capture = self
+            .captured
+            .as_ref()
+            .ok_or("missing captured ALU output")?;
+        let expected = if r.mode == Mode::Full { 9 } else { 5 };
+        if capture.outputs != expected {
+            return Err("incomplete ALU observations".into());
+        }
+        r.fixture_audit["alu_outputs"] = json!(capture.outputs);
+        let checked = capture.audit(super::plan::N, || self.gate.check())?;
+        r.fixture_audit["alu_words_checked"] = json!(super::plan::N);
+        r.fixture_audit["first_error"] = json!(checked.first);
+        r.fixture_audit["max_abs"] = json!(checked.max_abs);
+        r.fixture_audit["errors"] = json!(checked.errors);
+        for s in &mut r.samples {
+            if s["test"] == "alu" {
+                s["max_abs"] = json!(checked.max_abs);
+                s["oracle_checked"] = json!(true);
+                if checked.errors != 0 {
+                    s["errors"] = json!(checked.errors);
+                    s["first_error"] = json!(checked.first);
+                }
+            }
+        }
+        if checked.errors != 0 {
+            r.errors += checked.errors;
+            if let Some(row) = r.tests.iter_mut().find(|row| row.test == "alu") {
+                row.errors += checked.errors;
+            }
+            return Err(format!("deferred ALU mismatch {:?}", checked.first));
+        }
+        self.gate.check()
+    }
+}
+
+impl Gpu<'_> {
+    fn sample(
+        &self,
+        b: &mut Buffers,
+        row: &mut Row,
+        r: &mut Report,
+        role: &str,
+        ordinal: usize,
+    ) -> Result<Option<f64>, String> {
+        self.gate.check()?;
+        b.poison();
+        let job = b.job;
+        let cb = command(&self.q)?;
+        self.encode(cb, b)?;
+        let control = matches!(role, "before" | "after" | "dvfs_settle");
+        let first = job.label == "writes" && role == "sample" && ordinal == 0;
+        let cancel = first && r.mode == Mode::Cancel;
+        let stamp = self.gate.submit(cb, r, cancel)?;
+        let retired = (r.dvfs_guard && role == "warmup").then(Instant::now);
+        if matches!(role, "warmup" | "reference_warmup") {
+            r.warmup_ms += stamp.wall_ms;
+        }
+        let start = stamp.start;
+        let end = stamp.end;
+        let ms = (start.is_finite()
+            && end.is_finite()
+            && start > 0.
+            && end >= start
+            && (end > start || job.words() == 0))
+            .then_some((end - start) * 1e3);
+        let allocated = self.d.current_allocated_size();
+        row.peak_bytes = row.peak_bytes.max(allocated);
+        r.peak_bytes = r.peak_bytes.max(allocated);
+        row.thermal_drift |= stamp.h0 != stamp.h1 || stamp.h0 != row.thermal0;
+        if self.gate.check().is_err() {
+            r.record_sample(
+                json!({"block":row.test,"block_n":row.n,"test":job.label,"n":job.n,
+                "role":role,"ordinal":ordinal,"retired":true,"cancelled":true,"valid":false,
+                "gpu_start":start,"gpu_end":end,"gpu_ms":ms,"submit_us":stamp.submit_us,
+                "wall_ms":stamp.wall_ms,"thermal0":stamp.h0,"thermal1":stamp.h1,
+                "allocated":allocated,"loops":job.loops()}),
+            );
+            return Err("cancelled".into());
+        }
+        let inject = first && r.mode == Mode::Fail;
+        let check = b.inspect(
+            &self.alu_reference,
+            self.layers.as_ref().map(|pair| &pair.1),
+            inject,
+        )?;
+        r.injected |= inject;
+        if !control {
+            row.hits = check.hits;
+            if role != "warmup" {
+                row.checks += 1;
+            }
+        }
+        row.errors += check.errors;
+        let valid = role == "sample" && ms.is_some() && check.errors == 0;
+        let mut data = json!({
+            "block":row.test,"block_n":row.n,"test":job.label,"n":job.n,"loops":job.loops(),
+            "role":role,"ordinal":ordinal,"valid":valid,"injected":inject,
+            "thermal0":stamp.h0,"thermal1":stamp.h1,"allocated":allocated,
+            "gpu_start":start,"gpu_end":end,"gpu_ms":ms,"submit_us":stamp.submit_us,"wall_ms":stamp.wall_ms,
+            "sig256":check.sig,"repeat_sig":check.gated_sig,"hits":check.hits,"misses":check.misses,
+            "errors":check.errors,"first_error":check.first,"max_abs":check.max_abs,
+        });
+        if b.capture.is_some() {
+            data["max_abs"] = json!(null);
+            data["oracle_checked"] = json!(false);
+        }
+        if matches!(job.kind, Kind::Layers(_)) {
+            data["fixtures"] = json!(check.cells.iter().enumerate().map(|(i,c)|json!({
+                "name":verify::NAMES[i],"rays":c.rays,"query_hits":c.hits,"query_misses":c.misses,
+                "closest_high":c.high,"errors":c.errors
+            })).collect::<Vec<_>>());
+        }
+        r.record_sample(data);
+        if let Some(completed) = retired {
+            // The completed warmup gives the last measured inter-command
+            // gap. CPU work since its retirement is a second, conservative
+            // lower bound on idle time before the next real submission.
+            let gap = r
+                .samples
+                .last()
+                .and_then(|s| s["gpu_gap_ms"].as_f64())
+                .unwrap_or_default();
+            let cpu_ms = milliseconds(completed);
+            row.post_warmup_cpu_ms = Some(cpu_ms);
+            let trigger = gap.max(cpu_ms);
+            if trigger > super::plan::IDLE_MS {
+                row.settle_trigger_ms = Some(trigger);
+            }
+        }
+        if check.errors != 0 {
+            let why = if inject { "injected" } else { "verification" };
+            return Err(format!(
+                "{why} {} {} errors={} {:?}",
+                job.label, job.n, check.errors, check.first
+            ));
+        }
+        // Some drivers do not timestamp a genuinely empty command. Keep it
+        // explicitly missing rather than synthesising a zero GPU duration.
+        if ms.is_none() && job.measured() {
+            row.missed_timestamps += 1;
+            if job.kind != Kind::Empty {
+                return Err(format!("invalid GPU timestamps {}", job.label));
+            }
+        }
+        Ok(ms)
+    }
+    fn block(&mut self, job: Job, reference: &mut Buffers, r: &mut Report) -> Result<(), String> {
+        let mut row = Row::new(job);
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        let mut times = Vec::new();
+        let outcome = (|| -> Result<(), String> {
+            let mut b = self.prepare(job, false)?;
+            row.peak_bytes = self.d.current_allocated_size();
+            r.peak_bytes = r.peak_bytes.max(row.peak_bytes);
+            autoreleasepool(|| self.sample(&mut b, &mut row, r, "warmup", 0))?;
+            if r.dvfs_guard && row.settle_trigger_ms.is_some() {
+                row.pstate_unsettled = true;
+                let mut previous: Option<(f64, i64)> = None;
+                for i in 0..super::plan::MAX_SETTLE {
+                    let ms =
+                        autoreleasepool(|| self.sample(reference, &mut row, r, "dvfs_settle", i))?
+                            .ok_or("missing settle timestamp")?;
+                    let sample = r.settle_samples.last().ok_or("missing settle receipt")?;
+                    let h = sample["thermal1"]
+                        .as_i64()
+                        .ok_or("missing settle thermal")?;
+                    if sample["thermal0"].as_i64() == Some(h) {
+                        if previous
+                            .is_some_and(|(prev, heat)| heat == h && super::plan::settled(prev, ms))
+                        {
+                            row.pstate_unsettled = false;
+                            break;
+                        }
+                        previous = Some((ms, h));
+                    } else {
+                        previous = None;
+                    }
+                }
+            }
+            for (role, pair) in [("before", &mut before), ("after", &mut after)] {
+                for i in 0..3 {
+                    if let Some(ms) =
+                        autoreleasepool(|| self.sample(reference, &mut row, r, role, i))?
+                    {
+                        pair.push(ms)
+                    }
+                }
+                if role == "before" {
+                    for i in 0..job.repeats(r.mode) {
+                        let role = if job.measured() { "sample" } else { "check" };
+                        if let Some(ms) =
+                            autoreleasepool(|| self.sample(&mut b, &mut row, r, role, i))?
+                        {
+                            if job.measured() {
+                                times.push(ms)
+                            }
+                        }
+                    }
+                }
+            }
+            self.gate.check()?;
+            if b.slot.is_none() {
+                b.inputs(self.gate)?;
+            }
+            if let Some(capture) = b.capture.take() {
+                if self.captured.replace(capture).is_some() {
+                    return Err("duplicate ALU capture".into());
+                }
+            }
+            if job.measured() && job.kind != Kind::Empty && times.len() != job.repeats(r.mode) {
+                return Err("missing timed samples".into());
+            }
+            Ok(())
+        })();
+        let stopped = self.gate.stopped().is_some();
+        row.summarize(&times, &before, &after, stopped);
+        if let Err(e) = &outcome {
+            if e != "cancelled" {
+                row.errors = row.errors.max(1)
+            }
+        }
+        r.errors += row.errors;
+        eprintln!("Duo meter block run={} test={} n={} valid={} median_ms={:?} p95_ms={:?} hits={} errors={} drift={}",
+            r.run,row.test,row.n,row.valid,row.gpu_median_ms,row.gpu_p95_ms,row.hits,row.errors,row.drift);
+        r.tests.push(row);
+        outcome
+    }
+}
+
