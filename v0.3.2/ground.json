@@ -1,0 +1,122 @@
+[
+  {
+    "id": "43-airport-before",
+    "name": "airport",
+    "low": false,
+    "ms": 0.9,
+    "calls": 78,
+    "triangles": 209060,
+    "geometries": 22,
+    "error": 0
+  },
+  {
+    "id": "43-airport-before",
+    "name": "airport",
+    "low": true,
+    "ms": 0.8,
+    "calls": 73,
+    "triangles": 135056,
+    "geometries": 41,
+    "error": 0
+  },
+  {
+    "id": "44-airport-after",
+    "name": "airport",
+    "low": false,
+    "ms": 1.2,
+    "calls": 82,
+    "triangles": 221424,
+    "geometries": 24,
+    "error": 0
+  },
+  {
+    "id": "44-airport-after",
+    "name": "airport",
+    "low": true,
+    "ms": 0.9,
+    "calls": 76,
+    "triangles": 147112,
+    "geometries": 55,
+    "error": 0
+  },
+  {
+    "id": "45-city-before",
+    "name": "city",
+    "low": false,
+    "ms": 0.9,
+    "calls": 71,
+    "triangles": 234762,
+    "geometries": 35,
+    "error": 0
+  },
+  {
+    "id": "45-city-before",
+    "name": "city",
+    "low": true,
+    "ms": 0.8,
+    "calls": 65,
+    "triangles": 182564,
+    "geometries": 41,
+    "error": 0
+  },
+  {
+    "id": "46-city-after",
+    "name": "city",
+    "low": false,
+    "ms": 1.1,
+    "calls": 79,
+    "triangles": 288972,
+    "geometries": 37,
+    "error": 0
+  },
+  {
+    "id": "46-city-after",
+    "name": "city",
+    "low": true,
+    "ms": 0.8,
+    "calls": 69,
+    "triangles": 209342,
+    "geometries": 55,
+    "error": 0
+  },
+  {
+    "id": "47-hills-before",
+    "name": "hills",
+    "low": false,
+    "ms": 0.8,
+    "calls": 66,
+    "triangles": 213596,
+    "geometries": 41,
+    "error": 0
+  },
+  {
+    "id": "47-hills-before",
+    "name": "hills",
+    "low": true,
+    "ms": 0.7,
+    "calls": 62,
+    "triangles": 155064,
+    "geometries": 41,
+    "error": 0
+  },
+  {
+    "id": "48-hills-after",
+    "name": "hills",
+    "low": false,
+    "ms": 0.9,
+    "calls": 80,
+    "triangles": 251900,
+    "geometries": 55,
+    "error": 0
+  },
+  {
+    "id": "48-hills-after",
+    "name": "hills",
+    "low": true,
+    "ms": 0.8,
+    "calls": 69,
+    "triangles": 164920,
+    "geometries": 55,
+    "error": 0
+  }
+]

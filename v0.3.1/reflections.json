@@ -1,0 +1,21 @@
+{
+  "device": "ANGLE (Apple, ANGLE Metal Renderer: Apple M5 Pro, Unspecified Version)",
+  "size": [
+    1664,
+    1040
+  ],
+  "changedPixels": 20310,
+  "off": {
+    "frames": 144,
+    "mean": 2.48,
+    "median": 2.5,
+    "p95": 3.5
+  },
+  "on": {
+    "frames": 144,
+    "mean": 1.96,
+    "median": 1.9,
+    "p95": 2.2
+  },
+  "error": 0
+}

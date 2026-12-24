@@ -1,0 +1,139 @@
+{
+  "turn": [
+    {
+      "code": "KeyW",
+      "axis": "俯仰",
+      "t360": 9.9833,
+      "t720": 19.6833,
+      "degrees": -720.1664
+    },
+    {
+      "code": "KeyS",
+      "axis": "俯仰",
+      "t360": 7.4333,
+      "t720": 14.6667,
+      "degrees": 720.3699
+    },
+    {
+      "code": "KeyA",
+      "axis": "滚转",
+      "t360": 2.15,
+      "t720": 4.1667,
+      "degrees": -722.381
+    },
+    {
+      "code": "KeyD",
+      "axis": "滚转",
+      "t360": 2.15,
+      "t720": 4.1667,
+      "degrees": 722.381
+    },
+    {
+      "code": "KeyQ",
+      "axis": "偏航",
+      "t360": 7.3167,
+      "t720": 14.5667,
+      "degrees": -720.6036
+    },
+    {
+      "code": "KeyE",
+      "axis": "偏航",
+      "t360": 7.3167,
+      "t720": 14.5667,
+      "degrees": 720.6036
+    }
+  ],
+  "response": [
+    {
+      "code": "KeyS",
+      "duration": 0.1,
+      "baseline": 0.9419,
+      "current": 0.9419,
+      "aoa": 1.0089
+    },
+    {
+      "code": "KeyS",
+      "duration": 0.25,
+      "baseline": 5.3746,
+      "current": 5.9616,
+      "aoa": 4.5132
+    },
+    {
+      "code": "KeyS",
+      "duration": 0.5,
+      "baseline": 10.1656,
+      "current": 15.5268,
+      "aoa": 6.2909
+    },
+    {
+      "code": "KeyS",
+      "duration": 1,
+      "baseline": 18.1762,
+      "current": 37.2334,
+      "aoa": 7.0855
+    },
+    {
+      "code": "KeyW",
+      "duration": 0.1,
+      "baseline": -0.7263,
+      "current": -0.7263,
+      "aoa": -0.6891
+    },
+    {
+      "code": "KeyW",
+      "duration": 0.25,
+      "baseline": -2.7408,
+      "current": -3.4117,
+      "aoa": -2.0677
+    },
+    {
+      "code": "KeyW",
+      "duration": 0.5,
+      "baseline": -4.8908,
+      "current": -11.0104,
+      "aoa": -2.7044
+    },
+    {
+      "code": "KeyW",
+      "duration": 1,
+      "baseline": -8.5527,
+      "current": -30.1436,
+      "aoa": -2.8791
+    }
+  ],
+  "events": [
+    {
+      "scenario": "takeoff",
+      "off": 10.0667,
+      "touchdown": null,
+      "end": 12.0667,
+      "speed": 127.8392,
+      "gear": 0,
+      "result": ""
+    },
+    {
+      "scenario": "landing",
+      "touchdown": {
+        "vs": -6.4977,
+        "time": 3.75,
+        "speed": 106.7432
+      },
+      "end": 20.5333,
+      "speed": 1.4605,
+      "gear": 1,
+      "result": "平稳着陆"
+    },
+    {
+      "scenario": "flare",
+      "touchdown": {
+        "vs": -1.6633,
+        "time": 4.5417,
+        "speed": 105.9332
+      },
+      "end": 21.9083,
+      "speed": 1.4933,
+      "gear": 1,
+      "result": "平稳着陆"
+    }
+  ]
+}

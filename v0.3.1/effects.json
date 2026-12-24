@@ -1,0 +1,185 @@
+{
+  "device": "ANGLE (Apple, ANGLE Metal Renderer: Apple M5 Pro, Unspecified Version)",
+  "measurements": [
+    {
+      "quality": 2,
+      "label": "cruise",
+      "size": [
+        1664,
+        1040
+      ],
+      "n": 72,
+      "median": 1.8,
+      "p95": 2.1,
+      "states": [
+        ""
+      ],
+      "error": 0
+    },
+    {
+      "quality": 2,
+      "label": "condensation",
+      "size": [
+        1664,
+        1040
+      ],
+      "n": 72,
+      "median": 3.4,
+      "p95": 3.8,
+      "states": [
+        "凝结云"
+      ],
+      "error": 0
+    },
+    {
+      "quality": 2,
+      "label": "shock",
+      "size": [
+        1664,
+        1040
+      ],
+      "n": 72,
+      "median": 2.2,
+      "p95": 2.5,
+      "states": [
+        "超音速"
+      ],
+      "error": 0
+    },
+    {
+      "quality": 2,
+      "label": "pull",
+      "size": [
+        1664,
+        1040
+      ],
+      "n": 72,
+      "median": 2.4,
+      "p95": 2.7,
+      "states": [
+        "翼面凝结"
+      ],
+      "error": 0
+    },
+    {
+      "quality": 2,
+      "label": "cloud",
+      "size": [
+        1664,
+        1040
+      ],
+      "n": 72,
+      "median": 3.2,
+      "p95": 3.5,
+      "states": [
+        "穿云"
+      ],
+      "error": 0
+    },
+    {
+      "quality": 2,
+      "label": "water",
+      "size": [
+        1664,
+        1040
+      ],
+      "n": 72,
+      "median": 1.7,
+      "p95": 1.9,
+      "states": [
+        ""
+      ],
+      "error": 0
+    },
+    {
+      "quality": 1,
+      "label": "cruise",
+      "size": [
+        1100,
+        688
+      ],
+      "n": 72,
+      "median": 1,
+      "p95": 1.2,
+      "states": [
+        ""
+      ],
+      "error": 0
+    },
+    {
+      "quality": 1,
+      "label": "condensation",
+      "size": [
+        1100,
+        688
+      ],
+      "n": 72,
+      "median": 1.5,
+      "p95": 1.8,
+      "states": [
+        "凝结云"
+      ],
+      "error": 0
+    },
+    {
+      "quality": 1,
+      "label": "shock",
+      "size": [
+        1100,
+        688
+      ],
+      "n": 72,
+      "median": 1.2,
+      "p95": 1.5,
+      "states": [
+        "超音速"
+      ],
+      "error": 0
+    },
+    {
+      "quality": 1,
+      "label": "pull",
+      "size": [
+        1100,
+        688
+      ],
+      "n": 72,
+      "median": 1.4,
+      "p95": 1.6,
+      "states": [
+        "翼面凝结"
+      ],
+      "error": 0
+    },
+    {
+      "quality": 1,
+      "label": "cloud",
+      "size": [
+        1100,
+        688
+      ],
+      "n": 72,
+      "median": 1.7,
+      "p95": 2,
+      "states": [
+        "穿云"
+      ],
+      "error": 0
+    },
+    {
+      "quality": 1,
+      "label": "water",
+      "size": [
+        1100,
+        688
+      ],
+      "n": 72,
+      "median": 1.2,
+      "p95": 1.4,
+      "states": [
+        ""
+      ],
+      "error": 0
+    }
+  ]
+}
