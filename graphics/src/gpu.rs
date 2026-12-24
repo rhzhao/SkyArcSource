@@ -626,6 +626,54 @@ impl SceneBindings {
         )
     }
 }
+#[cfg(test)]
+const COAST_SKY: u8 = 1 << 0;
+#[cfg(test)]
+const COAST_AIR: u8 = 1 << 1;
+#[cfg(test)]
+const COAST_CITY: u8 = 1 << 2;
+#[cfg(test)]
+const COAST_LAND: u8 = 1 << 3;
+#[cfg(test)]
+const COAST_SEA: u8 = 1 << 4;
+#[cfg(test)]
+const COAST_TREES: u8 = 1 << 5;
+#[cfg(test)]
+const COAST_FX: u8 = 1 << 6;
+#[cfg(test)]
+const COAST_ALL: u8 =
+    COAST_SKY | COAST_AIR | COAST_CITY | COAST_LAND | COAST_SEA | COAST_TREES | COAST_FX;
+#[cfg(test)]
+#[allow(dead_code)]
+const QUADCUT_STEPS: &[(&str, &str, u8)] = &[
+    ("warmup", "warmup", COAST_ALL),
+    ("baseline", "full_head", COAST_ALL),
+    ("control", "clear", 0),
+    ("add", "add_sky", COAST_SKY),
+    ("add", "add_air", COAST_SKY | COAST_AIR),
+    ("add", "add_city", COAST_SKY | COAST_AIR | COAST_CITY),
+    ("add", "add_land", COAST_SKY | COAST_AIR | COAST_CITY | COAST_LAND),
+    (
+        "add",
+        "add_sea",
+        COAST_SKY | COAST_AIR | COAST_CITY | COAST_LAND | COAST_SEA,
+    ),
+    (
+        "add",
+        "add_trees",
+        COAST_SKY | COAST_AIR | COAST_CITY | COAST_LAND | COAST_SEA | COAST_TREES,
+    ),
+    ("add", "add_fx", COAST_ALL),
+    ("drop", "drop_sky", COAST_ALL & !COAST_SKY),
+    ("drop", "drop_air", COAST_ALL & !COAST_AIR),
+    ("drop", "drop_city", COAST_ALL & !COAST_CITY),
+    ("drop", "drop_land", COAST_ALL & !COAST_LAND),
+    ("drop", "drop_sea", COAST_ALL & !COAST_SEA),
+    ("drop", "drop_trees", COAST_ALL & !COAST_TREES),
+    ("drop", "drop_fx", COAST_ALL & !COAST_FX),
+    ("baseline", "full_tail", COAST_ALL),
+];
+
 pub struct Renderer {
     pub(crate) post: crate::post::Post,
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -638,6 +686,8 @@ pub struct Renderer {
     avenues: Option<w::Buffer>,
     #[cfg(test)]
     test_map_raster: bool,
+    #[cfg(test)]
+    test_coast_mask: std::cell::Cell<u8>,
     crown_cache: crowns::Cache,
     crowns: w::Buffer,
     shadow: w::TextureView,
@@ -1412,6 +1462,8 @@ impl Renderer {
             avenues,
             #[cfg(test)]
             test_map_raster: false,
+            #[cfg(test)]
+            test_coast_mask: std::cell::Cell::new(COAST_ALL),
             crown_cache: Default::default(),
             weather,
             compare,
@@ -2082,74 +2134,97 @@ impl Renderer {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        p.set_bind_group(0, &vehicle.group, &[]);
-        p.set_bind_group(1, &self.shadow_group, &[]);
-        p.set_pipeline(&self.air_pipe);
-        if cabin {
-            // The internal camera sees the outside airframe beyond the tub.
-            let jet = vehicle.jet.as_ref().unwrap();
-            let medium = &jet.medium;
-            medium.draw(&mut p, 0..medium.glass_start);
-            p.set_pipeline(&self.deck_pipe);
-            let deck = &jet.deck;
-            deck.draw(&mut p, 0..deck.len)
-        } else if air_visible && quad {
-            if proxy_end > 0 { proxy.draw(&mut p, 0..proxy_end); }
-        } else if air_visible {
-            plane.draw(&mut p, 0..plane.glass_start);
-            if end > plane.cut {
-                p.draw_indexed(plane.cut..end, 0, 0..1);
-            }
-            if let Some(jet) = &vehicle.jet {
-                jet.outfit.draw(&mut p, 0..jet.outfit.len);
+        #[cfg(test)]
+        let (has_any, has_air, has_city, has_land, has_sea, has_trees, has_sky, has_fx) = {
+            let m = self.test_coast_mask.get();
+            (
+                m != 0,
+                m & COAST_AIR != 0,
+                m & COAST_CITY != 0,
+                m & COAST_LAND != 0,
+                m & COAST_SEA != 0,
+                m & COAST_TREES != 0,
+                m & COAST_SKY != 0,
+                m & COAST_FX != 0,
+            )
+        };
+        #[cfg(not(test))]
+        let (has_any, has_air, has_city, has_land, has_sea, has_trees, has_sky, has_fx) =
+            (true, true, true, true, true, true, true, true);
+        if has_any {
+            p.set_bind_group(0, &vehicle.group, &[]);
+            p.set_bind_group(1, &self.shadow_group, &[]);
+        }
+        if has_air {
+            p.set_pipeline(&self.air_pipe);
+            if cabin {
+                // The internal camera sees the outside airframe beyond the tub.
+                let jet = vehicle.jet.as_ref().unwrap();
+                let medium = &jet.medium;
+                medium.draw(&mut p, 0..medium.glass_start);
+                p.set_pipeline(&self.deck_pipe);
+                let deck = &jet.deck;
+                deck.draw(&mut p, 0..deck.len)
+            } else if air_visible && quad {
+                if proxy_end > 0 { proxy.draw(&mut p, 0..proxy_end); }
+            } else if air_visible {
+                plane.draw(&mut p, 0..plane.glass_start);
+                if end > plane.cut {
+                    p.draw_indexed(plane.cut..end, 0, 0..1);
+                }
+                if let Some(jet) = &vehicle.jet {
+                    jet.outfit.draw(&mut p, 0..jet.outfit.len);
+                }
             }
         }
         // The simulator counts actual indexed submissions, excluding effects,
         // aircraft, billboards, shadow and mirror work.
         let mut submitted = 0u64;
-        // Retain every shell, road and nearby detail during navigation. Restore
-        // distant glazing and trim on the first settled frame (also for picking).
-        let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
-        for page in &self.places {
-            p.set_pipeline(&self.city[page.facade as usize].main);
-            page.bind(&mut p);
-            if let Some(pure) = if !page.facade {
-                self.city_pure35.as_ref()
-            } else {
-                None
-            } {
-                let mut bound_pure = false;
-                mixsets::runs(
-                    &page.scenery,
-                    &page.pure35,
-                    |t| in_view(&main_planes, t) && near_enough(t, detail_range),
-                    |is_pure, ix| {
-                        if is_pure != bound_pure {
-                            p.set_pipeline(if is_pure {
-                                &pure.main
-                            } else {
-                                &self.city[0].main
-                            });
-                            bound_pure = is_pure;
-                        }
-                        submitted += ix.len() as u64;
-                        p.draw_indexed(ix, 0, 0..1)
-                    },
-                );
-            } else {
-                runs(
-                    &page.scenery,
-                    |t| in_view(&main_planes, t) && near_enough(t, detail_range),
-                    |ix| {
-                        submitted += ix.len() as u64;
-                        p.draw_indexed(ix, 0, 0..1)
-                    },
-                );
+        if has_city {
+            // Retain every shell, road and nearby detail during navigation. Restore
+            // distant glazing and trim on the first settled frame (also for picking).
+            let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
+            for page in &self.places {
+                p.set_pipeline(&self.city[page.facade as usize].main);
+                page.bind(&mut p);
+                if let Some(pure) = if !page.facade {
+                    self.city_pure35.as_ref()
+                } else {
+                    None
+                } {
+                    let mut bound_pure = false;
+                    mixsets::runs(
+                        &page.scenery,
+                        &page.pure35,
+                        |t| in_view(&main_planes, t) && near_enough(t, detail_range),
+                        |is_pure, ix| {
+                            if is_pure != bound_pure {
+                                p.set_pipeline(if is_pure {
+                                    &pure.main
+                                } else {
+                                    &self.city[0].main
+                                });
+                                bound_pure = is_pure;
+                            }
+                            submitted += ix.len() as u64;
+                            p.draw_indexed(ix, 0, 0..1)
+                        },
+                    );
+                } else {
+                    runs(
+                        &page.scenery,
+                        |t| in_view(&main_planes, t) && near_enough(t, detail_range),
+                        |ix| {
+                            submitted += ix.len() as u64;
+                            p.draw_indexed(ix, 0, 0..1)
+                        },
+                    );
+                }
             }
-        }
 
-        if let Some(traffic) = &self.traffic {
-            submitted += traffic.draw(&mut p, &gpu.queue, s.p + eye, s.time, &main_planes, cutoff);
+            if let Some(traffic) = &self.traffic {
+                submitted += traffic.draw(&mut p, &gpu.queue, s.p + eye, s.time, &main_planes, cutoff);
+            }
         }
         let visible = |tile: &Tile| in_view(&main_planes, tile);
         let fine =
@@ -2158,132 +2233,151 @@ impl Renderer {
         // resident tiles. Never traverse the full map once per forest pass.
         let mut near = [None; stream::SLOTS];
         let mut active_count = 0;
-        p.set_pipeline(&self.ridge_pipe);
-        self.land.bind(&mut p);
-        runs(
-            &self.land.scenery,
-            |t| in_view(&main_planes, t),
-            |ix| { submitted += ix.len() as u64; p.draw_indexed(ix, 0, 0..1) },
-        );
-        runs(
-            &self.land.tiles,
-            |t| {
-                if !visible(t) {
-                    return false;
+        if has_land {
+            p.set_pipeline(&self.ridge_pipe);
+            self.land.bind(&mut p);
+            runs(
+                &self.land.scenery,
+                |t| in_view(&main_planes, t),
+                |ix| { submitted += ix.len() as u64; p.draw_indexed(ix, 0, 0..1) },
+            );
+            runs(
+                &self.land.tiles,
+                |t| {
+                    if !visible(t) {
+                        return false;
+                    }
+                    if !fine(t) {
+                        return true;
+                    }
+                    let Some(mesh) = terrain.active.get(&t.id) else {
+                        return true;
+                    };
+                    near[active_count] = Some((t, mesh));
+                    active_count += 1;
+                    false
+                },
+                |ix| {
+                    submitted += ix.len() as u64;
+                    p.draw_indexed(ix, 0, 0..1)
+                },
+            );
+            p.set_pipeline(&self.land_pipe);
+            for (_, m) in near[..active_count].iter().flatten() {
+                submitted += m.cut as u64;
+                m.draw(&mut p, 0..m.cut);
+            }
+        } else if has_trees {
+            for t in &self.land.tiles {
+                if visible(t) && fine(t) {
+                    if let Some(mesh) = terrain.active.get(&t.id) {
+                        near[active_count] = Some((t, mesh));
+                        active_count += 1;
+                    }
                 }
-                if !fine(t) {
-                    return true;
-                }
-                let Some(mesh) = terrain.active.get(&t.id) else {
-                    return true;
-                };
-                near[active_count] = Some((t, mesh));
-                active_count += 1;
-                false
-            },
-            |ix| {
-                submitted += ix.len() as u64;
-                p.draw_indexed(ix, 0, 0..1)
-            },
-        );
-        p.set_pipeline(&self.land_pipe);
-        for (_, m) in near[..active_count].iter().flatten() {
-            submitted += m.cut as u64;
-            m.draw(&mut p, 0..m.cut);
+            }
         }
-        p.set_pipeline(&self.sea_pipe);
-        p.set_bind_group(2, &self.mirror_group, &[]);
-        p.set_index_buffer(self.grid.slice(..), w::IndexFormat::Uint32);
-        for range in sea {
-            submitted += range.len() as u64;
-            p.draw_indexed(range, 0, 0..1);
+        if has_sea {
+            p.set_pipeline(&self.sea_pipe);
+            p.set_bind_group(2, &self.mirror_group, &[]);
+            p.set_index_buffer(self.grid.slice(..), w::IndexFormat::Uint32);
+            for range in sea {
+                submitted += range.len() as u64;
+                p.draw_indexed(range, 0, 0..1);
+            }
         }
-        if night {
+        if has_city && night {
             if let Some(traffic) = &self.traffic { traffic.lights(&mut p); }
         }
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
         self.world_triangles.set(submitted / 3);
         let _ = submitted;
-        // Keep cutout foliage separate from opaque terrain so the GPU can
-        // reject covered fragments before they sample shadows or clouds.
-        p.set_pipeline(&self.trees);
-        if let Some(avenues) = &self.avenues {
-            p.set_vertex_buffer(0, avenues.slice(..));
-            p.draw(0..24, 0..self.street);
-        }
-        for (tile, m) in near[..active_count].iter().flatten() {
-            let stride = std::mem::size_of::<Vertex>() as u64;
-            let start = u64::from(m.glass_start) * stride;
-            if m.v.size() > start {
-                let count = ((m.v.size() - start) / stride) as u32;
-                let (vertices, instances) = world::grove::ranges(
-                    count,
-                    m.casters.clone(),
-                    tile.center - s.p - eye,
-                    tile.radius,
-                );
-                if instances.is_empty() {
-                    continue;
+        if has_trees {
+            // Keep cutout foliage separate from opaque terrain so the GPU can
+            // reject covered fragments before they sample shadows or clouds.
+            p.set_pipeline(&self.trees);
+            if let Some(avenues) = &self.avenues {
+                p.set_vertex_buffer(0, avenues.slice(..));
+                p.draw(0..24, 0..self.street);
+            }
+            for (tile, m) in near[..active_count].iter().flatten() {
+                let stride = std::mem::size_of::<Vertex>() as u64;
+                let start = u64::from(m.glass_start) * stride;
+                if m.v.size() > start {
+                    let count = ((m.v.size() - start) / stride) as u32;
+                    let (vertices, instances) = world::grove::ranges(
+                        count,
+                        m.casters.clone(),
+                        tile.center - s.p - eye,
+                        tile.radius,
+                    );
+                    if instances.is_empty() {
+                        continue;
+                    }
+                    p.set_vertex_buffer(0, m.v.slice(start..));
+                    p.draw(vertices, instances);
                 }
-                p.set_vertex_buffer(0, m.v.slice(start..));
-                p.draw(vertices, instances);
             }
         }
-        p.set_pipeline(&self.sky_pipe);
-        p.draw(0..3, 0..1);
-        // Depth-tested against the complete opaque city, before smoke and glazing.
-        p.set_pipeline(&self.beacon_pipe);
-        p.set_vertex_buffer(0, self.beacons.slice(..));
-        p.draw(0..6, 0..(self.beacons.size() / 16) as u32);
-        if settings.fx && count > 0 {
-            p.set_pipeline(&self.crest_pipe);
-            p.set_vertex_buffer(0, self.instances.slice(..));
-            p.set_vertex_buffer(1, self.instances.slice(48..));
-            // The crest is transparent after 0.63 s, but the mist lasts
-            // over two seconds. Leave one preceding sample for interpolation.
-            let first = history[..count]
-                .partition_point(|v| s.time - v[7] > 0.64)
-                .saturating_sub(1);
-            if first + 1 < count {
-                p.draw(0..144, first as u32..count as u32 - 1);
+        if has_sky {
+            p.set_pipeline(&self.sky_pipe);
+            p.draw(0..3, 0..1);
+        }
+        if has_fx {
+            // Depth-tested against the complete opaque city, before smoke and glazing.
+            p.set_pipeline(&self.beacon_pipe);
+            p.set_vertex_buffer(0, self.beacons.slice(..));
+            p.draw(0..6, 0..(self.beacons.size() / 16) as u32);
+            if settings.fx && count > 0 {
+                p.set_pipeline(&self.crest_pipe);
+                p.set_vertex_buffer(0, self.instances.slice(..));
+                p.set_vertex_buffer(1, self.instances.slice(48..));
+                // The crest is transparent after 0.63 s, but the mist lasts
+                // over two seconds. Leave one preceding sample for interpolation.
+                let first = history[..count]
+                    .partition_point(|v| s.time - v[7] > 0.64)
+                    .saturating_sub(1);
+                if first + 1 < count {
+                    p.draw(0..144, first as u32..count as u32 - 1);
+                }
             }
-        }
-        if settings.fx && spray_count > 0 {
-            p.set_pipeline(&self.spray_pipe);
-            p.set_vertex_buffer(0, self.instances.slice(..));
-            p.draw(0..6 * 2 * 37, 0..spray_count as u32);
-        }
-        if !cabin && air_visible {
-            p.set_pipeline(if quad { self.rotor.as_ref().unwrap() } else { &self.canopy });
-            let transparent = if quad { plane.cut..plane.len } else { plane.glass_start..plane.cut };
-            plane.draw(&mut p, transparent);
-        }
-        if air_visible && !quad && !cabin && u.power[2] > 0.001 {
-            p.set_pipeline(&self.plume_pipe);
-            p.draw(0..6 * 6 * 2, 0..1);
-        }
-        if !trails.is_empty() {
-            p.set_pipeline(&self.eddy_pipe);
-            p.set_vertex_buffer(0, self.eddies.slice(..));
-            p.draw(0..6, 0..trails.len() as u32);
-        }
-        if mist.strength.max(mist.shed).max(mist.wing) > 0.007 {
-            if let Some([x, y, w, h]) = mist_crop(
-                vp * Mat4::from_quat(s.q),
-                self.dim,
-                mist.strength + mist.shed <= 0.005,
-            ) {
-                p.set_scissor_rect(x, y, w, h);
-                p.set_pipeline(&self.mist_pipe);
-                p.draw(0..3, 0..1);
-                p.set_scissor_rect(0, 0, self.dim[0], self.dim[1]);
+            if settings.fx && spray_count > 0 {
+                p.set_pipeline(&self.spray_pipe);
+                p.set_vertex_buffer(0, self.instances.slice(..));
+                p.draw(0..6 * 2 * 37, 0..spray_count as u32);
             }
-        }
-        if cabin {
-            p.set_pipeline(&self.windscreen);
-            p.draw(0..6 * 56 * 20, 0..1);
-            p.set_pipeline(&self.glass_pipe);
-            p.draw(0..6, 0..1);
+            if !cabin && air_visible {
+                p.set_pipeline(if quad { self.rotor.as_ref().unwrap() } else { &self.canopy });
+                let transparent = if quad { plane.cut..plane.len } else { plane.glass_start..plane.cut };
+                plane.draw(&mut p, transparent);
+            }
+            if air_visible && !quad && !cabin && u.power[2] > 0.001 {
+                p.set_pipeline(&self.plume_pipe);
+                p.draw(0..6 * 6 * 2, 0..1);
+            }
+            if !trails.is_empty() {
+                p.set_pipeline(&self.eddy_pipe);
+                p.set_vertex_buffer(0, self.eddies.slice(..));
+                p.draw(0..6, 0..trails.len() as u32);
+            }
+            if mist.strength.max(mist.shed).max(mist.wing) > 0.007 {
+                if let Some([x, y, w, h]) = mist_crop(
+                    vp * Mat4::from_quat(s.q),
+                    self.dim,
+                    mist.strength + mist.shed <= 0.005,
+                ) {
+                    p.set_scissor_rect(x, y, w, h);
+                    p.set_pipeline(&self.mist_pipe);
+                    p.draw(0..3, 0..1);
+                    p.set_scissor_rect(0, 0, self.dim[0], self.dim[1]);
+                }
+            }
+            if cabin {
+                p.set_pipeline(&self.windscreen);
+                p.draw(0..6 * 56 * 20, 0..1);
+                p.set_pipeline(&self.glass_pipe);
+                p.draw(0..6, 0..1);
+            }
         }
         drop(p);
         self.post.finish(encoder, output, overlay);
@@ -2456,6 +2550,60 @@ mod static_upload_tests {
         let mut kept = vec![];
         runs(&tiles, |t| t.id != 2 && t.id != 5, |r| kept.push(r));
         assert_eq!(kept, vec![0..12, 18..30]);
+    }
+    #[test]
+    fn quadcut_schedule_covers_clear_add_drop_and_full_anchors() {
+        let bits = [
+            COAST_SKY,
+            COAST_AIR,
+            COAST_CITY,
+            COAST_LAND,
+            COAST_SEA,
+            COAST_TREES,
+            COAST_FX,
+        ];
+        assert_eq!(bits.iter().copied().fold(0u8, |a, b| a | b), COAST_ALL);
+        assert_eq!(COAST_ALL, 0x7f);
+        for (i, &b) in bits.iter().enumerate() {
+            assert_eq!(b.count_ones(), 1);
+            for &other in &bits[i + 1..] {
+                assert_eq!(b & other, 0);
+            }
+        }
+        assert_eq!(
+            QUADCUT_STEPS.first(),
+            Some(&("warmup", "warmup", COAST_ALL))
+        );
+        assert_eq!(
+            QUADCUT_STEPS.get(1),
+            Some(&("baseline", "full_head", COAST_ALL))
+        );
+        assert_eq!(
+            QUADCUT_STEPS.last(),
+            Some(&("baseline", "full_tail", COAST_ALL))
+        );
+        let mut names = std::collections::HashSet::new();
+        for &(_, name, _) in QUADCUT_STEPS {
+            assert!(names.insert(name), "duplicate group {name}");
+        }
+        assert!(QUADCUT_STEPS.contains(&("control", "clear", 0)));
+        let mut acc = 0u8;
+        for &(_, _, mask) in QUADCUT_STEPS.iter().filter(|s| s.0 == "add") {
+            let added = mask ^ acc;
+            assert_eq!(mask & acc, acc);
+            assert_eq!(added.count_ones(), 1);
+            acc = mask;
+        }
+        assert_eq!(acc, COAST_ALL);
+        let drops: Vec<u8> = QUADCUT_STEPS
+            .iter()
+            .filter(|s| s.0 == "drop")
+            .map(|s| s.2)
+            .collect();
+        assert_eq!(drops.len(), bits.len());
+        for &b in &bits {
+            assert!(drops.contains(&(COAST_ALL & !b)));
+        }
     }
 }
 

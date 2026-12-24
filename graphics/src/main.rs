@@ -404,26 +404,13 @@ impl Game {
             .then(|| d.hud.prepare(&d.gpu, &self.s, self.opt, (d.dim, d.fps)));
         d.renderer.as_ref().unwrap()
             .draw(&d.gpu, &mut e, &view, &self.s, self.opt, overlay);
-        let measured = wgpu::hal::metal::flight_time::track_submission(|| {
-            d.gpu.queue.submit(Some(e.finish()));
-        });
+        d.gpu.queue.submit(Some(e.finish()));
         let submitted = Instant::now();
         // On macOS winit 0.30 synchronously dispatches even the empty
         // pre-present hook to AppKit. Only other backends need this hook.
         #[cfg(not(target_os = "macos"))]
         d.window.pre_present_notify();
         frame.present();
-        OBSERVED.with(|o|{
-           let mut v=o.borrow_mut();
-           v.push_back((self.frames, submitted, measured));
-           while let Some((i,start,commands))=v.front(){
-              use metal::MTLCommandBufferStatus::{Completed,Error};
-              if !commands.iter().all(|c|matches!(c.status(),Completed|Error)){break;}
-              eprintln!("END {} {:.3} {} {}",i,start.elapsed().as_secs_f64()*1000.,commands.len(),commands.iter().filter(|c|c.status()==Error).count());
-              v.pop_front();
-           }
-           eprintln!("ENQUEUE {} {:?} {} {:.3} {:.3} {:.3} {}",self.frames,d.period,d.dim[0],(acquired-request).as_secs_f64()*1000.,(submitted-now).as_secs_f64()*1000.,submitted.elapsed().as_secs_f64()*1000.,v.len());
-        });
         if self.frames < 2 {
             d.last = Instant::now();
         }
@@ -696,15 +683,6 @@ impl ApplicationHandler<Notice> for Host {
                     frame_scope(|| game.open(window, gpu, dim, start));
                     if output.send_event(Notice::Show).is_ok() {
                         game.run(&rx, &output);
-                        let start=Instant::now();
-                        if let Some(d)=&game.d{let poll=d.gpu.device.poll(wgpu::Maintain::Wait);eprintln!("POLL {}",poll.is_queue_empty());}
-                        OBSERVED.with(|o|{
-                         for(i,stamp,commands) in o.take(){
-                          eprintln!("TAIL {i} {:.3} {} {:?}",stamp.elapsed().as_secs_f64()*1000.,commands.len(),commands.iter().map(|c|c.status()).collect::<Vec<_>>());
-                         }
-                        });
-                        eprintln!("DRAIN {:.3}",start.elapsed().as_secs_f64()*1000.);
-
                     }
                 }));
                 let _ = output.send_event(Notice::Finished(result));
@@ -779,9 +757,6 @@ fn launch_args(mut args: Vec<String>) -> Result<Vec<String>, &'static str> {
         args.push("--arc49".into());
     }
     Ok(args)
-}
-thread_local!{
- static OBSERVED: std::cell::RefCell<std::collections::VecDeque<(u32,Instant,Vec<metal::CommandBuffer>)>>=Default::default();
 }
 fn main() {
     let args = launch_args(std::env::args().skip(1).collect()).unwrap_or_else(|message| {
