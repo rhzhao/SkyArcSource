@@ -1375,7 +1375,8 @@ mod tests {
         assert!(app.s.paused);
         app.press(Key::Space);
         for _ in 0..30 {
-            advance(&mut app.s, std::time::Duration::from_millis(10), app.input(), true);
+            let input = app.input();
+            advance(&mut app.s, std::time::Duration::from_millis(10), input, true);
         }
         assert!(app.s.cur().tick > tick + 20 && !app.s.paused);
         app.press(Key::KeyR);
