@@ -108,7 +108,7 @@ fn fly_by_wire(m: &Model, pilot: (f32, f32, f32), density: f32) -> (f32, f32, f3
             let max_alpha_lim = if m.sas.max_alpha_protect_rad > 0.1 {
                 m.sas.max_alpha_protect_rad
             } else {
-                0.7854
+                crate::ALPHA_LIMIT_RAD
             };
             let mut alpha_max_g =
                 ((max_pos_g * weight_n) / q_dyn.max(500.0) - 4.10) / eff_wing_lift_area_slope;
@@ -251,7 +251,7 @@ pub(crate) fn step(m: &mut Model, input: &Inputs, dt: f32, ground: Ground) {
     airframe::consume(m, total_burn_rate_kg_s * step_dt, post_step_g, step_dt);
 
     // 6. Telemetry and visual rig
-    telemetry::refresh(m, commanded_pla, ground);
+    telemetry::refresh(m, commanded_pla, ground.at(m.body.position_world.y));
 }
 
 #[cfg(test)]

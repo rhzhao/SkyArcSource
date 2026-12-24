@@ -34,7 +34,7 @@ pub(crate) fn refresh(m: &mut Model, throttle: f32, ground: Ground) {
 
     let eas_mps = tas * 0.0f32.max(atmo.density_ratio_sigma).sqrt();
     let eas_knots = eas_mps * KNOTS_PER_MPS;
-    let cas_mps = atmosphere::calibrated(mach, atmo.pressure_pa, atmo.sky_section_flow);
+    let cas_mps = atmosphere::calibrated(mach, atmo.pressure_pa, atmo.flow.uses_sections());
     let cas_knots = cas_mps * KNOTS_PER_MPS;
 
     let mut alpha_rad = 0.0;
@@ -47,8 +47,7 @@ pub(crate) fn refresh(m: &mut Model, throttle: f32, ground: Ground) {
     let weight_n = m.body.mass_kg * G;
     let g_load_normal = m.body.last_non_grav_force_body.y / weight_n.max(1.0);
 
-    let (ground_y, _ground_normal) =
-        ground.contact(m.body.position_world.x, m.body.position_world.z);
+    let ground_y = ground.height_at(m.body.position_world.x, m.body.position_world.z);
     let agl = 0.0f32.max(m.body.position_world.y - ground_y);
     let (ge_drag_factor, _) = dynamics::ground_effect(agl);
 
@@ -145,7 +144,7 @@ pub(crate) fn refresh(m: &mut Model, throttle: f32, ground: Ground) {
     t.altitude_agl = agl;
     t.air_density_kg_m3 = atmo.density_kg_m3;
     t.dynamic_pressure_pa = q_dyn;
-    t.total_temp_kelvin = atmo.temperature_k * (1.0 + 0.2 * mach * mach);
+    t.total_temp_kelvin = atmo.temperature_k * atmo.heat.total_ratio(mach);
     t.pitch_deg = pitch_deg;
     t.roll_deg = roll_deg;
     t.heading_deg = heading_deg;
@@ -275,10 +274,8 @@ pub(crate) fn snapshot(m: &Model) -> Snapshot {
     }
     let cg = b.center_of_mass_body.to_array();
     let inertia = b.inertia_body.to_array();
-    for i in 0..3 {
-        state[70 + i] = cg[i];
-        state[73 + i] = inertia[i];
-    }
+    state[70..73].copy_from_slice(&cg);
+    state[73..76].copy_from_slice(&inertia);
     state
 }
 

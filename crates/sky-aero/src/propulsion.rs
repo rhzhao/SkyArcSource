@@ -74,7 +74,7 @@ pub(crate) fn update(
         t.flamed_out = true;
         let wind_n1 = 8.0 + 24.0 * m.min(1.4);
         let wind_n2 = 12.0 + 26.0 * m.min(1.4);
-        let amb_c = a.temperature_k * (1.0 + 0.2 * m * m) - 273.15;
+        let amb_c = a.temperature_k * a.heat.total_ratio(m) - 273.15;
 
         if dt_ok {
             t.afterburner_ratio = 0.0f32.max(t.afterburner_ratio - 14.0 * dt);
@@ -114,7 +114,7 @@ pub(crate) fn update(
     if dt_ok {
         let base_rate = t.spool_rate_per_sec.max(0.25);
 
-        let delta_t2 = a.pressure_ratio_delta * (1.0 + 0.2 * m * m).powf(3.5);
+        let delta_t2 = a.pressure_ratio_delta * a.heat.total_ratio(m).powf(a.heat.pressure_power);
         let alt_density_accel = clamp(delta_t2.max(0.08).powf(0.18), 0.62, 1.15);
 
         let spooling_up = target_spool > t.current_spool;
@@ -148,7 +148,7 @@ pub(crate) fn update(
     }
 
     let s = t.current_spool;
-    let theta_t2 = a.temp_ratio_theta * (1.0 + 0.2 * m * m);
+    let theta_t2 = a.temp_ratio_theta * a.heat.total_ratio(m);
     let cold_corr_boost = clamp(1.0 / theta_t2.max(0.5).sqrt(), 0.94, 1.035);
 
     t.n2_core_pct = 62.0 + 38.0 * s.powf(0.58);
@@ -166,8 +166,8 @@ pub(crate) fn force(t: &mut Thruster, a: &Air, tas: f32, mach: f32, alpha: f32, 
     };
 
     // 1. Stagnation conditions at the compressor face.
-    let ram_temp_ratio = 1.0 + 0.2 * m * m;
-    let ram_pres_ratio = ram_temp_ratio.powf(3.5);
+    let ram_temp_ratio = a.heat.total_ratio(m);
+    let ram_pres_ratio = ram_temp_ratio.powf(a.heat.pressure_power);
 
     let tt2 = a.temperature_k * ram_temp_ratio;
     let theta_t2 = tt2 / 288.15;
@@ -304,7 +304,7 @@ pub(crate) fn gear(
     };
 
     let penetration = (ground_height_y - wheel_pos_world.y) * 0.1f32.max(ground_normal.y);
-    if !(penetration > 0.0) || !penetration.is_finite() {
+    if penetration <= 0.0 || !penetration.is_finite() {
         lift_off(g);
         return;
     }

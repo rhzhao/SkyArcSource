@@ -9,7 +9,7 @@ use assist::{length, smooth, unit, Quat, Turn, Vec3};
 pub use input::{Event, PilotInput};
 use input::{Keyboard, Throttle};
 use sky_aero::{Aircraft, Command, Result};
-pub use sky_aero::{Launch, Profile, Snapshot, DT, HZ};
+pub use sky_aero::{Aerodynamics, Launch, Profile, Snapshot, DT, HZ};
 
 pub const FUEL: [f32; 3] = [0.25, 4500. / 8200., 1.];
 pub const WIDTH: usize = 96;
@@ -147,6 +147,10 @@ impl Flight {
     }
     pub fn profile(&self) -> Profile {
         self.mode
+    }
+    /// Use Reference160 before the first tick when replaying pre-161 Sim/Arcade inputs.
+    pub fn set_aerodynamics(&mut self, version: Aerodynamics) {
+        self.plane.set_aerodynamics(version);
     }
     pub fn set_profile(&mut self, mode: Profile) {
         if self.mode != mode {

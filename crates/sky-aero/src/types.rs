@@ -12,7 +12,8 @@ pub(crate) struct Air {
     pub temp_ratio_theta: f32,
     pub dynamic_viscosity_pa_s: f32,
     pub wind_velocity_world: Vec3,
-    pub sky_section_flow: bool,
+    pub flow: crate::atmosphere::Flow,
+    pub heat: crate::atmosphere::Heat,
 }
 
 #[derive(Debug, Copy, Clone, Default)]
@@ -45,6 +46,7 @@ pub(crate) struct Airfoil {
 #[derive(Debug, Copy, Clone, Default)]
 pub(crate) struct Surface {
     pub role: Role,
+    pub geometry: crate::surface::Geometry,
     pub local_position: Vec3,
     pub chord_forward_body: Vec3,
     pub lift_normal_body: Vec3,
@@ -206,7 +208,7 @@ pub(crate) struct Telemetry {
 }
 
 #[derive(Debug, Copy, Clone, Default)]
-pub(crate) struct Rig {
+pub struct Rig {
     pub left_flaperon_rad: f32,
     pub right_flaperon_rad: f32,
     pub left_stabilator_rad: f32,
@@ -242,11 +244,26 @@ pub(crate) struct Model {
     pub telemetry: Telemetry,
     pub visual_rig: Rig,
     pub sky_profile: u32,
+    pub aerodynamics: crate::Aerodynamics,
     pub sky_humidity: f32,
     pub sky_starter_tick: u32,
 }
 
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
-pub(crate) enum Integrator { #[default] Euler, Rk4 }
+pub(crate) enum Integrator {
+    #[default]
+    Euler,
+    Rk4,
+}
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
-pub(crate) enum Role { #[default] LeftWing, RightWing, LeftStabilator, RightStabilator, LeftVerticalTail, RightVerticalTail, FuselageLiftBody, FuselageSideBody, Auxiliary }
+pub enum Role {
+    #[default]
+    LeftWing,
+    RightWing,
+    LeftStabilator,
+    RightStabilator,
+    LeftVerticalTail,
+    RightVerticalTail,
+    FuselageLiftBody,
+    FuselageSideBody,
+}

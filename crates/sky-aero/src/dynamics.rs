@@ -59,7 +59,7 @@ pub(crate) fn forces(
         (0.0, 0.0)
     };
 
-    let (ground_y, _) = ground.contact(b.position_world.x, b.position_world.z);
+    let ground_y = ground.height_at(b.position_world.x, b.position_world.z);
     let agl = (b.position_world.y - ground_y).max(0.5);
     let (ge_drag, ge_lift) = ground_effect(agl);
 
@@ -179,7 +179,9 @@ pub(crate) fn integrate(m: &mut Model, yaw: f32, brake: f32, dt: f32, ground: Gr
     body.angular_velocity_body =
         start.angular_velocity_body + w * (k1.omega + 2.0 * k2.omega + 2.0 * k3.omega + k4.omega);
 
-    // Bring panel, engine and gear telemetry up to the post-step state.
+    // Trial states used the original ground sampler. The committed sampler
+    // now sees the updated body height, as does the final instrument pass.
+    let ground = ground.at(body.position_world.y);
     forces(m, &mut body, yaw, brake, dt, ground, true);
     m.body = body;
 }

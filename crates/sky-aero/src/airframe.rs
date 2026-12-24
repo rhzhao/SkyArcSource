@@ -11,11 +11,10 @@ const MAX_FUEL_TANKS: usize = 4;
 
 /// aero_aircraft_init_f22: zeroed model with the game's F-22 configuration, then a flight reset.
 pub(crate) fn new(alt: f32, mach: f32) -> Model {
-    let mut m = Model::default();
-
-    m.integrator = Integrator::Rk4;
-    m.isa_temp_offset_k = 0.0;
-    m.ambient_wind_world = Vec3::new(0.0, 0.0, 0.0);
+    let mut m = Model {
+        integrator: Integrator::Rk4,
+        ..Model::default()
+    };
 
     m.sas.enabled = true;
     m.sas.auto_throttle_enabled = false;
@@ -23,7 +22,7 @@ pub(crate) fn new(alt: f32, mach: f32) -> Model {
     m.sas.target_mach_number = 0.85;
     m.sas.max_positive_g = 9.0;
     m.sas.max_negative_g = -3.0;
-    m.sas.max_alpha_protect_rad = 0.7854;
+    m.sas.max_alpha_protect_rad = crate::ALPHA_LIMIT_RAD;
     m.sas.pitch_rate_gain = 0.45;
     m.sas.roll_rate_gain = 0.25;
     m.sas.yaw_damping_gain = 0.65;
@@ -231,9 +230,7 @@ pub(crate) fn new(alt: f32, mach: f32) -> Model {
     nose.lateral_grip = 0.85;
     nose.max_steer_rad = 0.52;
 
-    for i in 1..=2 {
-        let x_pos = if i == 1 { -1.95 } else { 1.95 };
-        let g = &mut m.gears[i];
+    for (g, x_pos) in m.gears[1..3].iter_mut().zip([-1.95, 1.95]) {
         g.local_mount_pos = Vec3::new(x_pos, -0.60, 0.95);
         g.strut_length_m = 1.40;
         g.spring_stiffness_npm = 560000.0;
@@ -309,11 +306,20 @@ fn make_surface(
     yaw_mix: f32,
     brake_cd: f32,
 ) -> Surface {
+    let lift_normal_body = lift_normal.normalize();
+    let chord_forward_body = Vec3::NEG_Z;
     Surface {
         role,
+        geometry: crate::surface::Geometry::new(
+            chord_forward_body,
+            lift_normal_body,
+            area_m2,
+            aspect_ratio,
+            profile.sweep_angle_rad,
+        ),
         local_position: pos,
-        chord_forward_body: Vec3::new(0.0, 0.0, -1.0),
-        lift_normal_body: lift_normal.normalize(),
+        chord_forward_body,
+        lift_normal_body,
         area_m2,
         aspect_ratio,
         oswald_efficiency: oswald_eff,
