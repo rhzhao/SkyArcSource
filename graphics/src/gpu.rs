@@ -8,7 +8,6 @@ mod flight_rays;
 mod stream;
 mod surf;
 mod traffic;
-use crate::world::mirror_gate;
 use crate::world::survey::{self, FacadeVertex, MirrorFlags, SurveyVertex, SURVEY_STRIDE, FACADE_STRIDE};
 use crate::{
     session::{point, velocity, Sample, Session},
@@ -20,6 +19,7 @@ use std::{ops::Range, sync::Arc};
 use wgpu::{self as w, util::DeviceExt};
 #[cfg(not(any(target_os = "ios", target_os = "visionos")))]
 use winit::window::Window;
+mod terrain;
 const SCENE: &str = concat!(
     include_str!("../shaders/waves.wgsl"),
     include_str!("../shaders/common.wgsl"),
@@ -358,12 +358,10 @@ impl MirrorPipelines {
         pass: &mut w::RenderPass,
         tiles: &[Tile],
         flags: &[bool],
-        visible: impl FnMut(usize, &Tile) -> bool,
-    ) -> [u32; 2] {
+        visible: impl FnMut(&Tile) -> bool,
+    ) {
         let mut mode = None;
-        let mut sent = [0; 2];
-        survey::mirror_runs_at(tiles, flags, visible, |dry, ix| {
-            sent = [sent[0] + ix.len() as u32 / 3, sent[1] + 1];
+        survey::mirror_runs(tiles, flags, visible, |dry, ix| {
             if mode != Some(dry) {
                 pass.set_pipeline(if dry { &self.opaque } else { &self.clipped });
                 mode = Some(dry);
@@ -371,7 +369,6 @@ impl MirrorPipelines {
             if real239::IN_MIRROR.get(){real239::MIRROR.set(real239::MIRROR.get()+ix.len() as u64);}
             pass.draw_indexed(ix, 0, 0..1);
         });
-        sent
     }
 }
 
@@ -435,8 +432,6 @@ struct Geometry {
 
     tiles: Vec<Tile>,
     scenery: Vec<Tile>,
-    /// Source bounds of `scenery` and `tiles`, for the mirror only.
-    extents: [Box<[Option<[Vec3; 2]>]>; 2],
 }
 impl Geometry {
     fn upload(d: &w::Device, m: Mesh) -> Self {
@@ -449,7 +444,6 @@ impl Geometry {
     }
     fn page(d: &w::Device, m: Mesh, facade: bool) -> Self {
         let above_water = MirrorFlags::new(&m, facade);
-        let extents = [&m.scenery, &m.tiles].map(|t| mirror_gate::extents(&m, t));
         let v = if facade {
             packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode)
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
@@ -485,7 +479,6 @@ impl Geometry {
 
             tiles: m.tiles,
             scenery: m.scenery,
-            extents,
         }
     }
     fn bind(&self, p: &mut w::RenderPass) {
@@ -635,7 +628,6 @@ pub struct Renderer {
     mist_pipe: w::RenderPipeline,
     land: Geometry,
     places: Vec<Geometry>,
-    shore: mirror_gate::Shore,
     terrain: std::cell::RefCell<stream::Stream>,
     vehicles: Vec<Vehicle>,
     canopy: w::RenderPipeline,
@@ -782,24 +774,21 @@ pub fn tex(sample_type: w::TextureSampleType) -> w::BindingType {
         multisampled: false,
     }
 }
-fn mirror_size(size: [u32; 2]) -> [u32; 2] {
-    // Keep reflections under ~0.5 Mpx in the desktop view. The deck,
-    // HUD, main image and history remain at the drawable's native resolution.
-    size.map(|v| {
-        if size[0] > 2000 {
-            v.div_ceil(3)
-        } else {
-            v.div_ceil(2)
-        }
-    })
-}
 fn mirrored(
     gpu: &Gpu,
     size: [u32; 2],
     layout: &w::BindGroupLayout,
 ) -> (w::TextureView, w::TextureView, w::BindGroup) {
     let d = &gpu.device;
-    let dim = mirror_size(size);
+    // Keep reflections under ~0.5 Mpx in the desktop view. The deck,
+    // HUD, main image and history remain at the drawable's native resolution.
+    let dim = size.map(|v| {
+        if size[0] > 2000 {
+            v.div_ceil(3)
+        } else {
+            v.div_ceil(2)
+        }
+    });
     let mirror = view(&attachment(
         d,
         dim,
@@ -867,7 +856,7 @@ impl Renderer {
         let d = &gpu.device;
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Arc daylight"),
-            source: w::ShaderSource::Wgsl(scene_source()),
+            source: w::ShaderSource::Wgsl(terrain::variant(scene_source())),
         });
         let (msaa, depth) = targets(gpu, size, samples);
         let shadow = view(&attachment(
@@ -903,7 +892,6 @@ impl Renderer {
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
         let (terrain, heights) = world::terrain_for(bake);
-        let shore = mirror_gate::Shore::survey(heights);
         // Freeze both visibility data and height texture from these same posts.
         let ridge_mask = {
             let data = world::lighting::horizon::build(heights, bake);
@@ -1306,7 +1294,6 @@ impl Renderer {
             mist_pipe: pipe("sky_vs", "mist_fs", &[], true),
             land,
             places,
-            shore,
             terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
             vehicles,
             canopy,
@@ -1902,53 +1889,23 @@ impl Renderer {
             if !rays && reflection_planes.iter().all(|a| a.w >= -15.) {
                 if proxy_end > 0 { proxy.draw(&mut r, 0..proxy_end); }
             }
-            // Flight with scene rays only. The map, RT-off flight and night
-            // keep their original submission.
-            let started = std::time::Instant::now();
-            let gate = (rays && !night && session.is_some() && mirror_gate::enabled()).then(|| {
-                mirror_gate::Gate::new(&self.shore, &mirror_gate::View {
-                    vp, eye, origin: s.p, cutoff,
-                    strong_waves: look.strong_waves,
-                    screen: self.dim,
-                    mirror: mirror_size(self.dim),
-                })
-            }).flatten();
-            let mask_us = started.elapsed().as_micros();
-            let mut original = 0;
-            let mut sees = |bounds: &[Option<[Vec3; 2]>], i: usize, t: &Tile| {
-                original += t.far.len() as u32 / 3;
-                gate.as_ref().is_none_or(|g| g.sees(bounds[i].as_ref()))
-            };
-            let mut sent = [0; 2];
             for page in &self.places {
                 page.bind(&mut r);
-                let n = self.city[page.facade as usize].mirror.draw(
+                self.city[page.facade as usize].mirror.draw(
                     &mut r, &page.scenery, &page.above_water.scenery,
-                    |i, t| in_view(&reflection_planes, t) && near_enough(t, 0.18)
-                        && sees(&page.extents[0], i, t),
+                    |t| in_view(&reflection_planes, t) && near_enough(t, 0.18),
                 );
-                sent = [sent[0] + n[0], sent[1] + n[1]];
             }
             real239::IN_MIRROR.set(false);
             self.land.bind(&mut r);
-            for (tiles, flags, bounds) in [
-                (&self.land.scenery, &self.land.above_water.scenery, &self.land.extents[0]),
-                (&self.land.tiles, &self.land.above_water.tiles, &self.land.extents[1]),
+            for (tiles, flags) in [
+                (&self.land.scenery, &self.land.above_water.scenery),
+                (&self.land.tiles, &self.land.above_water.tiles),
             ] {
-                let n = self.mirror_ridge.draw(&mut r, tiles, flags,
-                    |i, t| in_view(&reflection_planes, t) && sees(bounds, i, t));
-                sent = [sent[0] + n[0], sent[1] + n[1]];
+                self.mirror_ridge.draw(&mut r, tiles, flags, |t| in_view(&reflection_planes, t));
             }
-            mirror_gate::log(sent[0], original, sent[1], mask_us);
             r.set_pipeline(&self.reflected[1]);
-            if let Some(gate) = &gate {
-                for [x, y, w, h] in gate.bands() {
-                    r.set_scissor_rect(x, y, w, h);
-                    r.draw(0..3, 0..1);
-                }
-            } else {
-                r.draw(0..3, 0..1);
-            }
+            r.draw(0..3, 0..1);
         }
         let mut p = encoder.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("coast"),

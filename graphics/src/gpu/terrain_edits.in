@@ -1,0 +1,153 @@
+&[
+(r##"fn crags(p:vec3f,foot:f32)->vec3f{
+"##,
+r##"// TERRAIN_BAND: no far material where the near/far blend is exactly zero.
+// TERRAIN_SHARE: inside the blend, keep terms both materials have in common.
+// It carries nine scalars through landscape(). Measure it on its own.
+// TERRAIN_DEMAND: skip a layer whose blend weight is exactly zero.
+// No switch changes a distance, a filter, a ray or a sample position.
+const TERRAIN_BAND=true;
+const TERRAIN_SHARE=true;
+const TERRAIN_DEMAND=true;
+struct CragField{tint:vec3f,seam:f32,grit:f32}
+// Terms of landscape() that hills_lit() would otherwise repeat at the same
+// point. Negative scalars mean "not evaluated here".
+struct TerrainShare{crag:CragField,cragged:bool,relief:f32,hull:f32,open:f32}
+fn no_share()->TerrainShare{
+ return TerrainShare(CragField(vec3f(0.),0.,0.),false,-1.,-1.,-1.);
+}
+fn relief_umbra(baked:f32,p:vec3f)->f32{
+ if TERRAIN_DEMAND && baked>=1. {return baked;}
+ return max(baked,horizon_shadow(p));
+}
+fn crag_color(f:CragField,foot:f32)->vec3f{
+ let fine=1.+(1.-smoothstep(.7,6.,foot))*f.grit;
+ return f.tint*fine*f.seam;
+}
+fn crag_field(p:vec3f)->CragField{
+"##),
+(r##" let fine=1.+(1.-smoothstep(.7,6.,foot))*(.59*(bands-.5)+.34*(grain-.5));
+"##,
+r##" let grit=.59*(bands-.5)+.34*(grain-.5);
+"##),
+(r##" return patina*stone*fine*(.72+.33*smoothstep(.012,.095,splits)+.10*ledge);
+"##,
+r##" return CragField(patina*stone,.72+.33*smoothstep(.012,.095,splits)+.10*ledge,grit);
+"##),
+(r##"fn ridge_color(p:vec3f,n:vec3f)->vec3f{
+"##,
+r##"fn ridge_color(p:vec3f,n:vec3f)->vec3f{return ridge_shared(p,n,no_share());}
+fn ridge_shared(p:vec3f,n:vec3f,share:TerrainShare)->vec3f{
+"##),
+(r##" let ridge=mix(grass*trees,crags(p,scale)*(.65+.48*v+.31*c),rock);
+"##,
+r##" var cliff=vec3f(0.);
+ if !TERRAIN_DEMAND || rock>0. {
+    var field=share.crag;
+    if !share.cragged {field=crag_field(p);}
+    cliff=crag_color(field,scale)*(.65+.48*v+.31*c);
+ }
+ let ridge=mix(grass*trees,cliff,rock);
+"##),
+(r##" return hills_lit(s,city_shade(s.local,s.p,length(s.p-g.eye.xyz)));
+}
+fn hills_lit(s:Surface,city:f32)->vec4f{
+"##,
+r##" return hills_lit(s,city_shade(s.local,s.p,length(s.p-g.eye.xyz)),
+                  max(.01,length(fwidth(s.local))),no_share());
+}
+// The caller takes the footprint before any varying branch. landscape() must
+// call this, never hills(): a derivative inside a distance test is undefined.
+fn hills_lit(s:Surface,city:f32,footprint:f32,share:TerrainShare)->vec4f{
+"##),
+(r##" let airport=abs(q.x+150.)<710. && abs(q.y)<2210. && p.y>20.;
+ let footprint=max(.01,length(fwidth(s.local)));
+"##,
+r##" let airport=abs(q.x+150.)<710. && abs(q.y)<2210. && p.y>20.;
+"##),
+(r##" var rock=city_floor(ridge_color(p,n),p,footprint);
+"##,
+r##" var rock=city_floor(ridge_shared(p,n,share),p,footprint);
+"##),
+(r##" let ridge_shadow=max(s.paint.w,horizon_shadow(p));
+ var hull=1.;
+ if !nosun && p.y>= -4. && (p.y<60. || abs(p.y-738.)<5.) {hull=vessel_sun(p,0.);}
+ if !nosun {
+    direct=sat(dot(n,g.sun.xyz))*(1.-.97*ridge_shadow)*(1.-avenue_opacity(p,vec3f(1e6),0.))*city*hull;
+"##,
+r##" var ridge_shadow=share.relief;
+ if ridge_shadow<0. {ridge_shadow=relief_umbra(s.paint.w,p);}
+ var hull=1.;
+ if !nosun && p.y>= -4. && (p.y<60. || abs(p.y-738.)<5.) {
+    hull=share.hull;
+    if hull<0. {hull=vessel_sun(p,0.);}
+ }
+ if !nosun {
+    var open=share.open;
+    if open<0. {open=1.-avenue_opacity(p,vec3f(1e6),0.);}
+    direct=sat(dot(n,g.sun.xyz))*(1.-.97*ridge_shadow)*open*city*hull;
+"##),
+(r##" if base&&dist>=5180.&&!airport{return hills(s);}
+"##,
+r##" if base&&dist>=5180.&&!airport{return hills_lit(s,city_shade(p,s.p,dist),footprint,no_share());}
+"##),
+(r##" var jet=1.;
+ let landing=airport"##,
+r##" var jet=1.;
+ // The only fragments that read the shared terms are the ones that write them.
+ let blended=TERRAIN_SHARE && base && !airport && dist>3290.;
+ var share=no_share();
+ let landing=airport"##),
+(r##"    vis=select(plane,1.,landing)*crown_sun(p,dist);
+"##,
+r##"    // Past CROWN_END (1240 m) this is exactly 1-avenue_opacity(p,vec3f(1e6),0.).
+    let open=crown_sun(p,dist);
+    if blended {share.open=open;}
+    vis=select(plane,1.,landing)*open;
+"##),
+(r##"       vis*=vessel_sun(p,bias);
+"##,
+r##"       let hull=vessel_sun(p,bias);
+       if blended {share.hull=hull;}
+       vis*=hull;
+"##),
+(r##"   let strata=fbm(vec2f((p.x-p.z)*.02,(p.y+p.x*.037+p.z*.17)*.151));
+"##,
+r##"   var strata=0.;
+   if !TERRAIN_DEMAND || rock>0. {strata=fbm(vec2f((p.x-p.z)*.02,(p.y+p.x*.037+p.z*.17)*.151));}
+"##),
+(r##"   c=mix(c,vec3f(.013,.067,.034)*(.48+noise(p.xz*.25)*.91),grove*smoothstep(.32,.65,coarse));
+"##,
+r##"   let wooded=!TERRAIN_DEMAND || grove>0.;
+   if wooded {c=mix(c,vec3f(.013,.067,.034)*(.48+noise(p.xz*.25)*.91),grove*smoothstep(.32,.65,coarse));}
+"##),
+(r##"   let canopy=noise(p.xz*.134+coarse)+.39*noise(p.xz*.284);
+"##,
+r##"   var canopy=0.;
+   if wooded {canopy=noise(p.xz*.134+coarse)+.39*noise(p.xz*.284);}
+"##),
+(r##"   let outcrop=crags(p,footprint)*(.61+.57*gulley+.35*v);
+   c=mix(c,outcrop,.84*rock*(1.-smoothstep(890.,1270.,p.y-400.*rock+(v-.5)*262.)));
+"##,
+r##"   let ledges=.84*rock*(1.-smoothstep(890.,1270.,p.y-400.*rock+(v-.5)*262.));
+   if !TERRAIN_DEMAND || ledges>0. {
+      let field=crag_field(p);
+      if blended {share.crag=field;share.cragged=true;}
+      c=mix(c,crag_color(field,footprint)*(.61+.57*gulley+.35*v),ledges);
+   }
+"##),
+(r##"   let relief_shadow=max(s.paint.w,horizon_shadow(p));
+   vis*=1.-.97*relief_shadow;
+"##,
+r##"   let relief_shadow=relief_umbra(s.paint.w,p);
+   if blended {share.relief=relief_shadow;}
+   vis*=1.-.97*relief_shadow;
+"##),
+(r##"     return mix(tonemap(fog(land_radiance(c,p,n,dist,light*vis,s.part,s.paint.rgb),s.p)),hills_lit(s,city),smoothstep(3290.,5180.,dist));
+"##,
+r##"     let foreground=tonemap(fog(land_radiance(c,p,n,dist,light*vis,s.part,s.paint.rgb),s.p));
+     // The blend weight is exactly zero up to 3290 m.
+     if TERRAIN_BAND && dist<=3290. {return foreground;}
+     return mix(foreground,hills_lit(s,city,footprint,share),smoothstep(3290.,5180.,dist));
+"##),
+]
