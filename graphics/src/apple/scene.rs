@@ -896,6 +896,7 @@ impl Scene {
                 eprintln!("Scene initialization failed, rebuilding shadows");
             }
         }
+        super::rt240::clear(); // Never include shader warmup in actual frame totals.
         self.encode_snapshot(d, cmd, t, v, session, true);
     }
 

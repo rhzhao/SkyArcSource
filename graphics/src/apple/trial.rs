@@ -44,6 +44,7 @@ struct Row {
 pub(super) struct Trial {
     pub photos: bool,
     nora: Option<u8>,
+    fixed240: bool,
     nora_throttle: f64,
     pub nora_stats: (u32, u64, bool),
     pub sample218: super::lab218::Stats,
@@ -85,7 +86,7 @@ impl Trial {
         };
         let mode = arg("--duo")?;
         let airframe = mode == "airframe" && cfg!(any());
-        let nora = if matches!(mode, "nora" | "nora-photos" | "nora-stages") {
+        let nora = if matches!(mode, "nora" | "nora-photos" | "nora-stages" | "nora-fixed") {
             if args.iter().any(|a| matches!(a.as_str(), "--only-shot" | "--photo-weather" | "--mist-test" | "--full-mirror")) {
                 return None;
             }
@@ -156,6 +157,7 @@ impl Trial {
             airframe,
             photo_weather,
             nora,
+            fixed240:mode=="nora-fixed",
             nora_throttle: 0.,
             nora_stats: (0, 0, false),
             sample218: Default::default(),
@@ -236,7 +238,7 @@ impl Trial {
             self.epoch = Some(now);
         }
         self.period = period;
-        self.local = if self.frames.is_empty() || self.photos || self.diagnostic {
+        self.local = if self.frames.is_empty() || self.photos || self.diagnostic || self.fixed240 {
             // Keep exact frame boundaries shared with the offline 30 Hz replay.
             nora::frame_time(self.frames.len())
         } else {

@@ -16,7 +16,7 @@ fn parse(args:&[String], trial:bool)->Option<Config>{
         args.get(i+1).map(String::as_str)
     };
     let mode=value("--duo")?;
-    if !matches!(mode,"nora"|"nora-photos"|"nora-stages"|"timing"|"photos"|"stages"){return None}
+    if !matches!(mode,"nora"|"nora-fixed"|"nora-photos"|"nora-stages"|"timing"|"photos"|"stages"){return None}
     let arm=match value("--arm240")? {"A"=>Arm::A,"S"=>Arm::S,"M"=>Arm::M,"SM"=>Arm::SM,"SR"=>Arm::SR,_=>return None};
     let route=match value("--route240")? {"0"=>0,"1"=>1,"2"=>2,"3"=>3,_=>return None};
     if route!=0 && !mode.starts_with("nora"){return None}
@@ -76,5 +76,6 @@ mod tests {
         assert_eq!(get(s,true).unwrap().arm,Arm::SM);
         assert_eq!(get("--duo nora-photos --arm240 SR --route240 0 --burst240 8",true).unwrap().burst,8);
     }
+    #[test]fn grid(){assert!(get("--duo nora-fixed --arm240 S --route240 1",true).is_some());}
     #[test]fn frame_isolated(){clear();redrawn();reflect(123,34);reflect(20,12);main_pass(1);let f=sample();assert_eq!((f.redraw,f.reflected,f.skipped,f.main),(1,143,46,1));clear();assert_eq!(sample().reflected,0);}
 }

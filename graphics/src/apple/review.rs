@@ -808,3 +808,67 @@ include!("review_conditions.rs");
 include!("../../../bench/render024/roll_review.rs");
 
 include!("../../../bench/render024/edges.rs");
+
+// Mac-only preflight in the test crate. All scene encoders are shared with the app.
+#[test]
+#[ignore = "Arc07 fixed camera time grid, real Metal, no display or UI"]
+fn lab240(){
+    use super::{rt240,route::{nora,stress240}};
+    use std::{env,io::Write};
+    let read=|k:&str|env::var(k).unwrap();
+    let id=read("L_ROUTE").parse::<u8>().unwrap();
+    let period=read("L_PERIOD").parse::<u8>().unwrap();
+    let arm=read("L_ARM");
+    let step=read("L_STEP").parse::<usize>().unwrap();
+    let burst=read("L_BURST").parse::<usize>().unwrap();
+    let folder=std::path::PathBuf::from(read("L_PATH"));
+    let args=vec!["--duo".to_string(),"nora-fixed".into(),"--arm240".into(),arm.clone(),"--route240".into(),id.to_string()];
+    rt240::init(&args,true);
+    assert_eq!(rt240::route(),id);
+    assert_eq!(stress240::selected(),id);
+    let mut file=std::io::BufWriter::new(std::fs::File::create(folder.join("rows.csv")).unwrap());
+    writeln!(file,"frame,marker,t,period,arm,route,x,y,z,cx,cy,cz,cpu_ms,gpu_ms,bytes,redraw,before,skipped,main,uploaded,traffic").unwrap();
+    objc::rc::autoreleasepool(||{
+        let d=Device::system_default().unwrap();
+        let q=d.new_command_queue();
+        let mut scene=Scene::build(&d,&q,Default::default()).unwrap();
+        assert!(scene.supports_rt());
+        let t=Targets::new(&d,[1536,1081]).unwrap();
+        let mut s=Session::new(10,true);
+        for n in 0..690usize {
+            let hit=nora::PHOTOS.iter().any(|&f|n.wrapping_sub(60+f)<burst);
+            if n%step!=0 && !hit {continue;}
+            objc::rc::autoreleasepool(||{
+                let time=nora::frame_time(n);
+                let p=nora::fly(&mut s,time);
+                let pose=s.sample();
+                assert!(!pose.arc49);
+                let (eye,vp)=nora::camera(p,2853./2007.);
+                let v=View{eye,vp,pose,camera:0,period,quality:1,preview:false,map:false,rays:true};
+                let k=nora::marker(time);
+                let [x,y,z]=v.pose.p.to_array();
+                let [cx,cy,cz]=(v.pose.p+v.eye).to_array();
+                rt240::clear();
+                let start=Instant::now();
+                let cmd=q.new_command_buffer();
+                scene.encode(&d,cmd,&t,&v,Some(&s),burst>0 || n==0);
+                let cpu=start.elapsed().as_secs_f64()*1000.;
+                let data=rt240::sample();
+                assert_eq!(data.arm,arm);
+                let picture=hit.then(||SampledFrame::take(&d,cmd,&t,&folder,k as u32,n as u32+1));
+                cmd.commit();cmd.wait_until_completed();
+                assert_eq!(cmd.status(),MTLCommandBufferStatus::Completed);
+                let (a,b):(f64,f64)=unsafe{(msg_send![cmd,GPUStartTime],msg_send![cmd,GPUEndTime])};
+                assert!(b>a&&a>0.);
+                if let Some(im)=picture{im.save();}
+                let (count,bytes)=scene.uploaded();
+                writeln!(file,"{n},{k},{time:.6},{period},{arm},{id},{x},{y},{z},{cx},{cy},{cz},{cpu:.5},{:.5},{},{},{},{},{},{count},{bytes}",
+                    (b-a)*1000.,d.current_allocated_size(),data.redraw,data.reflected,data.skipped,data.main).unwrap();
+            });
+        }
+    });
+    file.flush().unwrap();
+    rt240::stop();
+    assert!(!rt240::mirror()&&!rt240::shadow()&&rt240::route()==0);
+    eprintln!("Lab240 done Arc07 {arm} {id} {period}");
+}
