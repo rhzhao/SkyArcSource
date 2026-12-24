@@ -30,12 +30,12 @@ pub struct Stream {
 fn bytes(g: &Geometry) -> u64 {
     g.i.size() + g.v.size() + (g.stems.len() * 16) as u64
 }
-// Budget charge of a mesh. Matches Geometry::page index width and 4-byte alignment.
+// Budget charge of a mesh. Shares Geometry::small_indices and 4-byte alignment with Geometry::page.
 fn charge(m: &Mesh) -> u64 {
     if m.indices.is_empty() {
         return 0;
     }
-    let width = if m.vertices.len() < 65536 { 2 } else { 4 };
+    let width = if Geometry::small_indices(m) { 2 } else { 4 };
     (m.vertices.len().saturating_sub(m.glass_start as usize) * 16
         + m.vertices.len() * std::mem::size_of::<world::Vertex>()
         + (m.indices.len() * width).next_multiple_of(4)) as u64

@@ -1,4 +1,5 @@
-//! Unit tests for stream5 (drop unreferenced ground vertices only, never merge).
+//! Unit tests for stream6 (drop unreferenced ground vertices only, never merge,
+//! unified `Geometry::small_indices` predicate across charging and upload).
 //! CPU only, except the ignored tests that say they need a device.
 use super::*;
 use crate::period::TimeOfDay;
@@ -10,6 +11,7 @@ struct Survey {
     cut: u32,
     casters: std::ops::Range<u32>,
     stems: Vec<[f32; 4]>,
+    small: bool,
 }
 
 fn copy(m: &Mesh) -> Survey {
@@ -20,11 +22,24 @@ fn copy(m: &Mesh) -> Survey {
         cut: m.cut,
         casters: m.casters.clone(),
         stems: super::super::crowns::stems(m).to_vec(),
+        small: Geometry::small_indices(m),
     }
 }
 
+/// Dev235 baseline budget formula (`<= 65536` for 16-bit indices) for parity checks.
+fn legacy_charge(m: &Mesh) -> u64 {
+    if m.indices.is_empty() {
+        return 0;
+    }
+    let width = if m.vertices.len() <= 65536 { 2 } else { 4 };
+    (m.vertices.len().saturating_sub(m.glass_start as usize) * 16
+        + m.vertices.len() * std::mem::size_of::<world::Vertex>()
+        + (m.indices.len() * width).next_multiple_of(4)) as u64
+}
+
 // Same triangles in the same order, bit for bit, strict non-merging monotonic
-// vertex mapping, identical tree tail and crown stems, and no 0xFFFF in u16.
+// vertex mapping, identical tree tail and crown stems, monotonic index width,
+// and no 0xFFFF (65535) in any 16-bit index buffer.
 fn check(old: &Survey, new: &Mesh) {
     let ground = new.glass_start as usize;
     assert_eq!((old.cut, &old.casters), (new.cut, &new.casters));
@@ -44,15 +59,16 @@ fn check(old: &Survey, new: &Mesh) {
         }
     }
     // Never merged and survey order preserved: distinct used old indices map
-    // strictly monotonically to 0..ground.
+    // strictly monotonically to 0..ground, and every mapped index is <= its old index.
     let mut prev = None;
     let mut distinct = 0u32;
-    for &mapped in &map {
+    for (old_i, &mapped) in map.iter().enumerate() {
         if mapped != u32::MAX {
             if let Some(p) = prev {
                 assert!(mapped > p, "merged or reordered: {p} -> {mapped}");
             }
             assert_eq!(mapped, distinct);
+            assert!((mapped as usize) <= old_i);
             prev = Some(mapped);
             distinct += 1;
         }
@@ -70,7 +86,13 @@ fn check(old: &Survey, new: &Mesh) {
     for (a, b) in old.stems.iter().zip(stems.iter()) {
         assert_eq!(bytemuck::bytes_of(a), bytemuck::bytes_of(b));
     }
-    assert!(new.vertices.len() > 65535 || new.indices.iter().all(|&i| i < 65535));
+    let small_after = Geometry::small_indices(new);
+    if old.small {
+        assert!(small_after, "index width must never widen after drop_unused");
+    }
+    if small_after {
+        assert!(new.indices.iter().all(|&i| i < 65535));
+    }
 }
 
 fn vertex(x: f32, shade: f32) -> world::Vertex {
@@ -102,6 +124,7 @@ fn tiles_drop_unused_without_merging_and_keep_trees() {
         let old = copy(&source);
         let (cost, new) = near_tile(id, bake, Some(127), &mut remap);
         assert_eq!(cost, charge(&source));
+        assert_eq!(cost, legacy_charge(&source));
         assert!(charge(&new) <= cost);
         check(&old, &new);
         let clean = near_tile(id, bake, Some(127), &mut Vec::new()).1;
@@ -186,41 +209,130 @@ fn plain_tiles_and_empty_tiles_skip_remap() {
     check(&old, &part);
 }
 
-// Around 65535 (Metal u16 restart marker) and odd index counts (4-byte buffer alignment).
+// Boundary & budget regression test for V = 65535 / 65536 (including 65535 ground + 1 tree),
+// Metal 0xFFFF restart negative control, and odd u16 index 4-byte alignment.
 #[test]
-fn tiles_near_restart_marker_and_odd_alignment() {
+fn boundary_65535_65536_budget_and_odd_alignment() {
     assert_eq!(std::mem::size_of::<world::Vertex>() % 4, 0);
     let stride = std::mem::size_of::<world::Vertex>();
     let mut remap = Vec::new();
-    for (kept, trees, width) in [
+
+    // 1. Astra counterexample: 65535 ground + 1 tree, indices [0, 1, 2] -> V = 65536,
+    //    vertex 65535 is a tree (unreferenced by indices). Must stay U16 and match Dev235 budget.
+    let mut verts: Vec<_> = (0..65535).map(|k| vertex(k as f32 / 64., 0.)).collect();
+    verts.push(tree(1.));
+    let mut m = mesh(verts, vec![0, 1, 2], 65535);
+    let old = copy(&m);
+    assert!(Geometry::small_indices(&m));
+    let cost = charge(&m);
+    assert_eq!(cost, legacy_charge(&m));
+    assert_eq!(cost, 65536 * stride as u64 + 16 + 8);
+    // Exact remaining budget == 2_883_608 B: plan() admits identically to Dev235.
+    let mut costs = [None; TILE_COUNT];
+    costs[0] = Some(LIMIT - cost);
+    costs[1] = Some(cost);
+    let mut wanted = vec![(0, 1.), (1, 2.)];
+    plan(&mut wanted, &costs, LIMIT);
+    assert_eq!(wanted, [(0, 1.), (1, 2.)]);
+    drop_unused(&mut m, &mut remap);
+    assert_eq!((m.glass_start, m.vertices.len(), m.indices.as_slice()), (3, 4, &[0, 1, 2][..]));
+    assert!(Geometry::small_indices(&m));
+    assert_eq!(charge(&m), 4 * stride as u64 + 16 + 8);
+    check(&old, &m);
+
+    // 2. V = 65536 ground only, index 65535 UNREFERENCED -> stays U16, matches Dev235 budget.
+    let mut m_unref = mesh((0..65536).map(|k| vertex(k as f32 / 64., 0.)).collect(), vec![0, 1, 2], 65536);
+    assert!(Geometry::small_indices(&m_unref));
+    assert_eq!(charge(&m_unref), legacy_charge(&m_unref));
+    let old_u = copy(&m_unref);
+    drop_unused(&mut m_unref, &mut remap);
+    assert_eq!((m_unref.glass_start, m_unref.vertices.len()), (3, 3));
+    check(&old_u, &m_unref);
+
+    // 3. Negative control: V = 65536 ground, index 65535 REFERENCED -> conservative U32!
+    let mut m_ref = mesh((0..65536).map(|k| vertex(k as f32 / 64., 0.)).collect(), vec![0, 1, 65535], 65536);
+    assert!(!Geometry::small_indices(&m_ref));
+    let ref_cost = charge(&m_ref);
+    let ref_legacy = legacy_charge(&m_ref);
+    assert_eq!(ref_cost, ref_legacy + 4);
+    // Remaining budget equal to legacy U16 (undercharged for U32) must reject; exact U32 admits.
+    let mut costs_neg = [None; TILE_COUNT];
+    costs_neg[0] = Some(LIMIT - ref_legacy);
+    costs_neg[1] = Some(ref_cost);
+    let mut wanted_neg = vec![(0, 1.), (1, 2.)];
+    plan(&mut wanted_neg, &costs_neg, LIMIT);
+    assert_eq!(wanted_neg, [(0, 1.)]);
+    let old_r = copy(&m_ref);
+    drop_unused(&mut m_ref, &mut remap);
+    assert_eq!((m_ref.glass_start, m_ref.indices.as_slice()), (3, &[0, 1, 2][..]));
+    assert!(Geometry::small_indices(&m_ref));
+    assert!(charge(&m_ref) <= ref_cost);
+    check(&old_r, &m_ref);
+
+    // 4. Negative control: V = 65536 with ALL 0..65536 referenced stays U32 before & after.
+    let mut m_all = mesh(
+        (0..65536).map(|k| vertex(k as f32 / 64., 0.)).collect(),
+        (0..65536).collect(),
+        65536,
+    );
+    let old_all = copy(&m_all);
+    let cost_all = charge(&m_all);
+    assert!(!Geometry::small_indices(&m_all));
+    drop_unused(&mut m_all, &mut remap);
+    assert!(!Geometry::small_indices(&m_all));
+    assert_eq!((m_all.glass_start, charge(&m_all)), (65536, cost_all));
+    check(&old_all, &m_all);
+
+    // 5. Full boundary sweep (odd alignment + crossing 65536 downward into safe U16).
+    for (kept, trees, want_after_w) in [
         (3usize, 1usize, 2usize),
         (9, 0, 2),
         (65534, 1, 2),
         (65535, 0, 2),
-        (65535, 1, 4),
-        (65536, 0, 4),
+        (65535, 1, 2), // post-drop V = 65536, all ground indices < 65535 -> U16!
+        (65536, 0, 4), // post-drop V = 65536, index 65535 used -> U32!
         (65537, 0, 4),
     ] {
         let ground = kept + 9;
         let mut all: Vec<_> = (0..ground).map(|k| vertex(k as f32 / 64., 0.)).collect();
         all.extend((0..trees).map(|k| tree(k as f32)));
-        let mut m = mesh(all, (0..kept as u32).collect(), ground);
-        let old = copy(&m);
-        let before_cost = charge(&m);
-        drop_unused(&mut m, &mut remap);
-        assert_eq!((m.glass_start as usize, m.vertices.len()), (kept, kept + trees));
-        check(&old, &m);
-        let size = trees * 16 + (kept + trees) * stride + (kept * width).next_multiple_of(4);
-        assert_eq!(charge(&m), size as u64, "{kept} {trees}");
-        assert!(charge(&m) <= before_cost);
+        let mut t = mesh(all, (0..kept as u32).collect(), ground);
+        let old_t = copy(&t);
+        let before_cost = charge(&t);
+        drop_unused(&mut t, &mut remap);
+        assert_eq!((t.glass_start as usize, t.vertices.len()), (kept, kept + trees));
+        check(&old_t, &t);
+        let want_size = trees * 16 + (kept + trees) * stride + (kept * want_after_w).next_multiple_of(4);
+        assert_eq!(Geometry::small_indices(&t), want_after_w == 2, "{kept} {trees}");
+        assert_eq!(charge(&t), want_size as u64, "{kept} {trees}");
+        assert!(charge(&t) <= before_cost);
     }
+}
+
+// Cross-path negative control: `Geometry::small_indices` works on non-streamed mesh layouts
+// (city/survey where `glass_start == 0`, aircraft where `glass_start` is an index offset).
+#[test]
+fn non_streamed_mesh_predicate_cross_path() {
+    let make = |vlen: usize, glass_start: u32, indices: Vec<u32>| {
+        let mut m = Mesh::default();
+        m.vertices = (0..vlen).map(|k| vertex(k as f32 / 64., 0.)).collect();
+        m.indices = indices;
+        m.glass_start = glass_start;
+        m
+    };
+    assert!(Geometry::small_indices(&make(65535, 0, vec![0, 1, 65534])));
+    assert!(Geometry::small_indices(&make(65536, 0, vec![0, 1, 2])));
+    assert!(Geometry::small_indices(&make(65536, 3, vec![0, 1, 2])));
+    assert!(!Geometry::small_indices(&make(65536, 0, vec![0, 1, 65535])));
+    assert!(!Geometry::small_indices(&make(65536, 3, vec![0, 1, 65535])));
+    assert!(!Geometry::small_indices(&make(65537, 0, vec![0, 1, 2])));
 }
 
 // cargo test --release -- --ignored needs_a_device. Draws nothing.
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "needs a GPU device"]
-fn eviction_returns_the_residents_own_charge_needs_a_device() {
+fn eviction_and_boundary_admission_needs_a_device() {
     let gpu = pollster::block_on(super::super::Gpu::open(None, [64, 64]));
     let d = &gpu.device;
     let tile = || mesh((0..3).map(|k| vertex(k as f32, 0.)).collect(), vec![0, 1, 2], 3);
@@ -235,23 +347,74 @@ fn eviction_returns_the_residents_own_charge_needs_a_device() {
     assert_eq!((s.active.len(), s.charged, s.costs[3]), (2, 1600, Some(5000)));
     s.advance(d, &[], Vec3::ZERO, Vec3::ZERO, false);
     assert_eq!((s.active.len(), s.charged, s.bytes), (0, 0, 0));
+
+    // Boundary admission on real Stream + Device: 65535 ground + 1 tree admits at exact Dev235 budget.
+    let mut verts: Vec<_> = (0..65535).map(|k| vertex(k as f32 / 64., 0.)).collect();
+    verts.push(tree(1.));
+    let mut m = mesh(verts, vec![0, 1, 2], 65535);
+    let cost = charge(&m);
+    assert_eq!(cost, 2_883_608);
+    drop_unused(&mut m, &mut Vec::new());
+    s.upload(d, 10, LIMIT - cost, tile());
+    let base_bytes = s.bytes;
+    s.upload(d, 11, cost, m);
+    assert_eq!((s.active.len(), s.charged), (2, LIMIT));
+    assert_eq!(s.active[&11].index_format, w::IndexFormat::Uint16);
+    assert_eq!(s.active[&11].charge, cost);
+    assert_eq!(s.bytes - base_bytes, 200);
+    s.advance(d, &[], Vec3::ZERO, Vec3::ZERO, false);
+    assert_eq!((s.active.len(), s.charged, s.bytes), (0, 0, 0));
+
+    // Negative control: V = 65536 referencing 65535 cannot be admitted on undercharged legacy budget.
+    let m_ref = mesh((0..65536).map(|k| vertex(k as f32 / 64., 0.)).collect(), vec![0, 1, 65535], 65536);
+    let ref_cost = charge(&m_ref);
+    let ref_legacy = legacy_charge(&m_ref);
+    assert_eq!(ref_cost, ref_legacy + 4);
+    s.upload(d, 20, LIMIT - ref_legacy, tile());
+    s.upload(d, 21, ref_cost, m_ref);
+    assert_eq!((s.active.len(), s.charged), (1, LIMIT - ref_legacy));
+    assert!(!s.active.contains_key(&21));
+    s.advance(d, &[], Vec3::ZERO, Vec3::ZERO, false);
+    assert_eq!((s.active.len(), s.charged, s.bytes), (0, 0, 0));
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "needs a GPU device"]
-fn index_65535_and_odd_alignment_match_gpu_buffers_needs_a_device() {
+fn index_width_and_cross_path_gpu_buffers_needs_a_device() {
     let gpu = pollster::block_on(super::super::Gpu::open(None, [64, 64]));
-    for (count, format) in [
-        (3u32, w::IndexFormat::Uint16),
-        (65535, w::IndexFormat::Uint16),
-        (65536, w::IndexFormat::Uint32),
+    // Streamed terrain / standard 44 B vertex path.
+    for (ground, trees, indices, format) in [
+        (3usize, 0usize, vec![0, 1, 2], w::IndexFormat::Uint16),
+        (65535, 0, vec![0, 1, 65534], w::IndexFormat::Uint16),
+        (65535, 1, vec![0, 1, 2], w::IndexFormat::Uint16),
+        (65536, 0, vec![0, 1, 2], w::IndexFormat::Uint16),
+        (65536, 0, vec![0, 1, 65535], w::IndexFormat::Uint32),
+        (65537, 0, vec![0, 1, 2], w::IndexFormat::Uint32),
     ] {
-        let all = (0..count).map(|k| vertex(k as f32, 0.)).collect();
-        let m = mesh(all, vec![0, 1, count - 1], count as usize);
+        let mut all: Vec<_> = (0..ground).map(|k| vertex(k as f32 / 64., 0.)).collect();
+        all.extend((0..trees).map(|k| tree(k as f32)));
+        let m = mesh(all, indices, ground);
         let cost = charge(&m);
         let g = Geometry::upload(&gpu.device, m);
-        assert_eq!((g.index_format, bytes(&g), g.charge), (format, cost, 0));
+        assert_eq!((g.index_format, bytes(&g), g.charge), (format, cost, 0), "{ground} {trees}");
+    }
+
+    // Non-streamed survey cross-path (28 B SurveyVertex via non-empty `tiles`).
+    let survey_stride = crate::world::survey::SURVEY_STRIDE;
+    for (indices, format, idx_bytes) in [
+        (vec![0, 1, 2], w::IndexFormat::Uint16, 8u64),
+        (vec![0, 1, 65535], w::IndexFormat::Uint32, 12u64),
+    ] {
+        let mut m = Mesh::default();
+        m.vertices = (0..65536).map(|k| vertex(k as f32 / 64., 0.)).collect();
+        m.indices = indices;
+        m.tiles.push(Tile { center: Vec3::ZERO, radius: 1., reach: f32::INFINITY, id: 0, far: 0..3 });
+        let g = Geometry::upload(&gpu.device, m);
+        assert_eq!(g.index_format, format);
+        assert_eq!(g.v.size(), 65536 * survey_stride);
+        assert_eq!(g.i.size(), idx_bytes);
+        assert_eq!(g.charge, 0);
     }
 }
 
@@ -275,15 +438,22 @@ fn every_survey_tile_drops_unused_only_without_merging() {
                             if m.indices.is_empty() {
                                 let (before_v, before_g) = (m.vertices.len(), m.glass_start);
                                 drop_unused(&mut m, &mut remap);
-                                assert_eq!((m.vertices.len(), m.glass_start, charge(&m)), (before_v, before_g, 0));
+                                assert_eq!(
+                                    (m.vertices.len(), m.glass_start, charge(&m), legacy_charge(&m)),
+                                    (before_v, before_g, 0, 0)
+                                );
                                 continue;
                             }
-                            let (old, cost) = (copy(&m), charge(&m));
+                            let (old, cost, old_cost) = (copy(&m), charge(&m), legacy_charge(&m));
+                            let at_65536_before = m.vertices.len() == 65536;
                             let start = std::time::Instant::now();
                             drop_unused(&mut m, &mut remap);
                             let spent = start.elapsed().as_micros();
                             check(&old, &m);
+                            assert_eq!(cost, old_cost, "tile {id} charge differed from Dev235");
                             assert!(charge(&m) <= cost);
+                            let narrowed = !old.small && Geometry::small_indices(&m);
+                            let at_65536 = at_65536_before || m.vertices.len() == 65536;
                             rows.push((
                                 id,
                                 old.ground,
@@ -293,7 +463,9 @@ fn every_survey_tile_drops_unused_only_without_merging() {
                                 charge(&m),
                                 made,
                                 spent,
-                                old.vertices.len() == 65536,
+                                cost != old_cost,
+                                at_65536,
+                                narrowed,
                             ));
                         }
                         rows
@@ -303,12 +475,15 @@ fn every_survey_tile_drops_unused_only_without_merging() {
             jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
         });
         rows.sort_unstable();
+        let diff_charge = rows.iter().filter(|r| r.8).count();
+        let at_65536 = rows.iter().filter(|r| r.9).count();
+        let u32_to_u16: Vec<_> = rows.iter().filter(|r| r.10).map(|r| r.0).collect();
+        assert_eq!(diff_charge, 0);
         println!(
-            "atlas {atlas:?}, tiles whose charge differs from Dev235: {}",
-            rows.iter().filter(|r| r.8).count()
+            "atlas {atlas:?}, tiles whose charge differs from Dev235: {diff_charge}, at_65536: {at_65536}, u32_to_u16: {u32_to_u16:?}"
         );
         println!("id,ground_before,ground_after,vertices_after,bytes_before,bytes_after,make_us,drop_us");
-        for (id, a, b, all, before, after, made, spent, _) in &rows {
+        for (id, a, b, all, before, after, made, spent, _, _, _) in &rows {
             println!("{id},{a},{b},{all},{before},{after},{made},{spent}");
         }
         assert!(rows.len() > 1000);

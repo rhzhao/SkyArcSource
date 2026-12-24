@@ -451,8 +451,7 @@ impl Geometry {
             array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX)
         };
         let stems = crowns::stems(&m);
-        // Index 65535 is Metal's 16-bit restart marker.
-        let small = m.vertices.len() < 65536;
+        let small = Self::small_indices(&m);
         drop(m.vertices);
         let (i, index_format) = if small {
             (
@@ -481,6 +480,11 @@ impl Geometry {
             tiles: m.tiles,
             scenery: m.scenery,
         }
+    }
+    /// Matches Dev235 `<= 65536` except when index 65535 (Metal's u16 restart marker) is used.
+    fn small_indices(m: &Mesh) -> bool {
+        m.vertices.len() < 65536
+            || (m.vertices.len() == 65536 && m.indices.iter().all(|&i| i < 65535))
     }
     fn bind(&self, p: &mut w::RenderPass) {
         p.set_vertex_buffer(0, self.v.slice(..));
