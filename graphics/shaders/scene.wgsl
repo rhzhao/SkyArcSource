@@ -195,7 +195,7 @@ fn gradient(u:vec2f)->vec2f{
  c=mix(c,vec3f(.784,.895,.859),foam);
  let vis=mix(.64,1.,shadow(s.p,.00018));
  let uv=s.clip.xy/g.size.xy;
- let warp=vec2f(dot(chop,vec2f(g.vp[0].x,g.vp[2].x)),dot(chop,vec2f(g.vp[0].z,g.vp[2].z)));
+ let warp=vec2f(dot(chop,vec2f(g.vp[0].x,g.vp[2].x)),dot(chop,vec2f(g.vp[0].y,g.vp[2].y)));
  let lookup=clamp(uv+warp*vec2f(.079,.134)+vec2f(0.,s.local.z*.009),vec2f(.002),vec2f(.998));
  let mirror=textureSampleLevel(reflected,repeat_samp,lookup,0.).rgb;
  let smudge=vec2f(.0005,.0018+.0017*broad);

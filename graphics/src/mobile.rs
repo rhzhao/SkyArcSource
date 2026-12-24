@@ -1,4 +1,7 @@
-//! Main-thread bridge for the two SwiftUI hosts. No independent simulation.
+//! Each game owns its state on one serial executor. UIKit uses the main
+//! thread. Compositor Services owns a separate render thread and queue.
+#[cfg(target_os = "visionos")]
+mod immersive;
 use crate::{
     gpu::{Gpu, Renderer, Settings},
     session::{Session, DEMOS},
@@ -11,6 +14,7 @@ use std::{
 };
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct ArcInput {
     width: u32,
     height: u32,
@@ -61,6 +65,35 @@ impl Game {
             self.renderer.resize(&self.gpu, dim);
             self.size = dim;
         }
+        let frame = match self.gpu.surface.as_ref().unwrap().get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.gpu.resize(dim);
+                return ArcInfo {
+                    status: 2,
+                    ..Default::default()
+                };
+            }
+            Err(wgpu::SurfaceError::Timeout) => {
+                return ArcInfo {
+                    status: 2,
+                    ..Default::default()
+                }
+            }
+            Err(_) => return ArcInfo::default(),
+        };
+        self.advance(i, false);
+        let s = &self.session;
+        let o = &self.opt;
+        let view = frame.texture.create_view(&Default::default());
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        self.renderer
+            .draw(&self.gpu, &mut encoder, &view, s, *o, None);
+        self.gpu.queue.submit(Some(encoder.finish()));
+        frame.present();
+        self.info()
+    }
+    fn advance(&mut self, i: ArcInput, immersive: bool) {
         let key = |k: u32| i.flags & k != 0;
         let s = &mut self.session;
         let o = &mut self.opt;
@@ -131,23 +164,9 @@ impl Game {
             s.control(Event::None);
             s.throttle_target = Some((i.throttle as f64).clamp(0., 1.2));
         }
-        let frame = match self.gpu.surface.as_ref().unwrap().get_current_texture() {
-            Ok(frame) => frame,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                self.gpu.resize(dim);
-                return ArcInfo {
-                    status: 2,
-                    ..Default::default()
-                };
-            }
-            Err(wgpu::SurfaceError::Timeout) => {
-                return ArcInfo {
-                    status: 2,
-                    ..Default::default()
-                }
-            }
-            Err(_) => return ArcInfo::default(),
-        };
+        if immersive {
+            o.camera = 7;
+        }
         s.update(
             Duration::from_secs_f32(i.dt.max(0.)),
             PilotInput {
@@ -157,12 +176,10 @@ impl Game {
                 ..Default::default()
             },
         );
-        let view = frame.texture.create_view(&Default::default());
-        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        self.renderer
-            .draw(&self.gpu, &mut encoder, &view, s, *o, None);
-        self.gpu.queue.submit(Some(encoder.finish()));
-        frame.present();
+    }
+    fn info(&self) -> ArcInfo {
+        let s = &self.session;
+        let o = &self.opt;
         let f = s.cur();
         ArcInfo {
             status: 1,

@@ -12,3 +12,16 @@ typedef struct {
 void *arcgame_open(void *metalLayer, uint32_t width, uint32_t height);
 ArcInfo arcgame_draw(void *handle, ArcInput input);
 void arcgame_close(void *handle);
+
+#include <TargetConditionals.h>
+#if TARGET_OS_VISION
+uint32_t arcvr_action(float ox,float oy,float oz,float dx,float dy,float dz);
+// Only used by visionOS. Serial calls. Borrowed Metal textures remain owned
+// by this handle and are only sampled on the command queue passed at open.
+typedef struct { void *color, *depth; } LayerTextures;
+void *arcvr_open(void *queue, uint32_t width,uint32_t height);
+// views is seatFromHead followed by (headFromEye, projection) for each eye.
+// These are column-major float4x4 matrices. out has count writable slots.
+ArcInfo arcvr_render(void *handle, ArcInput input, const void *views, uint32_t count, uint32_t advance, LayerTextures *out);
+void arcvr_close(void *handle);
+#endif

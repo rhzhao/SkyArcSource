@@ -96,7 +96,10 @@ fn display(u:vec2f,id:f32)->vec3f{
     c+=white*label4(u-vec2f(-.64,.846),vec4u(72u,68u,71u,32u));
     c+=cyan*readout((u-vec2f(0.,.864))/.135,g.panel.y,3);
     c+=select(amber,mint,g.controls.w<.01||g.controls.w>.99)*label4(u-vec2f(.728,.85),select(vec4u(32u,85u,80u,32u),vec4u(32u,68u,78u,32u),g.controls.w>.5));
-    c+=white*label4(u-vec2f(-.64,-.84),vec4u(65u,71u,76u,32u));
+    let state=select(vec4u(65u,85u,84u,79u),vec4u(76u,73u,86u,69u),g.size.z>.5);
+    let word=select(select(state,vec4u(80u,65u,85u,83u),g.size.w>.5),vec4u(69u,78u,68u,32u),g.size.w>1.5);
+    c+=select(cyan,amber,g.size.w>.5)*label4((u-vec2f(-.674,-.842))/.94,word);
+    c+=white*label4((u-vec2f(-.112,-.84))/.94,vec4u(65u,71u,76u,32u));
     c+=mint*readout((u-vec2f(.42,-.842))/.132,g.flight.y,4);
     c+=mint*label4(u-vec2f(.923,-.85),vec4u(77u,32u,32u,32u));
  } else if id==12. {
@@ -155,6 +158,25 @@ fn display(u:vec2f,id:f32)->vec3f{
  }
  return c+cyan*(1.-smoothstep(.004,.019,abs(box-.982)))*.28;
 }
+// Project incident sunlight onto the two curved canopy frames, then the
+// glare shield. Work in seat metres so banking moves the penumbra over the
+// panels, independent of head tracking or which eye is being shaded.
+fn deck_light(p:vec3f)->f32{
+ let sun=(transpose(g.body)*vec4f(g.sun.xyz,0.)).xyz;
+ let q=p.xy+vec2f(0.,.14);
+ let a=dot(sun.xy,sun.xy);
+ let h=dot(q,sun.xy);
+ let t=(-h+sqrt(max(0.,h*h-a*(dot(q,q)-.615*.615))))/max(.00001,a);
+ let hit=p+t*sun;
+ let hoop=hit.z-(hit.y+.14)*.415;
+ let soft=.008+.014*t;
+ let rim=smoothstep(.016,.03+soft,abs(hoop+.64))*smoothstep(.021,.037+soft,abs(hoop-.24));
+ let vis=smoothstep(-.116,-.069,hit.y)*smoothstep(.569,.62,length(hit.xy+vec2f(0.,.14)));
+ let k=(-.092-p.y)/max(.001,sun.y);
+ let hood=abs(p.xz+sun.xz*k-vec2f(0.,-.774))-vec2f(.613,.155);
+ let mask=select(1.,smoothstep(-.012,.009,max(hood.x,hood.y)),k>0. && sun.y>.001);
+ return .19+.81*vis*rim*mask;
+}
 @fragment fn deck_fs(s:Surface)->@location(0) vec4f{
  let id=s.part;
  let p=s.local;
@@ -167,7 +189,8 @@ fn display(u:vec2f,id:f32)->vec3f{
     let bezel=smoothstep(.82,1.,max(abs(u.x),abs(u.y)));
     let coat=(.12+bezel)*(.06+.84*pow(1.-sat(dot(n,eye)),3.));
     let sky=min(skyBase(reflect(-eye,n)),vec3f(1.));
-    return tonemap(display(u,id)*1.25*g.page.w+coat*sky*.62);
+    let screen=display(u,id);
+    return tonemap(screen*1.25*g.page.w+coat*sky*.62);
  }
  if id==15.{return tonemap(s.paint.rgb*1.53*g.page.w);}
  if id>=19.&&id<=21.{
@@ -186,13 +209,14 @@ fn display(u:vec2f,id:f32)->vec3f{
  let metal=1.-smoothstep(.27,.55,rough);
  let fibre=.91+.17*noise(brush*422.)+weave*threads*.185*grain;
  let linear=1.+grain*.23*metal*(noise(brush*vec2f(23.,700.))-.5);
- let sun=sat(dot(n,g.sun.xyz));
+ let reach=deck_light(p);
+ let sun=sat(dot(n,g.sun.xyz))*reach;
  let rim=pow(1.-sat(dot(n,eye)),3.);
  let environment=reflect(-eye,n);
  let light=skyBase(environment);
  let lacquer=metal*(.26+.74*rim);
  var c=s.paint.rgb*fibre*linear*(vec3f(.185,.242,.303)*(.74+.76*top)+sunColor()*(.4+.54*top)*sun);
- c+=vec3f(.027,.043,.054)*rim+sunColor()*pow(glint,mix(36.,192.,metal))*(.038+.29*metal);
+ c+=vec3f(.027,.043,.054)*rim+sunColor()*reach*pow(glint,mix(36.,192.,metal))*(.038+.29*metal);
  c+=min(light,vec3f(1.4))*(lacquer*.37+.009*weave)*(1.-.76*rough);
  c+=vec3f(.012,.031,.027)*g.page.w*sat(1.-abs(p.z+.56)*5.)*sat(-p.y*4.);
  return tonemap(c);
@@ -207,20 +231,86 @@ fn display(u:vec2f,id:f32)->vec3f{
  // ray in seat space, so a translated head moves the frame, not the symbols.
  let ray=(transpose(g.body)*vec4f(s.p-g.eye.xyz,0.)).xyz;
  let plane=ray.xy*(.767/max(.0001,-ray.z));
- let q=(plane-vec2f(0.,.012))/vec2f(.158,.106);
- let rung=rotate(q,-g.flight.z)+vec2f(0.,g.flight.w*6.);
- let stripe=abs(fract(rung.y*1.87+.5)-.5);
- let bars=select(0.,.74,abs(rung.x)>.114&&abs(rung.x)<.29&&stripe<.017);
- let cue=max(line2(q,vec2f(-.16,0.),vec2f(.16,0.),.013),line2(q,vec2f(0.,-.066),vec2f(0.,.039),.014));
- let sym=max(cue,1.-smoothstep(.012,.022,abs(length(q*vec2f(1.46,1.))-.077)));
+ let q=plane/vec2f(.158,.106);
+ // Elevation belongs to the horizon, not to the rectangular glass.
+ // A five-degree rung remains horizontal in the world at any bank angle.
+ let up=vec2f(g.body[0].y,g.body[1].y);
+ let across=dot(plane,vec2f(up.y,-up.x))/max(.0001,length(up))/.158;
+ let elevation=asin(clamp(normalize(s.p-g.eye.xyz).y,-1.,1.));
+ let stripe=abs(fract(elevation/radians(5.)+.5)-.5);
+ let bars=select(0.,.86*(1.-smoothstep(.009,.035,stripe)),abs(across)>.14&&abs(across)<.32);
+ let crosshair=max(line2(q,vec2f(-.046,0.),vec2f(.046,0.),.012),line2(q,vec2f(0.,-.056),vec2f(0.,.056),.014));
+ let speed=(transpose(g.body)*vec4f(g.direction.xyz,0.)).xyz;
+ let fpv=(plane-speed.xy*(.767/max(.05,-speed.z)))/.106;
+ let wings=max(line2(abs(fpv),vec2f(.061,0.),vec2f(.174,0.),.017),line2(fpv,vec2f(0.,.06),vec2f(0.,.115),.017));
+ let path=max(wings,1.-smoothstep(.008,.019,abs(length(fpv)-.069)));
+ let sym=max(crosshair,select(0.,path,speed.z< -.25 && g.panel.x>4.));
  let spd=readout((q-vec2f(-.647,.3))/vec2f(.098,.149),g.panel.x,3);
  let alt=readout((q-vec2f(.647,.3))/vec2f(.085,.116),g.flight.y,4);
  let hdg=readout((q-vec2f(0.,.76))/vec2f(.087,.124),g.panel.y,3);
  let tick=select(0.,.79,abs(q.x)>.83&&abs(q.x)<.91&&abs(q.y)<.57&&abs(fract(q.y*7.0)-.5)<.086);
- let d=max(tick,max(max(max(bars,sym),max(spd,alt)),hdg));
+ let aoa=readout((q-vec2f(-.648,-.335))/vec2f(.082,.106),degrees(g.aero.y),2);
+ let load=readout((q-vec2f(.646,-.335))/vec2f(.082,.106),g.engine.w*10.,2);
+ let signs=select(0.,.8,(g.aero.y<0. && abs(q.x+.771)<.029 && abs(q.y+.335)<.009)||(g.engine.w<0. && abs(q.x-.52)<.029 && abs(q.y+.335)<.009));
+ let label=max(label4((q-vec2f(-.64,-.495))/.551,vec4u(32u,65u,79u,65u)),label4((q-vec2f(.64,-.495))/.551,vec4u(32u,71u,32u,32u)));
+ let decimal=1.-smoothstep(.012,.022,length((q-vec2f(.646,-.39))*vec2f(1.46,1.)));
+ let telemetry=max(max(aoa,load),max(signs,max(label,decimal)));
+ let d=max(telemetry,max(tick,max(max(max(bars,sym),max(spd,alt)),hdg)));
  let k=sat(.6-abs(s.paint.x+s.paint.y*.36+.53));
  let shade=max(smoothstep(.18,.28,abs(q.x))*smoothstep(.17,.25,q.y)*(1.-smoothstep(.39,.49,q.y)),smoothstep(.54,.65,q.y)*(1.-smoothstep(.86,.946,q.y)));
  let edge=smoothstep(.957,.997,max(abs(s.paint.x),abs(s.paint.y)));
  let tint=mix(vec3f(.005,.041,.061),vec3f(.216,.486,.513),edge*.49);
- return vec4f(mix(tint,vec3f(.20,1.,.64)*(.44+.56*g.page.w),d),max(.19+.137*k+shade*.26+edge*.17,d));
+ // Premultiplied transmission plus light from the optical projector.
+ let opacity=.125+.088*k+shade*.253+edge*.18;
+ return vec4f(tint*opacity+vec3f(.12,1.,.56)*g.page.w*d,opacity+(1.-opacity)*d*.68);
+}
+
+// A curved outer windscreen with transparent depth-tested highlights. All
+// texture coordinates are on the shell, never a headset-space overlay.
+@vertex fn windscreen_vs(@builtin(vertex_index) index:u32)->Surface{
+ let cell=index/6u;
+ let grid=vec2f(f32(cell%56u),f32(cell/56u))+.5+.5*corner(index%6u);
+ let phi=(grid.x/56.-.5)*2.*PI;
+ let theta=grid.y*PI/40.;
+ let radius=vec3f(.655,.666,1.311);
+ let v=vec3f(sin(phi)*cos(theta),sin(theta),-cos(phi)*cos(theta));
+ let p=vec3f(0.,-.149,-.29)+radius*v;
+ return deck_vertex(p,normalize(v/radius),vec4f(phi,theta,0.,0.),24.);
+}
+@fragment fn windscreen_fs(s:Surface)->@location(0) vec4f{
+ let ray=normalize(s.p-g.eye.xyz);
+ let n=normalize(s.n);
+ let facing=sat(dot(n,ray));
+ let rim=pow(1.-facing,3.);
+ let shine=sat(dot(reflect(ray,n),-g.sun.xyz));
+ let sky=skyBase(reflect(-ray,n));
+ let uv=s.paint.xy;
+ let scuff=smoothstep(.76,.99,noise(uv*vec2f(18.,410.)+vec2f(uv.y,uv.x*.56)*91.));
+ let sun=pow(shine,92.)*(.024+.25*scuff)+.10*pow(shine,650.);
+ let outside=g.origin.xyz;
+ let sea=(1.-smoothstep(1.,19.,outside.y))*(1.-smoothstep(-.3,1.,bed(outside.xz)));
+ var wet=sea*.46;
+ if outside.y>LOW && outside.y<HIGH {wet=max(wet,field(outside));}
+ wet*=smoothstep(12.,86.,g.panel.x);
+ let pane=smoothstep(-.115,-.064,s.local.y);
+ let fresnel=vec3f(.22,.45,.68)*min(sky,vec3f(1.))*(.05+.28*rim);
+ var c=fresnel+sun*sunColor();
+ var alpha=.021+.077*rim;
+ if wet>.002{
+    let angle=abs(uv.x);
+    let slope=uv.y-.36*angle;
+    let cell=vec2f(angle*21.,slope*35.);
+    let lane=floor(cell.y);
+    let speed=(.73+hash(lane+37.))*(.64+g.panel.x*.004);
+    let grid=cell-vec2f(g.eye.w*speed+23.*hash(lane),0.);
+    let id=floor(grid);
+    let seed=noise(id*3.27);
+    let bead=(fract(grid)-vec2f(.53,.29+.4*hash(id.x+id.y*36.)))*vec2f(.73,1.1);
+    let r=length(bead)/(.038+.102*seed);
+    let k=smoothstep(.82-.48*wet,1.,seed)*smoothstep(.17,.86,angle)*(1.-smoothstep(1.12,1.48,angle));
+    let spark=smoothstep(-.08,.05,bead.y)*exp(-9.*abs(r-.78))+.7*exp(-69.*dot(bead-.023,bead-.023));
+    c+=k*vec3f(.65,.84,1.)*spark*.43;
+    alpha+=k*.295*(1.-smoothstep(.68,1.21,r));
+ }
+ return vec4f(c,alpha)*pane;
 }

@@ -1,0 +1,24 @@
+{
+  "compositorViews": 1,
+  "simTracked": true,
+  "presented": 75,
+  "frozenTick": 488,
+  "resumedTick": 529,
+  "instrumentPage": 4,
+  "syntheticPair": {
+    "baselineMM": 64,
+    "resolution": [
+      1600,
+      960
+    ],
+    "tick": 488,
+    "redMeanDifference": 21.922,
+    "matchedSamples": 30046,
+    "nearMedianShiftPixels": 79.0,
+    "relativeDepthError": {
+      "projected": 0.004592,
+      "unshifted": 0.069892,
+      "swapped": 0.107831
+    }
+  }
+}

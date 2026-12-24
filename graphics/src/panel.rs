@@ -49,36 +49,79 @@ impl Settings {
             (1. - y * 2.) / proj.y_axis.y,
             -1.,
         ));
-        if v.z >= -0.02 {
-            return false;
+        match cockpit_hit(Vec3::ZERO, v) {
+            Some(4) if !session.finished() => session.toggle_gear(),
+            Some(id @ 0..=3) => self.panel.select(id),
+            _ => return false,
         }
-        let pos = v * (-0.6125 / v.z);
-        for i in 0..3 {
-            if (pos.x - (i as f32 - 1.) * 0.338).abs() < 0.159 && (pos.y + 0.297).abs() < 0.167 {
-                self.panel.select(i);
-                return true;
-            }
+        true
+    }
+}
+/// Ray in seat space, metres. Both tracked pinches and desktop pointer
+/// events intersect the actual panel and the nearer gear knob.
+fn cockpit_hit(origin: Vec3, ray: Vec3) -> Option<u8> {
+    if !origin.is_finite() || !ray.is_finite() || ray.z >= -0.02 {
+        return None;
+    }
+    let at = |z| origin + ray * ((z - origin.z) / ray.z);
+    let lever = at(-0.49);
+    if origin.z > -0.49 && lever.x.abs() < 0.053 && (lever.y + 0.409).abs() < 0.037 {
+        return Some(4);
+    }
+    if origin.z <= -0.6125 {
+        return None;
+    }
+    let pos = at(-0.6125);
+    for i in 0..3 {
+        if (pos.x - (i as f32 - 1.) * 0.338).abs() < 0.159 && (pos.y + 0.297).abs() < 0.167 {
+            return Some(i);
         }
-        if (pos.y + 0.093).abs() < 0.028 && pos.x.abs() < 0.25 {
-            self.panel.select(3);
-            return true;
-        }
-        // The pedestal sits in front of the MFD plane. Require a positive
-        // hit inside the projected gate before a tap can leave replay.
-        if pos.x.abs() < 0.063 && (-0.601..=-0.466).contains(&pos.y) && !session.finished() {
-            session.toggle_gear();
-            return true;
-        }
-        if pos.x.abs() < 0.090 && (-0.86..=-0.66).contains(&pos.y) {
-            self.panel.select(3);
-            return true;
-        }
-        false
+    }
+    if ((pos.y + 0.093).abs() < 0.028 && pos.x.abs() < 0.25)
+        || (pos.x.abs() < 0.09 && (-0.86..=-0.66).contains(&pos.y))
+    {
+        return Some(3);
+    }
+    None
+}
+
+#[cfg(any(test, target_os = "visionos"))]
+#[no_mangle]
+pub extern "C" fn arcvr_action(ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: f32) -> u32 {
+    match cockpit_hit(Vec3::new(ox, oy, oz), Vec3::new(dx, dy, dz)) {
+        Some(0) => 4096,
+        Some(1) => 8192,
+        Some(2) => 16384,
+        Some(3) => 128,
+        Some(4) => 4,
+        _ => 2, // Pause in empty space.
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn leaning_pilot_routes_input_to_the_same_controls() {
+        for p in [
+            Vec3::ZERO,
+            Vec3::new(0.138, 0.078, -0.105),
+            Vec3::new(-0.15, -0.11, -0.21),
+        ] {
+            let action = |target: Vec3| {
+                let dir = (target - p).normalize();
+                arcvr_action(p.x, p.y, p.z, dir.x, dir.y, dir.z)
+            };
+            for (i, expected) in [4096, 8192, 16384].into_iter().enumerate() {
+                assert_eq!(
+                    action(Vec3::new((i as f32 - 1.) * 0.338, -0.297, -0.6125)),
+                    expected
+                );
+            }
+            assert_eq!(action(Vec3::new(0., -0.409, -0.49)), 4);
+            assert_eq!(action(Vec3::new(0., -0.093, -0.6125)), 128);
+            assert_eq!(action(p + Vec3::Z), 2);
+        }
+    }
     #[test]
     fn gear_hit_takes_control_once_even_with_tilt() {
         let mut session = Session::new(0, false);

@@ -71,7 +71,12 @@ else:
         y=m.cross(x)
         v=[p+x*math.cos(i*math.tau/n)+y*math.sin(i*math.tau/n) for p in (a,b) for i in range(n)]
         faces=[(j,(j+1)%n,(j+1)%n+n,j+n) for j in range(n)]
-        return body(name,v,faces+[tuple(reversed(range(n))),tuple(range(n,2*n))],c,k)
+        o=body(name,v,faces+[tuple(reversed(range(n))),tuple(range(n,2*n))],c,k)
+        # Round machined side surfaces and keep the two end caps flat.
+        if n>=10:
+            for poly in o.data.polygons:
+                poly.use_smooth=poly.index<n
+        return o
     def bolt(x,y,z):
         rod('Socket',(x,y,z),(x,y,z+.002),.0043,alloy,n=10)
         rod('Hex',(x,y,z+.002),(x,y,z+.0026),.00245,black,n=6)
@@ -279,7 +284,35 @@ else:
     rod('Gear knob',(-.026,-.409,-.49),(.026,-.409,-.49),.022,pearl,23,24)
     for i in (-1,1):
         rod('Gear thumb',(.019*i,-.409,-.49),(.025*i,-.409,-.49),.0228,black,23,22)
-    group('09   Seat and rear bulkhead')
+    group('09   Sill inserts, locks and upholstery')
+    for s in (-1,1):
+        for n in range(4):
+            z=-.585+n*.317
+            box('Liner reveal',(s*.553,-.309,z),(.021,.326,.302),black,b=.009)
+            box('Padded liner',(s*.543,-.311,z),(.023,.299,.288),carbon,b=.011)
+            for j in range(6):
+                z0=z+(j-2.5)*.042
+                rod('Stitch piping',(s*.531,-.421,z0-.018),(s*.531,-.19,z0+.018),.002,blue,n=8)
+            for j in (-1,1):
+                for k in (-1,1):
+                    a=z+.13*j;h=-.31+k*.137
+                    rod('Grommet',(s*.534,h,a),(s*.528,h,a),.006,alloy)
+                    rod('Fastener',(s*.528,h,a),(s*.527,h,a),.003,black,n=6)
+        for idx in range(3):
+            z=.335-idx*.368
+            box('Sill plate',(s*.539,-.134,z),(.018,.063,.229),blue,b=.006)
+            box('Latch recess',(s*.529,-.135,z),(.006,.038,.132),black,b=.003)
+            for j in (-1,1):
+                rod('Pivot collar',(s*.53,-.137,z+.083*j),(s*.519,-.137,z+.083*j),.012,alloy,n=18)
+            rod('Lock pin',(s*.518,-.136,z-.065),(s*.518,-.136,z+.065),.007,alloy)
+            box('Lock flag',(s*.515,-.132,z-.048),(.014,.024,.021),amber,b=.003)
+        for j in range(3):
+            x=s*(.504-j*.019)
+            rod('Harness',(x,-.417,-.155),(x,-.436,.256),.009,blue if j==1 else black)
+        for j in range(5):
+            z=-.115+.086*j
+            box('Harness clip',(s*.485,-.431-(z-.086)*.046,z),(.075,.006,.009),alloy,b=.002)
+    group('10   Seat and rear bulkhead')
     box('Aft bulkhead',(0,-.25,.61),(1.23,1.1,.084),carbon,b=.02)
     box('Headrest',(0,-.065,.278),(.33,.41,.181),black,b=.045)
     box('Shell',(0,-.51,.317),(.505,.8,.206),blue,b=.025)

@@ -56,7 +56,7 @@ pub struct Gpu {
     pub name: String,
 }
 impl Gpu {
-    fn instance() -> w::Instance {
+    pub(crate) fn instance() -> w::Instance {
         w::Instance::new(&w::InstanceDescriptor {
             backends: if cfg!(target_vendor = "apple") {
                 w::Backends::METAL
@@ -97,7 +97,7 @@ impl Gpu {
             .expect("No compatible native GPU found");
         let info = adapter.get_info();
         let name = format!("{} / {:?}", info.name, info.backend);
-        eprintln!("SkyArc 0.9.2    {name}");
+        eprintln!("SkyArc 0.9.3    {name}");
         let (device, queue) = adapter
             .request_device(&w::DeviceDescriptor::default(), None)
             .await
@@ -220,6 +220,7 @@ pub struct Renderer {
     deck: Geometry,
     deck_pipe: w::RenderPipeline,
     glass_pipe: w::RenderPipeline,
+    windscreen: w::RenderPipeline,
     grid: w::Buffer,
     mirror: w::TextureView,
     mirror_depth: w::TextureView,
@@ -560,7 +561,9 @@ impl Renderer {
                     } else {
                         gpu.format
                     },
-                    blend: if alpha {
+                    blend: if fs == "glass_fs" || fs == "windscreen_fs" {
+                        Some(w::BlendState::PREMULTIPLIED_ALPHA_BLENDING)
+                    } else if alpha {
                         Some(w::BlendState::ALPHA_BLENDING)
                     } else {
                         None
@@ -627,6 +630,7 @@ impl Renderer {
         };
         let deck_pipe = pipe("deck_vs", "deck_fs", &packed, false);
         let glass_pipe = pipe("glass_vs", "glass_fs", &[], true);
+        let windscreen = pipe("windscreen_vs", "windscreen_fs", &[], true);
         let sky_pipe = pipe("sky_vs", "sky_fs", &[], false);
         let land_pipe = pipe("land_vs", "land_fs", &packed, false);
         let air_pipe = pipe("air_vs", "air_fs", &packed, false);
@@ -677,6 +681,7 @@ impl Renderer {
             deck: Geometry::upload(d, world::decode(include_bytes!("../assets/cabin.mesh"))),
             deck_pipe,
             glass_pipe,
+            windscreen,
             grid,
             group,
             shadow_group,
@@ -726,11 +731,35 @@ impl Renderer {
         settings: Settings,
         overlay: Option<(&crate::hud::Hud, u32)>,
     ) {
+        self.draw_to(
+            gpu,
+            encoder,
+            (output, None, true),
+            session,
+            settings,
+            overlay,
+        );
+    }
+
+    /// A spatial target preserves per-eye reverse-Z for compositor reprojection.
+    pub(crate) fn draw_to(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut w::CommandEncoder,
+        targets: (&w::TextureView, Option<&w::TextureView>, bool),
+        session: &Session,
+        settings: Settings,
+        overlay: Option<(&crate::hud::Hud, u32)>,
+    ) {
+        let (output, spatial_depth, advance_terrain) = targets;
         let target = &self.post.target;
         let s = session.sample();
-        self.terrain
-            .borrow_mut()
-            .advance(&gpu.device, &self.land.tiles, s.p, s.v, false);
+        // Freeze tile residency across a stereo pair and any companion display.
+        if advance_terrain {
+            self.terrain
+                .borrow_mut()
+                .advance(&gpu.device, &self.land.tiles, s.p, s.v, false);
+        }
         let terrain = self.terrain.borrow();
         let aspect = self.dim[0] as f32 / self.dim[1] as f32;
         let cabin = settings.camera == 7;
@@ -820,7 +849,7 @@ impl Renderer {
             ],
             panel: [
                 s.v.length(),
-                f.extra[10].to_degrees().rem_euclid(360.) as f32,
+                f.extra[10].to_degrees().round().rem_euclid(360.) as f32,
                 f.extra[10] as f32,
                 f.extra[0] as f32,
             ],
@@ -844,7 +873,18 @@ impl Renderer {
             controls: s.act,
             power: s.power,
             gear: s.wheel,
-            size: [self.dim[0] as f32, self.dim[1] as f32, 0., 0.],
+            size: [
+                self.dim[0] as f32,
+                self.dim[1] as f32,
+                if session.live { 1. } else { 0. },
+                if session.live && session.finished() {
+                    2.
+                } else if session.paused {
+                    1.
+                } else {
+                    0.
+                },
+            ],
             direction: direction.extend(0.).to_array(),
         };
         gpu.queue
@@ -1002,8 +1042,15 @@ impl Renderer {
                 },
             })],
             depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
-                view: &self.depth,
-                depth_ops: Some(depth_ops),
+                view: spatial_depth.unwrap_or(&self.depth),
+                depth_ops: Some(if spatial_depth.is_some() {
+                    w::Operations {
+                        load: depth_ops.load,
+                        store: w::StoreOp::Store,
+                    }
+                } else {
+                    depth_ops
+                }),
                 stencil_ops: None,
             }),
             timestamp_writes: None,
@@ -1013,6 +1060,8 @@ impl Renderer {
         p.set_bind_group(1, &self.shadow_group, &[]);
         p.set_pipeline(&self.air_pipe);
         if cabin {
+            // The internal camera sees the outside airframe beyond the tub.
+            self.medium.draw(&mut p, 0..self.medium.cut);
             p.set_pipeline(&self.deck_pipe);
             self.deck.draw(&mut p, 0..self.deck.len)
         } else {
@@ -1062,6 +1111,8 @@ impl Renderer {
             p.draw(0..3, 0..1);
         }
         if cabin {
+            p.set_pipeline(&self.windscreen);
+            p.draw(0..6 * 56 * 20, 0..1);
             p.set_pipeline(&self.glass_pipe);
             p.draw(0..6, 0..1);
         }

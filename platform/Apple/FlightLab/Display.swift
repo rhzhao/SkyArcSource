@@ -1,3 +1,4 @@
+#if os(iOS)
 import Metal
 import QuartzCore
 import SwiftUI
@@ -181,11 +182,7 @@ final class RenderSurface: UIView {
     guard active, window != nil, let deck, bounds.width > 8, bounds.height > 8,
       let metal = layer as? CAMetalLayer
     else { return }
-    #if os(visionOS)
-      let cap: CGFloat = 1680
-    #else
-      let cap: CGFloat = 1536
-    #endif
+    let cap: CGFloat = 1536
     let ratio = min(max(1, traitCollection.displayScale), cap / max(bounds.width, bounds.height))
     let w = 2 * UInt32(bounds.width * ratio / 2)
     let h = 2 * UInt32(bounds.height * ratio / 2)
@@ -225,3 +222,4 @@ struct Viewport: UIViewRepresentable {
   func updateUIView(_ view: RenderSurface, context: Context) { view.active = active }
   static func dismantleUIView(_ view: RenderSurface, coordinator: ()) { view.stop() }
 }
+#endif

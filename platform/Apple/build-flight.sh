@@ -26,10 +26,10 @@ import plistlib,sys
 app,platform=sys.argv[1:]
 xr=platform.startswith('XR')
 p=dict(CFBundleExecutable='SkyArc',CFBundleIdentifier='org.skyarc.flightlab',CFBundlePackageType='APPL',
-    CFBundleName='SkyArc',CFBundleDisplayName='SkyArc',CFBundleShortVersionString='0.9.2',CFBundleVersion='92',
+    CFBundleName='SkyArc',CFBundleDisplayName='SkyArc',CFBundleShortVersionString='0.9.3',CFBundleVersion='93',
     CFBundleInfoDictionaryVersion='6.0',CFBundleSupportedPlatforms=[platform],UIDeviceFamily=[7 if xr else 1],
     MinimumOSVersion='2.0' if xr else '17.0',LSRequiresIPhoneOS=True,UILaunchScreen={},
-    UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False))
+    UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=xr))
 if not xr:
     p.update(UISupportedInterfaceOrientations=['UIInterfaceOrientationLandscapeRight','UIInterfaceOrientationLandscapeLeft'],
              UIStatusBarHidden=True,UIRequiresFullScreen=True)

@@ -12,6 +12,7 @@ pub struct Stream {
     request: SyncSender<usize>,
     complete: Receiver<(usize, Mesh)>,
     pending: HashSet<usize>,
+    costs: [Option<u64>; 1024],
     pub active: HashMap<usize, Geometry>,
     bytes: u64,
     peak: u64,
@@ -21,6 +22,20 @@ pub struct Stream {
 }
 fn bytes(g: &Geometry) -> u64 {
     g.i.size() + g.v.size()
+}
+// Geometry cost is deterministic per survey tile. Upon discovering an
+// oversized tile, replan in distance order on the next frame. Do not
+// regenerate rejected outer tiles at display frequency (or per eye).
+fn plan(wanted: &mut Vec<(usize, f32)>, costs: &[Option<u64>; 1024], mut budget: u64) {
+    wanted.retain(|(id, _)| match costs[*id] {
+        None => true,
+        Some(cost) if cost > 0 && cost <= budget => {
+            budget -= cost;
+            true
+        }
+        _ => false,
+    });
+    wanted.truncate(SLOTS);
 }
 impl Stream {
     pub fn new() -> Self {
@@ -40,6 +55,7 @@ impl Stream {
             request,
             complete,
             pending: HashSet::new(),
+            costs: [None; 1024],
             active: HashMap::new(),
             bytes: 0,
             peak: 0,
@@ -51,6 +67,7 @@ impl Stream {
     fn upload(&mut self, d: &w::Device, id: usize, m: Mesh) {
         let size =
             (m.vertices.len() * std::mem::size_of::<world::Vertex>() + m.indices.len() * 4) as u64;
+        self.costs[id] = Some(if m.indices.is_empty() { 0 } else { size });
         if self.active.contains_key(&id)
             || self.active.len() >= SLOTS
             || self.bytes + size > LIMIT
@@ -78,7 +95,7 @@ impl Stream {
             }
         }
         wanted.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-        wanted.truncate(SLOTS);
+        plan(&mut wanted, &self.costs, LIMIT);
         let mut keep = [false; 1024];
         for &(id, _) in &wanted {
             keep[id] = true;
@@ -92,6 +109,7 @@ impl Stream {
                 true
             }
         });
+        let mut rejected = HashSet::new();
         for _ in 0..2 {
             let Ok((id, m)) = self.complete.try_recv() else {
                 break;
@@ -99,10 +117,13 @@ impl Stream {
             self.pending.remove(&id);
             if keep[id] {
                 self.upload(d, id, m);
+                if !self.active.contains_key(&id) {
+                    rejected.insert(id);
+                }
             }
         }
         for (id, _) in wanted {
-            if self.active.contains_key(&id) {
+            if self.active.contains_key(&id) || rejected.contains(&id) {
                 continue;
             }
             if settle {
@@ -122,4 +143,19 @@ impl Stream {
     pub fn stats(&self) -> String {
         format!("near_tiles={},uploads={},evictions={},resident_bytes={},peak_bytes={},limit_bytes={},fallback_tile_frames={}",self.active.len(),self.loaded,self.evicted,self.bytes,self.peak,LIMIT,self.misses)
     }
+}
+
+#[test]
+fn known_costs_evict_far_tiles_and_stop_impossible_retries() {
+    let mut costs = [None; 1024];
+    for (id, size) in [12, 5, 0, 6, 2, 6].into_iter().enumerate() {
+        costs[id] = Some(size)
+    }
+    let mut wanted: Vec<_> = (0..7).map(|i| (i, i as f32)).collect();
+    plan(&mut wanted, &costs, 11);
+    assert_eq!(wanted.iter().map(|x| x.0).collect::<Vec<_>>(), [1, 3, 6]);
+    // A closer priority now replaces a more expensive resident.
+    let mut moved = vec![(4, 1.), (1, 2.), (3, 3.)];
+    plan(&mut moved, &costs, 11);
+    assert_eq!(moved, [(4, 1.), (1, 2.)]);
 }

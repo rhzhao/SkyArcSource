@@ -5,6 +5,7 @@ import argparse
 import math
 import os
 import secrets
+import sys
 import subprocess
 import time
 
@@ -77,4 +78,8 @@ if __name__ == "__main__":
     for key,device in (("iphone-sim","IOS_SIM"),("vision-sim","VISION_SIM")):
         target=os.environ[device]
         bundle=args.apps/key/"SkyArc.app" if args.apps else Path(subprocess.check_output([HERE/"build-flight.sh",key],text=True).strip().splitlines()[-1])
-        check(key,target,bundle,args.output)
+        if key=="vision-sim":
+            subprocess.run([sys.executable, HERE/"check-immersive.py",args.output,
+                            "--app",bundle],check=True)
+        else:
+            check(key,target,bundle,args.output)

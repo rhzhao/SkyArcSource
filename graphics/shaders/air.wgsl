@@ -94,5 +94,8 @@ fn brdf(n:vec3f,v:vec3f,l:vec3f,rough:f32,f0:vec3f)->vec3f{
    let mist=mist_volume(-v,length(g.eye.xyz-s.p),s.clip.xy);
    color=mix(color,mist.color.rgb,mist.color.a);
  }
+ // Do not let the exterior opaque hood/seat intersect the pilot's eyes.
+ // Reflections still use the complete aircraft.
+ if g.seat.w>.5 && g.origin.w<.5 && (glass || (x<1.12 && z> -5.73 && z< -1.43)) {discard;}
  return tonemap(color);
 }

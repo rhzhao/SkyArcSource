@@ -6,7 +6,7 @@ case "${1:-}" in
     iphone-sim|vision-sim) kind="$1" ;;
     *) echo "Usage: ./play-simulator.sh iphone-sim|vision-sim [UDID]" >&2; exit 2 ;;
 esac
-archive="SkyArc-Simulators-0.9.2.zip"
+archive="SkyArc-Simulators-0.9.3.zip"
 if [ -d "$kind/SkyArc.app" ]; then
     app="$PWD/$kind/SkyArc.app"
 elif [ -f "$archive" ]; then
@@ -29,7 +29,8 @@ for runtime,items in devices.items():
     for d in items:
         if ('Vision' if vision else 'iPhone') not in d['name']:continue
         tested=('26-5' in runtime and vision) or ('27-0' in runtime and d['name']=='iPhone 18 Pro')
-        models.append((d['state']=='Booted',tested,runtime,d['name'],d['udid']))
+        models.append((tested if vision else d['state']=='Booted',
+                       d['state']=='Booted' if vision else tested,runtime,d['name'],d['udid']))
 if not models:sys.exit("No matching Apple simulator is installed.")
 print(max(models)[-1])
 PY

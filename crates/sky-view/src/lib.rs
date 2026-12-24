@@ -16,15 +16,25 @@ impl Eye {
         }
     }
     pub fn compose(self, body: Quat, seat_from_head: Mat4) -> Option<(Vec3, Mat4)> {
-        if !body.is_normalized()
+        // Small drift during f64-to-f32 handoff must not snap to a desktop
+        // camera mid-flight. Reject non-rigid poses before taking an inverse.
+        let rigid = |m: Mat4| {
+            let basis = glam::Mat3::from_mat4(m);
+            m.is_finite()
+                && m.transpose().w_axis.abs_diff_eq(glam::Vec4::W, 0.0001)
+                && basis.determinant() > 0.
+                && (basis.transpose() * basis).abs_diff_eq(glam::Mat3::IDENTITY, 0.005)
+        };
+        if !body.is_finite()
+            || (body.length_squared() - 1.).abs() > 0.005
             || !self.projection.is_finite()
-            || !seat_from_head.is_finite()
-            || !self.head_from_eye.is_finite()
+            || !rigid(seat_from_head)
+            || !rigid(self.head_from_eye)
             || self.projection.determinant().abs() < 1e-10
         {
             return None;
         }
-        let eye = Mat4::from_quat(body)
+        let eye = Mat4::from_quat(body.normalize())
             * Mat4::from_translation(SEAT)
             * seat_from_head
             * self.head_from_eye;
@@ -96,6 +106,23 @@ mod tests {
                 (a.project_point3(p) - b.project_point3(p)).abs()
             };
             assert!(disparity(1.).x > 100. * disparity(1000.).x && disparity(1.).y < 1e-4);
+        }
+    }
+    #[test]
+    fn tracked_lean_rotates_with_vehicle_and_survives_roundoff() {
+        let e = Eye::desktop(1.5);
+        let q = Quat::from_rotation_z(1.0);
+        let lean = Vec3::new(0.11, 0.02, -0.105);
+        let near = e
+            .compose(q * 1.0005, Mat4::from_translation(lean))
+            .unwrap()
+            .0;
+        assert!(near.abs_diff_eq(q * (SEAT + lean), 1e-5));
+        assert!(e.compose(q * 0.2, Mat4::IDENTITY).is_none());
+        for scale in [-1., 1.2, f32::NAN] {
+            assert!(e
+                .compose(q, Mat4::from_scale(Vec3::new(scale, 1., 1.)))
+                .is_none());
         }
     }
     #[test]

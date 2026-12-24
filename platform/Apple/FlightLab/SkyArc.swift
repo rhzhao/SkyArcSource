@@ -1,3 +1,4 @@
+#if os(iOS)
 import SwiftUI
 
 private let sea = Color(red: 0.39, green: 0.99, blue: 0.84)
@@ -21,10 +22,6 @@ extension View {
 @main struct SkyArc: App {
   var body: some Scene {
     WindowGroup { FlightScreen().preferredColorScheme(.dark) }
-      #if os(visionOS)
-        .defaultSize(width: 1280, height: 760)
-        .windowResizability(.contentMinSize)
-      #endif
   }
 }
 struct FlightScreen: View {
@@ -42,11 +39,7 @@ struct FlightScreen: View {
   private var scene: String { routes.first { $0.0 == max(data.preset, 1) }?.1 ?? "飞行" }
   private var handle: String { on(1) ? ["ARCADE+", "SIM", "WEB"][Int(data.mode)] : "回放" }
   private var size: CGFloat {
-    #if os(visionOS)
-      56
-    #else
-      43
-    #endif
+    43
   }
   func icon(_ name: String, _ label: String, _ lit: Bool = false, _ action: @escaping () -> Void)
     -> some View
@@ -81,37 +74,6 @@ struct FlightScreen: View {
     }
   }
 
-  #if os(visionOS)
-    private var instruments: some View {
-      HStack(spacing: 12) {
-        if seated {
-          panelActions
-        } else {
-          Button {
-            deck.choose(12)
-          } label: {
-            Label("跨音速", systemImage: "wind")
-          }
-          Button {
-            deck.choose(13)
-          } label: {
-            Label("翼尖涡流", systemImage: "tornado")
-          }
-          Button {
-            deck.action(1)
-          } label: {
-            Label("回到座舱", systemImage: "viewfinder")
-          }
-        }
-        Divider().frame(height: 27)
-        Button {
-          deck.action(32)
-        } label: {
-          Label("回正", systemImage: "scope")
-        }
-      }.font(.headline).labelStyle(.titleAndIcon).padding(12).glassBackgroundEffect(in: Capsule())
-    }
-  #endif
   var toolbar: some View {
     HStack(spacing: 10) {
       if !clear {
@@ -348,17 +310,8 @@ struct FlightScreen: View {
         last = .zero
       }
     }.ignoresSafeArea()
-      #if os(iOS)
-        .statusBarHidden()
-        .persistentSystemOverlays(.hidden)
-      #else
-        .frame(minWidth: 820, minHeight: 480)
-        .ornament(
-          visibility: clear ? .hidden : .visible, attachmentAnchor: .scene(.bottom),
-          contentAlignment: .top
-        ) {
-          instruments.padding(.top, 16)
-        }
-      #endif
+      .statusBarHidden()
+      .persistentSystemOverlays(.hidden)
   }
 }
+#endif

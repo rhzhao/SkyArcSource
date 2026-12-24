@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect system screenshots of live Metal drawables paused at known ticks."""
+"""Legacy 0.9.2 gallery on the original install. Use check-immersive.py --gallery for 0.9.3."""
 import argparse
 from pathlib import Path
 import os
