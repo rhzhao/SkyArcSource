@@ -165,7 +165,7 @@ fn hills(s:Surface)->vec4f{
  var direct=0.;
  var cloud=1.;
  if !nosun {
-    direct=sat(dot(n,g.sun.xyz))*(1.-.97*s.paint.w);
+    direct=sat(dot(n,g.sun.xyz))*(1.-.97*s.paint.w)*(1.-avenue_opacity(p,vec3f(1e6),0.));
     cloud=1.-.52*smoothstep(.42,.72,noise((p.xz+g.sun.xz*(2600.-p.y)/max(.02,g.sun.y))*.0005));
  }
  let dusk=twilight();
@@ -473,10 +473,10 @@ fn gear_contact(local:vec3f)->f32{
  for(var i=0u;i<3u;i++){
     // Same pivots, stroke, wheel radii and nose extension as articulate().
     let nose=i==0u;
-    let hub=vec3f(select(select(2.17,-2.17,i==1u),0.,nose),
-        select(-1.60,-1.80,nose)+g.gear[i],select(1.02,-5.13,nose));
+    let wheel=wheel_hub(i);
+    let hub=wheel.xyz+vec3f(0.,g.gear[i]-select(0.,.1,nose),0.);
     let dz=local-(g.body*vec4f(hub,0.)).xyz;
-    let gap=-dz.y-select(.40,.30,nose);
+    let gap=-dz.y-wheel.w;
     let offset=body.xz-hub.xz;
     let falloff=(1.-smoothstep(.015,.46,gap))*(1.-smoothstep(-.12,0.,dz.y));
     let q=offset/vec2f(.56,.76);

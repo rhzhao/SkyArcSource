@@ -450,11 +450,13 @@ impl Sample {
         }
         let axle = self.q * Vec3::X;
         let vertical_radius = (1. - axle.y * axle.y).sqrt();
-        for (i, (x, y, z, radius, free)) in [
+        // The visual struts follow the imported hubs. The flight solver is unchanged.
+        let hubs = [
             (0., -1.80, -5.13, 0.30, 0.18),
             (-2.17, -1.60, 1.02, 0.40, 0.),
             (2.17, -1.60, 1.02, 0.40, 0.),
-        ].into_iter().enumerate() {
+        ];
+        for (i, (x, y, z, radius, free)) in hubs.into_iter().enumerate() {
             let hub = self.p + self.q * Vec3::new(x, y, z);
             let ground = sky_world::relief::surface(hub.x.into(), hub.z.into()) as f32;
             let stroke = (ground + radius * vertical_radius - hub.y) / up.y;

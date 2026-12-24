@@ -104,6 +104,7 @@ struct LeafDepth { @builtin(position) position: vec4f, @location(0) uv:vec2f }
 @fragment fn leaf_fs(f:LeafDepth){
  if textureSampleLevel(grove_atlas,repeat_samp,f.uv,0.).a<.415 {discard;}
 }
+fn street_in_leaf_pass()->bool{return true;}
 fn canopy_visibility(p:vec3f,dist:f32,owner:vec3f)->f32{
  if g.optics.x<0. || dist>=620. || p.y>1450. || g.origin.w>.5 || no_direct_sun(){return 1.;}
  let c=leaf_space(p);
@@ -113,7 +114,7 @@ fn canopy_visibility(p:vec3f,dist:f32,owner:vec3f)->f32{
  let light=textureSampleCompareLevel(leafDepth,shadow_sampler,uv,c.z-bias/4096.);
  return 1.-select(.82,.53,tree)*(1.-light)*(1.-smoothstep(360.,620.,dist));
 }
-fn crown_sun(p:vec3f,dist:f32)->f32{return canopy_visibility(p,dist,vec3f(1e6));}
+fn crown_sun(p:vec3f,dist:f32)->f32{return grove_visibility(p,dist,vec3f(1e6));}
 fn detail_sun(p:vec3f,dist:f32)->f32{
  if no_direct_sun(){return 1.;}
  if g.optics.x<.5 || dist>1650. || g.origin.w>.5 {return 1.;}

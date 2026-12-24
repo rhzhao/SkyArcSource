@@ -1476,7 +1476,7 @@ version = "0.8.0"
 
 [[package]]
 name = "sky-arc"
-version = "0.10.38"
+version = "0.10.39"
 dependencies = [
  "block2",
  "bytemuck",
@@ -1491,7 +1491,6 @@ dependencies = [
  "pollster",
  "serde",
  "serde_json",
- "sky-lod",
  "sky-replay",
  "sky-sim",
  "sky-view",
@@ -1508,10 +1507,6 @@ dependencies = [
  "sky-sim",
  "sky-view",
 ]
-
-[[package]]
-name = "sky-lod"
-version = "0.1.0"
 
 [[package]]
 name = "sky-replay"

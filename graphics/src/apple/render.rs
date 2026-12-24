@@ -148,8 +148,6 @@ pub(super) struct View {
     pub preview: bool,
     pub map: bool,
     pub rays: bool,
-    /// How far the city may deviate where it is far away.
-    pub detail: super::distant::Detail,
 }
 pub(super) fn texture(
     d: &DeviceRef,
@@ -322,14 +320,9 @@ pub(super) struct Renderer {
     pub disable_rt: bool,
     submitted: VecDeque<CommandBuffer>,
     no_fx: bool,
-    /// GPU seconds and number of finished frames since the last readout.
-    spent: (f64, u32),
-    /// Until when that is counted. Frames overlap on the GPU.
-    counted: f64,
 }
 impl Renderer {
     pub fn new(layer: MetalLayer) -> Result<Self, String> {
-        map_cut219::init();
         let d = Device::system_default().ok_or("Metal unavailable")?;
         let q = d.new_command_queue();
         eprintln!("SkyArc Apple • native Metal • {}", d.name());
@@ -383,27 +376,12 @@ impl Renderer {
             disable_rt: false,
             submitted: VecDeque::new(),
             no_fx: false,
-            spent: (0., 0),
-            counted: 0.,
         })
-    }
-    pub(super) fn abort_v3(&mut self,why:&str) {
-        if super::v3::launched() {
-            if let Some(scene)=self.scene.as_mut(){scene.v3_close(why);}
-            else {super::v3::abort(why);}
-        }
     }
     pub fn foreground(&mut self, active: bool) {
         self.gate.set_active(active);
         if !active {
             self.drain();
-            if let Some(scene) = &self.scene {
-                scene.s07_cancel("background");
-                scene.s07_poll();
-            }
-        } else if let Some(scene) = &self.scene {
-            // 07/M2 R5: optional host re-activation (no-op unless enabled).
-            scene.s07_resume();
         }
     }
     pub fn drain(&mut self) {
@@ -413,9 +391,6 @@ impl Renderer {
     }
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
-        if let Some(scene) = &self.scene {
-            scene.s07_poll();
-        }
         while let Some(c) = self.submitted.front() {
             match c.status() {
                 MTLCommandBufferStatus::Error => {
@@ -433,21 +408,12 @@ impl Renderer {
                         self.disable_rt = true;
                     }
                     if let Some(scene) = &mut self.scene {
-                        scene.s07_cancel("gpu error");
                         scene.invalidate_shadows();
                     }
                     self.surface = None;
                     changed = true;
                 }
-                MTLCommandBufferStatus::Completed => {
-                    // SAFETY: plain properties of a finished command buffer.
-                    let (a, b): (f64, f64) = unsafe { (msg_send![&**c, GPUStartTime], msg_send![&**c, GPUEndTime]) };
-                    if a > 0. && b > a {
-                        self.spent.0 += (b - a.max(self.counted)).max(0.);
-                        self.spent.1 += 1;
-                        self.counted = self.counted.max(b);
-                    }
-                }
+                MTLCommandBufferStatus::Completed => {}
                 _ => break,
             }
             self.submitted.pop_front();
@@ -460,10 +426,6 @@ impl Renderer {
             match self.pending.try_recv() {
                 Ok(s) => {
                     self.scene = Some(s);
-                    map_cut219::ready();
-                    if super::gp219::active() {
-                        if let Some(scene)=self.scene.as_mut() {scene.gp219_install();}
-                    }
                     #[cfg(target_os = "ios")]
                     if let Some(scene) = &mut self.scene {
                         scene.display_queue(&self.q);
@@ -482,38 +444,8 @@ impl Renderer {
     pub fn pump(&mut self) -> bool {
         self.scene.as_mut().is_some_and(|scene| scene.pump(&self.d))
     }
-    #[cfg(target_os = "ios")]
-    pub(super) fn meter_streaming(&self) -> bool {
-        self.scene.as_ref().is_some_and(|scene| scene.streaming())
-    }
     pub fn ready(&self) -> bool {
         self.scene.is_some()
-    }
-    /// Mean GPU milliseconds per frame since the last call, and what the far
-    /// city looks like right now.
-    /// Other pages or another setting than the numbers on the screen tell?
-    pub fn changed_over(&self, shown: &mut super::distant::Readout) -> bool {
-        let Some(s) = &self.scene else { return false };
-        let r = super::distant::Readout { gpu_ms: shown.gpu_ms, ..s.distant.readout() };
-        let other = (r.on, r.ready, r.expected, r.tolerance > 0.) != (shown.on, shown.ready, shown.expected, shown.tolerance > 0.)
-            || (r.tolerance - shown.tolerance).abs() > 0.05;
-        if other {
-            *shown = r;
-        }
-        other
-    }
-    /// Another flight begins: the menu and the map before it do not count.
-    pub fn start_over(&mut self) {
-        self.spent = (0., 0);
-        if let Some(s) = &self.scene {
-            s.distant.forget();
-        }
-    }
-    pub fn readout(&mut self) -> super::distant::Readout {
-        let (s, n) = std::mem::take(&mut self.spent);
-        let mut r = self.scene.as_ref().map(|s| s.distant.readout()).unwrap_or_default();
-        r.gpu_ms = if n > 0 { (s * 1e3 / f64::from(n)) as f32 } else { 0. };
-        r
     }
     pub fn supports_rt(&self) -> bool {
         !self.disable_rt && self.scene.as_ref().is_some_and(|s| s.supports_rt())
@@ -544,13 +476,8 @@ impl Renderer {
         session: Option<&Session>,
         verify: bool,
         mut trial: Option<&mut super::trial::Trial>,
-        #[cfg(target_os = "ios")] meter_notice: Option<&super::meter::Notice>,
     ) -> bool {
-        let map_start = map_cut219::draw(v.map && trial.is_none() && session.is_none(),
-            !v.map && trial.is_none() && session.is_some_and(|s|s.live && s.demo==0 && !s.is_quad() && !s.is_arc49()));
-        let mut map_encode_ms = 0.;
         if self.submitted.len() >= IN_FLIGHT {
-            if map_start.is_some() { map_cut219::event(map_cut219::Event::Skip{reason:"in_flight"}); }
             return false;
         }
         let max = if v.quality == 2 {
@@ -604,13 +531,6 @@ impl Renderer {
             let before = std::time::Instant::now();
             scene.mist_test = trial.as_ref().map(|t| t.mist_test).unwrap_or_default();
             scene.full_mirror = trial.as_ref().is_some_and(|t| t.full_mirror);
-            if let Some(gp) = &s.targets.gp219 {
-                gp.request(cmd, trial.as_ref().is_some_and(|t| t.wants_gp219()));
-            }
-            scene.v3_active = super::v3::requested() && trial.as_ref().is_some_and(|t| t.diagnostic);
-            if scene.v3_active && scene.v3_probe.is_none() {
-                scene.v3_probe = super::v3::Probe::open(&self.d).map(Box::new);
-            }
             scene.encode(
                 &self.d,
                 cmd,
@@ -627,7 +547,6 @@ impl Renderer {
                 t.nora_stats.2 = scene.planar_encoded;
                 t.sample218=scene.experiment218;
             }
-            if map_start.is_some() { map_encode_ms=before.elapsed().as_secs_f64()*1000.; }
         } else {
             let pass = RenderPassDescriptor::new();
             let dst = pass.color_attachments().object_at(0).unwrap();
@@ -637,30 +556,15 @@ impl Renderer {
             dst.set_clear_color(MTLClearColor::new(0.012, 0.034, 0.052, 1.));
             cmd.new_render_command_encoder(pass).end_encoding();
         }
-        // V1-219: ownership ends with this command, including early returns.
-        let mut receipt219 = self.scene.as_mut().and_then(|scene| scene.receipt219.take());
         let fx =
             s.fx.as_ref()
                 .filter(|_| v.quality == 1 || (v.map && v.quality == 0 && !v.preview));
         // Hold a scarce drawable only for scaling and presentation. If
         // acquisition fails, the encoded shadow update was never submitted.
         let acquire = std::time::Instant::now();
-        // 07/M2 R13: C02 NoCommit or no drawable -> never committed.
-        let s07_commit = self.scene.as_ref().map_or(true, |scene| scene.s07_committable(cmd));
-        let drawable = if s07_commit { self.layer.next_drawable() } else { None };
-        if drawable.is_none() {
-            if let Some(scene) = &self.scene {
-                scene.s07_abandon(cmd);
-            }
-        }
-        let Some(drawable) = drawable else {
-            if map_start.is_some() { map_cut219::event(map_cut219::Event::Skip{reason:"drawable"}); }
+        let Some(drawable) = self.layer.next_drawable() else {
             if let Some(scene) = &mut self.scene {
                 scene.cancel_uploads(cmd);
-                if scene.v3_active {
-                    scene.v3_close("drawable canceled before submission");
-                    if let Some(t) = trial.as_mut() { t.interrupt(); }
-                }
                 scene.invalidate_shadows();
             }
             return false;
@@ -668,7 +572,6 @@ impl Renderer {
         if let Some(t) = trial.as_mut() {
             t.wait = acquire.elapsed().as_secs_f64() * 1e3;
         }
-        let map_wait = map_start.map(|_|acquire.elapsed().as_secs_f64()*1000.);
         let base = fx.map_or(&*s.targets.color, |f| f.encode(cmd, &s.targets.color));
         let pass = RenderPassDescriptor::new();
         let dst = pass.color_attachments().object_at(0).unwrap();
@@ -683,7 +586,6 @@ impl Renderer {
         enc.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
         enc.end_encoding();
         if let Some(t) = trial.as_mut() {
-            if t.photos {if let Some(scene)=self.scene.as_ref(){t.record_tiles225(scene);}}
             t.observe(
                 cmd,
                 drawable,
@@ -696,68 +598,18 @@ impl Renderer {
                 self.scene.as_ref().is_some_and(Scene::streaming),
             );
         }
-        #[cfg(target_os = "ios")]
-        if let Some(notice) = meter_notice {
-            if self.ui.pending.is_none() && self.scene.is_some() && session.is_none() && !v.map {
-                notice.attach(drawable, out);
-            }
-        }
-        let map_row = map_start.and_then(|start|map_cut219::capture(start,self.scene.as_ref(),
-            cmd,drawable,&v,input,out,fx.is_some(),self.d.current_allocated_size(),map_encode_ms,map_wait.unwrap_or_default()));
-        let map_stamp=map_row.as_ref().and_then(|_|map_cut219::begin());
         cmd.present_drawable(drawable);
-        // I2-219 submission
-        if let Some(t) = trial.as_mut() {
-            t.submitting(&self.submitted);
-        }
         cmd.commit();
-        // I2-220 postcommit
-        if let Some(t) = trial.as_mut() {
-            t.committed219();
-        }
         // Track only committed work; a frame dropped for lack of a drawable
         // never reaches the GPU and must not pin the HUD texture.
         self.ui.used_by(cmd);
-        map_cut219::submitted(map_row,map_stamp);
         if let Some(t) = trial.as_mut().filter(|t| t.diagnostic) {
             t.diagnostic_finished(cmd);
-            // V3-219: include the very last submitted frame. No extra waits.
-            if super::v3::launched() {
-                if let Some(scene) = &mut self.scene {
-                    if let Some(mut probe) = scene.v3_probe.take() {
-                        if let Err(why) = probe.finish(cmd, scene.experiment218, scene.v3_city()) {
-                            probe.fail(&why);
-                            scene.v3_close(&why);
-                            t.interrupt();
-                        } else if probe.sealed() {
-                            scene.v3_close("sealed");
-                        } else {
-                            scene.v3_probe=Some(probe);
-                        }
-                    } else {
-                        scene.v3_close("missing probe or interrupted setup");
-                        t.interrupt();
-                    }
-                } else {
-                    super::v3::abort("missing scene");
-                    t.interrupt();
-                }
-            }
         }
-        if let Some(t) = trial.as_mut().filter(|t| t.photos) {
-            if let Err(e) = t.save_photo(cmd, s.targets.gp219.as_ref()) {
+        if let Some(t) = trial.filter(|t| t.photos) {
+            if let Err(e) = t.save_photo(cmd) {
                 t.interrupt();
-                receipt219 = None;
                 eprintln!("Duo photo error {e}");
-            }
-        }
-        // V1-219: after cmd.commit(), I2 postcommit and existing completion
-        // checks. Never create a serial for an unsubmitted or paused frame.
-        if let (Some(receipt), Some(t)) = (receipt219, trial) {
-            if (t.diagnostic && cmd.status() != MTLCommandBufferStatus::Completed)
-                || !receipt.commit()
-            {
-                t.interrupt();
             }
         }
         if verify {
@@ -868,512 +720,4 @@ fn streaming_uploads_wait_for_the_actual_reader() {
         pool.cancel(third);
         assert!(pool.0.is_empty());
     });
-}
-
-// I2 optional A-only diagnostic. No new draw, command queue, fence or user file.
-pub(super) mod map_cut219 {
-    use super::super::{lab218, Action, Client};
-    use super::{CommandBufferRef, MetalDrawableRef, Object, Scene, View};
-    use block2::RcBlock;
-    use objc::{msg_send, sel, sel_impl};
-    use serde::Serialize;
-    use serde_json::{json, Value};
-    use std::sync::{
-        atomic::{
-            AtomicBool, AtomicUsize,
-            Ordering::{AcqRel, Acquire, Release},
-        },
-        OnceLock,
-    };
-
-    #[link(name = "QuartzCore", kind = "framework")]
-    extern "C" {
-        fn CACurrentMediaTime() -> f64;
-    }
-    fn now() -> f64 {
-        unsafe { CACurrentMediaTime() }
-    }
-
-    const LIMIT: usize = 4096;
-    const SLOTS: usize = super::super::geometry::SLOTS;
-    static RUN: OnceLock<Recorder> = OnceLock::new();
-    static READ_ONLY: AtomicBool = AtomicBool::new(false);
-    static OPEN: AtomicBool = AtomicBool::new(false);
-    static FLIGHT: AtomicUsize = AtomicUsize::new(0);
-    static SWITCH: AtomicBool = AtomicBool::new(false);
-    static MAP: AtomicBool = AtomicBool::new(false);
-    static FRAMES: AtomicUsize = AtomicUsize::new(0);
-
-    struct Recorder {
-        run: String,
-        flight: bool,
-        next: AtomicUsize,
-        slots: Box<[OnceLock<(f64, Event)>]>,
-    }
-    pub(in super::super) struct Missing {
-        ids: [u16; SLOTS],
-        count: usize,
-    }
-    impl Missing {
-        pub(in super::super) fn collect(iter: impl Iterator<Item = usize>) -> Self {
-            let mut out = Self {
-                ids: [0; SLOTS],
-                count: 0,
-            };
-            for id in iter {
-                if out.count >= SLOTS || id > u16::MAX as usize {
-                    invalid("invalid tile id");
-                    break;
-                }
-                out.ids[out.count] = id as u16;
-                out.count += 1;
-            }
-            out
-        }
-    }
-    impl Serialize for Missing {
-        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-            self.ids[..self.count].serialize(s)
-        }
-    }
-    #[derive(Serialize)]
-    pub(in super::super) struct Row {
-        serial: usize,
-        start_s: f64,
-        submit_s: f64,
-        map: bool,
-        quality: u8,
-        period: u8,
-        rt: bool,
-        fx: bool,
-        preview: bool,
-        w: u32,
-        h: u32,
-        out_w: u32,
-        out_h: u32,
-        library: u8,
-        allocated_bytes: u64,
-        encode_ms: f64,
-        drawable_ms: f64,
-        uploads: u32,
-        charged_bytes: u64,
-        streaming: bool,
-        camera: u8,
-        x: f32,
-        y: f32,
-        z: f32,
-    }
-    #[derive(Serialize)]
-    #[serde(tag = "event", rename_all = "snake_case")]
-    pub(in super::super) enum Event {
-        Renderer {
-            entry: &'static str,
-            build: u64,
-        },
-        Ready,
-        Load,
-        Cut {
-            flight_frames: usize,
-        },
-        Shell {
-            start_s: f64,
-            quality: u8,
-            period: u8,
-        },
-        Skip {
-            reason: &'static str,
-        },
-        Invalid {
-            reason: &'static str,
-        },
-        Frame(Row),
-        Present {
-            map: bool,
-            serial: usize,
-            present_s: f64,
-        },
-        Complete {
-            map: bool,
-            serial: usize,
-            gpu_start_s: f64,
-            gpu_end_s: f64,
-            status: isize,
-        },
-        Notes {
-            phase: &'static str,
-            start_s: f64,
-            bytes: usize,
-            ok: bool,
-        },
-        Texture {
-            start_s: f64,
-            name: &'static str,
-            bytes: usize,
-            w: u32,
-            h: u32,
-        },
-        Request {
-            tile: usize,
-        },
-        Expand {
-            tile: usize,
-            start_s: f64,
-            charged_bytes: u64,
-        },
-        Upload {
-            tile: usize,
-            start_s: f64,
-            charged_bytes: u64,
-            ok: bool,
-        },
-        Stream {
-            start_s: f64,
-            jobs: usize,
-            missing: Missing,
-            active: usize,
-            wanted: usize,
-            pending: bool,
-            uploads: u32,
-            charged_bytes: u64,
-            resident_bytes: u64,
-            settle: bool,
-            stopped: bool,
-        },
-    }
-    pub(in super::super) fn read_only() -> bool {
-        READ_ONLY.load(Acquire)
-    }
-    pub(in super::super) fn begin() -> Option<f64> {
-        OPEN.load(Acquire).then(now)
-    }
-    pub(in super::super) fn event(e: Event) {
-        if !OPEN.load(Acquire) {
-            return;
-        }
-        let Some(r) = RUN.get() else { return };
-        let i = r.next.fetch_add(1, AcqRel);
-        if let Some(slot) = r.slots.get(i) {
-            let _ = slot.set((now(), e));
-        } else {
-            OPEN.store(false, Release);
-        }
-    }
-    pub(in super::super) fn invalid(reason: &'static str) {
-        event(Event::Invalid { reason });
-    }
-
-    // Only this worker serializes data. Slots are single-assignment and never reused.
-    fn export(r: &Recorder) {
-        let started = now();
-        let (mut index, mut frames, mut callbacks) = (0usize, 0usize, 0usize);
-        let mut settled = false;
-        let mut bad = false;
-        let mut last = started;
-        let stop = loop {
-            while let Some((s, e)) = r.slots.get(index).and_then(OnceLock::get) {
-                index += 1;
-                match e {
-                    Event::Invalid { .. } => bad = true,
-                    Event::Cut { .. } => {
-                        settled = false;
-                        last = *s;
-                    }
-                    Event::Stream {
-                        pending,
-                        stopped,
-                        missing,
-                        jobs,
-                        ..
-                    } => {
-                        settled = !*pending && !*stopped && missing.count == 0 && *jobs == 0;
-                        if !settled {
-                            last = *s;
-                        }
-                    }
-                    Event::Frame(row) if row.map => {
-                        frames += 1;
-                        last = *s;
-                    }
-                    Event::Present { .. } | Event::Complete { .. } => {
-                        callbacks += 1;
-                        last = *s;
-                    }
-                    Event::Skip { .. } => last = *s,
-                    _ => {}
-                }
-            }
-            if r.next.load(Acquire) > LIMIT {
-                break "overflow";
-            }
-            if bad {
-                break "invalid";
-            }
-            if now() - started > 145. {
-                break "timeout";
-            }
-            if frames > 0 && settled && index == r.next.load(Acquire) {
-                let all = callbacks == 2 * (frames + usize::from(r.flight));
-                if all && frames == 60 {
-                    break "observed";
-                }
-                if all && now() - last >= 2.5 {
-                    break "idle";
-                }
-                if !all && now() - last >= 5. {
-                    break "missing";
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        };
-        OPEN.store(false, Release);
-        let count = r.next.load(Acquire);
-        for (i, slot) in r.slots[..index].iter().enumerate() {
-            let Some((s, e)) = slot.get() else { return };
-            let Ok(mut v) = serde_json::to_value(e) else {
-                return;
-            };
-            match e {
-                Event::Ready => {
-                    v["lab"] =
-                        serde_json::from_str::<Value>(&lab218::meta_json()).unwrap_or_default()
-                }
-                Event::Load => {
-                    v["detail"] =
-                        serde_json::from_str::<Value>(&lab218::load_json()).unwrap_or_default()
-                }
-                _ => {}
-            }
-            v["s"] = (*s).into();
-            v["seq"] = i.into();
-            v["run"] = r.run.as_str().into();
-            eprintln!("DuoMap219 {v}");
-        }
-        let end =
-            json!({"s":now(),"event":"end","run":r.run,"seq":index,"reserved":count,"stop":stop});
-        eprintln!("DuoMap219 {end}");
-    }
-    fn bundle_build() -> u64 {
-        use objc::class;
-        // Read on the main thread. No borrowed Foundation object escapes.
-        unsafe {
-            let bundle: *mut Object = msg_send![class!(NSBundle), mainBundle];
-            let key: *mut Object =
-                msg_send![class!(NSString),stringWithUTF8String:c"CFBundleVersion".as_ptr()];
-            let version: *mut Object = msg_send![bundle,objectForInfoDictionaryKey:key];
-            if version.is_null() {
-                return 0;
-            }
-            let n: i64 = msg_send![version, longLongValue];
-            n.max(0) as u64
-        }
-    }
-    pub(super) fn init() {
-        let args: Vec<_> = std::env::args().collect();
-        if !args.iter().any(|a| a == "--map-cut219") {
-            return;
-        }
-        READ_ONLY.store(true, Release);
-        if !lab218::diag_on() {
-            return;
-        }
-        let count = |k: &str| args.iter().filter(|s| s.as_str() == k).count();
-        let arg = |k: &str| args.windows(2).find(|p| p[0] == k).map(|p| p[1].as_str());
-        let flight = count("--fly") == 1;
-        if count("--map") + count("--fly") != 1
-            || ![
-                "--run",
-                "--diag219",
-                "--map-cut219",
-                "--quality",
-                "--period",
-            ]
-            .iter()
-            .all(|k| count(k) == 1)
-            || arg("--diag219") != Some("load")
-            || !matches!(arg("--period"), Some("0" | "1"))
-            || !matches!(arg("--quality"), Some("1" | "2"))
-            || args.iter().any(|a| {
-                a.starts_with("--")
-                    && !matches!(
-                        a.as_str(),
-                        "--map"
-                            | "--fly"
-                            | "--map-cut219"
-                            | "--run"
-                            | "--diag219"
-                            | "--quality"
-                            | "--period"
-                    )
-            })
-        {
-            return;
-        }
-        let Some(run) = arg("--run") else { return };
-        if !run.starts_with("map-")
-            || !(5..=48).contains(&run.len())
-            || !run.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-        {
-            return;
-        }
-        let recorder = Recorder {
-            run: run.into(),
-            flight,
-            next: AtomicUsize::new(0),
-            slots: (0..LIMIT)
-                .map(|_| OnceLock::new())
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        };
-        if RUN.set(recorder).is_err() {
-            invalid("renderer restarted");
-            return;
-        }
-        MAP.store(!flight, Release);
-        OPEN.store(true, Release);
-        event(Event::Renderer {
-            build: bundle_build(),
-            entry: if flight { "flight" } else { "cold" },
-        });
-        if !flight {
-            event(Event::Cut { flight_frames: 0 });
-        }
-        let _ = std::thread::Builder::new()
-            .name("map219-export".into())
-            .spawn(|| {
-                if let Some(r) = RUN.get() {
-                    export(r);
-                }
-            });
-    }
-    pub(in super::super) fn before_tick(c: &mut Client) {
-        if !OPEN.load(Acquire) || !SWITCH.swap(false, AcqRel) {
-            return;
-        }
-        if c.trial.is_some() || c.ui.mode != 2 || c.session.is_none() || !c.active {
-            invalid("lost flight");
-            return;
-        }
-        event(Event::Cut {
-            flight_frames: FLIGHT.load(Acquire),
-        });
-        c.action(Action::Map);
-        MAP.store(true, Release);
-    }
-    pub(super) fn ready() {
-        if OPEN.load(Acquire) {
-            event(Event::Ready);
-            event(Event::Load);
-        }
-    }
-    pub(super) fn draw(map: bool, flight: bool) -> Option<f64> {
-        let t = begin()?;
-        if map != MAP.load(Acquire) || map == flight {
-            invalid("unexpected scene");
-            return None;
-        }
-        Some(t)
-    }
-    pub(super) fn capture(
-        start: f64,
-        scene: Option<&Scene>,
-        cmd: &CommandBufferRef,
-        drawable: &MetalDrawableRef,
-        v: &View,
-        input: [u32; 2],
-        out: [u32; 2],
-        fx: bool,
-        allocated: u64,
-        encode_ms: f64,
-        drawable_ms: f64,
-    ) -> Option<Row> {
-        let Some(scene) = scene else {
-            event(Event::Shell {
-                start_s: start,
-                quality: v.quality,
-                period: v.period,
-            });
-            return None;
-        };
-        let map = v.map;
-        let serial = if map {
-            FRAMES.load(Acquire)
-        } else {
-            FLIGHT.load(Acquire)
-        } + 1;
-        if serial > 60 {
-            return None;
-        }
-        if map || serial == 60 {
-            let shown = RcBlock::new(move |raw: *mut std::ffi::c_void| {
-                let obj = raw.cast::<Object>();
-                let t: f64 = unsafe { msg_send![obj, presentedTime] };
-                event(Event::Present {
-                    map,
-                    serial,
-                    present_s: t,
-                });
-            });
-            let complete = RcBlock::new(move |raw: *mut std::ffi::c_void| {
-                let obj = raw.cast::<Object>();
-                let a: f64 = unsafe { msg_send![obj, GPUStartTime] };
-                let b: f64 = unsafe { msg_send![obj, GPUEndTime] };
-                let status: isize = unsafe { msg_send![obj, status] };
-                event(Event::Complete {
-                    map,
-                    serial,
-                    gpu_start_s: a,
-                    gpu_end_s: b,
-                    status,
-                });
-            });
-            unsafe {
-                let p: *mut Object = std::ptr::from_ref(&*shown).cast_mut().cast();
-                let c: *mut Object = std::ptr::from_ref(&*complete).cast_mut().cast();
-                let _: () = msg_send![drawable,addPresentedHandler:p];
-                let _: () = msg_send![cmd,addCompletedHandler:c];
-            }
-        }
-        let (uploads, charged_bytes) = scene.uploaded();
-        Some(Row {
-            serial,
-            start_s: start,
-            submit_s: 0.,
-            map,
-            quality: v.quality,
-            period: v.period,
-            rt: v.rays,
-            fx,
-            preview: v.preview,
-            w: input[0],
-            h: input[1],
-            out_w: out[0],
-            out_h: out[1],
-            library: scene.experiment218.library,
-            allocated_bytes: allocated,
-            encode_ms,
-            drawable_ms,
-            uploads,
-            charged_bytes,
-            streaming: scene.streaming(),
-            camera: v.camera,
-            x: v.pose.p.x,
-            y: v.pose.p.y,
-            z: v.pose.p.z,
-        })
-    }
-    pub(super) fn submitted(row: Option<Row>, stamp: Option<f64>) {
-        if let (Some(mut row), Some(t)) = (row, stamp) {
-            row.submit_s = t;
-            let (map, i) = (row.map, row.serial);
-            event(Event::Frame(row));
-            if map {
-                FRAMES.store(i, Release);
-            } else {
-                FLIGHT.store(i, Release);
-                if i == 60 {
-                    SWITCH.store(true, Release);
-                }
-            }
-        }
-    }
 }

@@ -126,11 +126,11 @@ impl SceneTrees {
         let mut out = Vec::with_capacity(self.0.len() + 3 * faces + 4 * (faces / 3) + 2 * SLOTS);
         out.extend_from_slice(&self.0);
         for (id, group) in groups.iter_mut().enumerate() {
-            // Only Arc07 has articulated tail shells. Both jets have six
+            // Slots 1/2 hold tail halves or foreplanes and nozzles. Both jets have six
             // gear groups. The quad's spinning blades remain raster-only.
             let active = match id {
                 0 => true,
-                1 | 2 => model == Model::Jet { arc49: false },
+                1 | 2 => matches!(model, Model::Jet { .. }),
                 8..=13 => matches!(model, Model::Jet { .. }),
                 _ => false,
             };
@@ -192,7 +192,7 @@ mod tests {
             for id in [1, 2] {
                 assert_eq!(
                     words[id][0] == 0.,
-                    rigid || model == Model::Quad,
+                    model == Model::Quad,
                     "{model:?} tail {id}"
                 );
             }

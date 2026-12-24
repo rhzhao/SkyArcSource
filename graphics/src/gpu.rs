@@ -599,7 +599,7 @@ pub struct Renderer {
     samples: u32,
     msaa: Option<w::TextureView>,
     depth: w::TextureView,
-    street: Vec<[f32; 4]>,
+    street: u32,
     avenues: Option<w::Buffer>,
     #[cfg(test)]
     test_map_raster: bool,
@@ -1350,15 +1350,15 @@ impl Renderer {
             ),
         }
     }
-    fn upload_city(d:&w::Device,city:Mesh)->(w::Buffer,Vec<[f32;4]>,Option<w::Buffer>,Geometry){
+    fn upload_city(d:&w::Device,city:Mesh)->(w::Buffer,u32,Option<w::Buffer>,Geometry){
         let blocks = array(
             d,
             "City reflection grid",
             &city.reflection_grid(),
             w::BufferUsages::STORAGE,
         );
-        let street = crowns::pack(&city.street_trees);
-        let avenues = (!street.is_empty()).then(|| {
+        let street = u32::try_from(city.street_trees.len()).unwrap();
+        let avenues = (street > 0).then(|| {
             array(
                 d,
                 "Street canopies",
@@ -1510,7 +1510,6 @@ impl Renderer {
         } else {
             self.crown_cache.update(
                 &terrain,
-                &self.street,
                 focus,
                 settings.time_of_day,
                 &gpu.queue,
@@ -1988,7 +1987,7 @@ impl Renderer {
         p.set_pipeline(&self.trees);
         if let Some(avenues) = &self.avenues {
             p.set_vertex_buffer(0, avenues.slice(..));
-            p.draw(0..24, 0..self.street.len() as u32);
+            p.draw(0..24, 0..self.street);
         }
         for (tile, m) in near[..active_count].iter().flatten() {
             let stride = std::mem::size_of::<Vertex>() as u64;

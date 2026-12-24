@@ -155,6 +155,8 @@ impl super::Mesh {
                 }
             }
         }
+        // Keep the last 128² records at their usual offset from the end.
+        super::street_shadows::append(&mut data, &self.street_trees, self.bake);
         let grid_start = data.len();
         // Append two conservative receiver ceilings per downtown cell.
         // Shell indices and light offsets in the variable-length prefix stay intact.

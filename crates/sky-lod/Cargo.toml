@@ -1,9 +1,0 @@
-[package]
-name = "sky-lod"
-version = "0.1.0"
-edition = "2021"
-publish = false
-description = "Screen-footprint LOD policy and a continuous cluster hierarchy for SkyArcEngine. Std only."
-
-[lib]
-path = "src/lib.rs"

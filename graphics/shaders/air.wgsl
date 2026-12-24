@@ -22,13 +22,14 @@ fn articulate(v:MeshIn)->Surface{
  }else if v.part>=3.&&v.part<9.{
    let i=u32((v.part-3.)/2.);
    let side=select(select(1.,-1.,i==1u),0.,i==0u);
-   let pivot=vec3f(side*1.7,-.27,select(1.02,-5.13,i==0u));
+   let hub=wheel_hub(i);
+       let pivot=vec3f(side*1.7,-.27,hub.z);
    let fold=1.-smoothstep(.015,.985,g.controls.w);
    let stroke=g.gear[i]+.213*fold*fold-select(.0,.10,i==0u);
    let len=select(1.33,1.43,i==0u);
    p-=pivot;
    if (u32(v.part)-3u)%2u==1u{
-     let a=-g.gear.w/select(.4,.3,i==0u);
+     let a=-g.gear.w/hub.w;
      let v2=rotate(p.yz+vec2f(len,0.),a);
      p=vec3f(p.x,v2.x-len+stroke,v2.y);n=vec3f(n.x,rotate(n.yz,a));
    }else{p.y*=1.-stroke/len;}
@@ -250,7 +251,7 @@ fn night_air_reflection(p:vec3f,n:vec3f,r:vec3f,rough:f32)->vec3f {
    color+=coat*(env*.78+sunColor()*vis*clear*4.1);
  }
  if aft && enamel {
-   let fold=abs(x-.925);
+   let fold=abs(x-arcSocket(1.).x);
    let joint=z+.722*fold-.278*smoothstep(.398,.493,fold);
    let contact=smoothstep(5.85,6.34,joint);
    color*=1.-.42*contact;
@@ -267,7 +268,7 @@ fn night_air_reflection(p:vec3f,n:vec3f,r:vec3f,rough:f32)->vec3f {
    let broad=.16+.37*skyReach+.23*sat(r.y)+.11*pow(1.-nv,2.);
    let bandSky=pow(sat(1.-abs(r.y-.15)),8.);
    let brushedLight=(.027+.21*bandSky)*(.18+.82*skyReach);
-   let seamShade=1.-.24*(1.-smoothstep(.017,.093,abs(x-.925)));
+   let seamShade=1.-.24*(1.-smoothstep(.017,.093,abs(x-arcSocket(1.).x)));
    let brushedWear=.83+.17*noise(vec2f(x*5.,z*11.));
    let soot=1.-.31*smoothstep(6.21,7.09,z);
    let skyLight=mix(vec3f(.79,.84,.94),vec3f(1.,.97,.89),skyReach);
@@ -275,7 +276,7 @@ fn night_air_reflection(p:vec3f,n:vec3f,r:vec3f,rough:f32)->vec3f {
    color=satinMetal+(brushedLight*skyLight+min(vec3f(.42),color)*.16)*smoothstep(.03,.19,c.g);
    color*=seamShade;
    if s.part==9. {
-      let folded=abs(x-.925);
+      let folded=abs(x-arcSocket(1.).x);
       let border=abs(z+.46*folded-7.161);
       let wear=1.-smoothstep(.01,.13,border);
       let darken=mix(vec3f(.75,.69,.63),vec3f(1.),smoothstep(.08,.28,border));
@@ -312,7 +313,7 @@ fn night_air_reflection(p:vec3f,n:vec3f,r:vec3f,rough:f32)->vec3f {
        color+=nav*.115*exp(-dot(tip,tip)*5.)+vec3f(.001,.012,.014)*exp(-dot(strip,strip)*12.);
     }
     if z>5.8 && x<2.4 {
-       let hot=vec3f(x-.925,p.y,z-7.09);
+       let hot=vec3f(x,p.y,z)-vec3f(.925,0.,7.09);
        color+=vec3f(.055,.012,.002)*exp(-dot(hot,hot)*1.63)*g.power.z;
     }
     if abs(s.paint.w-10.)<.2 {color=s.paint.rgb*.21;}
@@ -323,7 +324,7 @@ fn night_air_reflection(p:vec3f,n:vec3f,r:vec3f,rough:f32)->vec3f {
  // The dark backplate and inset tiles receive no emission in dry flight.
  if s.part==9. && (s.paint.w==9. || s.paint.w==12.) {
     let heat=g.power.z;
-    let local=vec2f(x-.925,p.y);
+    let local=vec2f(x,p.y)-arcSocket(1.).xy;
     let bar=abs(local.y+.019*sin(local.x*6.+g.eye.w*4.));
     let hot=(1.-smoothstep(.02,.26,bar))*(1.-.56*smoothstep(.32,.65,abs(local.x)));
     let noiseShimmer=noise(local*vec2f(17.,4.)+g.eye.w*vec2f(.7,8.));

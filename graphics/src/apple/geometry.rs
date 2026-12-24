@@ -2,7 +2,7 @@
 //! layouts, level of detail and budget as the Dev renderer. One worker expands
 //! immutable survey data into foreground tiles. Only the caller of
 //! [`Stream::advance`] touches the device.
-use super::render::{buffer,map_cut219};
+use super::render::buffer;
 use crate::world::{self, Mesh, Tile, Vertex, TILE_COUNT};
 use bytemuck::Pod;
 use glam::Vec3;
@@ -39,8 +39,6 @@ fn pack<S, T: Pod>(
     d: &DeviceRef,
     input: &[S],
     convert: impl Fn(&S) -> T,
-    gp219_out: &mut u32,
-    spare: u64,
 ) -> Result<Buffer, String> {
     let bytes = input
         .len()
@@ -48,34 +46,24 @@ fn pack<S, T: Pod>(
         .filter(|&n| n <= isize::MAX as usize)
         .ok_or("survey size overflow")?;
     if bytes == 0 {
-        *gp219_out=super::gp219::crc(&[0u32]);
         return store(d, &[0_u32]);
     }
-    let dst = super::render::shared(d, bytes as u64 + spare)?;
+    let dst = super::render::shared(d, bytes as u64)?;
     let ptr = dst.contents().cast::<T>();
     if ptr.is_null() {
         return Err("unmapped Metal buffer".into());
     }
     // SAFETY: one private-to-the-CPU writer, exactly input.len() elements.
     // write_unaligned does not read uninitialized memory or assume alignment.
-    let mut digest=super::gp219::active().then(flate2::Crc::new);
     for (i, v) in input.iter().enumerate() {
-        let packed=convert(v);
-        if let Some(crc)=&mut digest {crc.update(bytemuck::bytes_of(&packed));}
         unsafe {
-            ptr.add(i).write_unaligned(packed);
+            ptr.add(i).write_unaligned(convert(v));
         }
     }
-    if let Some(crc)=digest {*gp219_out=crc.sum();}
     Ok(dst)
 }
 
-#[path = "v219.rs"]
-pub(super) mod v219;
-
 pub(super) struct Geometry {
-    pub(super) gp219_input: [u32; 3],
-    pub(super) gp219_packed: [u64; 6],
     pub v: Buffer,
     i: Buffer,
     index_type: MTLIndexType,
@@ -89,75 +77,35 @@ pub(super) struct Geometry {
     pub scenery: Vec<Tile>,
     pub above_water: MirrorFlags,
     pub facade: bool,
-    // Owned by the same immutable GPU upload. No detached or reusable cache.
-    generation219: u64,
-    witness219: Option<Buffer>,
-    cuts219: Option<Box<([usize; 3], v219::Page)>>,
-    /// Bytes behind the vertices of this mesh, see distant.rs.
-    spare: u64,
+    /// Bounds of this immutable page, allocated only for a city experiment.
+    pub occ: Vec<[f32; 6]>,
 }
 impl Geometry {
     pub fn upload(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
-        Self::page(d, m, false, 0)
+        Self::page(d, m, false)
     }
-    /// With room behind the vertices for `spare` more bytes. See distant.rs.
-    pub fn base(d: &DeviceRef, m: Mesh, spare: u64) -> Result<Self, String> {
-        Self::page(d, m, false, spare)
-    }
-    pub fn district(d: &DeviceRef, m: Mesh, spare: u64) -> Result<Self, String> {
+    pub fn district(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
         let compact = FacadeVertex::supports(&m);
-        Self::page(d, m, compact, spare)
+        Self::page(d, m, compact)
     }
-    fn page(d: &DeviceRef, m: Mesh, facade: bool, spare: u64) -> Result<Self, String> {
-        let gp219_input = super::gp219::mesh(&m);
+    fn page(d: &DeviceRef, m: Mesh, facade: bool) -> Result<Self, String> {
         let count = m.vertices.len();
-        use super::lab218::Arm;
-        let arm219 = super::lab218::arm();
-        let split219 = facade && (matches!(arm219, Arm::VS | Arm::VO)
-            || (matches!(arm219, Arm::V) && v219::EDGE_ENABLED));
-        let generation219 = if split219 { v219::next_generation() } else { 0 };
-        // Witness-only alignment repair. Main, mirror and shadows use the
-        // exact same index type, buffer contents and offsets as A.
-        let wide_witness219 = facade && matches!(arm219, Arm::VO) && count <= 65536
-            && m.scenery.iter().any(|t| t.far.start % 2 != 0);
-        let witness219 = if wide_witness219 { store(d, &m.indices).ok() } else { None };
         let above_water = MirrorFlags::new(&m, facade);
-        let cuts219 = if split219 && (!wide_witness219 || witness219.is_some()) {
-            v219::Page::build(&m.vertices, &m.indices, &m.scenery, generation219, count <= 65536, v219::shore)
-        } else {
-            None
-        };
-        let (mut gp_v,mut gp_i)=(0u32,0u32);
-        let mut fill = |spare: u64| if facade {
-            pack(d,&m.vertices,FacadeVertex::encode,&mut gp_v,spare)
+        let occ = super::lab218::tile_boxes(&m.vertices, &m.indices, &m.scenery, facade);
+        let v = if facade {
+            pack(d, &m.vertices, FacadeVertex::encode)?
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
-            pack(d,&m.vertices,SurveyVertex::quantize,&mut gp_v,spare)
+            pack(d, &m.vertices, SurveyVertex::quantize)?
         } else {
-            gp_v=if m.vertices.is_empty(){super::gp219::crc(&[0u32])}else{gp219_input[0]};
-            store(d, &m.vertices)
+            store(d, &m.vertices)?
         };
-        // The coarser versions are an extra. Without room for them the page
-        // is made as ever, and distant.rs leaves it alone.
-        let (v, spare) = match fill(spare) {
-            Err(_) if spare > 0 => (fill(0)?, 0),
-            v => (v?, spare),
-        };
-        let spare = if facade || !m.tiles.is_empty() || !m.scenery.is_empty() { spare } else { 0 };
         drop(m.vertices);
         let (i, index_type) = if count <= 65536 {
-            (pack(d,&m.indices,|&i| i as u16,&mut gp_i,0)?, MTLIndexType::UInt16)
+            (pack(d, &m.indices, |&i| i as u16)?, MTLIndexType::UInt16)
         } else {
-            gp_i=if m.indices.is_empty(){super::gp219::crc(&[0u32])}else{gp219_input[1]};
             (store(d, &m.indices)?, MTLIndexType::UInt32)
         };
-        let cuts219 = cuts219.map(|table| {
-            let witness = witness219.as_ref().unwrap_or(&i);
-            Box::new(([v.contents() as usize, i.contents() as usize, witness.contents() as usize], table))
-        });
         Ok(Self {
-            gp219_input,
-            gp219_packed: [v.length()-spare,gp_v as u64,i.length(),gp_i as u64,
-                if index_type==MTLIndexType::UInt16 {2} else {4},facade as u64],
             v,
             i,
             index_type,
@@ -170,82 +118,9 @@ impl Geometry {
             scenery: m.scenery,
             above_water,
             facade,
-            generation219,
-            witness219,
-            cuts219,
-            spare,
+            occ,
         })
     }
-    pub(super) fn cuts219(&self) -> Option<&v219::Page> {
-        let (buffers, table) = self.cuts219.as_deref()?;
-        (self.facade
-            && *buffers == [self.v.contents() as usize, self.i.contents() as usize,
-                            self.witness_indices219().1.contents() as usize]
-            && self.witness_indices219().1.length() == u64::from(self.len) * u64::from(self.index_bytes219())
-            && !buffers.contains(&0)
-            && table.matches(&self.scenery, self.len, self.generation219, self.main_index_bytes219(),
-                             [self.v.length() - self.spare, self.i.length()]))
-            .then_some(table)
-    }
-
-    pub(super) fn witness_indices219(&self) -> (MTLIndexType, &Buffer) {
-        match &self.witness219 {
-            Some(i) => (MTLIndexType::UInt32, i),
-            None => (self.index_type, &self.i),
-        }
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn witness_draw219(&self, enc: &RenderCommandEncoderRef, ix: Range<u32>) {
-        let (ty, buf) = self.witness_indices219();
-        let offset = u64::from(ix.start) * u64::from(self.index_bytes219());
-        if ix.is_empty() || ix.start % 3 != 0 || ix.end % 3 != 0
-            || ix.end > self.len || offset % 4 != 0 { return; }
-        enc.set_vertex_buffer(0, Some(&self.v), 0);
-        enc.draw_indexed_primitives(MTLPrimitiveType::Triangle, ix.len() as u64, ty, buf, offset);
-    }
-
-    pub(super) fn index_bytes219(&self) -> u32 {
-        if self.witness219.is_some() { 4 } else { self.main_index_bytes219() }
-    }
-
-    pub(super) fn main_index_bytes219(&self) -> u32 {
-        match self.index_type {
-            MTLIndexType::UInt16 => 2,
-            MTLIndexType::UInt32 => 4,
-        }
-    }
-
-    pub(super) fn generation219(&self) -> u64 {
-        self.generation219
-    }
-
-    /// Invalidate before any future in-place editor writes any vertex,
-    /// index or material. Only a fresh upload can enable culling again.
-    #[allow(dead_code)]
-    pub(super) fn invalidate219(&mut self) {
-        self.generation219 = 0;
-        self.cuts219 = None;
-        self.witness219 = None;
-    }
-
-    /// Optional VO replay. Identical page, uniform, parent and plane tests.
-    #[allow(dead_code)]
-    pub(super) fn visit219(
-        &self,
-        page: usize,
-        vp: &[f32; 16],
-        origin: &[f32; 4],
-        selected: impl FnMut(&Tile) -> bool,
-        emit: impl FnMut(Range<u32>, v219::Record),
-    ) -> bool {
-        if let (Some(table), Some(view)) = (self.cuts219(), v219::View::new(vp, origin)) {
-            table.visit(page, &self.scenery, Some(&view), selected, emit)
-        } else {
-            false
-        }
-    }
-
     pub fn draw(&self, enc: &RenderCommandEncoderRef, ix: Range<u32>) {
         if ix.is_empty() {
             return;
@@ -262,7 +137,6 @@ impl Geometry {
             &self.i,
             u64::from(ix.start) * width,
         );
-        super::v3::observe_draw(self,width,&ix);
     }
     pub(super) fn has_trees(&self) -> bool {
         self.tail != 0
@@ -345,12 +219,7 @@ impl Stream {
             .name("skyarc-terrain".into())
             .spawn(move || {
                 while let Ok(id) = rx.recv() {
-                    let started=map_cut219::begin();
-                    let tile=world::detailed_map(id,bake,ATLAS);
-                    if let Some(t)=started {
-                        map_cut219::event(map_cut219::Event::Expand{tile:id,start_s:t,charged_bytes:cost(&tile)});
-                    }
-                    if tx.send((id, tile)).is_err() {
+                    if tx.send((id, world::detailed_map(id, bake, ATLAS))).is_err() {
                         break;
                     }
                 }
@@ -382,7 +251,6 @@ impl Stream {
         {
             return;
         }
-        let upload_start=map_cut219::begin();
         match Geometry::upload(d, m) {
             Ok(g) => {
                 self.bytes += size;
@@ -397,32 +265,18 @@ impl Stream {
                 self.limit = self.bytes;
             }
         }
-        if let Some(t)=upload_start {
-            map_cut219::event(map_cut219::Event::Upload{tile:id,start_s:t,charged_bytes:size,
-                ok:self.active.contains_key(&id)});
-        }
     }
     /// Plan residency around `p` moving at `v`, and take finished tiles.
     /// `settle` returns only once every tile that fits the budget is resident.
     pub fn advance(&mut self, d: &DeviceRef, tiles: &[Tile], p: Vec3, v: Vec3, settle: bool) {
-        let map_start=map_cut219::begin();
         self.uploaded = (0, 0);
         if self.stopped {
-            if map_start.is_some(){map_cut219::invalid("terrain stopped");}
             return;
         }
         self.step(d, tiles, p, v, settle);
         // Each further pass knows more tile costs, or has a smaller limit.
         while settle && self.pending() {
             self.step(d, tiles, p, v, true);
-        }
-        if let Some(t)=map_start {
-            let missing=map_cut219::Missing::collect(self.candidates.iter().filter_map(|(id,_)|
-                (!self.active.contains_key(id)).then_some(*id)));
-            map_cut219::event(map_cut219::Event::Stream{start_s:t,jobs:self.jobs.len(),
-                missing,active:self.active.len(),wanted:self.candidates.len(),pending:self.pending(),
-                uploads:self.uploaded.0,charged_bytes:self.uploaded.1,resident_bytes:self.bytes,
-                settle,stopped:self.stopped});
         }
     }
     fn stop(&mut self) {
@@ -496,7 +350,6 @@ impl Stream {
                     Err(TrySendError::Disconnected(_)) => return self.stop(),
                 }
                 self.jobs.insert(id);
-                if map_cut219::begin().is_some(){map_cut219::event(map_cut219::Event::Request{tile:id});}
             }
         }
         self.candidates = wanted;

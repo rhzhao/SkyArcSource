@@ -22,7 +22,6 @@ const LETTERS_SIZE: [u32; 2] = [512, 288];
 const NOISE_SIDE: u32 = 256;
 
 pub(super) struct Inputs {
-    gp219_catalog: Option<Box<super::gp219::Catalog>>,
     noise: Texture,
     height: Texture,
     letters: Texture,
@@ -36,13 +35,12 @@ pub(super) struct Inputs {
 
 fn upload(
     d: &DeviceRef,
-    name: &'static str,
+    name: &str,
     [w, h]: [u32; 2],
     fmt: MTLPixelFormat,
     texel: usize,
     data: &[u8],
 ) -> Result<Texture, String> {
-    let started=super::render::map_cut219::begin();
     let row = w as usize * texel;
     if data.len() != row * h as usize {
         return Err(format!("{name}: {} bytes for {w}x{h}x{texel}", data.len()));
@@ -63,10 +61,6 @@ fn upload(
         data.as_ptr().cast(),
         row as u64,
     );
-    if let Some(t)=started {
-        super::render::map_cut219::event(super::render::map_cut219::Event::Texture{
-            start_s:t,name,bytes:data.len(),w,h});
-    }
     Ok(tex)
 }
 
@@ -117,18 +111,6 @@ impl Inputs {
         ridge: &[[u8; 4]],
         blocks: &[[f32; 4]],
     ) -> Result<Self, String> {
-        let mut gp219_textures = Vec::new();
-        // Observe the actual texel slice, including generated and optional inputs.
-        let mut upload = |d:&DeviceRef,name:&'static str,dim:[u32;2],fmt:MTLPixelFormat,
-                          stride:usize,bytes:&[u8]| -> Result<Texture,String> {
-            let out=super::inputs::upload(d,name,dim,fmt,stride,bytes)?;
-            if super::gp219::active() {
-                gp219_textures.push((super::gp219::object(&out),serde_json::json!([
-                    name,dim,out.pixel_format() as u64,stride,bytes.len(),super::gp219::crc(bytes)
-                ])));
-            }
-            Ok(out)
-        };
         let n = NOISE_SIDE;
         let noise = upload(d, "noise", [n, n], MTLPixelFormat::RG8Unorm, 2, &noise())?;
         let hs = crate::world::NODES as u32;
@@ -177,39 +159,20 @@ impl Inputs {
         let blocks = buffer(d, bytemuck::cast_slice(cells))
             .ok_or_else(|| "blocks: allocation failed".to_string())?;
         blocks.set_label("City reflection grid");
-        let repeat=sampler(d,true);
-        let shadow=sampler(d,false);
-        let gp219_catalog=super::gp219::active().then(|| {
-            use super::gp219::{Catalog,object,crc};
-            Box::new(Catalog{textures:gp219_textures,samplers:[object(&repeat),object(&shadow)],
-                grid:(object(&blocks),crc(cells))})
-        });
         Ok(Self {
-            gp219_catalog,
             noise,
             height,
             letters,
             grove,
             ridge_mask,
             twilight,
-            repeat,
-            shadow,
+            repeat: sampler(d, true),
+            shadow: sampler(d, false),
             blocks,
         })
     }
 
-    pub(super) fn gp219_uploaded(&self) -> Option<serde_json::Value> {
-        let catalog=self.gp219_catalog.as_deref()?;
-        Some(serde_json::json!({
-            "textures":catalog.textures.iter().map(|(_,v)|v).collect::<Vec<_>>(),
-            "blocks":[self.blocks.length(),catalog.grid.1 as u64]
-        }))
-    }
     pub fn bind(&self, enc: &RenderCommandEncoderRef) {
-        let _=self.gp219_bind(enc,false);
-    }
-    pub(super) fn gp219_bind(&self,enc:&RenderCommandEncoderRef,observe:bool)
-        -> Option<serde_json::Value> {
         let textures = [
             (slot::NOISE, &self.noise),
             (slot::HEIGHT, &self.height),
@@ -222,14 +185,11 @@ impl Inputs {
             enc.set_vertex_texture(i, Some(t));
             enc.set_fragment_texture(i, Some(t));
         }
-        let gp219_samplers=[(slot::REPEAT,&self.repeat),(slot::SHADOW,&self.shadow)];
-        for (i,s) in gp219_samplers {
+        for (i, s) in [(slot::REPEAT, &self.repeat), (slot::SHADOW, &self.shadow)] {
             enc.set_vertex_sampler_state(i, Some(s));
             enc.set_fragment_sampler_state(i, Some(s));
         }
         enc.set_vertex_buffer(slot::BLOCKS, Some(&self.blocks), 0);
         enc.set_fragment_buffer(slot::BLOCKS, Some(&self.blocks), 0);
-        if !observe {return None;}
-        self.gp219_catalog.as_ref()?.lookup(&textures,&gp219_samplers,&self.blocks)
     }
 }

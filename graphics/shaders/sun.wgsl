@@ -18,7 +18,8 @@
        // and wheels, preserving the ray parameter for nonuniform stretch.
        let i=(id-8u)/2u;
        let side=select(select(1.,-1.,i==1u),0.,i==0u);
-       let pivot=vec3f(side*1.7,-.27,select(1.02,-5.13,i==0u));
+       let hub=wheel_hub(i);
+       let pivot=vec3f(side*1.7,-.27,hub.z);
        let fold=1.-smoothstep(.015,.985,g.controls.w);
        let stroke=g.gear[i]+.213*fold*fold-select(.0,.10,i==0u);
        let len=select(1.33,1.43,i==0u);
@@ -31,7 +32,7 @@
           b=vec3f(rotate(b.xy,side*1.89*fold),b.z);
        }
        if id%2u==1u{
-          let spin=g.gear.w/select(.4,.3,i==0u);
+          let spin=g.gear.w/hub.w;
           a=vec3f(a.x,rotate(a.yz+vec2f(len-stroke,0.),spin)-vec2f(len,0.));
           b=vec3f(b.x,rotate(b.yz,spin));
        }else{
@@ -39,8 +40,9 @@
        }
        a+=pivot;
     }else if id>0u {
-       let tilt=-g.tail[id-1u];
-       a=vec3f(a.x,rotate(a.yz-g.tail.zw,tilt)+g.tail.zw);
+       let joint=aircraft_hinge(id);
+       let tilt=-joint.z;
+       a=vec3f(a.x,rotate(a.yz-joint.xy,tilt)+joint.xy);
        b=vec3f(b.x,rotate(b.yz,tilt));
     }
     best=flight_hit(id,a,b,b,best,false);
@@ -135,8 +137,9 @@ fn crown_angle(root:vec3f)->f32{
 }
 fn crown_sun(p:vec3f,dist:f32)->f32{
  if no_direct_sun(){return 1.;}
- return canopy_visibility(p,dist,vec3f(1e6));
+ return grove_visibility(p,dist,vec3f(1e6));
 }
+fn street_in_leaf_pass()->bool{return false;}
 fn canopy_visibility(p:vec3f,dist:f32,owner:vec3f)->f32{
  if no_direct_sun() || g.optics.x<0. {return 1.;}
  if dist>=620. || p.y>1450. || g.origin.w>.5 {return 1.;}

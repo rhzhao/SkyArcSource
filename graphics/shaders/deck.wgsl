@@ -214,7 +214,7 @@ fn standby(p:vec2f,right:bool)->vec3f{
  let eye=normalize(g.eye.xyz-s.p);
  let glint=sat(dot(n,normalize(g.sun.xyz+eye)));
  let top=sat(dot(n,g.body[1].xyz));
- if id>=11.&&id<=13.&&p.z>-.613 {
+ if id>=11.&&id<=13.&&(p.z>-.613) {
     let u=(p.xy-vec2f((id-12.)*.338,-.297))/.125;
     let bezel=smoothstep(.82,1.,max(abs(u.x),abs(u.y)));
     let coat=(.12+bezel)*(.06+.84*pow(1.-sat(dot(n,eye)),3.));

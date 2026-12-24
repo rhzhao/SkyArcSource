@@ -58,11 +58,11 @@ else
   xcrun --sdk "$sdk" actool "$assets" --compile "$app" --platform "$sdk" --target-device iphone --minimum-deployment-target 17.0 --app-icon AppIcon --output-partial-info-plist "$work/icons.plist" >&2
 fi
 python3 - "$contents" "$platform" "$work" <<'PY'
-import os,plistlib,sys,re
+import plistlib,sys,re
 contents,platform,work=sys.argv[1:]
 version=re.search(r'^version = "(.*)"',open('graphics/Cargo.toml').read(),re.M)[1]
 p=dict(CFBundleExecutable="SkyArcApple",CFBundleIdentifier="org.skyarc.flightlab.apple",CFBundlePackageType="APPL",
- CFBundleDisplayName="SkyArc Apple",CFBundleName="SkyArc Apple",CFBundleVersion=os.environ.get("SKYARC_BUILD","232"),CFBundleShortVersionString=version,CFBundleInfoDictionaryVersion="6.0", CFBundleSupportedPlatforms=[platform])
+ CFBundleDisplayName="SkyArc Apple",CFBundleName="SkyArc Apple",CFBundleVersion="234",CFBundleShortVersionString=version,CFBundleInfoDictionaryVersion="6.0", CFBundleSupportedPlatforms=[platform])
 if platform=="MacOSX":
  p.update(NSHighResolutionCapable=True,NSPrincipalClass="NSApplication",LSMinimumSystemVersion="13.0",CFBundleIconFile="SkyArc.icns")
 else:
@@ -71,14 +71,6 @@ else:
   UISupportedInterfaceOrientations=["UIInterfaceOrientationLandscapeRight","UIInterfaceOrientationLandscapeLeft"],UIStatusBarHidden=True,UIRequiresFullScreen=True)
 with open(contents+'/Info.plist','wb') as f:plistlib.dump(p,f)
 PY
-# Coarser versions of the city, see graphics/src/apple/distant.rs. Without
-# them the client draws the shipping meshes only.
-if [[ -n "${SKYARC_FAR_DATA:-}" ]]; then
-  if [[ "$platform" == MacOSX ]]; then res="$contents/Resources/far"; else res="$app/far"; fi
-  mkdir -p "$res"; cp "$SKYARC_FAR_DATA"/page*.far "$res/"
-else
-  echo "Note: SKYARC_FAR_DATA is not set, this package has no coarser city." >&2
-fi
 if [[ "$platform" != iPhoneOS ]];then
  xattr -cr "$app"
  codesign --force --sign - "$app"

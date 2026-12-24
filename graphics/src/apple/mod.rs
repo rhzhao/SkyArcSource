@@ -1,7 +1,6 @@
 //! Apple client. The host only forwards events and lends its Metal layer.
 #![allow(unexpected_cfgs)]
 mod camera;
-mod distant;
 mod effects;
 mod frame;
 mod fx;
@@ -12,7 +11,6 @@ mod instruments;
 mod mirror_crop;
 mod notes;
 mod lab218;
-mod gp219;
 mod pipeline;
 mod ray;
 #[cfg(all(test, target_os = "macos"))]
@@ -23,13 +21,9 @@ pub(crate) mod render;
 mod review;
 mod route;
 mod scene;
-mod v3;
 mod stages;
-mod solar219;
 mod trace;
 mod trial;
-#[cfg(target_os = "ios")]
-mod meter;
 mod ui;
 use crate::session::Session;
 use camera::Camera;
@@ -46,8 +40,6 @@ pub fn run() {
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Action {
-    #[cfg(target_os = "ios")]
-    Meter(meter::Button),
     Home,
     Fly,
     Map,
@@ -97,8 +89,6 @@ enum Action {
     Quad(bool),
     /// 158 「天气与反射」: 0 clear, 1 sea mist, 2 gusts.
     Weather(u8),
-    /// 远处简化: index into `Detail::ALL`.
-    Distant(u8),
     /// 158 「能见度」: 0 follows weather, 1 16 km, 2 8 km, 3 3.5 km.
     Visibility(u8),
     /// 158 route menu (`deck.choose`): preset 1–20 = `DEMOS` index + 1.
@@ -166,15 +156,10 @@ fn legacy_instruments_use_same_simulation_tick() {
 
 #[derive(Clone, Default)]
 struct Ui {
-    #[cfg(target_os = "ios")]
-    meter: Option<std::sync::Arc<meter::Page>>,
     regions: Option<FlightRegions>,
     mode: u8,
     period: u8,
     quality: u8,
-    /// How far away the city is simplified. See distant.rs.
-    detail: distant::Detail,
-    far: distant::Readout,
     rt: bool,
     fps: u32,
 
@@ -271,8 +256,6 @@ fn first_finger_owns_its_axis() {
 }
 
 struct Client {
-    #[cfg(target_os = "ios")]
-    meter: Option<Box<meter::Panel>>,
     gpu: Renderer,
     ui: Ui,
     painter: instruments::Painter,
@@ -312,18 +295,10 @@ impl Client {
         };
         let trial = trial::Trial::new(&args);
         lab218::init(&args, trial.is_some());
-        solar219::init(&args, trial.is_some() && lab218::arm() == lab218::Arm::A);
-        let trial=if v3::init(&args,trial.is_some()){trial}else{None};
         let drone = trial.is_none() && args.iter().any(|s| s == "--drone");
-        // Trials, captures and gauges keep the shipping meshes they were made
-        // with, and nothing else may run beside them.
-        let plain = trial.is_some() || args.iter().any(|s| matches!(s.as_str(), "--verify" | "--verify-tour" | "--duo" | "--map-cut219"));
-        distant::WANTED.store(!plain, std::sync::atomic::Ordering::Relaxed);
         let arc49 = cfg!(any()) && !drone && trial.as_ref().map_or_else(
             || args.iter().any(|s| s == "--arc49"), |t| t.inspecting_arc49());
         let mut c = Self {
-            #[cfg(target_os = "ios")]
-            meter: None,
             gpu: Renderer::new(layer).expect("Apple Metal renderer"),
             painter: instruments::Painter::default(),
             ui: Ui {
@@ -360,21 +335,10 @@ impl Client {
             preview: None,
             toast: None,
         };
-        if !plain {
-            #[cfg(target_os = "ios")]
-            let n = host::distant_default(None);
-            #[cfg(not(target_os = "ios"))]
-            let n = 0u8;
-            c.ui.detail = distant::Detail::ALL[usize::from(n).min(3)].0;
-        }
         #[cfg(target_os = "ios")]
         if c.trial.is_none() && !c.verify {
             c.ui.left = host::control_default(true, None);
             c.ui.large = host::control_default(false, None);
-        }
-        #[cfg(target_os = "ios")]
-        if c.meter_launch(&args) {
-            return c;
         }
         if args.iter().any(|s| s == "--map") {
             c.action(Action::Map)
@@ -385,13 +349,8 @@ impl Client {
         c
     }
     fn active(&mut self, on: bool) {
-        #[cfg(target_os = "ios")]
-        if !on {
-            self.meter_stop("background");
-        }
         self.active = on;
         self.frames = 0;
-        self.gpu.readout();
         self.last_fps = Instant::now();
         if cfg!(target_os = "ios") {
             self.gpu.foreground(on);
@@ -399,7 +358,6 @@ impl Client {
         self.last = Instant::now();
         self.dirty = true;
         if !on {
-            self.gpu.abort_v3("background");
             if let Some(t) = self.trial.as_mut() {
                 t.interrupt();
             }
@@ -413,12 +371,6 @@ impl Client {
         self.dirty = true
     }
     fn action(&mut self, a: Action) {
-        #[cfg(target_os = "ios")]
-        match a {
-            Action::Meter(b) => return self.meter_action(b),
-            _ if self.meter.is_some() => return,
-            _ => {}
-        }
         use Action::*;
         self.dirty = true;
         self.points.clear();
@@ -531,13 +483,6 @@ impl Client {
                     self.ui.weather = s.weather;
                 }
             }
-            Distant(n) => {
-                self.ui.detail = distant::Detail::ALL[usize::from(n).min(3)].0;
-                #[cfg(target_os = "ios")]
-                if self.trial.is_none() && !self.verify {
-                    host::distant_default(Some(n));
-                }
-            }
             Visibility(range) => {
                 if let Some(s) = self.session.as_mut() {
                     s.visibility = range.min(3);
@@ -570,9 +515,6 @@ impl Client {
                     s.paused = !s.paused;
                     self.ui.paused = s.paused;
                     self.last = Instant::now();
-                    self.frames = 0;
-                    self.last_fps = self.last;
-                    self.gpu.readout();
                     if s.paused {
                         self.release_controls()
                     }
@@ -634,8 +576,6 @@ impl Client {
         }
         self.ui.mode = 2;
         self.frames = 0;
-        self.gpu.start_over();
-        self.ui.far = Default::default();
         self.last_fps = Instant::now();
         self.ui.fps = 0;
         self.ui.paused = false;
@@ -1057,10 +997,6 @@ impl Client {
             self.preview = None;
             self.dirty = true
         }
-        #[cfg(target_os = "ios")]
-        if self.meter.is_some() && self.meter_tick() {
-            return;
-        }
         // One pass through the live presentation path. No annotation writes.
         if let Some(i) = self.tour.filter(|_| self.gpu.ready() && !self.redraw) {
             use Action::*;
@@ -1119,12 +1055,12 @@ impl Client {
         }
         if let Some(t) = self.trial.as_mut().filter(|_| self.gpu.ready()) {
             let Some(s) = self.session.as_mut() else {
-                self.gpu.abort_v3("lost session"); self.trial = None;
+                self.trial = None;
                 return;
             };
             if !t.advance(s, now) {
                 if t.finished(now) {
-                    self.gpu.abort_v3("trial ended before seal"); self.trial = None;
+                    self.trial = None;
                     self.action(Action::Home);
                 }
                 return;
@@ -1149,7 +1085,6 @@ impl Client {
             quality: self.ui.quality,
             preview: self.preview.is_some(),
             map: self.ui.mode == 1,
-            detail: if self.trial.is_some() || self.verify { Default::default() } else { self.ui.detail },
             rays: self.gpu.supports_rt()
                 && self.rt
                 && self.ui.quality != 0
@@ -1223,8 +1158,7 @@ impl Client {
                 self.ui.fps =
                     (self.frames as f32 / (now - self.last_fps).as_secs_f32()).round() as u32;
                 self.last_fps = now;
-                self.frames = 0;
-                self.ui.far = self.gpu.readout();
+                self.frames = 0
             }
         }
         if self.ui.rt != v.rays {
@@ -1290,8 +1224,6 @@ impl Client {
             self.session.as_ref(),
             self.verify,
             self.trial.as_mut().filter(|_| fly),
-            #[cfg(target_os = "ios")]
-            self.meter.as_ref().and_then(|p| p.notice.as_ref()),
         );
         if self.redraw && fly {
             if let Some(t) = self.trial.as_mut() {
@@ -1299,11 +1231,7 @@ impl Client {
             }
         }
         if !self.redraw {
-            self.frames += 1;
-            // Paused, the numbers would stay those of the frame before.
-            if !fly && self.ui.mode == 2 && self.gpu.changed_over(&mut self.ui.far) {
-                self.dirty = true;
-            }
+            self.frames += 1
         }
     }
 }

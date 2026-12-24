@@ -51,7 +51,6 @@ impl Cache {
     pub(super) fn update(
         &self,
         terrain: &Stream,
-        street: &[Stem],
         eye: Vec3,
         time: super::TimeOfDay,
         queue: &wgpu::Queue,
@@ -78,9 +77,8 @@ impl Cache {
             // Rebuild from empty cells even after a caught device panic.
             reset(&mut bins);
             let mut insert = |stem| scatter(&mut bins, stem, center, axis, up, sun, origin);
-            for &tree in street {
-                insert(tree);
-            }
+            // Street trees live in the city buffer, which has no 29-stem
+            // per-cell cap. Never include them a second time here.
             for (word, mut bits) in resident.into_iter().enumerate() {
                 while bits != 0 {
                     let id = word * 64 + bits.trailing_zeros() as usize;

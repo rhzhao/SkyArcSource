@@ -67,8 +67,9 @@ fn flying(p:vec3f,r:vec3f,hit:Bounce)->Bounce{
     var a=inv*diff;var b=inv*r;var l=inv*g.sun.xyz;
     if id==1u || id==2u {
        // Invert the pivot used by articulate() on the main view.
-       let angle=-g.tail[id-1u];
-       a=vec3f(a.x,rotate(a.yz-g.tail.zw,angle)+g.tail.zw);
+       let joint=aircraft_hinge(id);
+       let angle=-joint.z;
+       a=vec3f(a.x,rotate(a.yz-joint.xy,angle)+joint.xy);
        b=vec3f(b.x,rotate(b.yz,angle));
        l=vec3f(l.x,rotate(l.yz,angle));
     }

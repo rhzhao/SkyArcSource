@@ -49,6 +49,7 @@ mod landmark_detail;
 mod lodge;
 mod mainland;
 mod reflection;
+mod street_shadows;
 mod skerries;
 #[cfg_attr(not(feature = "survey143"), allow(dead_code))]
 mod streets;

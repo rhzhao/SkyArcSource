@@ -55,29 +55,13 @@ pub(super) fn control_default(hand: bool, change: Option<bool>) -> bool {
     autoreleasepool(|| unsafe {
         let defaults: Id = msg_send![class!(NSUserDefaults), standardUserDefaults];
         let key: Id = msg_send![class!(NSString), stringWithUTF8String: name.as_ptr()];
-        if let Some(value) = change.filter(|_| !super::render::map_cut219::read_only()) {
+        if let Some(value) = change {
             let flag: BOOL = if value { YES } else { NO };
             let _: () = msg_send![defaults, setBool: flag forKey: key];
             return value;
         }
         let current: BOOL = msg_send![defaults, boolForKey: key];
         current != NO
-    })
-}
-
-/// 「远处简化」 as an index into `Detail::ALL`. Never set means the first.
-#[cfg(target_os = "ios")]
-pub(super) fn distant_default(change: Option<u8>) -> u8 {
-    // SAFETY: as above.
-    autoreleasepool(|| unsafe {
-        let defaults: Id = msg_send![class!(NSUserDefaults), standardUserDefaults];
-        let key: Id = msg_send![class!(NSString), stringWithUTF8String: c"skyarc.distant".as_ptr()];
-        if let Some(n) = change.filter(|_| !super::render::map_cut219::read_only()) {
-            let _: () = msg_send![defaults, setInteger: n as isize forKey: key];
-            return n;
-        }
-        let n: isize = msg_send![defaults, integerForKey: key];
-        n.clamp(0, 3) as u8
     })
 }
 
@@ -333,7 +317,7 @@ fn attributes() -> WindowAttributes {
     use winit::dpi::LogicalSize;
     if std::env::args().any(|x|x=="--duo") && std::env::args().any(|x|x=="--experiment218") {
         return Window::default_attributes()
-            .with_title("SkyArc 231 · Metal check")
+            .with_title("SkyArc 218 · Metal check")
             .with_resizable(false)
             .with_inner_size(winit::dpi::PhysicalSize::new(2853u32,2007u32));
     }
@@ -499,7 +483,6 @@ impl Host {
                     c.dirty = true;
                 }
             }
-            super::render::map_cut219::before_tick(c);
             c.tick(w, h, scale);
         }
     }
@@ -581,14 +564,6 @@ fn typed(c: &mut Client, text: &str) {
 }
 
 impl ApplicationHandler for Host {
-    #[cfg(target_os = "ios")]
-    fn memory_warning(&mut self, _: &ActiveEventLoop) {
-        // I1 meter memory
-        if let Some(c) = self.client.as_ref() {
-            c.meter_stop("memory");
-        }
-    }
-
     fn resumed(&mut self, el: &ActiveEventLoop) {
         autoreleasepool(|| {
             if self.stage.is_none() {
@@ -604,7 +579,6 @@ impl ApplicationHandler for Host {
 
     /// On iOS this precedes the background, where Metal work is refused.
     fn suspended(&mut self, _: &ActiveEventLoop) {
-        super::render::map_cut219::invalid("suspended");
         autoreleasepool(|| {
             self.running = false;
             self.lifecycle();
@@ -634,7 +608,6 @@ impl ApplicationHandler for Host {
                 self.focused = on;
                 self.lifecycle();
             }
-            _ if super::render::map_cut219::read_only() => {}
             WindowEvent::Touch(t) => {
                 let Some(stage) = &self.stage else { return };
                 let p = t.location.to_logical::<f32>(stage.window.scale_factor());

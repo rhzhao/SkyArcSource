@@ -21,6 +21,16 @@ struct Surface{
  @location(2) paint:vec4f,@location(3) local:vec3f,@location(4) @interpolate(flat) part:f32, @location(5) occlusion:vec2f
 }
 fn rotate(v:vec2f,a:f32)->vec2f{return vec2f(cos(a)*v.x-sin(a)*v.y,sin(a)*v.x+cos(a)*v.y);}
+// Slots 1 and 2 are Arc07 tail halves.
+// The last component is the signed X rotation, shared with inverse ray queries.
+fn aircraft_hinge(id:u32)->vec3f{
+ return vec3f(g.tail.zw,g.tail[id-1u]);
+}
+// Rest hub before the nose's extra 10 cm extension, and rolling radius.
+fn wheel_hub(i:u32)->vec4f{
+ let side=select(1.,-1.,i==1u);
+ return select(vec4f(2.17*side,-1.6,1.02,.4),vec4f(0.,-1.7,-5.13,.3),i==0u);
+}
 const PI=3.14159265;
 fn sat(v:f32)->f32{return clamp(v,0.,1.);}
 fn sq(v:f32)->f32{return v*v;}
