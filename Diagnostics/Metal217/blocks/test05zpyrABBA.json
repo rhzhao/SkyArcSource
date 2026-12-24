@@ -1,0 +1,23 @@
+{
+  "name": "test05zpyr",
+  "x": "A",
+  "y": "A",
+  "order": "ABBA",
+  "specs": [
+    "A:1:1:time:test05zpyrABBA1",
+    "A:1:1:time:test05zpyrABBA2",
+    "A:1:1:time:test05zpyrABBA3",
+    "A:1:1:time:test05zpyrABBA4"
+  ],
+  "exe": "depth1",
+  "meter": true,
+  "setup": "zpyr",
+  "params": [
+    {
+      "DEPTH05": "depth"
+    },
+    {
+      "DEPTH05": "pyramid"
+    }
+  ]
+}

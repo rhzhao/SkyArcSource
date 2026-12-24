@@ -1,0 +1,44 @@
+--- /Volumes/SkyArcStorage/Diagnostics/Metal217/isolateA/graphics/src/apple/trace.rs	2026-12-19 19:11:50
++++ trace.rs	2026-12-19 20:08:21
+@@ -103,6 +103,9 @@
+ mod solar31;
+ pub(super) struct Trace {
+     pub(super) id31:u64,
++    // HIT11 (Metal217): retained only under the test-only HIT11 switch.
++    #[cfg(all(test, target_os = "macos"))]
++    hit11: Option<(Buffer, Vec<usize>)>,
+     solar31: Option<solar31::Solar>,
+     pending31: Option<solar31::Pending>,
+     rays: Rays,
+@@ -232,6 +235,12 @@
+     #[cfg(all(test, target_os = "macos"))]
+     pub(super) fn surface_buffer(&self) -> &Buffer {
+         &self.surfaces
++    }
++    // HIT11 (Metal217): the shared point stream that built the city BLAS,
++    // in primitive order, and the per-tier counts of that order.
++    #[cfg(all(test, target_os = "macos"))]
++    pub(super) fn hit11_points(&self) -> Option<(&Buffer, &[usize])> {
++        self.hit11.as_ref().map(|(b, l)| (b, l.as_slice()))
+     }
+     #[allow(dead_code)] // JET03 legacy callers
+     pub fn sizes(&self, block_count: usize, quad: bool) -> [u32; 3] {
+@@ -569,6 +578,9 @@
+             id
+         };
+         let saved31=std::env::var_os("SS07").map(|_|points.clone());
++        // HIT11: a retained reference to the same immutable buffer, no copy.
++        #[cfg(all(test, target_os = "macos"))]
++        let hit11 = std::env::var_os("HIT11").map(|_| (points.clone(), levels.to_vec()));
+         let rays = Rays::build_buffer(d, q, gate, points, total)?;
+         let surfaces = concatenate(d, total, self.classes.map(|v| v.surfaces))?;
+         let terrain = if self.cap >= 7_500_000 {
+@@ -600,6 +612,8 @@
+         });
+         Ok(Trace {
+             id31,
++            #[cfg(all(test, target_os = "macos"))]
++            hit11,
+             solar31: None, pending31,
+             rays,
+             terrain,

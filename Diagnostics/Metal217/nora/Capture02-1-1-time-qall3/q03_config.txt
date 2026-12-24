@@ -1,0 +1,19 @@
+task=Q03
+mode=all
+parsed=["A", "A'", "B", "C"]
+device=Apple M5 Pro
+size=1536x1081
+batch=16x16
+batches=96x68
+arm=verify
+cap=256
+drain_tg=64
+split=1
+tol=0
+inject=none
+pso_simd/max: direct=32/1024 enqueue_A'=32/1024 enqueue_B=32/1024 enqueue_C=32/1024 drain=32/1024 check=32/1024
+bytes: out=13283328 visits=6641664 queue=53477376 counts=26112 stamps=6641664
+timestamps=stage-boundary
+msl_bytes=20863 msl_fnv=73598b855388cbda
+bias=0.11 function=reflectedHit (verbatim, parent-prepended)
+

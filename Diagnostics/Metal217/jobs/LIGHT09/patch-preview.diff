@@ -1,0 +1,1493 @@
+--- /Volumes/SkyArcStorage/Diagnostics/Metal217/dynloop1/graphics/src/world/revision.rs	2026-12-19 17:28:46
++++ /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/LIGHT09/tmp/dynextraLightsDry/graphics/src/world/revision.rs	2026-12-19 19:13:02
+@@ -7,6 +7,20 @@
+ //! Nothing is cached here: every revision is a complete rebuild, checked
+ //! against another complete rebuild of the same revision. Anything that
+ //! cannot be resolved is an `Err`, and the caller keeps its previous scene.
++//!
++//! LIGHT09 additions (opt-in ops only; the DYN ops above behave exactly as
++//! before). What the 217 world actually has:
++//! - `Mesh::lights` are aviation obstruction beacons. They are emissive
++//!   billboards drawn once, in the main pass (`obstruction_vs/fs`). They are
++//!   not in the planar mirror, not in the BLAS and do not light any surface.
++//!   They have no building id: the only link is position over a roof.
++//! - `Mesh::lamps` are street lamps on the street network. They are the only
++//!   local light that reaches surfaces (`lamp_irradiance`, night only, 34 m
++//!   horizontal reach) through the reflection grid. They belong to streets.
++//! - Night windows are procedural self-illumination of the facade material.
++//!   They travel with the faces; there is no light object behind them.
++//!   A lit cut owns the beacons and lamps held by its footprint from its base
++//!   to roof + `LIGHT_ABOVE`; a beacon owned by two shells is never chosen.
+ use super::{reflection::Shell, Mesh, Vertex};
+ use crate::period::TimeOfDay;
+ use glam::{Vec2, Vec3};
+@@ -21,6 +35,12 @@
+ const ABOVE: f32 = 6.;
+ pub(crate) const HEADER: &str =
+     "revision,op,label,object,old_min,old_max,new_min,new_max,triangles,shadow_day,shadow_dusk";
++/// LIGHT09: masts and parapet beacons may stand above the shell top.
++pub(crate) const LIGHT_ABOVE: f32 = 40.;
++/// LIGHT09: horizontal reach of one street lamp in `lamp_irradiance` (√1156).
++pub(crate) const LAMP_REACH: f32 = 34.;
++/// LIGHT09: beacon phases inside the range of the shipped beacon lists.
++const PHASE: [f32; 4] = [0.70, 0.75, 0.70, 0.75];
+ 
+ #[derive(Clone, Copy, Debug)]
+ pub(crate) enum Target {
+@@ -28,6 +48,9 @@
+     Tallest { near: Vec3, radius: f32, min_height: f32 },
+     /// Shell nearest to `near`, for a manual pick from a screenshot.
+     Nearest { near: Vec3 },
++    /// LIGHT09: shell nearest to `near` (within `radius`) that is the only
++    /// owner of at least one obstruction beacon. Makes the cut a lit cut.
++    Beacon { near: Vec3, radius: f32 },
+ }
+ 
+ #[derive(Clone, Debug)]
+@@ -39,6 +62,16 @@
+     Remove { label: &'static str, target: Target },
+     /// Move one real building to the first free dry site along `along`.
+     Move { label: &'static str, target: Target, along: Vec3 },
++    /// LIGHT09: `Tower` plus four roof beacons and two street lamps.
++    LitTower { label: &'static str, near: Vec3, along: Vec3, size: Vec3 },
++    /// LIGHT09: exchange building `a` with the nearest building that owns no
++    /// beacon, has a similar footprint and fits at the other's site.
++    Swap { label: &'static str, a: Target, radius: f32 },
++    /// LIGHT09 control: remove only the beacons owned by the target.
++    BeaconsOnly { label: &'static str, target: Target },
++    /// LIGHT09 control: remove only street lamps within `LAMP_REACH` of the
++    /// target footprint. Faces, shell and beacons stay.
++    LampsOnly { label: &'static str, target: Target },
+ }
+ 
+ #[derive(Clone, Debug, Default)]
+@@ -63,8 +96,35 @@
+     pub(crate) shells_added: usize,
+     /// World AABBs of every old and new object, before shadow growth.
+     pub(crate) boxes: Vec<(Vec3, Vec3)>,
++    /// LIGHT09: old (removed or source) and new (added or destination) AABBs.
++    pub(crate) old_boxes: Vec<(Vec3, Vec3)>,
++    pub(crate) new_boxes: Vec<(Vec3, Vec3)>,
++    pub(crate) lights: LightCount,
++    /// LIGHT09: label and shell index of every chosen real building.
++    pub(crate) picks: Vec<(&'static str, usize)>,
++    /// LIGHT09: beacon centres before and after the revision.
++    pub(crate) beacons_old: Vec<Vec3>,
++    pub(crate) beacons_new: Vec<Vec3>,
++    /// LIGHT09: lamp centres removed or moved away, and added or moved in.
++    pub(crate) lamps_old: Vec<Vec3>,
++    pub(crate) lamps_new: Vec<Vec3>,
+ }
+ 
++/// LIGHT09 light bookkeeping, per revision.
++#[allow(dead_code)] // Read by the offscreen LIGHT09 test.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct LightCount {
++    pub(crate) beacons_removed: usize,
++    pub(crate) beacons_moved: usize,
++    pub(crate) beacons_added: usize,
++    pub(crate) lamps_removed: usize,
++    pub(crate) lamps_moved: usize,
++    pub(crate) lamps_added: usize,
++    /// Street lamps that are not owned but light the walls of an edited
++    /// building (old or new site). They stay; their receivers change.
++    pub(crate) lamp_receivers: usize,
++}
++
+ #[derive(Clone, Copy)]
+ struct OBox {
+     c: Vec3,
+@@ -99,6 +159,32 @@
+     fn shifted(self, by: Vec3) -> Self {
+         Self { c: self.c + by, ..self }
+     }
++    /// LIGHT09: horizontal distance from `p` to the footprint (0 inside).
++    fn gap(&self, p: Vec3) -> f32 {
++        let d = Vec2::new(p.x - self.c.x, p.z - self.c.z);
++        let u = (d.dot(self.a).abs() - self.e.x).max(0.);
++        let v = ((d.x * self.a.y - d.y * self.a.x).abs() - self.e.z).max(0.);
++        Vec2::new(u, v).length()
++    }
++    /// LIGHT09: footprints overlap or come closer than `margin` (2D SAT).
++    fn overlaps(&self, o: &OBox, margin: f32) -> bool {
++        let (p, q) = (self.corners(), o.corners());
++        let axes = [self.a, Vec2::new(-self.a.y, self.a.x), o.a, Vec2::new(-o.a.y, o.a.x)];
++        axes.iter().all(|&ax| {
++            let span = |c: &[Vec2; 4]| {
++                c.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
++                    let t = v.dot(ax);
++                    (lo.min(t), hi.max(t))
++                })
++            };
++            let ((a0, a1), (b0, b1)) = (span(&p), span(&q));
++            a0 <= b1 + margin && b0 <= a1 + margin
++        })
++    }
++    /// LIGHT09: ownership of a beacon or lamp by a lit cut.
++    fn owns_light(&self, p: Vec3) -> bool {
++        self.holds(p, MARGIN, LIGHT_ABOVE)
++    }
+ }
+ 
+ struct Cut {
+@@ -109,13 +195,28 @@
+     removed: usize,
+     lo: Vec3,
+     hi: Vec3,
++    /// LIGHT09: lights are owned up to roof + LIGHT_ABOVE, and recorded.
++    lit: bool,
++    /// LIGHT09: chosen for its beacon; owning none is an error.
++    need_beacon: bool,
++    beacons: usize,
+ }
+ struct Placed {
+     label: &'static str,
+     b: OBox,
+     base: f32,
+     height: f32,
++    /// LIGHT09: four roof beacons and two street lamps.
++    lit: bool,
+ }
++/// LIGHT09: lights-only control on one real building.
++struct LightEdit {
++    label: &'static str,
++    index: usize,
++    b: OBox,
++    beacons: bool,
++    hits: usize,
++}
+ 
+ #[derive(Default)]
+ pub(crate) struct Plan {
+@@ -129,6 +230,14 @@
+     shells_moved: usize,
+     shells_added: usize,
+     notes: Vec<String>,
++    lights_only: Vec<LightEdit>,
++    count: LightCount,
++    picks: Vec<(&'static str, usize)>,
++    beacons_old: Vec<Vec3>,
++    beacons_new: Vec<Vec3>,
++    lamps_old: Vec<Vec3>,
++    lamps_new: Vec<Vec3>,
++    light_lines: Vec<String>,
+ }
+ 
+ fn ground(p: Vec2) -> f32 {
+@@ -197,9 +306,57 @@
+     }
+     None
+ }
++fn beacon_at(l: &[f32; 4]) -> Vec3 {
++    Vec3::new(l[0], l[1], l[2])
++}
++/// LIGHT09: indices of beacons owned by shell `i`, if it is their only owner.
++fn sole_beacons(city: &Mesh, i: usize) -> Option<Vec<usize>> {
++    let b = OBox::of(&city.shells[i]);
++    let own: Vec<usize> = (0..city.lights.len())
++        .filter(|&k| b.owns_light(beacon_at(&city.lights[k])))
++        .collect();
++    let sole = |k: &usize| {
++        let p = beacon_at(&city.lights[*k]);
++        city.shells.iter().filter(|s| OBox::of(s).owns_light(p)).count() == 1
++    };
++    (!own.is_empty() && own.iter().all(sole)).then_some(own)
++}
++/// LIGHT09: dry, gently sloped, and no other shell within 1 m (`skip` aside).
++fn fits(city: &Mesh, b: &OBox, skip: &[usize]) -> Option<f32> {
++    let pts = b.corners();
++    let centre = Vec2::new(b.c.x, b.c.z);
++    if !pts.iter().copied().chain(std::iter::once(centre)).all(dry) {
++        return None;
++    }
++    let hs = pts.map(ground);
++    let lo = hs.iter().copied().fold(f32::INFINITY, f32::min);
++    let hi = hs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
++    if hi - lo > 15. {
++        return None;
++    }
++    let reach = b.radius() + 2.;
++    let blocked = city.shells.iter().enumerate().any(|(i, s)| {
++        let o = OBox::of(s);
++        !skip.contains(&i)
++            && Vec2::new(o.c.x - b.c.x, o.c.z - b.c.z).length() < reach + o.radius()
++            && b.overlaps(&o, 1.)
++    });
++    (!blocked).then_some(lo)
++}
++fn lowest(b: &OBox) -> f32 {
++    b.corners().map(ground).into_iter().fold(f32::INFINITY, f32::min)
++}
+ fn pick(city: &Mesh, t: Target) -> Option<usize> {
+     let flat = |s: &Shell, p: Vec3| Vec2::new(s.center.x - p.x, s.center.z - p.z).length();
+     match t {
++        Target::Beacon { near, radius } => city
++            .shells
++            .iter()
++            .enumerate()
++            .filter(|&(_, s)| flat(s, near) <= radius)
++            .filter(|&(i, _)| sole_beacons(city, i).is_some())
++            .min_by(|a, b| flat(a.1, near).total_cmp(&flat(b.1, near)).then(a.0.cmp(&b.0)))
++            .map(|(i, _)| i),
+         Target::Nearest { near } => city
+             .shells
+             .iter()
+@@ -329,6 +486,21 @@
+     )
+ }
+ 
++/// LIGHT09: drop or shift members of a cut, keeping the order of the rest.
++fn edit<T: Copy>(items: &mut Vec<T>, of: &[Option<usize>], cuts: &[Cut], shift: impl Fn(&mut T, Vec3)) {
++    let old = std::mem::take(items);
++    for (mut x, o) in old.into_iter().zip(of) {
++        match o.map(|i| cuts[i].by) {
++            None => items.push(x),
++            Some(None) => {}
++            Some(Some(by)) => {
++                shift(&mut x, by);
++                items.push(x);
++            }
++        }
++    }
++}
++
+ impl Revision {
+     pub(crate) fn resolve(&self, city: &Mesh) -> Result<Plan, String> {
+         let mut plan = Plan { id: self.id, ..Default::default() };
+@@ -350,13 +522,92 @@
+                     let base = lo - 2.;
+                     let b = OBox { c: Vec3::new(b.c.x, base + size.y * 0.5, b.c.z), ..b };
+                     taken.push(b);
+-                    plan.towers.push(Placed { label, b, base, height: size.y });
++                    plan.towers.push(Placed { label, b, base, height: size.y, lit: false });
+                 }
++                Op::LitTower { label, near, along, size } => {
++                    if size.min_element() < 3. || size.max_element() > 600. {
++                        return Err(format!("{label}: tower size {size:?} outside shell limits"));
++                    }
++                    let b0 = OBox { c: Vec3::new(near.x, 0., near.z), e: size * 0.5, a: Vec2::X };
++                    // Room for the two foot lamps outside the walls.
++                    let step = size.x.max(size.z) + 24.;
++                    let (b, lo) = search(city, &taken, b0, along, step, None, false)
++                        .ok_or_else(|| format!("{label}: no dry free site near {near:?}"))?;
++                    let base = lo - 2.;
++                    let b = OBox { c: Vec3::new(b.c.x, base + size.y * 0.5, b.c.z), ..b };
++                    taken.push(b);
++                    plan.towers.push(Placed { label, b, base, height: size.y, lit: true });
++                }
++                Op::Swap { label, a, radius } => {
++                    let ia = plan.claim(city, label, a)?;
++                    let ba = OBox::of(&city.shells[ia]);
++                    let lit = matches!(a, Target::Beacon { .. });
++                    let flat = |o: &OBox| Vec2::new(o.c.x - ba.c.x, o.c.z - ba.c.z).length();
++                    let mut order: Vec<usize> = (0..city.shells.len())
++                        .filter(|&j| j != ia && !plan.cuts.iter().any(|c| c.index == j))
++                        .filter(|&j| {
++                            let o = OBox::of(&city.shells[j]);
++                            let r = o.radius() / ba.radius();
++                            let d = flat(&o);
++                            (0.75..=1.33).contains(&r) && d >= ba.radius() + o.radius() + 10. && d <= radius
++                        })
++                        .collect();
++                    order.sort_by(|&x, &y| {
++                        flat(&OBox::of(&city.shells[x]))
++                            .total_cmp(&flat(&OBox::of(&city.shells[y])))
++                            .then(x.cmp(&y))
++                    });
++                    let found = order.into_iter().find_map(|j| {
++                        let bb = OBox::of(&city.shells[j]);
++                        // A partner must not carry a beacon of its own.
++                        if city.lights.iter().any(|l| bb.owns_light(beacon_at(l))) {
++                            return None;
++                        }
++                        let d = Vec3::new(bb.c.x - ba.c.x, 0., bb.c.z - ba.c.z);
++                        let (to_b, to_a) = (ba.shifted(d), bb.shifted(-d));
++                        if taken.iter().any(|t| t.overlaps(&to_b, 1.) || t.overlaps(&to_a, 1.)) {
++                            return None;
++                        }
++                        let lo_b = fits(city, &to_b, &[ia, j])?;
++                        let lo_a = fits(city, &to_a, &[ia, j])?;
++                        Some((j, bb, Vec3::new(d.x, lo_b - lowest(&ba), d.z), Vec3::new(-d.x, lo_a - lowest(&bb), -d.z)))
++                    });
++                    let (j, bb, by_a, by_b) =
++                        found.ok_or_else(|| format!("{label}: no exchange partner within {radius} m of shell {ia}"))?;
++                    for b in [ba, bb, ba.shifted(by_a), bb.shifted(by_b)] {
++                        taken.push(b);
++                    }
++                    let mut first = Cut::new(label, ia, ba, Some(by_a));
++                    first.lit = lit;
++                    first.need_beacon = lit;
++                    let mut second = Cut::new(label, j, bb, Some(by_b));
++                    second.lit = lit;
++                    plan.picks.push((label, ia));
++                    plan.picks.push((label, j));
++                    plan.cuts.push(first);
++                    plan.cuts.push(second);
++                }
++                Op::BeaconsOnly { label, target } | Op::LampsOnly { label, target } => {
++                    let index = plan.claim(city, label, target)?;
++                    if plan.lights_only.iter().any(|e| e.index == index) {
++                        return Err(format!("{label}: shell {index} already has a light edit"));
++                    }
++                    let beacons = matches!(op, Op::BeaconsOnly { .. });
++                    plan.picks.push((label, index));
++                    let b = OBox::of(&city.shells[index]);
++                    plan.lights_only.push(LightEdit { label, index, b, beacons, hits: 0 });
++                }
+                 Op::Remove { label, target } => {
+                     let index = plan.claim(city, label, target)?;
+                     let b = OBox::of(&city.shells[index]);
+                     taken.push(b);
+-                    plan.cuts.push(Cut::new(label, index, b, None));
++                    let mut cut = Cut::new(label, index, b, None);
++                    cut.lit = matches!(target, Target::Beacon { .. });
++                    cut.need_beacon = cut.lit;
++                    if cut.lit {
++                        plan.picks.push((label, index));
++                    }
++                    plan.cuts.push(cut);
+                 }
+                 Op::Move { label, target, along } => {
+                     let index = plan.claim(city, label, target)?;
+@@ -370,7 +621,13 @@
+                     let by = Vec3::new(dest.c.x - b.c.x, lo - src, dest.c.z - b.c.z);
+                     taken.push(b);
+                     taken.push(b.shifted(by));
+-                    plan.cuts.push(Cut::new(label, index, b, Some(by)));
++                    let mut cut = Cut::new(label, index, b, Some(by));
++                    cut.lit = matches!(target, Target::Beacon { .. });
++                    cut.need_beacon = cut.lit;
++                    if cut.lit {
++                        plan.picks.push((label, index));
++                    }
++                    plan.cuts.push(cut);
+                 }
+             }
+         }
+@@ -387,6 +644,9 @@
+             removed: 0,
+             lo: Vec3::splat(f32::INFINITY),
+             hi: Vec3::splat(f32::NEG_INFINITY),
++            lit: false,
++            need_beacon: false,
++            beacons: 0,
+         }
+     }
+ }
+@@ -451,49 +711,30 @@
+     }
+     /// Edit the base mesh: its own faces, shared shells, lamps and beacons,
+     /// then register a shell for every new tower.
++    /// LIGHT09: membership is decided once, on unedited positions, so an
++    /// exchange never carries an element twice. For one plain cut (every DYN
++    /// case) this keeps the DYN result, order and ledger lines.
+     pub(crate) fn base(&mut self, city: &mut Mesh) {
+-        for c in &self.cuts {
+-            let inside = |p: Vec3| c.b.holds(p, MARGIN, ABOVE + 6.);
++        let mut cuts = std::mem::take(&mut self.cuts);
++        let band = |c: &Cut, light: bool| if light && c.lit { LIGHT_ABOVE } else { ABOVE + 6. };
++        let first = |p: Vec3, light: bool| cuts.iter().position(|c| c.b.holds(p, MARGIN, band(c, light)));
++        let shell_of: Vec<Option<usize>> = city.shells.iter().map(|s| first(s.center, false)).collect();
++        let screen_of: Vec<Option<usize>> = city.screens.iter().map(|s| first(s.center, false)).collect();
++        let lamp_of: Vec<Option<usize>> = city.lamps.iter().map(|l| first(l.truncate(), true)).collect();
++        let light_of: Vec<Option<usize>> = city.lights.iter().map(|l| first(beacon_at(l), true)).collect();
++        for (ci, c) in cuts.iter_mut().enumerate() {
++            let n = |of: &[Option<usize>]| of.iter().filter(|o| **o == Some(ci)).count();
++            let (shells, lamps, lights) = (n(&shell_of) + n(&screen_of), n(&lamp_of), n(&light_of));
+             match c.by {
+                 None => {
+-                    let before = city.shells.len() + city.screens.len();
+-                    city.shells.retain(|s| !inside(s.center));
+-                    city.screens.retain(|s| !inside(s.center));
+-                    let (lamps, lights) = (city.lamps.len(), city.lights.len());
+-                    city.lamps.retain(|l| !inside(l.truncate()));
+-                    city.lights.retain(|l| !inside(Vec3::new(l[0], l[1], l[2])));
+-                    self.shells_removed += before - city.shells.len() - city.screens.len();
++                    self.shells_removed += shells;
+                     self.notes.push(format!(
+-                        "{},lights,{},shell#{},-,-,-,-,lamps -{} beacons -{},-,-",
+-                        self.id,
+-                        c.label,
+-                        c.index,
+-                        lamps - city.lamps.len(),
+-                        lights - city.lights.len()
++                        "{},lights,{},shell#{},-,-,-,-,lamps -{lamps} beacons -{lights},-,-",
++                        self.id, c.label, c.index
+                     ));
+                 }
+-                Some(by) => {
+-                    let (mut lamps, mut lights) = (0, 0);
+-                    for s in city.shells.iter_mut().chain(city.screens.iter_mut()) {
+-                        if inside(s.center) {
+-                            s.center += by;
+-                            self.shells_moved += 1;
+-                        }
+-                    }
+-                    for l in city.lamps.iter_mut() {
+-                        if inside(l.truncate()) {
+-                            *l += by.extend(by.y);
+-                            lamps += 1;
+-                        }
+-                    }
+-                    for l in city.lights.iter_mut() {
+-                        let p = Vec3::new(l[0], l[1], l[2]);
+-                        if inside(p) {
+-                            let q = p + by;
+-                            [l[0], l[1], l[2]] = q.to_array();
+-                            lights += 1;
+-                        }
+-                    }
++                Some(_) => {
++                    self.shells_moved += shells;
+                     self.notes.push(format!(
+                         "{},lights,{},shell#{},-,-,-,-,lamps moved {lamps} beacons moved {lights},-,-",
+                         self.id, c.label, c.index
+@@ -503,7 +744,7 @@
+             let trees = city
+                 .street_trees
+                 .iter()
+-                .filter(|v| inside(Vec3::from(v.p)))
++                .filter(|v| c.b.holds(Vec3::from(v.p), MARGIN, ABOVE + 6.))
+                 .count();
+             if trees > 0 {
+                 self.notes.push(format!(
+@@ -511,7 +752,100 @@
+                     self.id, c.label, c.index
+                 ));
+             }
++            if !c.lit {
++                continue;
++            }
++            c.beacons = lights;
++            let to = |p: Vec3| c.by.map_or("-".to_string(), |by| v3(p + by));
++            for (k, l) in city.lights.iter().enumerate().filter(|(k, _)| light_of[*k] == Some(ci)) {
++                let p = beacon_at(l);
++                self.light_lines.push(format!(
++                    "{},beacon,{},shell#{} light#{k} phase={:.2},{},-,{},-,-,-,-",
++                    self.id, c.label, c.index, l[3], v3(p), to(p)
++                ));
++                self.beacons_old.push(p);
++                match c.by {
++                    Some(by) => {
++                        self.count.beacons_moved += 1;
++                        self.beacons_new.push(p + by);
++                    }
++                    None => self.count.beacons_removed += 1,
++                }
++            }
++            for (k, l) in city.lamps.iter().enumerate() {
++                let p = l.truncate();
++                if lamp_of[k] == Some(ci) {
++                    self.light_lines.push(format!(
++                        "{},lamp,{},shell#{} lamp#{k},{},-,{},-,-,-,-",
++                        self.id, c.label, c.index, v3(p), to(p)
++                    ));
++                    self.lamps_old.push(p);
++                    match c.by {
++                        Some(by) => {
++                            self.count.lamps_moved += 1;
++                            self.lamps_new.push(p + by);
++                        }
++                        None => self.count.lamps_removed += 1,
++                    }
++                } else if lamp_of[k].is_none()
++                    && (c.b.gap(p) <= LAMP_REACH || c.by.is_some_and(|by| c.b.shifted(by).gap(p) <= LAMP_REACH))
++                {
++                    // The lamp stays; the walls it lights are removed, moved in or out.
++                    self.count.lamp_receivers += 1;
++                    self.light_lines.push(format!(
++                        "{},lamp-receiver,{},shell#{} lamp#{k},{},-,-,-,-,-,-",
++                        self.id, c.label, c.index, v3(p)
++                    ));
++                }
++            }
+         }
++        edit(&mut city.shells, &shell_of, &cuts, |s, by| s.center += by);
++        edit(&mut city.screens, &screen_of, &cuts, |s, by| s.center += by);
++        edit(&mut city.lamps, &lamp_of, &cuts, |l, by| *l += by.extend(by.y));
++        edit(&mut city.lights, &light_of, &cuts, |l, by| {
++            let q = beacon_at(l) + by;
++            [l[0], l[1], l[2]] = q.to_array();
++        });
++        self.cuts = cuts;
++        let mut edits = std::mem::take(&mut self.lights_only);
++        for e in &mut edits {
++            if e.beacons {
++                let mut keep = Vec::with_capacity(city.lights.len());
++                for (k, l) in city.lights.iter().enumerate() {
++                    let p = beacon_at(l);
++                    if e.b.owns_light(p) {
++                        e.hits += 1;
++                        self.count.beacons_removed += 1;
++                        self.beacons_old.push(p);
++                        self.light_lines.push(format!(
++                            "{},beacon,{},shell#{} light#{k} phase={:.2},{},-,-,-,-,-,-",
++                            self.id, e.label, e.index, l[3], v3(p)
++                        ));
++                    } else {
++                        keep.push(*l);
++                    }
++                }
++                city.lights = keep;
++            } else {
++                let mut keep = Vec::with_capacity(city.lamps.len());
++                for (k, l) in city.lamps.iter().enumerate() {
++                    let p = l.truncate();
++                    if e.b.gap(p) <= LAMP_REACH {
++                        e.hits += 1;
++                        self.count.lamps_removed += 1;
++                        self.lamps_old.push(p);
++                        self.light_lines.push(format!(
++                            "{},lamp,{},shell#{} lamp#{k} gap={:.1},{},-,-,-,-,-,-",
++                            self.id, e.label, e.index, e.b.gap(p), v3(p)
++                        ));
++                    } else {
++                        keep.push(*l);
++                    }
++                }
++                city.lamps = keep;
++            }
++        }
++        self.lights_only = edits;
+         let m = std::mem::take(city);
+         *city = self.page(m);
+         for t in &self.towers {
+@@ -527,6 +861,34 @@
+             } else {
+                 self.shells_added += 1;
+             }
++            if !t.lit {
++                continue;
++            }
++            // Four beacons on the crown corners, two lamps at the foot.
++            let top = t.base + t.height;
++            let (hx, hz) = (t.b.e.x * 0.78 - 1., t.b.e.z * 0.78 - 1.);
++            for (j, (sx, sz)) in [(1., 1.), (1., -1.), (-1., -1.), (-1., 1.)].into_iter().enumerate() {
++                let p = Vec3::new(t.b.c.x + sx * hx, top + 0.6, t.b.c.z + sz * hz);
++                self.light_lines.push(format!(
++                    "{},beacon,{},tower light#{},-,-,{},-,-,-,-",
++                    self.id, t.label, city.lights.len(), v3(p)
++                ));
++                city.lights.push([p.x, p.y, p.z, PHASE[j]]);
++                self.beacons_new.push(p);
++                self.count.beacons_added += 1;
++            }
++            for s in [1f32, -1.] {
++                let x = t.b.c.x + s * (t.b.e.x + 6.);
++                let g = ground(Vec2::new(x, t.b.c.z));
++                let p = Vec3::new(x, g + 6., t.b.c.z);
++                self.light_lines.push(format!(
++                    "{},lamp,{},tower lamp#{},-,-,{},-,-,-,-",
++                    self.id, t.label, city.lamps.len(), v3(p)
++                ));
++                city.lamps.push(p.extend(g));
++                self.lamps_new.push(p);
++                self.count.lamps_added += 1;
++            }
+         }
+     }
+     /// New pages: one per tower, plus one page holding every moved face.
+@@ -543,10 +905,18 @@
+         let mut lines = vec![];
+         let mut boxes = vec![];
+         let mut removed = 0;
++        let (mut old_boxes, mut new_boxes) = (vec![], vec![]);
+         for c in &self.cuts {
+             if c.removed == 0 {
+                 return Err(format!("{}: shell {} matched no faces", c.label, c.index));
+             }
++            if c.need_beacon && c.beacons == 0 {
++                return Err(format!("{}: lit cut on shell {} owns no beacon", c.label, c.index));
++            }
++            old_boxes.push((c.lo, c.hi));
++            if let Some(by) = c.by {
++                new_boxes.push((c.lo + by, c.hi + by));
++            }
+             removed += c.removed;
+             let (kind, lo2, hi2) = match c.by {
+                 Some(by) => ("move", c.lo + by, c.hi + by),
+@@ -576,6 +946,7 @@
+             let lo = Vec3::new(t.b.c.x - t.b.e.x - 0.6, t.base, t.b.c.z - t.b.e.z - 0.6);
+             let hi = Vec3::new(t.b.c.x + t.b.e.x + 0.6, t.base + t.height, t.b.c.z + t.b.e.z + 0.6);
+             boxes.push((lo, hi));
++            new_boxes.push((lo, hi));
+             lines.push(format!(
+                 "{},tower,{},tower,-,-,{},{},{},{},{}",
+                 self.id,
+@@ -587,7 +958,13 @@
+                 shadow(lo, hi, TimeOfDay::Dusk)
+             ));
+         }
++        for e in &self.lights_only {
++            if e.hits == 0 {
++                return Err(format!("{}: shell {} has no {} to edit", e.label, e.index, if e.beacons { "beacon" } else { "street lamp in reach" }));
++            }
++        }
+         lines.extend(self.notes);
++        lines.extend(self.light_lines);
+         for line in &lines {
+             eprintln!("DYN ledger {line}");
+         }
+@@ -602,6 +979,14 @@
+             shells_moved: self.shells_moved,
+             shells_added: self.shells_added,
+             boxes,
++            old_boxes,
++            new_boxes,
++            lights: self.count,
++            picks: self.picks,
++            beacons_old: self.beacons_old,
++            beacons_new: self.beacons_new,
++            lamps_old: self.lamps_old,
++            lamps_new: self.lamps_new,
+         })
+     }
+ }
+@@ -675,6 +1060,7 @@
+             b: OBox { c: Vec3::new(5., 75., 5.), e: Vec3::new(18., 75., 18.), a: Vec2::X },
+             base: 0.,
+             height: 150.,
++            lit: false,
+         };
+         let m = tower(&t);
+         assert!(crate::world::survey::FacadeVertex::supports(&m));
+@@ -702,4 +1088,130 @@
+         assert_eq!(m.scenery.last().unwrap().far.len(), 6);
+         assert_eq!(m.casters, 0..12);
+     }
++
++    // LIGHT09 · CPU-only checks on synthetic meshes (no terrain lookups for placement).
++    fn lit_city() -> (Mesh, Mesh) {
++        let (mut city, page) = two_buildings();
++        // Building 0 (x = 0) carries a roof beacon and a mast beacon 20 m up.
++        city.lights.push([3., 40.8, 2., 0.7]);
++        city.lights.push([0., 60., 0., 0.75]);
++        // Street lamps: one 10 m from building 0, one far from both.
++        city.lamps.push(glam::Vec4::new(20., 6., 0., 0.));
++        city.lamps.push(glam::Vec4::new(50., 6., 60., 0.));
++        (city, page)
++    }
++
++    #[test]
++    fn light09_beacon_target_needs_a_sole_owner() {
++        let (mut city, _) = lit_city();
++        let pick0 = pick(&city, Target::Beacon { near: Vec3::new(100., 0., 0.), radius: 500. });
++        assert_eq!(pick0, Some(0), "building 100 owns no beacon, building 0 does");
++        // A beacon shared by two footprints is not a usable link.
++        city.reflector(Vec3::new(1., 20., 1.), Vec3::new(10., 40., 10.), Vec3::X, [0.5; 4]);
++        assert_eq!(pick(&city, Target::Beacon { near: Vec3::ZERO, radius: 500. }), None);
++    }
++
++    #[test]
++    fn light09_lit_remove_counts_beacons_and_receivers_plain_remove_unchanged() {
++        let (mut city, page) = lit_city();
++        let rev = Revision {
++            id: 21,
++            ops: vec![Op::Remove { label: "lit", target: Target::Beacon { near: Vec3::ZERO, radius: 50. } }],
++        };
++        let mut plan = rev.resolve(&city).unwrap();
++        let _ = plan.page(page);
++        plan.base(&mut city);
++        let l = plan.finish().unwrap();
++        assert_eq!(l.lights.beacons_removed, 2);
++        assert_eq!(l.lights.lamp_receivers, 1);
++        assert_eq!(city.lights.len(), 0);
++        assert_eq!(l.picks, vec![("lit", 0)]);
++        assert_eq!(l.beacons_old.len(), 2);
++        // The DYN plain remove keeps the 12 m band: the mast beacon stays.
++        let (mut city, page) = lit_city();
++        let rev = Revision { id: 22, ops: vec![Op::Remove { label: "p", target: Target::Nearest { near: Vec3::ZERO } }] };
++        let mut plan = rev.resolve(&city).unwrap();
++        let _ = plan.page(page);
++        plan.base(&mut city);
++        let l = plan.finish().unwrap();
++        assert_eq!(city.lights.len(), 1);
++        assert_eq!(l.lights, LightCount::default());
++        assert!(l.lines.iter().any(|x| x == "22,lights,p,shell#0,-,-,-,-,lamps -0 beacons -1,-,-"));
++    }
++
++    #[test]
++    fn light09_exchange_moves_each_member_once() {
++        let (mut city, page) = lit_city();
++        let (a, b) = (OBox::of(&city.shells[0]), OBox::of(&city.shells[1]));
++        let d = Vec3::new(100., 0., 0.);
++        let mut plan = Plan { id: 23, ..Default::default() };
++        let mut first = Cut::new("x", 0, a, Some(d));
++        first.lit = true;
++        first.need_beacon = true;
++        let mut second = Cut::new("x", 1, b, Some(-d));
++        second.lit = true;
++        plan.cuts = vec![first, second];
++        let page = plan.page(page);
++        assert!(page.indices.is_empty());
++        plan.base(&mut city);
++        let moved = plan.extra();
++        assert_eq!(moved.len(), 1);
++        let l = plan.finish().unwrap();
++        let xs: Vec<f32> = city.shells.iter().map(|s| s.center.x).collect();
++        assert_eq!(xs, vec![100., 0.]);
++        assert_eq!(l.lights.beacons_moved, 2);
++        assert!(city.lights.iter().all(|p| p[0] >= 100.));
++        assert_eq!((l.removed, l.added), (20, 20));
++    }
++
++    #[test]
++    fn light09_controls_touch_only_lights() {
++        let (mut city, page) = lit_city();
++        let rev = Revision {
++            id: 24,
++            ops: vec![Op::BeaconsOnly { label: "b", target: Target::Beacon { near: Vec3::ZERO, radius: 50. } }],
++        };
++        let mut plan = rev.resolve(&city).unwrap();
++        let n = page.indices.len();
++        assert_eq!(plan.page(page).indices.len(), n);
++        plan.base(&mut city);
++        assert!(plan.extra().is_empty());
++        let l = plan.finish().unwrap();
++        assert_eq!((l.lights.beacons_removed, city.lights.len(), city.shells.len(), city.lamps.len()), (2, 0, 2, 2));
++        let (mut city, _) = lit_city();
++        let rev = Revision {
++            id: 25,
++            ops: vec![Op::LampsOnly { label: "l", target: Target::Nearest { near: Vec3::ZERO } }],
++        };
++        let mut plan = rev.resolve(&city).unwrap();
++        plan.base(&mut city);
++        let l = plan.finish().unwrap();
++        assert_eq!((l.lights.lamps_removed, city.lamps.len(), city.lights.len()), (1, 1, 2));
++        // No lamp in reach is an error, not a silent no-op.
++        let (mut city, _) = lit_city();
++        city.lamps.clear();
++        let mut plan = rev.resolve(&city).unwrap();
++        plan.base(&mut city);
++        assert!(plan.finish().is_err());
++    }
++
++    #[test]
++    fn light09_lit_tower_adds_four_beacons_two_lamps() {
++        let mut city = Mesh::default();
++        let mut plan = Plan { id: 26, ..Default::default() };
++        plan.towers.push(Placed {
++            label: "t",
++            b: OBox { c: Vec3::new(5., 75., 5.), e: Vec3::new(18., 75., 18.), a: Vec2::X },
++            base: 0.,
++            height: 150.,
++            lit: true,
++        });
++        plan.base(&mut city);
++        let pages = plan.extra();
++        let l = plan.finish().unwrap();
++        assert_eq!((l.lights.beacons_added, l.lights.lamps_added), (4, 2));
++        assert_eq!((city.lights.len(), city.lamps.len(), pages.len()), (4, 2, 1));
++        assert!(city.lights.iter().all(|b| b[1] > 150. && OBox::of(&city.shells[0]).owns_light(beacon_at(b))));
++        assert!(city.lamps.iter().all(|v| (3.5..7.).contains(&(v.y - v.w))));
++    }
+ }
+--- /Volumes/SkyArcStorage/Diagnostics/Metal217/dynloop1/graphics/src/apple/dyn_world.rs	2026-12-19 18:02:06
++++ /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/LIGHT09/tmp/dynextraLightsDry/graphics/src/apple/dyn_world.rs	2026-12-19 19:13:02
+@@ -123,6 +123,93 @@
+     Revision { id, ops }
+ }
+ 
++/// LIGHT09 · lit revisions. A separate enum keeps `Case`, the DYN test and
++/// the live switch unchanged. The same case always resolves to the same edit.
++/// Real buildings are chosen only through a beacon they alone own; the
++/// towers carry their own beacons and street lamps.
++#[cfg_attr(not(test), allow(dead_code))]
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(in crate::apple) enum LitCase {
++    Towers,
++    TowersMoved,
++    Remove,
++    Move,
++    Swap,
++    BeaconsOnly,
++    LampsOnly,
++}
++#[cfg_attr(not(test), allow(dead_code))]
++impl LitCase {
++    pub(in crate::apple) const ALL: [Self; 7] = [
++        Self::Towers,
++        Self::TowersMoved,
++        Self::Remove,
++        Self::Move,
++        Self::Swap,
++        Self::BeaconsOnly,
++        Self::LampsOnly,
++    ];
++    pub(in crate::apple) fn parse(s: &str) -> Option<Self> {
++        Self::ALL.into_iter().find(|c| c.name() == s)
++    }
++    pub(in crate::apple) fn name(self) -> &'static str {
++        match self {
++            Self::Towers => "lit-towers",
++            Self::TowersMoved => "lit-towers-moved",
++            Self::Remove => "lit-remove",
++            Self::Move => "lit-move",
++            Self::Swap => "lit-swap",
++            Self::BeaconsOnly => "beacons-only",
++            Self::LampsOnly => "lamps-only",
++        }
++    }
++}
++
++/// Beacon owner nearest to the camera aim, or to a manual `x,z` pick.
++#[cfg_attr(not(test), allow(dead_code))]
++fn lit_target(var: &str, near: Vec3) -> Target {
++    let manual = std::env::var(var).ok().and_then(|s| {
++        let (x, z) = s.split_once(',')?;
++        Some(Vec3::new(x.trim().parse().ok()?, 0., z.trim().parse().ok()?))
++    });
++    match manual {
++        Some(p) => Target::Beacon { near: p, radius: 60. },
++        None => Target::Beacon { near, radius: 900. },
++    }
++}
++
++#[cfg_attr(not(test), allow(dead_code))]
++pub(in crate::apple) fn lit_revision(case: LitCase, id: u64) -> Revision {
++    let (dome, dome_f, dome_r) = aim(DOME_T);
++    let (east, east_f, east_r) = aim(EAST_T);
++    let shift = if case == LitCase::TowersMoved { 140. } else { 0. };
++    let dome_pick = || lit_target("SKYARC_LIGHT_PICK_DOME", dome);
++    let east_pick = || lit_target("SKYARC_LIGHT_PICK_EAST", east);
++    let ops = match case {
++        // Same sites as the DYN towers, which were seen at dome and east.
++        LitCase::Towers | LitCase::TowersMoved => vec![
++            Op::LitTower {
++                label: "LIGHT-T1 dome",
++                near: dome - dome_r * 140. + dome_f * shift,
++                along: dome_f,
++                size: Vec3::new(36., 150., 36.),
++            },
++            Op::LitTower {
++                label: "LIGHT-T2 east",
++                near: east - east_r * 160. + east_f * shift,
++                along: east_f,
++                size: Vec3::new(34., 115., 34.),
++            },
++        ],
++        LitCase::Remove => vec![Op::Remove { label: "LIGHT-R1 dome", target: dome_pick() }],
++        LitCase::Move => vec![Op::Move { label: "LIGHT-M1 east", target: east_pick(), along: east_r }],
++        LitCase::Swap => vec![Op::Swap { label: "LIGHT-S1 east", a: east_pick(), radius: 700. }],
++        LitCase::BeaconsOnly => vec![Op::BeaconsOnly { label: "LIGHT-B1 dome", target: dome_pick() }],
++        LitCase::LampsOnly => vec![Op::LampsOnly { label: "LIGHT-L1 dome", target: dome_pick() }],
++    };
++    Revision { id, ops }
++}
++
+ /// Only the newest request may install, and only once.
+ #[derive(Default)]
+ pub(in crate::apple) struct Arbiter {
+@@ -725,5 +812,612 @@
+         });
+         fs::write(out.join("failures.txt"), failures.join("\n") + "\n").unwrap();
+         assert!(failures.is_empty(), "{failures:#?}");
++    }
++
++    /// LIGHT09 · lit full rebuilds, same-snapshot comparison. Separate test and
++    /// output; reuses the DYN helpers above. Hardware RT is required: a scene
++    /// without it is a failure, never a raster fallback.
++    mod light {
++        use super::super::{lit_revision, revision, Case, LitCase, DOME_T, EAST_T, LAKE_T};
++        use super::{diff, hash, read, stamp, Frame, Scene, Targets, View, nora};
++        use crate::period::TimeOfDay;
++        use crate::session::Session;
++        use crate::world::revision::{Ledger, Op, Revision, Target, HEADER};
++        use glam::{Mat4, Vec3};
++        use metal::*;
++        use std::{env, fs, io::Write, path::PathBuf, time::Instant};
++
++        /// Name, Nora time, period (0 day, 1 clear dusk = low sun, 2 sunset
++        /// without direct sun, 3 night), camera flipped.
++        const SHOTS: [(&str, f32, u8, bool); 19] = [
++            ("dome-dusk", DOME_T, 1, false),
++            ("dome-day", DOME_T, 0, false),
++            ("dome-night", DOME_T, 3, false),
++            ("dome-dusk-relit", DOME_T, 1, false),
++            ("dome-sunset", DOME_T, 2, false),
++            ("dome-flip", DOME_T, 1, true),
++            ("dome-night-flip", DOME_T, 3, true),
++            ("dome-dusk-unflip", DOME_T, 1, false),
++            ("lake-dusk", LAKE_T, 1, false),
++            ("lake-night", LAKE_T, 3, false),
++            ("east-dusk", EAST_T, 1, false),
++            ("east-day", EAST_T, 0, false),
++            ("east-night", EAST_T, 3, false),
++            ("east-sunset", EAST_T, 2, false),
++            ("east-flip", EAST_T, 1, true),
++            ("east-night-flip", EAST_T, 3, true),
++            ("east-night-relit", EAST_T, 3, false),
++            // Rendered after invalidate_shadows(): cache-free references.
++            ("dome-night-fresh", DOME_T, 3, false),
++            ("dome-dusk-fresh", DOME_T, 1, false),
++        ];
++        const FRESH: [usize; 2] = [17, 18];
++        /// Same scene, same camera: light round trips (dusk → day → night →
++        /// dusk, night → … → night), flip round trip, cached versus fresh.
++        const SAME: [(usize, usize); 5] = [(0, 3), (0, 7), (12, 16), (2, 17), (0, 18)];
++        /// Sprite and lamp screen margins (pixels).
++        const SPRITE_PAD: f32 = 40.;
++
++        struct Shot {
++            f: Frame,
++            vp: Mat4,
++            origin: Vec3,
++        }
++        struct Done {
++            shots: Vec<Shot>,
++            stamp: u64,
++            pages: u64,
++            rt: u64,
++            ledger: Option<Ledger>,
++        }
++        #[derive(Clone, Copy)]
++        enum Rect {
++            Off,
++            Unknown,
++            On([f32; 4]),
++        }
++        impl Rect {
++            fn holds(&self, x: f32, y: f32) -> bool {
++                match self {
++                    Rect::Off => false,
++                    Rect::Unknown => true,
++                    Rect::On(r) => x >= r[0] && y >= r[1] && x <= r[2] && y <= r[3],
++                }
++            }
++        }
++        /// Screen rectangle of a world box: clip = vp · (world − pose.p).
++        /// `point` boxes behind the camera are invisible (Off); larger boxes
++        /// that cross the camera plane are Unknown (whole screen).
++        fn project(s: &Shot, lo: Vec3, hi: Vec3, w: f32, h: f32, pad: f32, point: bool) -> Rect {
++            let mut r = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
++            for k in 0..8 {
++                let p = Vec3::new(
++                    if k & 1 == 0 { lo.x } else { hi.x },
++                    if k & 2 == 0 { lo.y } else { hi.y },
++                    if k & 4 == 0 { lo.z } else { hi.z },
++                );
++                let c = s.vp * (p - s.origin).extend(1.);
++                if c.w <= 0.05 {
++                    return if point { Rect::Off } else { Rect::Unknown };
++                }
++                let (x, y) = ((c.x / c.w * 0.5 + 0.5) * w, (0.5 - c.y / c.w * 0.5) * h);
++                r = [r[0].min(x), r[1].min(y), r[2].max(x), r[3].max(y)];
++            }
++            let r = [r[0] - pad, r[1] - pad, r[2] + pad, r[3] + pad];
++            if r[2] < 0. || r[3] < 0. || r[0] >= w || r[1] >= h {
++                Rect::Off
++            } else {
++                Rect::On(r)
++            }
++        }
++        /// Flat-ground shadow volume of one box for the shot's sun (none at
++        /// sunset and night: no direct sun). Same growth as the DYN ledger.
++        fn shade(lo: Vec3, hi: Vec3, period: u8) -> Option<(Vec3, Vec3)> {
++            let time = [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset, TimeOfDay::Night][period as usize];
++            let sun = time.sun();
++            if !time.direct_sun() || sun.y <= 0.02 {
++                return None;
++            }
++            let floor = lo.y - 30.;
++            let off = Vec3::new(-sun.x, 0., -sun.z) * ((hi.y - floor) / sun.y);
++            let a = lo.min(lo + off) - Vec3::splat(64.);
++            let b = hi.max(hi + off) + Vec3::splat(64.);
++            Some((Vec3::new(a.x, floor, a.z), Vec3::new(b.x, hi.y, b.z)))
++        }
++        #[derive(Default, Clone, Copy)]
++        struct Split {
++            total: usize,
++            object: usize,
++            sprite: usize,
++            lamp: usize,
++            shade: usize,
++            other: usize,
++            /// Changed pixels inside any beacon sprite rectangle, regardless
++            /// of the other regions (a beacon sits on its building's roof).
++            sprite_any: usize,
++            view: &'static str,
++        }
++
++        struct LRun {
++            d: Device,
++            q: CommandQueue,
++            t: Targets,
++            save: bool,
++            out: PathBuf,
++            frames: fs::File,
++            pairs: fs::File,
++            scenes: fs::File,
++            ledger: fs::File,
++            regions: fs::File,
++            summary: fs::File,
++            failures: Vec<String>,
++        }
++        impl LRun {
++            fn one(&self, s: &mut Scene, i: usize) -> Shot {
++                let (_, time, period, flip) = SHOTS[i];
++                if FRESH.contains(&i) {
++                    s.invalidate_shadows();
++                }
++                let mut session = Session::new(10, true);
++                session.set_weather(0);
++                session.visibility = 0;
++                let mut pose = nora::fly(&mut session, time);
++                if flip {
++                    pose.yaw += 180.;
++                }
++                let (eye, vp) = nora::camera(pose, self.t.size[0] as f32 / self.t.size[1] as f32);
++                let v = View {
++                    eye,
++                    vp,
++                    pose: session.sample(),
++                    camera: 0,
++                    period,
++                    quality: if self.t.size[0] == 2853 { 2 } else { 1 },
++                    preview: false,
++                    map: false,
++                    rays: true,
++                };
++                s.settle_only(&self.d, &v);
++                objc::rc::autoreleasepool(|| {
++                    let cmd = self.q.new_command_buffer();
++                    s.encode(&self.d, cmd, &self.t, &v, Some(&session), true);
++                    assert!(!s.streaming());
++                    cmd.commit();
++                    cmd.wait_until_completed();
++                    assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
++                });
++                Shot {
++                    f: Frame {
++                        color: read(&self.d, &self.q, &self.t.color),
++                        mirror: s.planar_encoded.then(|| read(&self.d, &self.q, &self.t.mirror)),
++                        district: None,
++                    },
++                    vp,
++                    origin: pose.p,
++                }
++            }
++            /// Returns (colour px, mirror px or None). Equal pairs that differ
++            /// are dumped as BGRA for inspection.
++            fn compare(&mut self, check: &str, shot: &str, a: &Frame, b: &Frame, same: bool) -> (usize, Option<usize>) {
++                let (n, bbox) = diff(&a.color, &b.color, self.t.size[0] as usize);
++                let mirror = match (&a.mirror, &b.mirror) {
++                    (Some(x), Some(y)) => Some(diff(x, y, self.t.mirror.width() as usize).0),
++                    (None, None) => None,
++                    _ => Some(usize::MAX),
++                };
++                let mtext = mirror.map_or("-".into(), |m| if m == usize::MAX { "pass-mismatch".into() } else { m.to_string() });
++                let pass = if same { n == 0 && mirror.map_or(true, |m| m == 0) } else { n > 0 };
++                writeln!(self.pairs, "{check},{shot},{},{n},{bbox},{mtext},-,{pass}", if same { "equal" } else { "differ" }).unwrap();
++                if same && !pass {
++                    let tag = format!("mismatch-{:03}", self.failures.len());
++                    for (suffix, f) in [("A", a), ("B", b)] {
++                        fs::write(self.out.join(format!("{tag}-{suffix}.bgra")), &f.color).unwrap();
++                        if let Some(m) = &f.mirror {
++                            fs::write(self.out.join(format!("{tag}-{suffix}-mirror.bgra")), m).unwrap();
++                        }
++                    }
++                    eprintln!("LIGHT09 {tag} check={check} shot={shot} bounds={bbox}");
++                    self.failures.push(format!("{check} {shot}: {n} px, mirror {mtext}"));
++                }
++                (n, mirror)
++            }
++            fn scene(&mut self, label: &str, case: &str, rev: &Revision) -> Option<Done> {
++                let started = Instant::now();
++                let mut s = match Scene::build_world(&self.d, &self.q, Default::default(), Some(rev)) {
++                    Ok(s) => s,
++                    Err(e) => {
++                        self.failures.push(format!("{label} {case}: build failed: {e}"));
++                        return None;
++                    }
++                };
++                let seconds = started.elapsed().as_secs_f64();
++                if !s.supports_rt() {
++                    self.failures.push(format!("{label}: hardware RT unavailable"));
++                    return None;
++                }
++                let (stamp, pages, rt) = stamp(&s);
++                writeln!(
++                    self.scenes,
++                    "{label},{},{case},{stamp:016x},pages_tris={pages} rt_tris={rt} blocks={},{seconds:.2},{}",
++                    rev.id,
++                    s.block_count,
++                    self.d.current_allocated_size() >> 20
++                )
++                .unwrap();
++                if let Some(l) = &s.revision {
++                    for line in &l.lines {
++                        writeln!(self.ledger, "{label},{line}").unwrap();
++                    }
++                }
++                let shots: Vec<Shot> = (0..SHOTS.len()).map(|i| self.one(&mut s, i)).collect();
++                for (i, x) in shots.iter().enumerate() {
++                    let (name, time, period, flip) = SHOTS[i];
++                    let file = format!("{label}-{i:02}-{name}");
++                    let keep = self.save && !label.starts_with('R') && label != "A2";
++                    if keep {
++                        fs::write(self.out.join(format!("{file}.bgra")), &x.f.color).unwrap();
++                        if let Some(m) = &x.f.mirror {
++                            fs::write(self.out.join(format!("{file}-mirror.bgra")), m).unwrap();
++                        }
++                    }
++                    writeln!(
++                        self.frames,
++                        "{label},{},{stamp:016x},{name},{time},{period},{flip},{},{:016x},{},{}",
++                        rev.id,
++                        x.f.mirror.is_some(),
++                        hash(&x.f.color),
++                        x.f.mirror.as_deref().map_or("-".into(), |m| format!("{:016x}", hash(m))),
++                        if keep { file } else { "-".into() }
++                    )
++                    .unwrap();
++                }
++                for (a, b) in SAME {
++                    let check = format!("{label}:{}={}", SHOTS[a].0, SHOTS[b].0);
++                    self.compare(&check, SHOTS[a].0, &shots[a].f, &shots[b].f, true);
++                }
++                let ledger = s.revision.clone();
++                drop(s);
++                writeln!(self.scenes, "{label}-dropped,{},{case},-,-,-,{}", rev.id, self.d.current_allocated_size() >> 20).unwrap();
++                Some(Done { shots, stamp, pages, rt, ledger })
++            }
++            /// Attribute every changed pixel of one shot to the first region
++            /// that holds it: edited object (old or new box), beacon sprite,
++            /// lamp pool, flat shadow volume, or other (reflections in glass
++            /// and lake, sea mirror composite, off-box effects).
++            fn split(&self, base: &Shot, x: &Shot, l: &Ledger, period: u8) -> Split {
++                let (w, h) = (self.t.size[0] as f32, self.t.size[1] as f32);
++                let boxes: Vec<(Vec3, Vec3)> = l.old_boxes.iter().chain(&l.new_boxes).copied().collect();
++                let object: Vec<Rect> = boxes.iter().map(|&(lo, hi)| project(base, lo, hi, w, h, 2., false)).collect();
++                let up = Vec3::Y * 1.07;
++                let sprite: Vec<Rect> = l
++                    .beacons_old
++                    .iter()
++                    .chain(&l.beacons_new)
++                    .map(|&p| project(base, p + up, p + up, w, h, SPRITE_PAD, true))
++                    .collect();
++                let reach = Vec3::new(34., 0., 34.);
++                let lamp: Vec<Rect> = l
++                    .lamps_old
++                    .iter()
++                    .chain(&l.lamps_new)
++                    .map(|&p| project(base, p - reach - Vec3::Y * 8., p + reach + Vec3::Y * 66., w, h, 4., false))
++                    .collect();
++                let shade: Vec<Rect> = boxes
++                    .iter()
++                    .filter_map(|&(lo, hi)| shade(lo, hi, period))
++                    .map(|(lo, hi)| project(base, lo, hi, w, h, 4., false))
++                    .collect();
++                let any = |v: &[Rect], px: f32, py: f32| v.iter().any(|r| r.holds(px, py));
++                let mut out = Split::default();
++                let width = self.t.size[0] as usize;
++                for (i, (p, q)) in base.f.color.chunks_exact(4).zip(x.f.color.chunks_exact(4)).enumerate() {
++                    if p == q {
++                        continue;
++                    }
++                    let (px, py) = ((i % width) as f32 + 0.5, (i / width) as f32 + 0.5);
++                    out.total += 1;
++                    out.sprite_any += usize::from(any(&sprite, px, py));
++                    if any(&object, px, py) {
++                        out.object += 1;
++                    } else if any(&sprite, px, py) {
++                        out.sprite += 1;
++                    } else if any(&lamp, px, py) {
++                        out.lamp += 1;
++                    } else if any(&shade, px, py) {
++                        out.shade += 1;
++                    } else {
++                        out.other += 1;
++                    }
++                }
++                let on = object.iter().any(|r| matches!(r, Rect::On(_)));
++                let unknown = object.iter().any(|r| matches!(r, Rect::Unknown));
++                out.view = if object.is_empty() { "none" } else if on { "on" } else if unknown { "unknown" } else { "off" };
++                out
++            }
++            fn identity(&mut self, case: LitCase, a: &Done, done: &Done) -> (i64, i64) {
++                let l = done.ledger.clone().unwrap_or_default();
++                let dp = done.pages as i64 - a.pages as i64;
++                let dr = done.rt as i64 - a.rt as i64;
++                let want = l.added as i64 - l.removed as i64;
++                let rt_ok = match case {
++                    LitCase::Towers | LitCase::TowersMoved => dr == want,
++                    LitCase::Move | LitCase::Swap => dr == 0,
++                    LitCase::Remove => dr <= 0 && dr >= -(l.removed as i64),
++                    LitCase::BeaconsOnly | LitCase::LampsOnly => dr == 0 && want == 0,
++                };
++                let c = l.lights;
++                let text = format!(
++                    "beacons -{} m{} +{} lamps -{} m{} +{} receivers {}",
++                    c.beacons_removed, c.beacons_moved, c.beacons_added, c.lamps_removed, c.lamps_moved, c.lamps_added, c.lamp_receivers
++                );
++                let lights_ok = match case {
++                    LitCase::Towers | LitCase::TowersMoved => c.beacons_added == 4 * l.towers && c.lamps_added == 2 * l.towers && l.towers == 2,
++                    LitCase::Remove => c.beacons_removed > 0,
++                    LitCase::Move => c.beacons_moved > 0,
++                    LitCase::Swap => c.beacons_moved > 0 && l.picks.len() == 2,
++                    LitCase::BeaconsOnly => c.beacons_removed > 0 && c.lamps_removed == 0,
++                    LitCase::LampsOnly => c.lamps_removed > 0 && c.beacons_removed == 0,
++                };
++                let pass = dp == want && rt_ok && lights_ok && done.stamp != a.stamp;
++                writeln!(
++                    self.pairs,
++                    "identity:{},raster={dp} rt={dr} ledger={want} removed={} added={} moved={} {text},snapshot,{:016x}>{:016x},-,-,-,{pass}",
++                    case.name(),
++                    l.removed,
++                    l.added,
++                    l.moved,
++                    a.stamp,
++                    done.stamp
++                )
++                .unwrap();
++                if !pass {
++                    self.failures.push(format!("identity {}: raster {dp}, rt {dr}, ledger {want}, {text}, stamp changed {}", case.name(), done.stamp != a.stamp));
++                }
++                (dp, dr)
++            }
++            /// Lights-only isolation: the same towers without beacons or lamps
++            /// (DYN `Case::Towers`, same site search) against the lit towers.
++            /// Geometry, BLAS and pages must be equal; the stamp must differ.
++            /// Day, dusk and sunset: only beacon sprites may change (lamps are
++            /// night-only, beacons are not in mirror or BLAS). Night: recorded,
++            /// since lamp light also reaches glass and lake reflections.
++            fn dark_towers(&mut self, lit: &Done, l: &Ledger) {
++                let Some(dark) = self.scene("T0", "towers-dark", &revision(Case::Towers, 50)) else { return };
++                let d = dark.ledger.clone().unwrap_or_default();
++                if d.new_boxes != l.new_boxes || dark.pages != lit.pages || dark.rt != lit.rt || dark.stamp == lit.stamp {
++                    self.failures.push(format!(
++                        "towers-dark: sites {} pages {}/{} rt {}/{} stamp equal {}",
++                        d.new_boxes == l.new_boxes, dark.pages, lit.pages, dark.rt, lit.rt, dark.stamp == lit.stamp
++                    ));
++                }
++                let mut only = l.clone();
++                only.old_boxes.clear();
++                only.new_boxes.clear();
++                let (mut seen, mut night) = (0, 0);
++                for (i, &(name, _, period, flip)) in SHOTS.iter().enumerate() {
++                    let (n, m) = self.compare("T0:lights-only", name, &dark.shots[i].f, &lit.shots[i].f, false);
++                    let sp = self.split(&dark.shots[i], &lit.shots[i], &only, period);
++                    let mp = m.unwrap_or(0);
++                    writeln!(
++                        self.regions,
++                        "T0vsL,lights-only,{name},{period},{flip},{},{},{},{},{},{},{},{}",
++                        sp.total, sp.object, sp.sprite, sp.lamp, sp.shade, sp.other,
++                        m.map_or("-".into(), |m| m.to_string()), sp.view
++                    )
++                    .unwrap();
++                    seen += usize::from(sp.sprite_any > 0);
++                    night += usize::from(period == 3 && n > 0);
++                    if period < 3 && (sp.total != sp.sprite_any || mp != 0) {
++                        self.failures.push(format!(
++                            "towers lights-only {name}: {} px outside beacon sprites, mirror {mp}",
++                            sp.total - sp.sprite_any
++                        ));
++                    }
++                }
++                writeln!(self.scenes, "T0vsL,-,lights-only,-,beacon_shots={seen} night_changed_shots={night},-,-").unwrap();
++                if seen == 0 {
++                    self.failures.push("towers lights-only: beacons never visible in any shot".into());
++                }
++                if night == 0 {
++                    self.failures.push("towers lights-only: no night shot changed by tower lights".into());
++                }
++            }
++        }
++
++        #[test]
++        #[ignore = "Mac Metal LIGHT09: lit full rebuilds, same-snapshot comparison"]
++        fn dyn_light_rebuild() {
++            let out = PathBuf::from(env::var_os("SKYARC_LIGHT_OUT").expect("SKYARC_LIGHT_OUT"));
++            fs::create_dir(&out).unwrap();
++            let size = match env::var("SKYARC_LIGHT_SIZE").as_deref() {
++                Ok("q2") => [2853, 2007],
++                _ => [1536, 1081],
++            };
++            let cases: Vec<LitCase> = match env::var("SKYARC_LIGHT_CASES") {
++                Ok(s) => s.split(',').map(|x| LitCase::parse(x.trim()).unwrap_or_else(|| panic!("unknown LIGHT09 case {x:?}"))).collect(),
++                Err(_) => LitCase::ALL.to_vec(),
++            };
++            let twice: Vec<LitCase> = match env::var("SKYARC_LIGHT_TWICE").as_deref() {
++                Ok("none") => vec![],
++                Ok(s) => s.split(',').map(|x| LitCase::parse(x.trim()).expect("SKYARC_LIGHT_TWICE")).collect(),
++                Err(_) => vec![LitCase::Remove, LitCase::Swap],
++            };
++            let file = |name: &str| fs::File::create_new(out.join(name)).unwrap();
++            let mut failures = vec![];
++            objc::rc::autoreleasepool(|| {
++                let d = Device::system_default().unwrap();
++                let q = d.new_command_queue();
++                let t = Targets::new(&d, size).unwrap();
++                fs::write(
++                    out.join("dims.csv"),
++                    format!("kind,w,h\ncolor,{},{}\nmirror,{},{}\n", size[0], size[1], t.mirror.width(), t.mirror.height()),
++                )
++                .unwrap();
++                let mut run = LRun {
++                    d,
++                    q,
++                    t,
++                    save: env::var_os("SKYARC_LIGHT_NOSAVE").is_none(),
++                    out: out.clone(),
++                    frames: file("frames.csv"),
++                    pairs: file("pairs.csv"),
++                    scenes: file("scenes.csv"),
++                    ledger: file("ledger.csv"),
++                    regions: file("regions.csv"),
++                    summary: file("summary.csv"),
++                    failures: vec![],
++                };
++                writeln!(run.frames, "scene,revision,stamp,shot,t,period,flip,planar,color,mirror,file").unwrap();
++                writeln!(run.pairs, "check,shot,expect,diff_px,bbox,mirror_px,district_px,pass").unwrap();
++                writeln!(run.scenes, "scene,revision,case,stamp,summary,build_s,mib").unwrap();
++                writeln!(run.ledger, "scene,{HEADER}").unwrap();
++                writeln!(run.regions, "scene,case,shot,period,flip,diff_px,object_px,sprite_px,lamp_px,shade_px,other_px,mirror_px,object_view").unwrap();
++                writeln!(run.summary, "scene,case,revision,picks,beacons_removed,beacons_moved,beacons_added,lamps_removed,lamps_moved,lamps_added,lamp_receivers,raster_delta,rt_delta,shots_changed,night_sprite_shots,offscreen_changed_shots,mirror_changed_shots").unwrap();
++
++                // A: empty revision through the same plumbing (S0 = A is a DYN result).
++                let Some(a) = run.scene("A", "baseline", &revision(Case::Baseline, 1)) else {
++                    failures = std::mem::take(&mut run.failures);
++                    return;
++                };
++                // Negative control: an unresolvable lit revision must fail and leave A.
++                {
++                    let bad = Revision {
++                        id: 2,
++                        ops: vec![Op::Remove {
++                            label: "LIGHT-X1 invalid",
++                            target: Target::Beacon { near: Vec3::new(-20000., 0., -20000.), radius: 1. },
++                        }],
++                    };
++                    match Scene::build_world(&run.d, &run.q, Default::default(), Some(&bad)) {
++                        Ok(_) => run.failures.push("invalid lit revision built".into()),
++                        Err(e) => writeln!(run.scenes, "rollback,2,invalid-lit,-,{},-,-", e.replace(',', ";")).unwrap(),
++                    }
++                }
++                let mut kept: Vec<(LitCase, Done)> = vec![];
++                for (k, &case) in cases.iter().enumerate() {
++                    let label = format!("L{}", k + 1);
++                    let rev = lit_revision(case, 30 + k as u64);
++                    let Some(done) = run.scene(&label, case.name(), &rev) else { continue };
++                    let l = done.ledger.clone().unwrap_or_default();
++                    let (dp, dr) = run.identity(case, &a, &done);
++                    let (mut changed, mut night_sprite, mut offscreen, mut mirrored) = (0, 0, 0, 0);
++                    let mut leaks = vec![];
++                    for (i, &(name, _, period, flip)) in SHOTS.iter().enumerate() {
++                        let day_like = period < 3;
++                        let expect_equal = case == LitCase::LampsOnly && day_like;
++                        let (n, m) = run.compare(&format!("{label}:{}-vs-A", case.name()), name, &a.shots[i].f, &done.shots[i].f, expect_equal);
++                        let sp = run.split(&a.shots[i], &done.shots[i], &l, period);
++                        let mp = m.unwrap_or(0);
++                        writeln!(
++                            run.regions,
++                            "{label},{},{name},{period},{flip},{},{},{},{},{},{},{},{}",
++                            case.name(),
++                            sp.total,
++                            sp.object,
++                            sp.sprite,
++                            sp.lamp,
++                            sp.shade,
++                            sp.other,
++                            m.map_or("-".into(), |m| m.to_string()),
++                            sp.view
++                        )
++                        .unwrap();
++                        changed += usize::from(n > 0);
++                        night_sprite += usize::from(period == 3 && sp.sprite_any > 0);
++                        offscreen += usize::from(sp.view == "off" && n > 0);
++                        mirrored += usize::from(mp > 0);
++                        if case == LitCase::BeaconsOnly && (sp.total != sp.sprite_any || mp != 0) {
++                            leaks.push(format!("{name}: {} px outside sprites, mirror {mp}", sp.total - sp.sprite_any));
++                        }
++                    }
++                    let c = l.lights;
++                    writeln!(
++                        run.summary,
++                        "{label},{},{},{},{},{},{},{},{},{},{},{dp},{dr},{changed},{night_sprite},{offscreen},{mirrored}",
++                        case.name(),
++                        rev.id,
++                        l.picks.iter().map(|(n, i)| format!("{n}#{i}")).collect::<Vec<_>>().join(";"),
++                        c.beacons_removed,
++                        c.beacons_moved,
++                        c.beacons_added,
++                        c.lamps_removed,
++                        c.lamps_moved,
++                        c.lamps_added,
++                        c.lamp_receivers
++                    )
++                    .unwrap();
++                    if changed == 0 {
++                        run.failures.push(format!("{}: edit invisible in every shot", case.name()));
++                    }
++                    if case == LitCase::Towers {
++                        run.dark_towers(&done, &l);
++                    }
++                    if !leaks.is_empty() {
++                        // Beacons are emissive sprites only: a change elsewhere
++                        // means they light geometry, or the projection is off.
++                        run.failures.push(format!("beacons-only leaked: {}", leaks.join(" | ")));
++                    }
++                    kept.push((case, done));
++                }
++                // Object choice must not depend on the edit: every dome case
++                // picks the same real building.
++                let dome: Vec<(LitCase, usize)> = kept
++                    .iter()
++                    .filter(|(c, _)| matches!(c, LitCase::Remove | LitCase::BeaconsOnly | LitCase::LampsOnly))
++                    .filter_map(|(c, d)| Some((*c, d.ledger.as_ref()?.picks.first()?.1)))
++                    .collect();
++                writeln!(run.scenes, "picks,-,dome,-,{},-,-", dome.iter().map(|(c, i)| format!("{}=#{i}", c.name())).collect::<Vec<_>>().join(";")).unwrap();
++                if dome.windows(2).any(|w| w[0].1 != w[1].1) {
++                    run.failures.push(format!("dome pick unstable across cases: {dome:?}"));
++                }
++                let moved_east: Vec<usize> = kept
++                    .iter()
++                    .filter(|(c, _)| matches!(c, LitCase::Move | LitCase::Swap))
++                    .filter_map(|(_, d)| Some(d.ledger.as_ref()?.picks.first()?.1))
++                    .collect();
++                if moved_east.windows(2).any(|w| w[0] != w[1]) {
++                    run.failures.push(format!("east pick unstable across cases: {moved_east:?}"));
++                }
++                if let (Some(t), Some(m)) = (
++                    kept.iter().find(|(c, _)| *c == LitCase::Towers),
++                    kept.iter().find(|(c, _)| *c == LitCase::TowersMoved),
++                ) {
++                    let n = (0..SHOTS.len())
++                        .filter(|&i| run.compare("lit-towers-moved-vs-lit-towers", SHOTS[i].0, &t.1.shots[i].f, &m.1.shots[i].f, false).0 > 0)
++                        .count();
++                    if n == 0 {
++                        run.failures.push("lit-towers-moved: same images as lit-towers".into());
++                    }
++                }
++                // Same revision rebuilt from scratch: identical snapshot,
++                // ledger (object ids included) and every image.
++                for (k, &case) in twice.iter().enumerate() {
++                    let Some((_, first)) = kept.iter().find(|(c, _)| *c == case) else { continue };
++                    let label = format!("R{}2", k + 1);
++                    let Some(again) = run.scene(&label, case.name(), &lit_revision(case, 60 + k as u64)) else { continue };
++                    for (i, &(name, ..)) in SHOTS.iter().enumerate() {
++                        run.compare(&format!("{label}={}", case.name()), name, &first.shots[i].f, &again.shots[i].f, true);
++                    }
++                    let lines = |d: &Done| {
++                        d.ledger.as_ref().map(|l| l.lines.iter().map(|x| x.split_once(',').map_or(x.clone(), |y| y.1.to_string())).collect::<Vec<_>>())
++                    };
++                    if first.stamp != again.stamp || lines(first) != lines(&again) {
++                        run.failures.push(format!("{}: rebuild differs (stamp or ledger)", case.name()));
++                    }
++                }
++                // Switch back: the empty revision again reproduces A exactly.
++                if let Some(a2) = run.scene("A2", "baseline", &revision(Case::Baseline, 99)) {
++                    for (i, &(name, ..)) in SHOTS.iter().enumerate() {
++                        run.compare("A2=A", name, &a.shots[i].f, &a2.shots[i].f, true);
++                    }
++                    if a2.stamp != a.stamp {
++                        run.failures.push("A2 stamp differs from A".into());
++                    }
++                }
++                failures = std::mem::take(&mut run.failures);
++            });
++            fs::write(out.join("failures.txt"), failures.join("\n") + "\n").unwrap();
++            assert!(failures.is_empty(), "{failures:#?}");
++        }
+     }
+ }

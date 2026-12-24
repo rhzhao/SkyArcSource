@@ -1,0 +1,67 @@
+--- /Volumes/SkyArcStorage/Diagnostics/Metal217/isolateA/graphics/src/apple/dyn_world.rs	2026-12-19 19:42:08
++++ dyn_world.rs	2026-12-19 20:08:21
+@@ -17,6 +17,10 @@
+     sync::mpsc,
+     time::{Duration, Instant},
+ };
++// HIT11 (Metal217): test-only RT witness, active only with HIT11 set.
++#[cfg(all(test, target_os = "macos"))]
++#[path = "hit11.rs"]
++mod hit11;
+ 
+ pub(in crate::apple) const DOME_T: f32 = 9.1;
+ #[cfg_attr(not(test), allow(dead_code))]
+@@ -261,6 +265,7 @@
+     };
+     use crate::session::Session;
+     use crate::world::revision::{Ledger, Revision, HEADER};
++    use super::hit11;
+     use metal::*;
+     use std::{env, fs, io::Write, path::PathBuf, time::Instant};
+ 
+@@ -404,6 +409,7 @@
+         scenes: fs::File,
+         ledger: fs::File,
+         failures: Vec<String>,
++        hit11: Option<hit11::State>,
+     }
+     impl Run {
+         fn one(&self, s: &mut Scene, i: usize) -> Frame {
+@@ -536,6 +542,9 @@
+             }
+             let (stamp, pages, rt) = stamp(&s);
+             assert!(self.rays);
++            if let Some(h) = self.hit11.as_mut() {
++                h.scene(&self.d, &self.q, label, case, &s, &mut self.failures);
++            }
+             let dir=PathBuf::from(env::var_os("DYN_SS_SRC").expect("a designated library is required"));
+             let test_fail=env::var("DYN_SS_FAIL_REVISION").is_ok_and(|v| v==label);
+             // A dropped table must select exactly the 217 pipelines, never the previous revision.
+@@ -650,6 +659,9 @@
+                 self.compare(&check, SHOTS[a].0, &frames[a], &frames[b], true);
+             }
+             extra(self, &mut s, &frames);
++            if let Some(h) = self.hit11.as_mut() {
++                h.recheck(&self.d, &self.q, label, &s, &mut self.failures);
++            }
+             let ledger = s.revision.clone();
+             drop(s);
+             writeln!(self.scenes, "{label}-dropped,{id},{case},-,-,-,{}", self.d.current_allocated_size() >> 20).unwrap();
+@@ -724,6 +736,7 @@
+                 scenes: file("scenes.csv"),
+                 ledger: file("ledger.csv"),
+                 failures: vec![],
++                hit11: hit11::State::from_env(&out, size[0] as f32 / size[1] as f32, &SHOTS.map(|(n, t, _, f)| (n, t, f))),
+             };
+             writeln!(run.frames, "scene,revision,stamp,shot,t,period,flip,planar,color,mirror,district,file").unwrap();
+             writeln!(run.pairs, "check,shot,expect,diff_px,bbox,mirror_px,district_px,pass").unwrap();
+@@ -826,6 +839,9 @@
+                     }
+                 }
+             }
++            if let Some(h) = run.hit11.as_mut() {
++                h.finish(&mut run.failures);
++            }
+             failures = std::mem::take(&mut run.failures);
+         });
+         fs::write(out.join("failures.txt"), failures.join("\n") + "\n").unwrap();

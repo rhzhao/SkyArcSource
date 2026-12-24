@@ -1,0 +1,97 @@
+--- graphics/src/apple/scene.rs
++++ graphics/src/apple/scene.rs
+@@ -187,6 +187,8 @@
+     inputs: Inputs,
+     block_count: usize,
+     city: Vec<Geometry>,
++    // GEO05: segment tables of `city`, built with it (empty when off).
++    geo: super::geo05::State,
+     land: Geometry,
+     stream: Stream,
+     settle_at: Option<(Vec3, Vec3)>,
+@@ -265,6 +267,18 @@
+     depth: Option<&TextureRef>,
+     measured: bool,
+ ) -> &'a Encoder {
++    begin_pass_vis(cmd, name, color, depth, measured, None)
++}
++// GEO05: the same descriptor, plus an optional visibility result buffer
++// (observe mode with queries, main pass only).
++fn begin_pass_vis<'a>(
++    cmd: &'a CommandBufferRef,
++    name: &str,
++    color: Option<&TextureRef>,
++    depth: Option<&TextureRef>,
++    measured: bool,
++    visibility: Option<&BufferRef>,
++) -> &'a Encoder {
+     let pass = RenderPassDescriptor::new();
+     if let Some(t) = color {
+         let c = pass.color_attachments().object_at(0).unwrap();
+@@ -291,6 +305,9 @@
+         #[cfg(all(test, target_os = "macos"))]
+         super::review::observe(pass, name);
+         super::stages::attach(pass, name);
++    }
++    if let Some(buffer) = visibility {
++        pass.set_visibility_result_buffer(Some(buffer));
+     }
+     let e = cmd.new_render_command_encoder(pass);
+     e.set_label(name);
+@@ -703,6 +720,7 @@
+             night_town,
+             inputs,
+             block_count,
++            geo: super::geo05::State::build(&pages),
+             city: pages,
+             land,
+             stream: Stream::new(bake),
+@@ -1227,7 +1245,20 @@
+             triangle(e, &pipes.sky, 3);
+             e.end_encoding();
+         }
+-        let e = pass("Survey and flight", Some(&t.image), Some(&t.depth));
++        // GEO05: measured frames only; priming snapshots keep the original loop.
++        let geo_on = measured && self.geo.active();
++        let geo_vis = if geo_on { self.geo.prepare(d) } else { None };
++        let e = match geo_vis.as_ref() {
++            Some(b) => begin_pass_vis(
++                cmd,
++                "Survey and flight",
++                Some(&t.image),
++                Some(&t.depth),
++                measured,
++                Some(b),
++            ),
++            None => pass("Survey and flight", Some(&t.image), Some(&t.depth)),
++        };
+         self.bind(e, &u, t);
+         e.set_fragment_texture(8, Some(&t.mirror));
+         e.set_depth_stencil_state(&self.opaque);
+@@ -1280,9 +1311,23 @@
+         } else {
+             town
+         };
+-        for m in &self.city {
+-            e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
+-            subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
++        if geo_on {
++            // GEO05: same pages, pipelines, parent gate and triangle order.
++            // Only segments proved outside this frame's clip volume are omitted.
++            let started = Instant::now();
++            let [near, far] = super::geo05::depth_planes(v.vp);
++            let planes6 = [clip[0], clip[1], clip[2], clip[3], near, far];
++            let mut geo = self.geo.frame(geo_vis, v.vp, s.p, planes6);
++            for (page, m) in self.city.iter().enumerate() {
++                e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
++                geo.page(&self.geo, e, page, m, |t| visible(&clip, t) && range(t, detail));
++            }
++            self.geo.finish(cmd, geo, started.elapsed());
++        } else {
++            for m in &self.city {
++                e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
++                subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
++            }
+         }
+         let traffic = if map {
+             None

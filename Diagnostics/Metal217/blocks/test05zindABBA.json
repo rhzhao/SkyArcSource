@@ -1,0 +1,23 @@
+{
+  "name": "test05zind",
+  "x": "A",
+  "y": "A",
+  "order": "ABBA",
+  "specs": [
+    "A:1:1:time:test05zindABBA1",
+    "A:1:1:time:test05zindABBA2",
+    "A:1:1:time:test05zindABBA3",
+    "A:1:1:time:test05zindABBA4"
+  ],
+  "exe": "depth1",
+  "meter": true,
+  "setup": "zind",
+  "params": [
+    {
+      "DEPTH05": "cull"
+    },
+    {
+      "DEPTH05": "null"
+    }
+  ]
+}

@@ -1,0 +1,73 @@
+{
+  "city": "Kovik",
+  "version": 5,
+  "units": "m",
+  "parcels": {
+    "east": 237,
+    "south": 215,
+    "nova": 231,
+    "port": 101,
+    "north": 505,
+    "west": 126,
+    "education": 78,
+    "mixed": 185,
+    "heritage": 1143
+  },
+  "canal_houses": 1250,
+  "hillside": 230,
+  "cbd": {
+    "N1": 29,
+    "N2": 31,
+    "N3": 28,
+    "N4": 32,
+    "N5": 30,
+    "N6": 29,
+    "S1": 12,
+    "S2": 28,
+    "S3": 18
+  },
+  "reserve": "S4",
+  "roads": 278,
+  "bridges": 5,
+  "rail": "Nora freight to Sora",
+  "lighting": "real-time",
+  "vertices": 2553048,
+  "triangles": 1263496,
+  "trees": 5863,
+  "routes": 110,
+  "lamp_posts": 2208,
+  "files": {
+    "Kovik-v5.json": {
+      "bytes": 1605353,
+      "sha256": "2c939a62dd17ef912428f35923c820f97c5aeb9317f6206baed06bb9b291f473"
+    },
+    "beacons.bin": {
+      "bytes": 1152,
+      "sha256": "19a601f64f70d7ee5f98f57ae03986069087cb5e019769dbe403a0d1b826b633"
+    },
+    "canopy.bin": {
+      "bytes": 40960,
+      "sha256": "16ba7d2171f29b01dd7cf81c30412f440b11a92685ebfbe23ff05a7dc761f947"
+    },
+    "city.z": {
+      "bytes": 9776822,
+      "sha256": "b0fa5bfc34f909fcd98d79d3918a734823f9bebd74338d18c0635f89a5a0fc39"
+    },
+    "grade.f32": {
+      "bytes": 752192,
+      "sha256": "06bb330abadb3be9b2b953478c17a8cb83b63a1fa148b2a7f71a65d086db6ef5"
+    },
+    "paving.bin": {
+      "bytes": 24252,
+      "sha256": "972d6cc15bde2fdbf8706bf4c81ea78eb63818ad4adeeea3f4397293aa73d988"
+    },
+    "routes.z": {
+      "bytes": 240359,
+      "sha256": "94e2f451f86a45e1fde4cc9cc987d6f57d6f01bc35d7c26c3a08708aeef664e3"
+    },
+    "surrounds.z": {
+      "bytes": 10673564,
+      "sha256": "6a4ede86ec7433aae8c0c4ed8cd92aa7b4b041841cbd637bddce559591c8c4df"
+    }
+  }
+}

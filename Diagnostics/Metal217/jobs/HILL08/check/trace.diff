@@ -1,0 +1,112 @@
+--- /Volumes/SkyArcStorage/Diagnostics/Metal217/template/graphics/src/apple/trace.rs	2026-12-19 13:13:07
++++ root/graphics/src/apple/trace.rs	2026-12-19 17:20:35
+@@ -85,6 +85,9 @@
+     /// Number of building classes still accepted (finest dropped first).
+     open: usize,
+     cap: usize,
++    /// HILL08: relief triangles the optional proxy removed. Counted in
++    /// every budget so building classes match the original relief.
++    shed: usize,
+ }
+ 
+ impl TraceBuilder {
+@@ -95,6 +98,7 @@
+             indices: Vec::new(),
+             open: CLASSES,
+             cap: device_cap(d),
++            shed: 0,
+         }
+     }
+ }
+@@ -348,7 +352,16 @@
+         let first = if self.cap < 7_500_000 {
+             // Retain the actual surveyed heights, full detail on islands,
+             // and the western extension (indices after m.cut).
+-            self.mobile_relief(crate::world::lighting::heights());
++            // HILL08: SKYARC_HILL08=1 swaps in the ridge-preserving proxy
++            // from the same heights; any failure keeps mobile_relief.
++            let heights = crate::world::lighting::heights();
++            match super::hill08::relief(heights) {
++                Some(proxy) => {
++                    self.shed += proxy.baseline - proxy.soup.len() / 3;
++                    self.terrain.extend(proxy.soup);
++                }
++                None => self.mobile_relief(heights),
++            }
+             m.cut as usize
+         } else {
+             self.indices.reserve(m.indices.len());
+@@ -465,7 +478,7 @@
+     /// Drops whole detail classes, finest first, until under `cap`.
+     fn fit(&mut self, cap: usize) {
+         let reserve = if !self.terrain.is_empty() || !self.indices.is_empty() {
+-            (self.terrain.len() + self.indices.len()) / 3
++            (self.terrain.len() + self.indices.len()) / 3 + self.shed
+         } else {
+             if self.cap < 7_500_000 {
+                 2_000_000
+@@ -512,7 +525,7 @@
+         self.fit(self.cap);
+         let count = (self.terrain.len() + self.indices.len()) / 3;
+         let total = self.buildings();
+-        if count + total > self.cap {
++        if count + self.shed + total > self.cap {
+             return Err(format!(
+                 "mandatory RT geometry {} exceeds budget {}",
+                 count + total,
+@@ -780,6 +793,7 @@
+         indices: vec![],
+         open: CLASSES,
+         cap: MOBILE_CAP,
++        shed: 0,
+     };
+     use crate::period::TimeOfDay;
+     let target = Vec3::new(127.95, 183., -3200.03);
+@@ -838,6 +852,7 @@
+         indices: vec![],
+         open: CLASSES,
+         cap: MOBILE_CAP,
++        shed: 0,
+     };
+     b.add(&page, false);
+     assert_eq!(b.classes[2].len(), 5);
+@@ -859,4 +874,39 @@
+     assert_eq!(trace_tier(2, DESKTOP_CAP, &page.vertices[0]), 2);
+     assert_eq!(trace_tier(3, MOBILE_CAP, v), 4);
+     assert_eq!(trace_tier(1, MOBILE_CAP, v), 1);
++}
++
++/// HILL08 offline interface: CPU only, no Metal device or GPU. Proves the
++/// BLOCK=64 identity against mobile_relief, builds the proxy configured by
++/// SKYARC_HILL08_* (switch implied) and writes review data into the new
++/// directory SKYARC_HILL08_OUT. Fails on any crack or T-junction.
++#[cfg(all(test, target_os = "macos"))]
++#[test]
++#[ignore = "HILL08 offline CPU report; needs SKYARC_HILL08_OUT"]
++fn hill08_offline() {
++    use super::hill08::{build, report, Config};
++    let out = std::path::PathBuf::from(std::env::var_os("SKYARC_HILL08_OUT").expect("SKYARC_HILL08_OUT"));
++    std::fs::create_dir(&out).expect("SKYARC_HILL08_OUT must be a new directory");
++    let h = crate::world::lighting::heights();
++    let mut b = TraceBuilder {
++        classes: Default::default(),
++        terrain: vec![],
++        indices: vec![],
++        open: CLASSES,
++        cap: MOBILE_CAP,
++        shed: 0,
++    };
++    b.mobile_relief(h);
++    let same = build(h, &Config { top: 0, ..Config::DEFAULT }).unwrap();
++    assert_eq!(same.baseline * 3, b.terrain.len());
++    assert!(
++        same.soup.iter().flatten().map(|v| v.to_bits()).eq(b.terrain.iter().flatten().map(|v| v.to_bits())),
++        "SKYARC_HILL08_BLOCK=64 must reproduce mobile_relief bit for bit"
++    );
++    let cfg = Config::tunables().unwrap();
++    let proxy = build(h, &cfg).unwrap();
++    assert_eq!(proxy.baseline * 3, b.terrain.len());
++    assert!(proxy.max_dev <= cfg.tol);
++    let (original, open) = report(&out, h, &cfg, &proxy, &b.terrain).unwrap();
++    assert!((original - open).abs() <= 1e-3 * original.max(1.), "open edges {original} m -> {open} m");
+ }

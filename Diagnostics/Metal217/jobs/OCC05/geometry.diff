@@ -1,0 +1,7 @@
+187a188,189
+>     /// OCC05: world bounds per scenery tile, empty unless SKYARC_OCC05 is set.
+>     pub occ: Vec<[f32; 6]>,
+199a202
+>         let occ = super::occ05::tile_boxes(&m.vertices, &m.indices, &m.scenery, facade);
+225a229
+>             occ,

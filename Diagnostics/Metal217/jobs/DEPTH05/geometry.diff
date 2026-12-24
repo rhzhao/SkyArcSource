@@ -1,0 +1,41 @@
+--- /Volumes/SkyArcStorage/Diagnostics/Metal217/template/graphics/src/apple/geometry.rs	2026-12-19 13:32:10
++++ /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/DEPTH05/selftest-2/occ_d05_pure/graphics/src/apple/geometry.rs	2026-12-19 18:03:15
+@@ -185,6 +185,8 @@
+     pub scenery: Vec<Tile>,
+     pub above_water: MirrorFlags,
+     pub facade: bool,
++    /// DEPTH05: world box and unknown flag per scenery tile (empty when off).
++    pub(super) d05: Vec<[f32; 7]>,
+ }
+ impl Geometry {
+     pub fn upload(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
+@@ -197,6 +199,7 @@
+     fn page(d: &DeviceRef, m: Mesh, facade: bool) -> Result<Self, String> {
+         let count = m.vertices.len();
+         let above_water = MirrorFlags::new(&m, facade);
++        let d05 = super::depth05::boxes(&m);
+         let v = if facade {
+             pack(d, &m.vertices, FacadeVertex::encode)?
+         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
+@@ -223,6 +226,7 @@
+             scenery: m.scenery,
+             above_water,
+             facade,
++            d05,
+         })
+     }
+     pub fn draw(&self, enc: &RenderCommandEncoderRef, ix: Range<u32>) {
+@@ -242,6 +246,13 @@
+             u64::from(ix.start) * width,
+         );
+     }
++    /// DEPTH05: one indexed draw whose count and first index come from
++    /// `args` (20-byte MTLDrawIndexedPrimitivesIndirectArguments). Same
++    /// vertex buffer, index buffer and index type as `draw`.
++    pub(super) fn draw_indirect05(&self, enc: &RenderCommandEncoderRef, args: &metal::BufferRef, offset: u64) {
++        enc.set_vertex_buffer(0, Some(&self.v), 0);
++        enc.draw_indexed_primitives_indirect(MTLPrimitiveType::Triangle, self.index_type, &self.i, 0, args, offset);
++    }
+     pub(super) fn has_trees(&self) -> bool {
+         self.tail != 0
+     }

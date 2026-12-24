@@ -1,0 +1,12 @@
+[package]
+name = "sky-world"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(original_survey)', 'cfg(accepted04)'] }
+
+[features]
+survey143 = []

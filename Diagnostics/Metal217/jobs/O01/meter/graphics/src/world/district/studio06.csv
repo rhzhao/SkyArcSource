@@ -1,0 +1,481 @@
+site,reason,x,z,footprint_m2,top
+anchor-beacon.0,region 8 clearance,2060.00,-3100.00,9387,383.77
+anchor-gateway.0,region 8 clearance,2314.00,-2820.00,7704,249.12
+anchor-observation.0,region 8 clearance,2763.20,-2848.40,8399,306.77
+anchor-sail.0,region 8 clearance,1620.21,-3224.33,9440,314.77
+anchor-spiral.0,region 8 clearance,2703.24,-3544.19,6352,267.50
+bay-flat.10,region 6 in water,926.27,-1944.83,433,66.36
+bay-flat.11,region 6 in water,941.18,-1883.00,414,49.48
+kit@1451.70/-2998.86,region 8 clearance,1451.70,-2998.86,176,32.85
+kit@1453.91/-3019.16,region 8 clearance,1453.91,-3019.16,274,40.27
+kit@1456.73/-3094.09,region 8 clearance,1456.73,-3094.09,191,33.77
+kit@1458.35/-3052.94,region 8 clearance,1458.35,-3052.94,289,36.34
+kit@1460.27/-3073.28,region 8 clearance,1460.27,-3073.28,340,33.77
+kit@1465.04/-3147.18,region 8 clearance,1465.04,-3147.18,573,33.77
+kit@1465.29/-2926.96,region 8 clearance,1465.29,-2926.96,379,36.97
+kit@1466.22/-3183.16,region 8 clearance,1466.22,-3183.16,229,37.17
+kit@1467.19/-2907.17,region 8 clearance,1467.19,-2907.17,350,37.17
+kit@1472.07/-3203.33,region 8 clearance,1472.07,-3203.33,330,32.30
+kit@1474.22/-3231.00,region 8 clearance,1474.22,-3231.00,516,33.45
+kit@1477.51/-3258.59,region 8 clearance,1477.51,-3258.59,334,33.77
+kit@1481.56/-2861.56,region 8 clearance,1481.56,-2861.56,315,32.30
+kit@1484.22/-2993.65,region 8 clearance,1484.22,-2993.65,297,36.97
+kit@1485.04/-3285.61,region 8 clearance,1485.04,-3285.61,396,33.45
+kit@1485.29/-3306.70,region 8 clearance,1485.29,-3306.70,268,40.27
+kit@1485.38/-3127.31,region 8 clearance,1485.38,-3127.31,427,33.45
+kit@1494.54/-3333.57,region 8 clearance,1494.54,-3333.57,495,37.17
+kit@1499.06/-3046.47,region 8 clearance,1499.06,-3046.47,474,36.97
+kit@1500.29/-3104.06,region 8 clearance,1500.29,-3104.06,477,36.97
+kit@1500.33/-2789.70,region 8 clearance,1500.33,-2789.70,573,32.85
+kit@1506.05/-2837.15,region 8 clearance,1506.05,-2837.15,574,36.31
+kit@1507.52/-2762.50,region 8 clearance,1507.52,-2762.50,293,40.11
+kit@1508.76/-3486.80,region 8 clearance,1508.76,-3486.80,249,33.81
+kit@1512.59/-2994.18,region 8 clearance,1512.59,-2994.18,272,32.30
+kit@1514.64/-3089.85,region 8 clearance,1514.64,-3089.85,781,39.43
+kit@1515.15/-3506.67,region 8 clearance,1515.15,-3506.67,409,32.26
+kit@1518.52/-2743.66,region 8 clearance,1518.52,-2743.66,432,32.26
+kit@1525.60/-3573.73,region 8 clearance,1525.60,-3573.73,333,39.26
+kit@1527.02/-3074.30,region 8 clearance,1527.02,-3074.30,516,37.37
+kit@1529.58/-2711.21,region 8 clearance,1529.58,-2711.21,430,33.77
+kit@1532.99/-2810.86,region 8 clearance,1532.99,-2810.86,497,32.85
+kit@1538.77/-3551.15,region 8 clearance,1538.77,-3551.15,685,37.17
+kit@1540.15/-2663.94,region 8 clearance,1540.15,-2663.94,548,36.97
+kit@1542.06/-3626.68,region 8 clearance,1542.06,-3626.68,497,37.37
+kit@1551.88/-2706.54,region 8 clearance,1551.88,-2706.54,521,40.11
+kit@1552.91/-3752.05,region 8 clearance,1552.91,-3752.05,520,36.97
+kit@1553.18/-2639.21,region 8 clearance,1553.18,-2639.21,613,38.54
+kit@1554.27/-2803.41,region 8 clearance,1554.27,-2803.41,305,33.82
+kit@1560.27/-3530.90,region 8 clearance,1560.27,-3530.90,617,36.97
+kit@1562.67/-3678.43,region 8 clearance,1562.67,-3678.43,533,32.26
+kit@1563.98/-3772.05,region 8 clearance,1563.98,-3772.05,481,36.16
+kit@1564.96/-3583.34,region 8 clearance,1564.96,-3583.34,433,40.84
+kit@1566.02/-2602.18,region 8 clearance,1566.02,-2602.18,461,38.81
+kit@1571.47/-2767.15,region 8 clearance,1571.47,-2767.15,209,33.77
+kit@1576.84/-2716.04,region 8 clearance,1576.84,-2716.04,437,36.31
+kit@1577.44/-3567.12,region 8 clearance,1577.44,-3567.12,447,32.26
+kit@1578.52/-2801.20,region 8 clearance,1578.52,-2801.20,245,36.97
+kit@1579.55/-3787.52,region 8 clearance,1579.55,-3787.52,415,33.45
+kit@1584.61/-3708.01,region 8 clearance,1584.61,-3708.01,719,39.43
+kit@1585.23/-3659.13,region 8 clearance,1585.23,-3659.13,620,33.77
+kit@1591.37/-3544.67,region 8 clearance,1591.37,-3544.67,503,33.82
+kit@1594.01/-2768.72,region 8 clearance,1594.01,-2768.72,248,32.79
+kit@1595.81/-2610.15,region 8 clearance,1595.81,-2610.15,434,33.81
+kit@1596.17/-3801.28,region 8 clearance,1596.17,-3801.28,302,32.85
+kit@1600.79/-3612.27,region 8 clearance,1600.79,-3612.27,558,32.93
+kit@1601.32/-2726.18,region 8 clearance,1601.32,-2726.18,646,36.97
+kit@1602.32/-3726.41,region 8 clearance,1602.32,-3726.41,758,36.97
+kit@1608.12/-3699.35,region 8 clearance,1608.12,-3699.35,420,36.97
+kit@1609.99/-3527.80,region 8 clearance,1609.99,-3527.80,634,36.97
+kit@1611.84/-3472.53,region 8 clearance,1611.84,-3472.53,462,33.77
+kit@1614.51/-3742.03,region 8 clearance,1614.51,-3742.03,615,35.33
+kit@1615.46/-3638.50,region 8 clearance,1615.46,-3638.50,522,33.82
+kit@1617.11/-2614.39,region 8 clearance,1617.11,-2614.39,461,39.26
+kit@1624.49/-3508.95,region 8 clearance,1624.49,-3508.95,458,37.37
+kit@1626.55/-3385.94,region 8 clearance,1626.55,-3385.94,398,33.82
+kit@1633.30/-3670.87,region 8 clearance,1633.30,-3670.87,350,36.35
+kit@1644.04/-2623.87,region 8 clearance,1644.04,-2623.87,593,33.45
+kit@1648.54/-3704.40,region 8 clearance,1648.54,-3704.40,367,32.79
+kit@1652.73/-3499.05,region 8 clearance,1652.73,-3499.05,405,38.81
+kit@1656.48/-3414.44,region 8 clearance,1656.48,-3414.44,356,33.77
+kit@1659.92/-3731.68,region 8 clearance,1659.92,-3731.68,493,32.30
+kit@1667.82/-3759.25,region 8 clearance,1667.82,-3759.25,433,32.26
+kit@1672.86/-2630.89,region 8 clearance,1672.86,-2630.89,317,33.45
+kit@1734.37/-3822.71,region 8 clearance,1734.37,-3822.71,418,33.82
+kit@1797.09/-3769.48,region 8 clearance,1797.09,-3769.48,461,38.81
+kit@1818.79/-3688.63,region 8 clearance,1818.79,-3688.63,787,36.97
+kit@1825.35/-3859.55,region 8 clearance,1825.35,-3859.55,470,39.26
+kit@1837.59/-3639.59,region 8 clearance,1837.59,-3639.59,540,32.26
+kit@1924.47/-3789.13,region 8 clearance,1924.47,-3789.13,413,33.45
+kit@2072.30/-3768.32,region 8 clearance,2072.30,-3768.32,407,33.77
+kit@2079.40/-3654.75,region 8 clearance,2079.40,-3654.75,347,39.43
+kit@2093.08/-3730.20,region 8 clearance,2093.08,-3730.20,406,32.30
+kit@2109.41/-3710.49,region 8 clearance,2109.41,-3710.49,398,37.37
+kit@2526.51/-2495.41,region 8 clearance,2526.51,-2495.41,408,36.97
+kit@2654.57/-2514.04,region 8 clearance,2654.57,-2514.04,608,32.79
+kit@2681.50/-2517.73,region 8 clearance,2681.50,-2517.73,386,36.16
+kit@2791.75/-2687.23,region 8 clearance,2791.75,-2687.23,811,36.97
+kit@2820.09/-2784.94,region 8 clearance,2820.09,-2784.94,443,33.82
+kit@2838.96/-2795.18,region 8 clearance,2838.96,-2795.18,444,36.34
+kit@2862.26/-2898.42,region 8 clearance,2862.26,-2898.42,464,36.16
+kit@2895.03/-3099.23,region 8 clearance,2895.03,-3099.23,670,36.34
+kit@2905.08/-3172.69,region 8 clearance,2905.08,-3172.69,494,32.26
+kit@2906.79/-3051.97,region 8 clearance,2906.79,-3051.97,504,32.93
+kit@2910.57/-2707.13,region 8 clearance,2910.57,-2707.13,554,32.30
+kit@2918.16/-3035.26,region 8 clearance,2918.16,-3035.26,429,36.97
+kit@2956.07/-3040.56,region 8 clearance,2956.07,-3040.56,701,33.45
+kit@2986.00/-2971.05,region 8 clearance,2986.00,-2971.05,334,33.77
+kit@2997.18/-2807.73,region 8 clearance,2997.18,-2807.73,603,36.97
+kit@3022.59/-2782.73,region 8 clearance,3022.59,-2782.73,679,38.81
+kit@3143.70/-3051.28,region 8 clearance,3143.70,-3051.28,276,37.78
+kit@3169.69/-3070.29,region 8 clearance,3169.69,-3070.29,513,32.93
+kit@3181.74/-3085.40,region 8 clearance,3181.74,-3085.40,666,32.26
+kit@3196.35/-3097.87,region 8 clearance,3196.35,-3097.87,460,38.54
+plot@1001.99/-2127.99,region 6 in water,1001.99,-2127.99,350,59.64
+plot@1006.38/-1591.51,region 6 in water,1006.38,-1591.51,222,40.23
+plot@1026.24/-2172.30,region 6 in water,1026.24,-2172.30,367,58.84
+plot@1029.35/-2279.52,region 6 in water,1029.35,-2279.52,373,54.70
+plot@1031.67/-1547.18,region 6 in water,1031.67,-1547.18,379,30.42
+plot@1039.37/-1579.64,region 6 in water,1039.37,-1579.64,239,44.34
+plot@1043.03/-2245.31,region 6 in water,1043.03,-2245.31,280,57.59
+plot@1050.44/-1494.98,region 6 in water,1050.44,-1494.98,441,22.12
+plot@1050.48/-1383.39,region 6 in water,1050.48,-1383.39,296,15.91
+plot@1056.68/-1531.11,region 6 in water,1056.68,-1531.11,261,25.18
+plot@1078.14/-2253.86,region 6 in water,1078.14,-2253.86,352,56.71
+plot@1079.46/-1485.82,region 6 in water,1079.46,-1485.82,368,20.35
+plot@1083.10/-1372.80,region 6 in water,1083.10,-1372.80,323,22.55
+plot@1086.46/-2219.76,region 6 in water,1086.46,-2219.76,484,60.46
+plot@1093.82/-1407.57,region 6 in water,1093.82,-1407.57,329,18.30
+plot@1099.46/-2293.30,region 6 in water,1099.46,-2293.30,291,50.51
+plot@1103.73/-1440.79,region 6 in water,1103.73,-1440.79,369,21.28
+plot@1110.44/-2262.70,region 6 in water,1110.44,-2262.70,387,58.65
+plot@1132.39/-1508.81,region 6 in water,1132.39,-1508.81,376,30.38
+plot@1134.14/-2302.23,region 6 in water,1134.14,-2302.23,261,53.03
+plot@1152.32/-1470.97,region 6 in water,1152.32,-1470.97,448,25.42
+plot@1162.99/-1501.07,region 6 in water,1162.99,-1501.07,367,34.74
+plot@1189.11/-1455.25,region 6 in water,1189.11,-1455.25,425,23.26
+plot@1219.66/-1335.04,region 6 in water,1219.66,-1335.04,293,20.82
+plot@1219.69/-1448.88,region 6 in water,1219.69,-1448.88,349,23.84
+plot@1255.91/-1327.72,region 6 in water,1255.91,-1327.72,410,28.75
+plot@1264.12/-1358.70,region 6 in water,1264.12,-1358.70,218,29.10
+plot@1291.22/-1310.86,region 6 in water,1291.22,-1310.86,275,22.22
+plot@1296.39/-1226.51,region 6 in water,1296.39,-1226.51,279,19.75
+plot@1322.89/-1293.19,region 6 in water,1322.89,-1293.19,375,20.99
+plot@1333.21/-1331.96,region 6 in water,1333.21,-1331.96,262,31.02
+plot@867.27/-2079.99,region 6 in water,867.27,-2079.99,373,50.25
+plot@879.26/-2164.56,region 6 in water,879.26,-2164.56,352,56.09
+plot@879.58/-1894.33,region 6 in water,879.58,-1894.33,233,30.35
+plot@880.82/-2011.47,region 6 in water,880.82,-2011.47,277,50.98
+plot@891.10/-1861.67,region 6 in water,891.10,-1861.67,363,32.98
+plot@896.99/-1823.00,region 6 in water,896.99,-1823.00,312,30.79
+plot@899.21/-2090.12,region 6 in water,899.21,-2090.12,293,58.86
+plot@909.04/-2055.51,region 6 in water,909.04,-2055.51,392,59.20
+plot@909.66/-1789.62,region 6 in water,909.66,-1789.62,312,34.24
+plot@916.93/-2021.80,region 6 in water,916.93,-2021.80,258,58.73
+plot@922.28/-1754.99,region 6 in water,922.28,-1754.99,219,42.26
+plot@923.43/-2138.23,region 6 in water,923.43,-2138.23,286,63.13
+plot@924.88/-1990.18,region 6 in water,924.88,-1990.18,350,61.96
+plot@927.78/-2106.79,region 6 in water,927.78,-2106.79,294,61.06
+plot@929.51/-1725.75,region 6 in water,929.51,-1725.75,293,42.90
+plot@933.90/-1837.95,region 6 in water,933.90,-1837.95,272,41.37
+plot@938.45/-1684.69,region 6 in water,938.45,-1684.69,275,41.03
+plot@941.11/-1618.05,region 6 in water,941.11,-1618.05,353,25.37
+plot@944.31/-2069.30,region 6 in water,944.31,-2069.30,335,58.86
+plot@948.47/-2035.16,region 6 in water,948.47,-2035.16,434,58.57
+plot@961.73/-2003.34,region 6 in water,961.73,-2003.34,322,57.89
+plot@970.42/-1609.83,region 6 in water,970.42,-1609.83,328,30.76
+plot@976.25/-2199.12,region 6 in water,976.25,-2199.12,404,62.59
+plot@982.81/-2050.04,region 6 in water,982.81,-2050.04,356,58.28
+plot@986.23/-1783.61,region 6 in water,986.23,-1783.61,178,54.68
+plot@988.17/-2161.18,region 6 in water,988.17,-2161.18,268,59.01
+plot@995.56/-2277.19,region 6 in water,995.56,-2277.19,383,64.07
+plot@998.44/-1561.54,region 6 in water,998.44,-1561.54,282,27.55
+strand-0.100,region 8 clearance,2794.49,-2576.19,294,53.33
+strand-0.101,region 8 clearance,2715.89,-2627.27,312,42.81
+strand-0.102,region 8 clearance,2620.41,-3032.61,226,53.62
+strand-0.40,region 8 clearance,2482.28,-2436.47,195,49.58
+strand-0.44,region 8 clearance,1864.96,-2627.44,605,51.30
+strand-0.45,region 8 clearance,2855.62,-2708.32,336,43.03
+strand-0.77,region 8 clearance,1874.76,-3143.44,383,39.18
+strand-0.78,region 8 clearance,2683.20,-3113.77,188,53.08
+strand-0.79,region 8 clearance,2837.32,-3182.07,274,46.74
+strand-0.84,region 8 clearance,2261.55,-2875.70,279,50.41
+strand-0.85,region 8 clearance,2267.78,-2892.32,297,49.81
+strand-0.88,region 8 clearance,2165.46,-2743.38,266,43.42
+strand-0.89,region 8 clearance,2162.89,-2831.39,217,42.76
+strand-0.90,region 8 clearance,2161.84,-2853.59,587,38.06
+strand-0.91,region 8 clearance,2203.81,-3362.36,172,46.13
+strand-0.92,region 8 clearance,2755.84,-2745.72,433,43.38
+strand-0.93,region 8 clearance,2633.40,-3553.69,673,59.14
+strand-1.26,region 8 clearance,1576.74,-2645.60,319,45.35
+strand-1.36,region 8 clearance,1515.66,-3534.28,234,55.91
+strand-1.60,region 8 clearance,1525.74,-2901.55,231,34.79
+strand-1.61,region 8 clearance,1546.51,-2902.97,229,38.31
+strand-1.62,region 8 clearance,1621.38,-2951.55,225,52.39
+strand-1.63,region 8 clearance,1707.55,-2965.39,291,48.87
+strand-1.64,region 8 clearance,1846.87,-3040.37,873,55.91
+strand-1.65,region 8 clearance,1923.36,-3062.53,403,38.31
+strand-1.66,region 8 clearance,1936.34,-3075.67,357,45.35
+strand-1.67,region 8 clearance,2040.83,-3169.47,283,55.91
+strand-1.68,region 8 clearance,2060.29,-3174.84,235,52.39
+strand-1.69,region 8 clearance,2086.89,-3179.28,266,55.91
+strand-1.70,region 8 clearance,2678.86,-3062.59,267,41.83
+strand-1.71,region 8 clearance,1892.38,-3157.36,374,45.35
+strand-1.72,region 8 clearance,2436.48,-3536.43,293,55.91
+strand-1.75,region 8 clearance,2256.02,-3588.82,243,48.87
+strand-1.83,region 8 clearance,2200.84,-2980.35,275,45.35
+strand-1.84,region 8 clearance,2251.02,-3298.74,199,52.39
+strand-1.92,region 8 clearance,2701.94,-2652.24,372,41.83
+strand-2.32,region 8 clearance,2546.55,-2442.22,276,54.49
+strand-2.33,region 8 clearance,2567.57,-2446.70,203,54.49
+strand-2.34,region 8 clearance,1912.03,-2609.79,249,50.62
+strand-2.35,region 8 clearance,1993.22,-2587.60,294,42.88
+strand-2.36,region 8 clearance,2031.18,-2619.65,292,58.36
+strand-2.69,region 8 clearance,3062.32,-3166.73,357,39.01
+strand-2.70,region 8 clearance,1473.78,-3031.19,249,35.14
+strand-2.71,region 8 clearance,1540.37,-2999.15,526,42.88
+strand-2.72,region 8 clearance,1561.60,-2994.56,213,35.14
+strand-2.73,region 8 clearance,1734.35,-3072.01,430,46.75
+strand-2.74,region 8 clearance,1791.05,-3116.72,293,58.36
+strand-2.79,region 8 clearance,2275.45,-2916.19,397,39.01
+strand-2.80,region 8 clearance,2292.86,-2499.91,298,58.36
+strand-2.81,region 8 clearance,2247.93,-3339.74,267,42.88
+strand-2.84,region 8 clearance,2672.11,-3133.74,236,42.88
+strand-2.85,region 8 clearance,2712.64,-3164.32,194,58.36
+strand-2.86,region 8 clearance,2667.57,-3218.14,277,50.62
+strand-2.87,region 8 clearance,2671.56,-3239.61,581,54.49
+strand-3.33,region 8 clearance,2101.36,-2555.18,302,42.88
+strand-3.34,region 8 clearance,2121.44,-2547.82,318,58.36
+strand-3.35,region 8 clearance,2832.02,-2684.18,364,46.75
+strand-3.40,region 8 clearance,1529.19,-3328.35,264,39.01
+strand-3.76,region 8 clearance,2822.88,-3079.02,873,50.75
+strand-3.77,region 8 clearance,2912.54,-3116.20,340,42.88
+strand-3.78,region 8 clearance,2932.10,-3127.02,273,46.75
+strand-3.79,region 8 clearance,3019.47,-3248.07,416,54.49
+strand-3.82,region 8 clearance,2635.51,-3529.49,280,58.36
+strand-3.83,region 8 clearance,3200.02,-3677.61,366,35.14
+strand-3.84,region 8 clearance,3282.91,-3701.68,297,50.62
+strand-3.86,region 8 clearance,2351.81,-2503.86,306,50.62
+strand-3.87,region 8 clearance,2257.79,-2741.76,263,58.36
+strand-3.89,region 8 clearance,2277.68,-2514.57,436,54.49
+strand-3.90,region 8 clearance,2246.92,-2553.79,365,46.75
+strand-3.91,region 8 clearance,2200.86,-2620.82,332,35.14
+strand-3.92,region 8 clearance,2164.11,-2809.45,228,58.36
+strand-3.94,region 8 clearance,2598.99,-2860.59,450,35.14
+strand-4.101,region 8 clearance,2861.68,-3191.01,349,50.62
+strand-4.102,region 8 clearance,3002.61,-3235.18,397,50.62
+strand-4.103,region 8 clearance,3087.85,-3340.88,315,42.88
+strand-4.108,region 8 clearance,2318.66,-2611.32,472,54.49
+strand-4.109,region 8 clearance,2257.11,-2759.35,278,39.01
+strand-4.112,region 8 clearance,2664.51,-2817.43,367,35.14
+strand-4.32,region 8 clearance,2460.84,-2436.02,246,50.62
+strand-4.33,region 8 clearance,1739.42,-2637.44,211,42.88
+strand-4.34,region 8 clearance,1837.17,-2635.45,658,46.75
+strand-4.35,region 8 clearance,1891.88,-2617.04,297,39.01
+strand-4.52,region 8 clearance,1547.80,-3474.39,234,50.62
+strand-4.53,region 8 clearance,1543.22,-3433.57,216,42.88
+strand-4.54,region 8 clearance,1525.84,-3307.69,276,46.75
+strand-4.55,region 8 clearance,1524.18,-3286.82,275,58.36
+strand-4.56,region 8 clearance,1520.05,-3266.39,242,42.88
+strand-4.96,region 8 clearance,1481.68,-2940.16,208,39.01
+strand-4.97,region 8 clearance,3017.15,-3133.03,399,39.01
+strand-4.98,region 8 clearance,3079.43,-3177.20,439,54.49
+strand-4.99,region 8 clearance,3145.18,-3220.59,264,42.88
+strand-5.32,region 8 clearance,1631.47,-2565.93,281,50.62
+strand-5.33,region 8 clearance,2410.91,-2435.68,212,42.88
+strand-5.34,region 8 clearance,2439.47,-2434.68,260,42.88
+strand-5.35,region 8 clearance,2503.68,-2438.20,236,39.01
+strand-5.36,region 8 clearance,2524.97,-2441.31,196,35.14
+strand-5.45,region 8 clearance,1626.21,-3759.03,344,42.88
+strand-5.46,region 8 clearance,1517.38,-3245.84,224,58.36
+strand-5.47,region 8 clearance,1514.35,-3225.40,231,42.88
+strand-5.48,region 8 clearance,1506.68,-3171.24,224,42.88
+strand-5.49,region 8 clearance,1495.22,-3025.31,184,42.88
+strand-5.50,region 8 clearance,1506.78,-2902.74,205,42.88
+strand-5.51,region 8 clearance,1517.45,-2866.26,288,39.01
+strand-5.52,region 8 clearance,1558.37,-2741.98,300,54.49
+strand-5.69,region 8 clearance,1790.99,-2950.74,319,39.01
+strand-5.70,region 8 clearance,1953.81,-3089.90,395,35.14
+strand-5.71,region 8 clearance,2757.82,-3071.83,242,46.75
+strand-6.100,region 8 clearance,3177.19,-3689.57,342,50.62
+strand-6.101,region 8 clearance,2703.63,-3664.59,322,58.36
+strand-6.105,region 8 clearance,2249.30,-3319.21,271,54.49
+strand-6.108,region 8 clearance,2798.43,-2667.09,323,39.01
+strand-6.109,region 8 clearance,2778.20,-2703.32,448,42.88
+strand-6.110,region 8 clearance,2745.55,-2763.38,364,50.62
+strand-6.111,region 8 clearance,2639.80,-3490.53,298,58.36
+strand-6.113,region 8 clearance,2607.80,-2839.61,414,46.75
+strand-6.40,region 8 clearance,1799.38,-2638.90,483,50.62
+strand-6.41,region 8 clearance,2438.32,-2485.46,194,54.49
+strand-6.56,region 8 clearance,1546.50,-3453.95,250,35.14
+strand-6.57,region 8 clearance,1537.85,-3391.96,249,54.49
+strand-6.58,region 8 clearance,1535.93,-3370.73,251,58.36
+strand-6.59,region 8 clearance,1533.18,-3349.38,285,42.88
+strand-6.60,region 8 clearance,1512.53,-3204.89,312,42.88
+strand-6.85,region 8 clearance,1974.77,-3102.86,391,58.36
+strand-6.89,region 8 clearance,1720.18,-3774.10,346,50.62
+strand-6.90,region 8 clearance,1814.74,-3815.03,271,50.62
+strand-6.91,region 8 clearance,1832.17,-3820.24,354,39.01
+strand-6.92,region 8 clearance,2096.63,-3754.05,395,58.36
+strand-6.93,region 8 clearance,2522.45,-3521.59,231,54.49
+strand-6.94,region 8 clearance,2758.09,-3635.08,1014,46.88
+strand-6.95,region 8 clearance,2777.43,-3655.89,389,54.49
+strand-6.96,region 8 clearance,2817.17,-3633.38,371,54.49
+strand-6.97,region 8 clearance,2877.20,-3665.64,406,42.88
+strand-6.98,region 8 clearance,2883.43,-3717.12,315,54.49
+strand-7.19,region 8 clearance,2522.69,-2531.40,252,45.48
+strand-7.20,region 8 clearance,2635.17,-2507.12,262,48.63
+strand-7.21,region 8 clearance,2645.94,-2551.60,319,35.04
+strand-7.22,region 8 clearance,2664.47,-2557.17,381,49.14
+strand-7.28,region 8 clearance,1541.40,-3412.72,296,45.48
+strand-7.62,region 8 clearance,2284.43,-3592.60,324,45.14
+strand-7.63,region 8 clearance,2715.47,-3608.64,802,49.59
+strand-7.66,region 8 clearance,2306.15,-2625.50,340,41.67
+strand-7.67,region 8 clearance,2273.94,-3030.28,578,38.94
+strand-7.71,region 8 clearance,2736.28,-2782.16,353,34.90
+strand-7.72,region 8 clearance,2695.43,-2869.97,389,34.96
+strand-7.73,region 8 clearance,2704.94,-2969.39,266,56.11
+strand-7.74,region 8 clearance,2705.94,-2992.95,226,34.55
+strand-7.75,region 8 clearance,2666.89,-2716.58,426,45.68
+strand-7.76,region 8 clearance,2656.78,-2736.01,435,49.09
+strand-7.77,region 8 clearance,2686.11,-2773.13,323,52.19
+strand-7.78,region 8 clearance,2674.36,-2798.53,288,45.09
+tower-0.1,region 8 clearance,2236.89,-2519.96,3219,97.50
+tower-0.12,region 8 clearance,2563.53,-3552.68,1478,75.10
+tower-0.18,region 8 clearance,2227.93,-2724.74,2455,133.71
+tower-0.19,region 8 clearance,2226.44,-2801.61,2275,167.68
+tower-0.32,region 8 clearance,1730.18,-3307.14,2482,120.90
+tower-0.33,region 8 clearance,1680.74,-3069.11,2359,109.16
+tower-0.34,region 8 clearance,1876.54,-3714.22,3148,87.78
+tower-0.37,region 8 clearance,3193.35,-3636.64,2198,122.52
+tower-0.39,region 8 clearance,3116.26,-3679.86,2587,103.56
+tower-0.45,region 8 clearance,2519.55,-2971.82,1308,133.00
+tower-0.49,region 8 clearance,2871.11,-3497.76,2143,148.76
+tower-0.5,region 8 clearance,1777.32,-2976.95,3668,116.65
+tower-0.54,region 8 clearance,1951.82,-3631.44,2238,94.17
+tower-0.57,region 8 clearance,2717.14,-3404.24,1149,88.75
+tower-0.58,region 8 clearance,2838.18,-3671.72,1922,117.25
+tower-0.59,region 8 clearance,2800.60,-3559.80,1669,118.28
+tower-0.60,region 8 clearance,2990.93,-3365.26,1412,124.24
+tower-0.61,region 8 clearance,3014.18,-3412.66,871,91.49
+tower-0.70,region 8 clearance,1860.73,-3350.46,3234,154.02
+tower-0.71,region 8 clearance,2044.54,-3254.41,2714,150.00
+tower-0.74,region 8 clearance,1779.26,-3184.34,3053,107.24
+tower-0.77,region 8 clearance,2015.41,-2874.18,2935,124.61
+tower-0.8,region 8 clearance,1647.66,-3021.97,2039,101.36
+tower-1.0,region 8 clearance,2558.45,-2514.18,2245,91.46
+tower-1.13,region 8 clearance,2965.07,-3226.85,3704,115.07
+tower-1.19,region 8 clearance,2677.56,-3022.13,2230,106.18
+tower-1.20,region 8 clearance,2673.32,-3282.20,2667,98.82
+tower-1.22,region 8 clearance,2751.78,-2615.61,2942,73.09
+tower-1.23,region 8 clearance,2689.45,-2744.03,1923,93.26
+tower-1.30,region 8 clearance,1794.65,-3565.61,1892,96.95
+tower-1.36,region 8 clearance,3135.07,-3586.11,1227,103.75
+tower-1.45,region 8 clearance,2642.08,-2794.11,2021,95.14
+tower-1.46,region 8 clearance,1852.88,-2768.97,2136,114.60
+tower-1.47,region 8 clearance,2939.51,-3310.15,2216,84.10
+tower-1.49,region 8 clearance,2878.91,-3270.85,2608,80.42
+tower-1.55,region 8 clearance,1669.78,-3445.52,1665,84.10
+tower-1.57,region 8 clearance,1624.03,-2821.70,2875,104.40
+tower-1.59,region 8 clearance,2028.72,-3757.53,2776,69.41
+tower-1.61,region 8 clearance,2141.61,-3642.60,3101,80.42
+tower-1.66,region 8 clearance,2733.23,-3199.61,1713,113.54
+tower-1.7,region 8 clearance,1523.60,-2934.20,1795,63.61
+tower-1.85,region 8 clearance,1958.22,-2819.86,2817,111.30
+tower-1.86,region 8 clearance,2006.49,-2791.78,2275,93.53
+tower-1.90,region 8 clearance,3288.53,-3664.36,1048,93.11
+tower-1.94,region 8 clearance,2375.18,-2587.32,3004,109.86
+tower-1.96,region 8 clearance,1624.20,-3118.57,3385,74.65
+tower-1.98,region 8 clearance,1629.50,-3338.50,3424,76.04
+tower-1.99,region 8 clearance,2776.14,-3004.24,2860,100.73
+tower-10.0,region 8 clearance,2756.72,-2564.26,2103,54.47
+tower-10.29,region 8 clearance,2892.64,-3208.22,1531,65.51
+tower-10.30,region 8 clearance,2871.10,-3327.86,1792,87.59
+tower-10.5,region 8 clearance,1863.65,-3858.92,1676,76.55
+tower-10.53,region 8 clearance,1575.71,-3075.66,2550,83.91
+tower-11.10,region 8 clearance,2277.61,-2650.27,1434,109.52
+tower-11.11,region 8 clearance,2597.36,-2774.64,1209,109.75
+tower-11.12,region 8 clearance,2000.71,-2951.28,1281,201.23
+tower-11.13,region 8 clearance,2272.74,-2966.12,3183,126.65
+tower-11.15,region 8 clearance,2003.45,-3012.53,1877,181.88
+tower-11.16,region 8 clearance,2059.28,-3015.43,1649,155.69
+tower-11.17,region 8 clearance,2314.23,-3017.53,2628,151.52
+tower-11.18,region 8 clearance,2046.40,-3362.51,3365,116.32
+tower-11.19,region 8 clearance,2030.41,-3450.08,1935,114.60
+tower-11.22,region 8 clearance,3008.42,-3736.43,1111,138.99
+tower-11.23,region 8 clearance,2864.40,-3437.99,2198,135.12
+tower-11.28,region 8 clearance,2098.07,-2942.62,1903,102.53
+tower-11.29,region 8 clearance,2564.07,-2977.45,1461,109.52
+tower-11.3,region 8 clearance,2176.34,-2959.19,2903,197.84
+tower-11.31,region 8 clearance,1889.14,-3206.54,1060,134.81
+tower-11.33,region 8 clearance,3076.70,-3639.60,2959,107.24
+tower-11.35,region 8 clearance,1751.91,-3237.83,3317,106.21
+tower-11.4,region 8 clearance,2220.71,-3447.49,1904,146.80
+tower-11.6,region 8 clearance,2192.88,-3574.84,3755,113.20
+tower-11.8,region 8 clearance,1843.29,-2709.86,1319,124.61
+tower-11.9,region 8 clearance,2045.21,-2665.58,1915,134.27
+tower-2.0,region 8 clearance,2079.11,-2581.22,2646,95.14
+tower-2.13,region 8 clearance,2667.53,-3659.83,3171,76.74
+tower-2.17,region 8 clearance,2665.29,-3387.37,2356,101.40
+tower-2.18,region 8 clearance,2658.90,-3450.45,2686,92.52
+tower-2.19,region 8 clearance,2603.38,-2970.68,1155,95.17
+tower-2.32,region 8 clearance,2328.18,-2659.09,1417,106.70
+tower-2.33,region 8 clearance,2325.97,-2717.00,2625,81.48
+tower-2.42,region 8 clearance,1954.57,-2884.03,3066,98.12
+tower-2.43,region 8 clearance,2410.72,-2754.63,1448,94.80
+tower-2.44,region 8 clearance,2545.07,-2674.24,1716,88.84
+tower-2.45,region 8 clearance,2083.67,-3535.31,3076,89.61
+tower-2.46,region 8 clearance,2001.24,-3531.89,2530,105.03
+tower-2.47,region 8 clearance,2441.44,-3489.88,1617,88.86
+tower-2.48,region 8 clearance,1988.38,-3654.68,1766,80.42
+tower-2.52,region 8 clearance,2799.08,-2943.56,1503,80.51
+tower-2.67,region 8 clearance,2864.61,-3038.20,2880,79.03
+tower-2.7,region 8 clearance,2987.20,-3149.27,2118,104.27
+tower-2.71,region 8 clearance,2813.22,-2719.48,2980,59.40
+tower-2.8,region 8 clearance,2721.78,-3132.42,1849,94.03
+tower-3.10,region 8 clearance,2926.61,-3725.16,2577,101.80
+tower-3.13,region 8 clearance,2283.66,-2600.31,2324,130.09
+tower-3.18,region 8 clearance,2605.47,-3702.95,2527,96.20
+tower-3.20,region 8 clearance,2701.68,-2701.55,2965,70.97
+tower-3.28,region 8 clearance,1730.43,-2839.78,1430,100.85
+tower-3.29,region 8 clearance,1763.32,-3513.43,4223,87.81
+tower-3.32,region 8 clearance,1950.33,-2753.09,1897,136.68
+tower-3.4,region 8 clearance,1587.09,-2934.41,2576,102.50
+tower-3.41,region 8 clearance,2412.65,-2816.97,2378,120.90
+tower-3.42,region 8 clearance,1923.09,-3375.53,1908,110.92
+tower-3.46,region 8 clearance,2724.77,-3311.52,1207,100.85
+tower-3.47,region 8 clearance,2790.22,-3198.22,1750,80.51
+tower-3.49,region 8 clearance,2749.58,-2935.36,2280,80.42
+tower-3.55,region 8 clearance,1780.26,-3714.07,2237,63.08
+tower-3.56,region 8 clearance,2894.32,-2990.74,3144,73.09
+tower-3.59,region 8 clearance,1657.01,-2693.86,2536,92.52
+tower-3.61,region 8 clearance,2131.70,-3454.48,2820,143.01
+tower-3.9,region 8 clearance,2330.56,-3600.47,3509,101.15
+tower-4.0,region 8 clearance,2530.22,-3060.99,2123,147.34
+tower-4.10,region 8 clearance,1890.45,-3539.72,2475,110.51
+tower-4.12,region 8 clearance,2368.53,-3529.98,1889,128.12
+tower-4.18,region 8 clearance,1872.31,-3292.99,2331,163.48
+tower-4.2,region 8 clearance,2284.40,-3522.52,2105,118.10
+tower-4.3,region 8 clearance,1794.78,-2797.12,1266,117.87
+tower-4.6,region 8 clearance,2273.35,-2708.59,1118,134.81
+tower-4.7,region 8 clearance,2581.22,-2904.55,1560,117.87
+tower-5.0,region 8 clearance,2325.05,-2564.38,4439,102.50
+tower-5.2,region 8 clearance,2157.34,-2711.73,1491,178.20
+tower-5.3,region 8 clearance,2487.07,-2786.66,3661,146.69
+tower-5.5,region 8 clearance,2348.80,-3467.85,2781,120.41
+tower-5.6,region 8 clearance,2894.71,-3582.01,1792,155.08
+tower-6.10,region 8 clearance,2681.50,-2934.90,2413,115.97
+tower-6.24,region 8 clearance,2162.18,-2648.62,1194,93.89
+tower-6.27,region 8 clearance,2565.58,-2726.07,2483,101.25
+tower-6.28,region 8 clearance,1981.98,-3270.66,1815,141.74
+tower-6.29,region 8 clearance,2030.45,-3570.35,3245,104.93
+tower-6.33,region 8 clearance,2772.36,-3430.36,1352,123.33
+tower-6.47,region 8 clearance,1751.38,-3110.07,2311,115.97
+tower-6.52,region 8 clearance,1842.96,-2958.70,2808,141.74
+tower-7.10,region 8 clearance,1919.63,-2961.21,2369,147.84
+tower-7.12,region 8 clearance,2390.18,-2986.95,2560,173.60
+tower-7.13,region 8 clearance,1998.66,-3392.89,3760,129.44
+tower-7.14,region 8 clearance,2165.10,-3348.32,2849,192.00
+tower-7.16,region 8 clearance,1922.41,-3293.95,1894,169.92
+tower-7.2,region 8 clearance,1797.41,-3082.26,2759,173.60
+tower-7.3,region 8 clearance,2178.16,-3255.15,1771,133.12
+tower-7.6,region 8 clearance,2212.04,-3060.43,2194,155.20
+tower-8.0,region 8 clearance,2179.83,-2542.77,3453,71.85
+tower-8.17,region 8 clearance,1934.68,-3697.56,2725,85.99
+tower-8.18,region 8 clearance,1694.24,-3381.59,3369,80.79
+tower-8.26,region 8 clearance,1644.32,-2761.44,1878,71.37
+tower-8.27,region 8 clearance,2529.47,-2627.24,2657,62.68
+tower-8.3,region 8 clearance,3022.70,-3173.36,2428,65.96
+tower-8.33,region 8 clearance,2952.45,-2917.10,2833,73.39
+tower-8.39,region 8 clearance,2161.07,-2595.79,1981,92.01
+tower-8.42,region 8 clearance,2869.00,-2817.28,2904,68.87
+tower-8.6,region 8 clearance,2852.85,-3152.38,2165,62.78
+tower-8.7,region 8 clearance,1701.31,-3799.89,2535,62.77
+tower-8.9,region 8 clearance,2226.32,-2871.73,1709,88.57
+tower-9.0,region 8 clearance,2478.44,-2503.19,2174,60.68
+tower-9.14,region 8 clearance,1738.66,-2696.76,1408,74.29
+tower-9.15,region 8 clearance,1777.93,-3376.18,1925,62.83
+tower-9.18,region 8 clearance,1882.02,-2839.71,2517,78.00
+tower-9.20,region 8 clearance,2499.48,-2569.47,3611,78.40
+tower-9.25,region 8 clearance,2898.49,-2938.23,2310,61.31
+tower-9.31,region 8 clearance,3012.81,-3300.09,1576,65.92
+tower-9.37,region 8 clearance,1816.72,-3261.09,2726,64.50

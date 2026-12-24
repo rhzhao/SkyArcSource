@@ -1,0 +1,214 @@
+--- a/graphics/src/apple/occ05.rs
++++ b/graphics/src/apple/occ05.rs
+@@ -618,6 +618,7 @@
+     tag: String,
+     frames: BufWriter<File>,
+     probes: BufWriter<File>,
++    ledger: BufWriter<File>,
+ }
+ 
+ #[derive(Default)]
+@@ -630,6 +631,15 @@
+     terrain_samples: u64,
+     skipped: u64,
+     tris_skipped: u64,
++    // O05 tail: every probe command of every measured frame is registered
++    // and ends either checked or unverified.
++    registered: u64,
++    probes_unverified: u64,
++    frames_probed: u64,
++    overflow_frames: u64,
++    tail_pending: u64,
++    tail_verified: u64,
++    write_errors: u64,
+ }
+ 
+ pub(super) struct State {
+@@ -646,6 +656,8 @@
+ 
+ const MAX_PENDING: usize = 8;
+ const MAX_AGE: u64 = 240;
++/// O05 tail: longest wait for committed command buffers when the State drops.
++const TAIL_WAIT: Duration = Duration::from_secs(5);
+ 
+ impl State {
+     pub(super) fn new() -> Self {
+@@ -681,6 +693,7 @@
+         }
+         if self.pending.len() >= MAX_PENDING {
+             self.totals.unverified_frames += 1;
++            self.totals.overflow_frames += 1;
+             return None;
+         }
+         let bytes = (slots.max(1) * 8) as u64;
+@@ -708,6 +721,7 @@
+             if f.probes.is_empty() {
+                 self.free.push(buf);
+             } else {
++                self.totals.frames_probed += 1;
+                 self.pending.push(Pending {
+                     cmd: cmd.to_owned(),
+                     buf,
+@@ -715,6 +729,13 @@
+                     frame: self.frame,
+                 });
+             }
++        }
++        // O05 tail: probes drawn without a counter slot are unverified now.
++        self.totals.registered += f.stats.probes + f.stats.unverified_probes;
++        if f.stats.unverified_probes > 0 {
++            self.totals.probes_unverified += f.stats.unverified_probes;
++            let frame = self.frame;
++            self.ledger(frame, f.stats.unverified_probes, "uncounted", 0);
+         }
+         self.totals.frames += 1;
+         self.totals.skipped += f.stats.skipped;
+@@ -765,8 +786,11 @@
+                 self.free.push(p.buf);
+             } else if status == MTLCommandBufferStatus::Error || age > MAX_AGE {
+                 // Never reuse a buffer whose command buffer did not complete.
+-                self.pending.swap_remove(i);
++                let p = self.pending.swap_remove(i);
+                 self.totals.unverified_frames += 1;
++                self.totals.probes_unverified += p.probes.len() as u64;
++                let why = if status == MTLCommandBufferStatus::Error { "error" } else { "timeout" };
++                self.ledger(p.frame, p.probes.len() as u64, why, 0);
+             } else {
+                 i += 1;
+             }
+@@ -798,9 +822,16 @@
+             ));
+         }
+         self.totals.verified_frames += 1;
+-        if let Some(o) = self.output() {
+-            let _ = o.probes.write_all(rows.as_bytes());
+-        }
++        let read = p.probes.len().min(counts.len()) as u64;
++        self.totals.probes_unverified += p.probes.len() as u64 - read;
++        let failed = match self.output() {
++            Some(o) => o.probes.write_all(rows.as_bytes()).is_err(),
++            None => false,
++        };
++        if failed {
++            self.totals.write_errors += 1;
++        }
++        self.ledger(p.frame, p.probes.len() as u64, "verified", read);
+         for (probe, samples) in bad {
+             self.totals.misjudged += 1;
+             self.poisoned = true;
+@@ -814,6 +845,57 @@
+                 if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+                     let _ = writeln!(f, "{line}");
+                 }
++            }
++        }
++    }
++
++    /// O05 tail: one ledger row per frame part.
++    fn ledger(&mut self, frame: u64, probes: u64, status: &str, rows: u64) {
++        let line = format!("{frame},{probes},{status},{rows}\n");
++        let failed = match self.output() {
++            Some(o) => o.ledger.write_all(line.as_bytes()).is_err(),
++            None => false,
++        };
++        if failed {
++            self.totals.write_errors += 1;
++        }
++    }
++
++    /// O05 tail: close every pending frame before the summary. Completed
++    /// buffers are verified in frame order; committed or scheduled ones get a
++    /// bounded wait; anything else is unverified with its reason.
++    fn drain(&mut self) {
++        self.pending.sort_by_key(|p| p.frame);
++        self.totals.tail_pending = self.pending.len() as u64;
++        let deadline = std::time::Instant::now() + TAIL_WAIT;
++        while !self.pending.is_empty() {
++            let mut i = 0;
++            while i < self.pending.len() {
++                let status = self.pending[i].cmd.status();
++                let running = matches!(
++                    status,
++                    MTLCommandBufferStatus::Committed | MTLCommandBufferStatus::Scheduled
++                );
++                if status == MTLCommandBufferStatus::Completed {
++                    let p = self.pending.remove(i);
++                    self.verify(&p);
++                    self.totals.tail_verified += 1;
++                } else if running && std::time::Instant::now() < deadline {
++                    i += 1;
++                } else {
++                    let p = self.pending.remove(i);
++                    self.totals.unverified_frames += 1;
++                    self.totals.probes_unverified += p.probes.len() as u64;
++                    let why = match status {
++                        MTLCommandBufferStatus::Error => "error",
++                        MTLCommandBufferStatus::NotEnqueued | MTLCommandBufferStatus::Enqueued => "unsubmitted",
++                        _ => "tail_timeout",
++                    };
++                    self.ledger(p.frame, p.probes.len() as u64, why, 0);
++                }
++            }
++            if !self.pending.is_empty() {
++                std::thread::sleep(Duration::from_millis(1));
+             }
+         }
+     }
+@@ -850,7 +932,8 @@
+                  probes,unverified_probes,cull_us,horizon_bins",
+             )?;
+             let probes = open("probes", "frame,page,tile,reason,tris,samples")?;
+-            self.out = Some(Output { dir, tag, frames, probes });
++            let ledger = open("ledger", "frame,probes,status,rows")?;
++            self.out = Some(Output { dir, tag, frames, probes, ledger });
+         }
+         self.out.as_mut()
+     }
+@@ -861,10 +944,23 @@
+         if self.mode == Mode::Off {
+             return;
+         }
++        // O05 tail: no frame leaves the process unaccounted.
++        self.drain();
++        let mut flush_errors = 0u64;
++        if let Some(o) = self.out.as_mut() {
++            for w in [&mut o.frames, &mut o.probes, &mut o.ledger] {
++                flush_errors += u64::from(w.flush().is_err());
++            }
++        }
++        self.totals.write_errors += flush_errors;
+         let t = &self.totals;
++        let closed = t.probes_checked + t.probes_unverified == t.registered
++            && t.verified_frames + t.unverified_frames == t.frames_probed + t.overflow_frames;
+         let line = format!(
+             "OCC05 summary mode {:?} terrain {:?} frames {} verified {} unverified {} probes {} \
+-             misjudged {} terrain_samples {} skipped_tiles {} skipped_tris {} poisoned {}",
++             misjudged {} terrain_samples {} skipped_tiles {} skipped_tris {} poisoned {} \
++             registered {} checked_probes {} unverified_probes {} frames_probed {} overflow_frames {} \
++             tail_pending {} tail_verified {} write_errors {} ledger {}",
+             self.mode,
+             self.terrain,
+             t.frames,
+@@ -875,12 +971,19 @@
+             t.terrain_samples,
+             t.skipped,
+             t.tris_skipped,
+-            self.poisoned
++            self.poisoned,
++            t.registered,
++            t.probes_checked,
++            t.probes_unverified,
++            t.frames_probed,
++            t.overflow_frames,
++            t.tail_pending,
++            t.tail_verified,
++            t.write_errors,
++            if closed { "closed" } else { "OPEN" }
+         );
+         eprintln!("{line}");
+         if let Some(o) = self.out.as_mut() {
+-            let _ = o.frames.flush();
+-            let _ = o.probes.flush();
+             let _ = std::fs::write(o.dir.join(format!("occ05-summary-{}.txt", o.tag)), line + "\n");
+         }
+     }

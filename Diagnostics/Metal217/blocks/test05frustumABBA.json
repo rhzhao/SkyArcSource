@@ -1,0 +1,23 @@
+{
+  "name": "test05frustum",
+  "x": "A",
+  "y": "A",
+  "order": "ABBA",
+  "specs": [
+    "A:1:1:time:test05frustumABBA1",
+    "A:1:1:time:test05frustumABBA2",
+    "A:1:1:time:test05frustumABBA3",
+    "A:1:1:time:test05frustumABBA4"
+  ],
+  "exe": "occView",
+  "meter": true,
+  "setup": "frustum",
+  "params": [
+    {
+      "OCCMODE": "off"
+    },
+    {
+      "OCCMODE": "skip"
+    }
+  ]
+}

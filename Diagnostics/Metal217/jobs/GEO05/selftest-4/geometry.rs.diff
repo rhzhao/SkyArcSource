@@ -1,0 +1,18 @@
+--- graphics/src/apple/geometry.rs
++++ graphics/src/apple/geometry.rs
+@@ -242,6 +242,15 @@
+             u64::from(ix.start) * width,
+         );
+     }
++    /// GEO05: the index buffer the main pass draws from and its index
++    /// width in bytes. Read-only; segment bounds come from these bytes.
++    pub(super) fn geo05_indices(&self) -> (&Buffer, u64) {
++        let width = match self.index_type {
++            MTLIndexType::UInt16 => 2,
++            MTLIndexType::UInt32 => 4,
++        };
++        (&self.i, width)
++    }
+     pub(super) fn has_trees(&self) -> bool {
+         self.tail != 0
+     }

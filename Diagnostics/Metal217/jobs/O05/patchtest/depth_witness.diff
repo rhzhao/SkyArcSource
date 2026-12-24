@@ -1,0 +1,226 @@
+--- a/graphics/src/apple/depth05.rs
++++ b/graphics/src/apple/depth05.rs
+@@ -222,8 +222,21 @@
+     pub(super) land: RenderPipelineState,
+     pub(super) town_probe: RenderPipelineState,
+     pub(super) facade_probe: RenderPipelineState,
+-}
+-pub(super) const PROBE_MSL: &str = "#include <metal_stdlib>\nusing namespace metal;\nfragment void depth05_probe_fs() {}\n";
++    /// O05 witness: full-screen positive control for the probe results.
++    pub(super) witness: RenderPipelineState,
++}
++pub(super) const PROBE_MSL: &str = r#"#include <metal_stdlib>
++using namespace metal;
++fragment void depth05_probe_fs() {}
++// O05 witness: two full-screen triangles, both windings, at the nearest
++// reverse-Z depth that is not on the clip boundary.
++vertex float4 depth05_witness_vs(uint vid [[vertex_id]]) {
++    uint k = vid % 6u;
++    float x = (k == 1u || k == 5u) ? 3.0 : -1.0;
++    float y = (k == 2u || k == 4u) ? 3.0 : -1.0;
++    return float4(x, y, 0.9999999, 1.0);
++}
++"#;
+ pub(super) const KERNEL_MSL: &str = r#"#include <metal_stdlib>
+ using namespace metal;
+ 
+@@ -547,6 +560,7 @@
+     cull: bool,
+     probe: bool,
+     check: bool,
++    witness: bool,
+ }
+ #[derive(Clone, Copy)]
+ struct Meta {
+@@ -622,7 +636,8 @@
+             full_args: b(n * ARGS)?,
+             gen_args: b(n * ARGS)?,
+             run_args: b(n * ARGS)?,
+-            vis: b(cap.min(VIS_CAP) as u64 * 8)?,
++            // O05 witness: one extra slot after every batch probe slot.
++            vis: b((cap.min(VIS_CAP) as u64 + 1) * 8)?,
+             check: b(16)?,
+             counters,
+             started: None,
+@@ -656,7 +671,7 @@
+     const FRAMES: &'static str = "seq,frame,measured,mode,width,height,entries,tris,unknown,near,offscreen,tested,cand,tris_cand,\
+ runs_orig,runs_cand_whole,draws_remerge,probes,misjudged,hidden_probed,tris_hidden_probed,unverified,\
+ check_bad,check_drift,check_terrain_px,indirect_draws,gpu_pre_v_ms,gpu_pre_f_ms,gpu_pyramid_ms,gpu_cull_ms,gpu_check_ms,\
+-cpu_pre_us,cpu_post_us,stall_us,fallback,poisoned\n";
++cpu_pre_us,cpu_post_us,stall_us,fallback,poisoned,witness_samples,args_bad\n";
+     const BATCHES: &'static str =
+         "seq,frame,entry,page,tile,run,tris,verdict,zmax,hizmin,level,samples,probe_samples,misjudge\n";
+     fn open() -> Option<Self> {
+@@ -717,6 +732,9 @@
+     errors: u64,
+     unsubmitted: u64,
+     stalls: u64,
++    witnessed: u64,
++    witness_fail: u64,
++    args_bad: u64,
+     gpu: [f64; 5],
+     gpu_n: [u64; 5],
+ }
+@@ -1199,6 +1217,23 @@
+         e.set_visibility_result_mode(MTLVisibilityResultMode::Disabled, 0);
+         e.set_depth_bias(0., 0., 0.);
+         s.ran.probe = true;
++    }
++    /// O05 witness: after `probe`, with its depth state still bound
++    /// (GreaterEqual, no depth write). Colour writes are off in `pipe`. Every
++    /// covered pixel passes, so zero means this frame's results were not
++    /// attached, counted or read back.
++    pub(super) fn witness(&mut self, e: &Encoder, pipe: &RenderPipelineStateRef) {
++        let Some(i) = self.cur else { return };
++        let s = &mut self.slots[i];
++        if !s.ran.probe {
++            return;
++        }
++        let at = (s.vis.length() / 8).saturating_sub(1);
++        e.set_render_pipeline_state(pipe);
++        e.set_visibility_result_mode(MTLVisibilityResultMode::Counting, at * 8);
++        e.draw_primitives(MTLPrimitiveType::Triangle, 0, 6);
++        e.set_visibility_result_mode(MTLVisibilityResultMode::Disabled, 0);
++        s.ran.witness = true;
+     }
+     /// After the main pass: optional depth comparison, then retain the
+     /// command buffer for the harvest of this slot.
+@@ -1372,6 +1407,38 @@
+                 ));
+             }
+         }
++        // O05 witness: this frame's positive control and the GPU-written
++        // probe arguments. Without both, no zero in this frame proves anything.
++        let probed_frame = s.ran.probe;
++        let witness = if s.ran.witness {
++            let at = (s.vis.length() / 8).saturating_sub(1) as usize;
++            // SAFETY: the command buffer completed; `at` is inside the buffer.
++            Some(unsafe { *s.vis.contents().cast::<u64>().add(at) })
++        } else {
++            None
++        };
++        let args_bad = if culled && probed_frame {
++            // SAFETY: the command buffer completed; n <= cap entries.
++            let args = unsafe { std::slice::from_raw_parts(s.probe_args.contents().cast::<Args>(), n) };
++            (0..vis.len())
++                .filter(|&k| {
++                    let q = s.meta[k];
++                    let want = if verdict[k] == 4 || probe_all { q.end - q.start } else { 0 };
++                    let a = args[k];
++                    a.index_count != want
++                        || a.instance_count != 1
++                        || a.index_start != q.start
++                        || a.base_vertex != 0
++                        || a.base_instance != 0
++                })
++                .count() as u64
++        } else {
++            0
++        };
++        let witness_bad = probed_frame && (witness.map_or(true, |c| c == 0) || args_bad > 0);
++        if witness_bad {
++            unverified = class[4];
++        }
+         // Original merged batches entirely made of candidates, and the draw
+         // count left if candidates were removed and the rest re-merged.
+         let (mut whole, mut remerge) = (0u64, 0u64);
+@@ -1402,7 +1469,7 @@
+         }
+         let checked = s.ran.check;
+         let row = format!(
+-            "{},{},{},{},{},{},{n},{tris},{},{},{},{},{},{tris_cand},{},{},{},{},{},{},{},{},{},{},{},{},{:.5},{:.5},{:.5},{:.5},{:.5},{:.1},{:.1},{:.1},{},{}\n",
++            "{},{},{},{},{},{},{n},{tris},{},{},{},{},{},{tris_cand},{},{},{},{},{},{},{},{},{},{},{},{},{:.5},{:.5},{:.5},{:.5},{:.5},{:.1},{:.1},{:.1},{},{},{},{}\n",
+             s.seq,
+             s.frame,
+             u8::from(s.measured),
+@@ -1435,7 +1502,9 @@
+             s.post_us,
+             s.stall_us,
+             s.fallback.as_deref().unwrap_or("").replace(',', ";"),
+-            u8::from(self.poisoned || misjudged > 0)
++            u8::from(self.poisoned || misjudged > 0),
++            witness.map_or(String::new(), |c| c.to_string()),
++            if culled && probed_frame { args_bad.to_string() } else { String::new() }
+         );
+         let (seq, frame) = (s.seq, s.frame);
+         let details: Vec<String> = bad
+@@ -1467,6 +1536,17 @@
+         self.sum.probes += vis.len() as u64;
+         self.sum.misjudged += misjudged;
+         self.sum.unverified += unverified;
++        self.sum.args_bad += args_bad;
++        if probed_frame {
++            if witness_bad {
++                self.sum.witness_fail += 1;
++                if self.sum.witness_fail <= 8 {
++                    eprintln!("DEPTH05 WITNESS seq {seq} frame {frame}: witness {witness:?} args_bad {args_bad}; candidates unverified");
++                }
++            } else {
++                self.sum.witnessed += 1;
++            }
++        }
+         if checked {
+             self.sum.check_bad += u64::from(check[0]);
+             self.sum.check_drift += u64::from(check[1]);
+@@ -1523,7 +1603,7 @@
+         let s = &self.sum;
+         let mean = |j: usize| if s.gpu_n[j] > 0 { s.gpu[j] / s.gpu_n[j] as f64 } else { f64::NAN };
+         let text = format!(
+-            "DEPTH05 summary mode {} check {} all {} snapshots {} harvested {} entries {} tris {} cand {} tris_cand {} runs {} runs_cand_whole {} probes {} misjudged {} unverified {} check_bad {} check_drift {} fallbacks {} abandoned {} errors {} unsubmitted {} stalls {} mean_gpu_ms pre_v {:.5} pre_f {:.5} pyramid {:.5} cull {:.5} check {:.5} poisoned {} disabled {:?}",
++            "DEPTH05 summary mode {} check {} all {} snapshots {} harvested {} entries {} tris {} cand {} tris_cand {} runs {} runs_cand_whole {} probes {} misjudged {} unverified {} check_bad {} check_drift {} fallbacks {} abandoned {} errors {} unsubmitted {} stalls {} mean_gpu_ms pre_v {:.5} pre_f {:.5} pyramid {:.5} cull {:.5} check {:.5} poisoned {} disabled {:?} witnessed {} witness_fail {} args_bad {}",
+             self.cfg.mode.name(),
+             self.cfg.check,
+             self.cfg.all,
+@@ -1551,7 +1631,10 @@
+             mean(3),
+             mean(4),
+             self.poisoned,
+-            self.disabled
++            self.disabled,
++            s.witnessed,
++            s.witness_fail,
++            s.args_bad
+         );
+         eprintln!("{text}");
+         if let Some(out) = self.out.as_mut() {
+--- a/graphics/src/apple/pipeline.rs
++++ b/graphics/src/apple/pipeline.rs
+@@ -136,6 +136,19 @@
+     d.new_render_pipeline_state(&p)
+         .map_err(|e| format!("{vs} + depth05_probe_fs: {e}"))
+ }
++// O05 witness: full-screen positive control, same attachments as the probes.
++fn depth05_witness(d: &DeviceRef, probe: &LibraryRef) -> Result<Pipe, String> {
++    let p = RenderPipelineDescriptor::new();
++    p.set_label("depth05_witness_vs + depth05_probe_fs");
++    p.set_vertex_function(Some(&*probe.get_function("depth05_witness_vs", None)?));
++    p.set_depth_attachment_pixel_format(DEPTH);
++    p.set_fragment_function(Some(&*probe.get_function("depth05_probe_fs", None)?));
++    let a = p.color_attachments().object_at(0).unwrap();
++    a.set_pixel_format(COLOR);
++    a.set_write_mask(MTLColorWriteMask::None);
++    d.new_render_pipeline_state(&p)
++        .map_err(|e| format!("depth05_witness_vs + depth05_probe_fs: {e}"))
++}
+ fn depth05_pipes(d: &DeviceRef, shader: &LibraryRef) -> Option<super::depth05::Pipes> {
+     if !super::depth05::wanted() {
+         return None;
+@@ -147,6 +160,7 @@
+             land: make(d, shader, "land_vs", "", false)?,
+             town_probe: depth05_probe(d, shader, &probe, "settlement_vs")?,
+             facade_probe: depth05_probe(d, shader, &probe, "facade_vs")?,
++            witness: depth05_witness(d, &probe)?,
+         })
+     })();
+     built.map_err(|e| eprintln!("DEPTH05 FALLBACK pipelines: {e}")).ok()
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -1403,6 +1403,8 @@
+         if self.depth05.probes() {
+             if let Some(dp) = pipes.d05.as_ref() {
+                 self.depth05.probe(e, &self.city, &dp.town_probe, &dp.facade_probe, &self.alpha);
++                // O05 witness: same encoder, depth state and visibility buffer.
++                self.depth05.witness(e, &dp.witness);
+             }
+             e.set_depth_stencil_state(&self.opaque);
+         }

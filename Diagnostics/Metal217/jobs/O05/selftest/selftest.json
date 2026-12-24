@@ -1,0 +1,110 @@
+{
+ "occ original": {
+  "kind": "occ05",
+  "verdict": "UNVERIFIED",
+  "issues": [
+   "UNVERIFIED: 18 registered probes without rows in frames ['689']",
+   "UNVERIFIED: summary verified 686 + unverified 0 != 687 probed frames (summary under-reports unverified)",
+   "UNVERIFIED: no occ05-ledger file: per-frame closure cannot be shown (pre-O05 build)"
+  ],
+  "issue_count": 3,
+  "facts": {
+   "frames": 690,
+   "probed_frames": 687,
+   "registered": 16129,
+   "rows": 16111,
+   "missing_by_frame": {
+    "689": 18
+   },
+   "frustum_rows": 9255,
+   "terrain_rows": 6856,
+   "frustum_frames_without_same_frame_positive": 214,
+   "note": "frustum zero = no misjudgement seen; it never proves the box is outside (occluded also reads 0)"
+  }
+ },
+ "occ synthetic closed (must PASS)": {
+  "want": "PASS",
+  "got": "PASS"
+ },
+ "occ drop tail rows": {
+  "want": "UNVERIFIED",
+  "got": "FAIL"
+ },
+ "occ drop mid frame rows": {
+  "want": "UNVERIFIED",
+  "got": "FAIL"
+ },
+ "occ frustum sample": {
+  "want": "FAIL",
+  "got": "FAIL"
+ },
+ "occ duplicate row": {
+  "want": "FAIL",
+  "got": "FAIL"
+ },
+ "occ ledger timeout": {
+  "want": "UNVERIFIED",
+  "got": "UNVERIFIED"
+ },
+ "occ no coverage": {
+  "want": "FAIL",
+  "got": "FAIL"
+ },
+ "depth original (legacy)": {
+  "kind": "depth05",
+  "verdict": "UNVERIFIED",
+  "issues": [
+   "UNVERIFIED: 67 frames without a same-frame positive control (1187 candidates unproven): ['623..689']",
+   "UNVERIFIED: no witness_samples/args_bad columns (pre-O05 build): zeros cannot be told from a dead probe path; at best UNVERIFIED"
+  ],
+  "issue_count": 2,
+  "facts": {
+   "frames": 690,
+   "candidates": 11461,
+   "witnessed_frames": 0,
+   "legacy_witness_frames": 623,
+   "unwitnessed_frames": 67,
+   "unwitnessed_ranges": [
+    "623..689"
+   ],
+   "candidates_in_unwitnessed_frames": 1187,
+   "options": "observe+check+all"
+  }
+ },
+ "depth synthetic witnessed (must PASS)": {
+  "want": "PASS",
+  "got": "PASS"
+ },
+ "depth all counts zero + witness zero": {
+  "want": "UNVERIFIED",
+  "got": "UNVERIFIED"
+ },
+ "depth one witness zero": {
+  "want": "UNVERIFIED",
+  "got": "UNVERIFIED"
+ },
+ "depth args altered": {
+  "want": "UNVERIFIED",
+  "got": "UNVERIFIED"
+ },
+ "depth no candidates": {
+  "want": "NO_COVERAGE",
+  "got": "NO_COVERAGE"
+ },
+ "depth drop measured frame": {
+  "want": "FAIL",
+  "got": "FAIL"
+ },
+ "depth drop last batch rows": {
+  "want": "FAIL",
+  "got": "FAIL"
+ },
+ "depth candidate sample": {
+  "want": "FAIL",
+  "got": "FAIL"
+ },
+ "depth missing probe result": {
+  "want": "UNVERIFIED",
+  "got": "UNVERIFIED"
+ }
+}

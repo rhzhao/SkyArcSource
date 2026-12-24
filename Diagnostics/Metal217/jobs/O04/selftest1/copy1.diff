@@ -1,0 +1,172 @@
+--- a/graphics/src/apple/geometry.rs
++++ b/graphics/src/apple/geometry.rs
+@@ -321,21 +321,40 @@
+         let probe = StreamProbe::open();
+         // TILE04: the readiness probe also needs per-tile generation time.
+         let timed = probe.is_some() || super::tile04::on();
++        // O04: ticket ledger switch, observe only.
++        let o04_on = super::o04::on();
++        if o04_on {
++            super::o04::stream_new();
++        }
+         let (request, rx) = sync_channel(5);
+         let (tx, complete) = sync_channel(2);
+         let worker = std::thread::Builder::new()
+             .name("skyarc-terrain".into())
+             .spawn(move || {
++                // O04: the n-th receive on this FIFO channel is ticket q<n>.
++                let mut o04_seq = 0_u64;
+                 while let Ok(id) = rx.recv() {
++                    let o04_recv = o04_on.then(Instant::now);
++                    if let Some(at) = o04_recv {
++                        o04_seq += 1;
++                        super::o04::received(o04_seq, id, at);
++                    }
++                    let o04_gen = o04_on.then(Instant::now);
+                     let t = timed.then(Instant::now);
+                     let m = world::detailed_map(id, bake, ATLAS);
+                     let made = t.map_or(Duration::ZERO, |t| t.elapsed());
++                    let o04_made = o04_on.then(Instant::now);
+                     // TILE04: observe only.
+                     if super::tile04::on() {
+                         super::tile04::generated(id, made);
+                     }
++                    let o04_hand = o04_on.then(Instant::now);
+                     if tx.send((id, m, made)).is_err() {
+                         break;
++                    }
++                    // O04: observe only.
++                    if let (Some(gb), Some(ge), Some(hb)) = (o04_gen, o04_made, o04_hand) {
++                        super::o04::handed(o04_seq, id, gb, ge, hb, Instant::now());
+                     }
+                 }
+             });
+@@ -378,13 +397,28 @@
+                 };
+                 super::tile04::skip(id, size, why);
+             }
++            // O04: observe only, same order as the condition above.
++            if super::o04::on() {
++                let why = if size == 0 {
++                    "empty"
++                } else if self.active.contains_key(&id) {
++                    "resident"
++                } else if self.active.len() >= SLOTS {
++                    "slots"
++                } else {
++                    "budget"
++                };
++                super::o04::skip(id, size, why);
++            }
+             if let Some(p) = self.probe.as_mut() {
+                 p.row.upload_skipped += 1;
+             }
+             return;
+         }
+-        let t = (self.probe.is_some() || super::tile04::on()).then(Instant::now);
++        let t = (self.probe.is_some() || super::tile04::on() || super::o04::on()).then(Instant::now);
+         let uploaded = Geometry::upload(d, m);
++        // O04: upload time only, before any probe writes.
++        let o04_took = if super::o04::on() { t.map(|t| t.elapsed()) } else { None };
+         if let (Some(p), Some(t)) = (self.probe.as_mut(), t) {
+             p.row.upload_ns += ns(t.elapsed());
+             match &uploaded {
+@@ -400,6 +434,10 @@
+         if let (true, Some(t)) = (super::tile04::on(), t) {
+             let resident = uploaded.as_ref().ok().map(|g| g.v.length() + g.i.length());
+             super::tile04::uploaded(id, size, t.elapsed(), resident);
++        }
++        // O04: observe only.
++        if super::o04::on() {
++            super::o04::uploaded(id, size, o04_took, uploaded.is_ok());
+         }
+         match uploaded {
+             Ok(g) => {
+@@ -438,6 +476,10 @@
+         if super::tile04::on() {
+             super::tile04::advance(&self.tile04_view(tiles, p, v), settle, steps);
+         }
++        // O04: observe only.
++        if super::o04::on() {
++            super::o04::advance(&self.candidates, settle, steps);
++        }
+     }
+     fn report(&mut self, settle: bool, steps: u32, began: Instant) {
+         let pending = self.pending();
+@@ -504,6 +546,8 @@
+             } else {
+                 self.complete.try_recv()
+             };
++            // O04: take instant, before any probe work.
++            let o04_take = (tile.is_ok() && super::o04::on()).then(Instant::now);
+             if let (Some(p), Some(t)) = (self.probe.as_mut(), waited) {
+                 p.row.wait_ns += ns(t.elapsed());
+             }
+@@ -517,6 +561,10 @@
+             if super::tile04::on() {
+                 super::tile04::complete(id, made, keep[id], cost(&m));
+             }
++            // O04: observe only. keep[id] false means dropped as stale.
++            if let Some(at) = o04_take {
++                super::o04::take(id, at, keep[id], cost(&m));
++            }
+             if let Some(p) = self.probe.as_mut() {
+                 p.row.gen_worker += 1;
+                 p.row.gen_worker_ns += ns(made);
+@@ -541,15 +589,32 @@
+                 continue;
+             }
+             if settle {
++                let o04_t = super::o04::on().then(Instant::now); // O04
+                 let t = self.probe.is_some().then(Instant::now);
+                 let m = world::detailed_map(id, self.bake, ATLAS);
++                // O04: observe only.
++                if let Some(t0) = o04_t {
++                    super::o04::inline(id, t0, Instant::now());
++                }
+                 if let (Some(p), Some(t)) = (self.probe.as_mut(), t) {
+                     p.row.gen_inline += 1;
+                     p.row.gen_inline_ns += ns(t.elapsed());
+                 }
+                 self.upload(d, id, m);
+             } else if !self.jobs.contains(&id) {
+-                match self.request.try_send(id) {
++                // O04: bracket the real send. The call and its arms are unchanged.
++                let o04_t = super::o04::on().then(Instant::now);
++                let o04_sent = self.request.try_send(id);
++                if let Some(t0) = o04_t {
++                    let t1 = Instant::now();
++                    let state = match &o04_sent {
++                        Ok(()) => super::o04::Sent::Ok,
++                        Err(TrySendError::Full(_)) => super::o04::Sent::Full,
++                        Err(TrySendError::Disconnected(_)) => super::o04::Sent::Gone,
++                    };
++                    super::o04::send(id, t0, t1, state);
++                }
++                match o04_sent {
+                     Ok(()) => {
+                         if let Some(p) = self.probe.as_mut() {
+                             p.row.requested += 1;
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -1331,6 +1331,10 @@
+                 fine.len(),
+             );
+         }
++        // O04 ticket ledger: observe only, measured frames only.
++        if measured && super::o04::on() {
++            super::o04::frame(&self.stream, &self.land.tiles, |t| visible(&clip, t), focus);
++        }
+         e.set_render_pipeline_state(&pipes.land);
+         for (_, m) in &fine {
+             m.draw(e, 0..m.cut);
+--- a/graphics/src/apple/mod.rs
++++ b/graphics/src/apple/mod.rs
+@@ -6,6 +6,7 @@
+ mod fx;
+ mod geometry;
+ mod tile04; // TILE04 readiness probe, diagnostic copies only
++mod o04; // O04 ticket ledger, diagnostic copies only
+ mod host;
+ mod inputs;
+ mod instruments;

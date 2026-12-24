@@ -1,0 +1,13 @@
+{
+  "results": {
+    "testS11": "e5e6bc90ee5840ec5516e44e1d0612f735ffd4d9383bd0a34a6f57fb4f2613b8",
+    "testS12": "88bdc7a7f2ecd17221bfd2f92eb147de524351c85ef0c06ede5f910c8b936e02",
+    "testS13": "7da03d014f9f3afa85c2627e958925e6b95a424d72a2a2a8ee6f2b3cb0051239"
+  },
+  "proofs": [
+    0,
+    73,
+    0
+  ],
+  "source": "a688a9af5285fd50f1edb452489a9abbcc023e8f7e3bdef68d507f40942522f7"
+}

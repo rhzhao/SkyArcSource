@@ -1,0 +1,19 @@
+task=Q03
+mode=empty
+parsed=["empty"]
+device=Apple M5 Pro
+size=1536x1081
+batch=16x16
+batches=96x68
+arm=performance
+cap=256
+drain_tg=64
+split=1
+tol=0
+inject=none
+pso_simd/max: direct=- enqueue_A'=- enqueue_B=- enqueue_C=- drain=- check=-
+bytes: out=13283328 visits=0 queue=0 counts=26112 stamps=0
+timestamps=stage-boundary
+msl_bytes=20863 msl_fnv=73598b855388cbda
+bias=0.11 function=reflectedHit (verbatim, parent-prepended)
+

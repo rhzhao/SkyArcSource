@@ -1,0 +1,158 @@
+--- /Volumes/SkyArcStorage/Diagnostics/Metal217/template/graphics/src/apple/scene.rs	2026-12-19 13:32:10
++++ /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/DEPTH05/selftest-2/occ_d05_pure/graphics/src/apple/scene.rs	2026-12-19 18:03:15
+@@ -211,6 +211,7 @@
+     foliage: Texture,
+     district: Texture,
+     cell: Option<([f32; 2], TimeOfDay)>,
++    depth05: super::depth05::Depth05,
+ }
+ #[derive(Default, Clone, Copy, PartialEq)]
+ #[repr(u8)]
+@@ -259,11 +260,23 @@
+     }
+ }
+ fn begin_pass<'a>(
++    cmd: &'a CommandBufferRef,
++    name: &str,
++    color: Option<&TextureRef>,
++    depth: Option<&TextureRef>,
++    measured: bool,
++) -> &'a Encoder {
++    begin_pass_with(cmd, name, color, depth, measured, None)
++}
++// DEPTH05: the same descriptor. Only the observe arm passes `decorate`, which
++// may add a visibility result buffer or store (never alter) the depth.
++fn begin_pass_with<'a>(
+     cmd: &'a CommandBufferRef,
+     name: &str,
+     color: Option<&TextureRef>,
+     depth: Option<&TextureRef>,
+     measured: bool,
++    decorate: Option<&dyn Fn(&RenderPassDescriptorRef)>,
+ ) -> &'a Encoder {
+     let pass = RenderPassDescriptor::new();
+     if let Some(t) = color {
+@@ -292,6 +305,9 @@
+         super::review::observe(pass, name);
+         super::stages::attach(pass, name);
+     }
++    if let Some(f) = decorate {
++        f(pass);
++    }
+     let e = cmd.new_render_command_encoder(pass);
+     e.set_label(name);
+     e
+@@ -734,6 +750,7 @@
+             cell: None,
+             leaves: None,
+             first_city: Some(q.to_owned()),
++            depth05: super::depth05::Depth05::new(d),
+         })
+     }
+     pub fn cancel_uploads(&mut self, cmd: &CommandBufferRef) {
+@@ -1224,7 +1241,63 @@
+             triangle(e, &pipes.sky, 3);
+             e.end_encoding();
+         }
+-        let e = pass("Survey and flight", Some(&t.image), Some(&t.depth));
++        // DEPTH05 (measurement only, never skips): same-frame terrain depth
++        // into a private target, min pyramid and per-batch city verdicts. The
++        // batch list and the terrain draws repeat the main-pass predicates.
++        if self.depth05.active() {
++            let d05_detail = if v.preview {
++                (0.42 * v.vp.row(1).truncate().length() / 1.73205).clamp(0.42, 1.)
++            } else {
++                1.
++            };
++            let d05_origin = Vec3::new(u.origin[0], u.origin[1], u.origin[2]);
++            if self.depth05.begin(d, &self.city, t.size, measured) {
++                for (page, m) in self.city.iter().enumerate() {
++                    for tile in &m.scenery {
++                        if visible(&clip, tile) && range(tile, d05_detail) {
++                            self.depth05.push(page, m, tile, d05_origin);
++                        }
++                    }
++                }
++                match pipes.d05.as_ref() {
++                    Some(dp) => {
++                        if let Some(e) = self.depth05.prepass(cmd) {
++                            self.bind(e, &u, t);
++                            e.set_depth_stencil_state(&self.opaque);
++                            e.set_render_pipeline_state(&dp.ridge);
++                            subset(&self.land, e, &self.land.scenery, |t| visible(&clip, t));
++                            let mut d05_fine = Vec::with_capacity(geometry::SLOTS);
++                            subset(&self.land, e, &self.land.tiles, |t| {
++                                if !visible(&clip, t) {
++                                    return false;
++                                }
++                                if t.center.distance_squared(focus) < geometry::DETAIL.powi(2) {
++                                    if let Some(m) = self.stream.active.get(&t.id) {
++                                        d05_fine.push(m);
++                                        return false;
++                                    }
++                                }
++                                true
++                            });
++                            e.set_render_pipeline_state(&dp.land);
++                            for m in &d05_fine {
++                                m.draw(e, 0..m.cut);
++                            }
++                            e.end_encoding();
++                        }
++                        self.depth05.after_prepass(cmd, Mat4::from_cols_array(&u.vp));
++                    }
++                    None => self.depth05.fallback("selected library has no DEPTH05 pipelines"),
++                }
++            }
++        }
++        let e = if self.depth05.decorates_main() {
++            let d05 = &self.depth05;
++            let decorate = |p: &RenderPassDescriptorRef| d05.decorate_main(p);
++            begin_pass_with(cmd, "Survey and flight", Some(&t.image), Some(&t.depth), measured, Some(&decorate))
++        } else {
++            pass("Survey and flight", Some(&t.image), Some(&t.depth))
++        };
+         self.bind(e, &u, t);
+         e.set_fragment_texture(8, Some(&t.mirror));
+         e.set_depth_stencil_state(&self.opaque);
+@@ -1277,10 +1350,17 @@
+         } else {
+             town
+         };
++        if self.depth05.replaces_city() {
++            for (page, m) in self.city.iter().enumerate() {
++                e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
++                self.depth05.draw_city(e, page, m, |t| visible(&clip, t) && range(t, detail));
++            }
++        } else {
+         for m in &self.city {
+             e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
+             subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
+         }
++        }
+         let traffic = if map {
+             None
+         } else {
+@@ -1316,6 +1396,12 @@
+         e.set_render_pipeline_state(&pipes.land);
+         for (_, m) in &fine {
+             m.draw(e, 0..m.cut);
++        }
++        if self.depth05.probes() {
++            if let Some(dp) = pipes.d05.as_ref() {
++                self.depth05.probe(e, &self.city, &dp.town_probe, &dp.facade_probe, &self.alpha);
++            }
++            e.set_depth_stencil_state(&self.opaque);
+         }
+         e.set_render_pipeline_state(&pipes.sea);
+         for i in sea {
+@@ -1389,6 +1475,9 @@
+             triangle(e, &pipes.glass, 6);
+         }
+         e.end_encoding();
++        if self.depth05.active() {
++            self.depth05.after_main(cmd, &t.depth);
++        }
+         let e = pass("Edge AA and grade", Some(&t.color), None);
+         e.set_fragment_texture(0, Some(&t.image));
+         e.set_fragment_sampler_state(0, Some(&self.linear));

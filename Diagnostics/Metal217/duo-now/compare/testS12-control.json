@@ -1,0 +1,58 @@
+{
+  "label": "testS12",
+  "reference": "/Volumes/SkyArcStorage/Diagnostics/Metal217/duo-now/runs/testS11/data",
+  "data": [
+    {
+      "id": "01",
+      "pixels": 64,
+      "over2": 24,
+      "over8": 0,
+      "max": 4,
+      "x": 920,
+      "y": 25,
+      "mae": 8.441071974226439e-06,
+      "rms": 0.004416082763596822,
+      "before": "f5a211fb306d147b6d7260da0af69df5bd02a09b99e670f0a5d1b5255f5f8e8d",
+      "after": "04b840fe7a2a9c2e9f2a9cc1e59aab5641f546c3bbf9604c39c161efd475324b"
+    },
+    {
+      "id": "02",
+      "pixels": 53,
+      "over2": 17,
+      "over8": 0,
+      "max": 4,
+      "x": 1100,
+      "y": 122,
+      "mae": 6.2289289740843374e-06,
+      "rms": 0.0037144025907471876,
+      "before": "da74508fd0dd7927f9ef230720d45e5954939c28b4f22e73174e1424b755150a",
+      "after": "3d4d535ea79d27948b183166adfb6b8fe4829789eaba03d0a9ecc2a82c64875a"
+    },
+    {
+      "id": "03",
+      "pixels": 193,
+      "over2": 52,
+      "over8": 0,
+      "max": 4,
+      "x": 1101,
+      "y": 33,
+      "mae": 2.3169287212014637e-05,
+      "rms": 0.007075612266834891,
+      "before": "a2130aa915358c1abb3a4d7186cad3ed860e26ec0c1b3baabd8bf0b0914b6077",
+      "after": "0fbd27347ce1b3d84c6afbb86bc286424c3ff22af7a53ca2f8273343cc45796d"
+    },
+    {
+      "id": "04",
+      "pixels": 124,
+      "over2": 41,
+      "over8": 0,
+      "max": 7,
+      "x": 1259,
+      "y": 495,
+      "mae": 1.7289643974794842e-05,
+      "rms": 0.006785831045394672,
+      "before": "8183c78226bbc413a25b89e19128e02a06239d52a89da70b96053515461172b2",
+      "after": "b6206e5f71c79590fec8e525a726ac853632f393a6cadc417ed6be13796a977f"
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "name": "test05frustum_null",
+  "x": "A",
+  "y": "A",
+  "order": "ABBA",
+  "specs": [
+    "A:1:1:time:test05frustum_nullABBA1",
+    "A:1:1:time:test05frustum_nullABBA2",
+    "A:1:1:time:test05frustum_nullABBA3",
+    "A:1:1:time:test05frustum_nullABBA4"
+  ],
+  "exe": "occView",
+  "meter": true,
+  "setup": "frustum_null",
+  "params": [
+    {
+      "OCCMODE": "off"
+    },
+    {
+      "OCCMODE": "off"
+    }
+  ]
+}

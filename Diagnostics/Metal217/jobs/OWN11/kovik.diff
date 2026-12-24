@@ -1,0 +1,93 @@
+--- /Volumes/SkyArcStorage/Diagnostics/Metal217/isolateA/graphics/src/world/kovik.rs	2026-12-16 11:37:34
++++ /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/OWN11/trial/graphics/src/world/kovik.rs	2026-12-19 20:03:32
+@@ -580,4 +580,90 @@
+     replace_paving(&mut grid, 8);
+     assert!(grid.iter().zip(base).any(|(a, b)| *a != b));
+     assert!(grid.iter().all(|a| a[..2] == [2., 3.]));
++}
++
++/// OWN11 · read-only decode of one contiguous record range of an embedded
++/// district packet, with the vertex construction of `append_city` before
++/// `Mesh::cluster` (which only rewrites detail tags to 3.5 afterwards).
++/// The regular district load above is unchanged. Returns every emitted
++/// triangle with its detail, and FNV-1a 64 of the raw record bytes.
++pub(crate) struct SourceTriangle {
++    pub(crate) v: [Vertex; 3],
++    pub(crate) detail: u8,
++}
++pub(crate) fn source_records(packet: &str, first: u32, last: u32) -> Result<(Vec<SourceTriangle>, u64), String> {
++    let bytes: &[u8] = match packet {
++        "atlas152/06" => include_bytes!("../../assets/atlas152/06.z"),
++        _ => return Err(format!("source packet {packet} is not registered; refusing")),
++    };
++    let mut city = Pack::open(bytes);
++    if &city.next::<[u8; 8]>() != b"KOVIK005" {
++        return Err(format!("source packet {packet}: unexpected magic; refusing"));
++    }
++    let [faces, _, _] = city.next::<[u32; 3]>();
++    if first > last || last >= faces {
++        return Err(format!("source packet {packet}: records {first}..={last} outside 0..{faces}; refusing"));
++    }
++    let fnv = |mut h: u64, bytes: &[u8]| {
++        for &b in bytes {
++            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
++        }
++        h
++    };
++    let mut hash = 0xcbf2_9ce4_8422_2325u64;
++    let mut out = Vec::new();
++    for j in 0..=last {
++        let head = city.next::<[u8; 6]>();
++        let [n, detail, k, r, g, b] = head;
++        if !(3..=4).contains(&n) || detail > 3 {
++            return Err(format!("source packet {packet}: record {j} malformed; refusing"));
++        }
++        let mut q = [[0f32; 3]; 4];
++        city.0
++            .read_exact(bytemuck::cast_slice_mut(&mut q[..n as usize]))
++            .map_err(|e| format!("source packet {packet}: {e}; refusing"))?;
++        let ribbon = (24..=27).contains(&k);
++        let [s, t, w] = if ribbon {
++            city.next::<[f32; 3]>()
++        } else {
++            [0.; 3]
++        };
++        if j < first {
++            continue;
++        }
++        let points = &q[..n as usize];
++        hash = fnv(hash, &head[..]);
++        hash = fnv(hash, bytemuck::cast_slice(points));
++        if ribbon {
++            hash = fnv(hash, bytemuck::cast_slice(&[s, t, w][..]));
++        }
++        let [r, g, b] = [r, g, b].map(|c| (c as f32 / 255.).powi(2));
++        let part = [3.5, 3.51, 3.52, 3.53][detail as usize];
++        let mut normal = [0.6, -0.8, 0.];
++        if (54..=60).contains(&k) {
++            let a = Vec3::from(points[0]);
++            let ab = Vec3::from(points[1]) - a;
++            let ac = Vec3::from(points[2]) - a;
++            if let Some(unit) = ab.cross(ac).try_normalize() {
++                normal = unit.to_array();
++            }
++        }
++        let vs: Vec<Vertex> = points
++            .iter()
++            .enumerate()
++            .map(|(i, &p)| {
++                let paint = if ribbon {
++                    [[s, s, t, t][i], [-0.5, 0.5, 0.5, -0.5][i] * w, w, k as f32]
++                } else {
++                    [r, g, b, k as f32]
++                };
++                Vertex { p, n: normal, paint, part }
++            })
++            .collect();
++        out.push(SourceTriangle { v: [vs[0], vs[1], vs[2]], detail });
++        if n == 4 {
++            out.push(SourceTriangle { v: [vs[0], vs[2], vs[3]], detail });
++        }
++    }
++    Ok((out, hash))
+ }

@@ -1,0 +1,88 @@
+213a214
+>     occ: super::occ05::State,
+267a269,280
+>     begin_pass_with(cmd, name, color, depth, measured, None)
+> }
+> // OCC05: the same descriptor, plus an optional visibility result buffer
+> // (observe mode only, main pass only).
+> fn begin_pass_with<'a>(
+>     cmd: &'a CommandBufferRef,
+>     name: &str,
+>     color: Option<&TextureRef>,
+>     depth: Option<&TextureRef>,
+>     measured: bool,
+>     visibility: Option<&BufferRef>,
+> ) -> &'a Encoder {
+294a308,310
+>     if let Some(buffer) = visibility {
+>         pass.set_visibility_result_buffer(Some(buffer));
+>     }
+736a753
+>             occ: super::occ05::State::new(),
+1227c1244,1262
+<         let e = pass("Survey and flight", Some(&t.image), Some(&t.depth));
+---
+>         // OCC05: only measured frames; priming snapshots keep the original loop.
+>         let occ_on = measured && self.occ.mode() != super::occ05::Mode::Off;
+>         let occ_vis = if occ_on {
+>             let slots: usize = self.city.iter().map(|m| m.scenery.len()).sum();
+>             self.occ.prepare(d, slots)
+>         } else {
+>             None
+>         };
+>         let e = match occ_vis.as_ref() {
+>             Some(b) => begin_pass_with(
+>                 cmd,
+>                 "Survey and flight",
+>                 Some(&t.image),
+>                 Some(&t.depth),
+>                 measured,
+>                 Some(b),
+>             ),
+>             None => pass("Survey and flight", Some(&t.image), Some(&t.depth)),
+>         };
+1280,1282c1315,1348
+<         for m in &self.city {
+<             e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
+<             subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
+---
+>         if occ_on {
+>             // OCC05: same pipelines, page order and triangle order. Tiles are
+>             // rejected only from this frame's matrix, bounds and terrain.
+>             let started = Instant::now();
+>             let [near, far] = super::occ05::depth_planes(v.vp);
+>             let planes6 = [clip[0], clip[1], clip[2], clip[3], near, far];
+>             let lowest = |a: glam::Vec2, b: glam::Vec2| self.relief.lowest(a, b);
+>             let terrain = self.occ.terrain() != super::occ05::Tier::Off
+>                 && !map
+>                 && !v.preview
+>                 && absolute.is_finite()
+>                 && absolute.y >= 64.
+>                 && self.relief.eye_clear(absolute);
+>             let reach = if cutoff.is_finite() { cutoff * 0.999 } else { 40000. };
+>             let mut horizon = if terrain {
+>                 super::occ05::Horizon::new(absolute, reach, &lowest)
+>             } else {
+>                 None
+>             };
+>             let mut occ = self.occ.frame(occ_vis);
+>             for (page, m) in self.city.iter().enumerate() {
+>                 e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
+>                 occ.page(e, page, m, s.p, &planes6, horizon.as_mut(), |t| {
+>                     visible(&clip, t) && range(t, detail)
+>                 });
+>             }
+>             let bins = horizon.as_ref().map_or(0, |h| h.built);
+>             drop(horizon);
+>             self.occ.finish(cmd, occ, started.elapsed(), bins);
+>         } else {
+>             for m in &self.city {
+>                 e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
+>                 subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
+>             }
+1656a1723,1727
+>         /// OCC05: the eye test of `hidden`, shared with the city horizon tier.
+>         pub(crate) fn eye_clear(&self, eye: Vec3) -> bool {
+>             self.clear(eye)
+>         }
+> 

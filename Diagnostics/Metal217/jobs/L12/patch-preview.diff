@@ -1,0 +1,2016 @@
+--- dynextraLights09/graphics/src/world/revision.rs
++++ dynextraLights12/graphics/src/world/revision.rs
+@@ -21,9 +21,23 @@
+ //!   They travel with the faces; there is no light object behind them.
+ //!   A lit cut owns the beacons and lamps held by its footprint from its base
+ //!   to roof + `LIGHT_ABOVE`; a beacon owned by two shells is never chosen.
++//!
++//! L12 additions (opt-in `Target::Lit`, `Op::Relight`, swap proof). LIGHT09
++//! found no lamp inside any footprint, and its lamps-only edit on #2210 was
++//! invisible: those lamps light only walls that the dome camera cannot see.
++//! L12 owns lamps by frontage instead: a lamp belongs to the nearest shell
++//! when that shell is within `OWN_GAP` (second, recorded tier `OWN_GAP_WIDE`
++//! only if nothing is visible) and every other shell or screen is at least
++//! `OWN_CLEAR` farther away. A `Lit` target is the shell whose owned
++//! lamp lights one of its own lamp-receiving walls (part 3.5 or 1) that is
++//! on screen, faces the given night camera and has a clear line of sight.
++//! The cameras only choose the test object; they never cull anything.
++//! Every cut also records the exact BLAS census change it implies, using the
++//! trace builder's own class, tier, solidity and centroid-cell rules.
+ use super::{reflection::Shell, Mesh, Vertex};
+ use crate::period::TimeOfDay;
+-use glam::{Vec2, Vec3};
++use glam::{Mat4, Vec2, Vec3, Vec4};
++use std::collections::BTreeMap;
+ 
+ /// Tower walls reuse Kovik curtain glass (material 1). The crown and two
+ /// protruding bands are saturated orange (material 13), so the test object
+@@ -41,8 +55,68 @@
+ pub(crate) const LAMP_REACH: f32 = 34.;
+ /// LIGHT09: beacon phases inside the range of the shipped beacon lists.
+ const PHASE: [f32; 4] = [0.70, 0.75, 0.70, 0.75];
++/// L12: a frontage lamp stands within this horizontal gap of its owner.
++pub(crate) const OWN_GAP: f32 = 12.;
++/// L12: second, deterministic tier when no 12 m frontage lamp is visible.
++/// At 24 m `lamp_irradiance` still gives a wall about 0.8x the 20 m value
++/// (LIGHT09's #2210 lamps stood 17.6-21.9 m from their wall).
++pub(crate) const OWN_GAP_WIDE: f32 = 24.;
++/// L12: every other shell or screen is at least this much farther away.
++pub(crate) const OWN_CLEAR: f32 = 8.;
++/// L12: smallest projected lit-wall area (pixels) that counts as visible.
++const MIN_PX: f32 = 24.;
++/// L12: chase aircraft bounding radius around `pose.p` for line of sight.
++const PLANE_R: f32 = 9.;
++/// L12: vertical field of view of `nora::camera` (39°), for pixel estimates.
++const FOV_Y: f32 = 39.;
++/// L12: census grid of the trace builder (64 m cells, 768 per side).
++pub(crate) const CENSUS_SIDE: usize = 768;
+ 
++/// L12: one night camera of the offscreen test, identical to the shot
++/// camera: `clip = vp · (world − origin)`, `origin = pose.p`.
++#[allow(dead_code)] // Read by the offscreen L12 test.
+ #[derive(Clone, Copy, Debug)]
++pub(crate) struct LitView {
++    pub(crate) name: &'static str,
++    /// Index of this camera's shot in the test's shot list.
++    pub(crate) shot: usize,
++    /// World position of the eye (`pose.p + camera eye`).
++    pub(crate) eye: Vec3,
++    pub(crate) origin: Vec3,
++    pub(crate) vp: Mat4,
++    pub(crate) size: Vec2,
++}
++
++/// L12: the chosen real building and the evidence for choosing it.
++#[allow(dead_code)] // Read by the offscreen L12 test.
++#[derive(Clone, Debug, Default)]
++pub(crate) struct LitPick {
++    pub(crate) shell: usize,
++    /// Every lamp owned by the shell (frontage rule), in map order.
++    pub(crate) lamps: Vec<usize>,
++    /// Owned lamps whose lit wall is visible in the chosen view.
++    pub(crate) seen: Vec<usize>,
++    pub(crate) view: &'static str,
++    pub(crate) shot: usize,
++    /// Outward normal (xz) of the lit wall and a point on it.
++    pub(crate) face: Vec2,
++    pub(crate) lit: Vec3,
++    pub(crate) street: f32,
++    /// Estimated projected area (px) of the lit walls in the chosen view.
++    pub(crate) px: f32,
++    /// No other shell or screen within `LAMP_REACH` of a seen lamp.
++    pub(crate) sole: bool,
++    /// Structural triangles of the shell, and those in classes 0, 1, 2.
++    pub(crate) tris: usize,
++    pub(crate) blas_classes: [usize; 4],
++    /// Lamp-receiving wall triangles (part 3.5 or 1) facing a seen lamp.
++    pub(crate) walls: usize,
++    /// World AABB of the shell (footprint corners, base to roof).
++    pub(crate) lo: Vec3,
++    pub(crate) hi: Vec3,
++}
++
++#[derive(Clone, Copy, Debug)]
+ pub(crate) enum Target {
+     /// Tallest reflection shell (one real building) within `radius` of `near`.
+     Tallest { near: Vec3, radius: f32, min_height: f32 },
+@@ -51,6 +125,9 @@
+     /// LIGHT09: shell nearest to `near` (within `radius`) that is the only
+     /// owner of at least one obstruction beacon. Makes the cut a lit cut.
+     Beacon { near: Vec3, radius: f32 },
++    /// L12: the real building whose owned street lamp visibly lights its own
++    /// wall in one of `Revision::views` (lamps within `radius` of an eye).
++    Lit { radius: f32 },
+ }
+ 
+ #[derive(Clone, Debug)]
+@@ -67,6 +144,14 @@
+     /// LIGHT09: exchange building `a` with the nearest building that owns no
+     /// beacon, has a similar footprint and fits at the other's site.
+     Swap { label: &'static str, a: Target, radius: f32 },
++    /// L12: `Swap` that records why every candidate was rejected. With
++    /// `fallback`, a failed exchange becomes a chain of two real moves: `a`
++    /// to the first free dry site, the nearest fitting partner onto `a`'s
++    /// old site. Without a fitting partner it is an error with the proof.
++    SwapOr { label: &'static str, a: Target, radius: f32, fallback: bool },
++    /// L12: keep the building; retire its owned lamps and install two new
++    /// lamps in front of the lit wall (same street level, 6 m poles).
++    Relight { label: &'static str, target: Target },
+     /// LIGHT09 control: remove only the beacons owned by the target.
+     BeaconsOnly { label: &'static str, target: Target },
+     /// LIGHT09 control: remove only street lamps within `LAMP_REACH` of the
+@@ -78,6 +163,8 @@
+ pub(crate) struct Revision {
+     pub(crate) id: u64,
+     pub(crate) ops: Vec<Op>,
++    /// L12: night cameras for `Target::Lit` (empty for every other target).
++    pub(crate) views: Vec<LitView>,
+ }
+ 
+ #[allow(dead_code)] // Read by the offscreen test and the live log.
+@@ -108,6 +195,13 @@
+     /// LIGHT09: lamp centres removed or moved away, and added or moved in.
+     pub(crate) lamps_old: Vec<Vec3>,
+     pub(crate) lamps_new: Vec<Vec3>,
++    /// L12: the chosen lit building, when a `Lit` target was resolved.
++    pub(crate) lit: Option<LitPick>,
++    /// L12: expected BLAS census change: (cell, desktop tier, mobile tier,
++    /// triangles). Cells are 64 m on the trace builder's 768² grid.
++    pub(crate) blas: Vec<(u32, u8, u8, i64)>,
++    /// L12: `Some("chain")` when a failed exchange was replaced.
++    pub(crate) substitute: Option<&'static str>,
+ }
+ 
+ /// LIGHT09 light bookkeeping, per revision.
+@@ -185,6 +279,61 @@
+     fn owns_light(&self, p: Vec3) -> bool {
+         self.holds(p, MARGIN, LIGHT_ABOVE)
+     }
++    /// L12: footprint point nearest to `p` (xz) and the outward normal of
++    /// that wall. `p` must lie outside the footprint.
++    fn nearest_face(&self, p: Vec3) -> (Vec2, Vec2) {
++        let side = Vec2::new(self.a.y, -self.a.x);
++        let d = Vec2::new(p.x - self.c.x, p.z - self.c.z);
++        let (u, v) = (d.dot(self.a), d.dot(side));
++        let q = Vec2::new(self.c.x, self.c.z)
++            + self.a * u.clamp(-self.e.x, self.e.x)
++            + side * v.clamp(-self.e.z, self.e.z);
++        let n = if u.abs() - self.e.x >= v.abs() - self.e.z { self.a * u.signum() } else { side * v.signum() };
++        (q, n)
++    }
++    /// L12: half length of the wall whose outward normal is `n`.
++    fn half_wall(&self, n: Vec2) -> f32 {
++        if n.dot(self.a).abs() > 0.5 {
++            self.e.z
++        } else {
++            self.e.x
++        }
++    }
++    /// L12: the open segment `from → to` passes through the box (shrunk by
++    /// `inset` metres), in the box frame (slab test).
++    fn blocks(&self, from: Vec3, to: Vec3, inset: f32) -> bool {
++        let side = Vec2::new(self.a.y, -self.a.x);
++        let local = |p: Vec3| {
++            let d = Vec2::new(p.x - self.c.x, p.z - self.c.z);
++            Vec3::new(d.dot(self.a), p.y - self.c.y, d.dot(side))
++        };
++        let (o, t) = (local(from), local(to));
++        let dir = t - o;
++        let half = (self.e - Vec3::splat(inset)).max(Vec3::splat(0.01));
++        let (mut lo, mut hi) = (1.0e-3f32, 1. - 1.0e-3);
++        for k in 0..3 {
++            if dir[k].abs() < 1.0e-6 {
++                if o[k].abs() > half[k] {
++                    return false;
++                }
++                continue;
++            }
++            let (a, b) = ((-half[k] - o[k]) / dir[k], (half[k] - o[k]) / dir[k]);
++            lo = lo.max(a.min(b));
++            hi = hi.min(a.max(b));
++            if lo > hi {
++                return false;
++            }
++        }
++        true
++    }
++    /// L12: world AABB from the footprint corners, base to roof.
++    fn aabb(&self) -> (Vec3, Vec3) {
++        let c = self.corners();
++        let lo = c.iter().fold(Vec2::splat(f32::INFINITY), |a, p| a.min(*p));
++        let hi = c.iter().fold(Vec2::splat(f32::NEG_INFINITY), |a, p| a.max(*p));
++        (Vec3::new(lo.x, self.bottom(), lo.y), Vec3::new(hi.x, self.c.y + self.e.y, hi.y))
++    }
+ }
+ 
+ struct Cut {
+@@ -200,6 +349,9 @@
+     /// LIGHT09: chosen for its beacon; owning none is an error.
+     need_beacon: bool,
+     beacons: usize,
++    /// L12: lamps owned by frontage (indices into the unedited lamp list).
++    /// `None` keeps the LIGHT09/DYN positional rule for this cut.
++    own_lamps: Option<Vec<usize>>,
+ }
+ struct Placed {
+     label: &'static str,
+@@ -216,6 +368,10 @@
+     b: OBox,
+     beacons: bool,
+     hits: usize,
++    /// L12: remove exactly these lamps (unedited indices) instead of every
++    /// lamp in reach; `relight` lamps are installed afterwards.
++    owned: Option<Vec<usize>>,
++    relight: Vec<Vec4>,
+ }
+ 
+ #[derive(Default)]
+@@ -238,6 +394,14 @@
+     lamps_old: Vec<Vec3>,
+     lamps_new: Vec<Vec3>,
+     light_lines: Vec<String>,
++    /// L12: resolved once per revision; every `Lit` op uses the same pick.
++    lit: Option<LitPick>,
++    /// L12: frontage owner of every lamp (unedited indices).
++    owner: Vec<Option<usize>>,
++    /// L12: expected census change keyed by (cell, desktop tier, mobile tier).
++    blas: BTreeMap<(u32, u8, u8), i64>,
++    substitute: Option<&'static str>,
++    lit_lines: Vec<String>,
+ }
+ 
+ fn ground(p: Vec2) -> f32 {
+@@ -321,28 +485,7 @@
+     };
+     (!own.is_empty() && own.iter().all(sole)).then_some(own)
+ }
+-/// LIGHT09: dry, gently sloped, and no other shell within 1 m (`skip` aside).
+-fn fits(city: &Mesh, b: &OBox, skip: &[usize]) -> Option<f32> {
+-    let pts = b.corners();
+-    let centre = Vec2::new(b.c.x, b.c.z);
+-    if !pts.iter().copied().chain(std::iter::once(centre)).all(dry) {
+-        return None;
+-    }
+-    let hs = pts.map(ground);
+-    let lo = hs.iter().copied().fold(f32::INFINITY, f32::min);
+-    let hi = hs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+-    if hi - lo > 15. {
+-        return None;
+-    }
+-    let reach = b.radius() + 2.;
+-    let blocked = city.shells.iter().enumerate().any(|(i, s)| {
+-        let o = OBox::of(s);
+-        !skip.contains(&i)
+-            && Vec2::new(o.c.x - b.c.x, o.c.z - b.c.z).length() < reach + o.radius()
+-            && b.overlaps(&o, 1.)
+-    });
+-    (!blocked).then_some(lo)
+-}
++// L12: LIGHT09 `fits` is replaced by `fits_why` (same rule, with a reason).
+ fn lowest(b: &OBox) -> f32 {
+     b.corners().map(ground).into_iter().fold(f32::INFINITY, f32::min)
+ }
+@@ -375,6 +518,8 @@
+                     .then(flat(b.1, near).total_cmp(&flat(a.1, near)))
+             })
+             .map(|(i, _)| i),
++        // L12: needs cameras and pages; resolved by `Plan::lit_target`.
++        Target::Lit { .. } => None,
+     }
+ }
+ /// Same acceptance as the hardware building table: district faces except
+@@ -486,6 +631,361 @@
+     )
+ }
+ 
++// ---------------------------------------------------------------- L12 ---
++// The next five functions mirror `apple::trace` exactly (class_of,
++// add_buildings' scenery-only range lookup, trace_tier, solid and the
++// centroid cell), so the expected BLAS census can be compared cell by cell
++// with the census of the real trace set.
++
++/// `trace::class_of`.
++fn rt_class_of(reach: f32) -> usize {
++    if !reach.is_finite() {
++        0
++    } else if reach > 7500. {
++        1
++    } else if reach > 3750. {
++        2
++    } else {
++        3
++    }
++}
++/// `TraceBuilder::add_buildings`: only `scenery` ranges carry a class, and
++/// class-0 ranges are dropped from the lookup.
++fn rt_class(m: &Mesh, first: u32) -> usize {
++    m.scenery
++        .iter()
++        .map(|t| (t, rt_class_of(t.reach)))
++        .filter(|(t, c)| *c != 0 && t.far.contains(&first))
++        .min_by_key(|(t, _)| t.far.start)
++        .map_or(0, |(_, c)| c)
++}
++/// `trace::trace_tier` for a cap below 7.5 M (mobile). Desktop tier = class.
++fn rt_tier_low(class: usize, v: &Vertex) -> usize {
++    if class < 2 {
++        return class;
++    }
++    if class == 2 && (3.495..3.535).contains(&v.part) && matches!(v.paint[3], 6. | 35. | 39. | 43. | 44.) {
++        return 2;
++    }
++    class + 1
++}
++/// `trace::solid`.
++fn rt_solid(v: &[Vertex; 3]) -> bool {
++    let p = v.map(|a| Vec3::from(a.p));
++    p.iter().all(|q| q.is_finite()) && (p[1] - p[0]).cross(p[2] - p[0]).length_squared() > 1e-10
++}
++/// Census cell of a triangle: centroid on the 64 m reflection grid.
++pub(crate) fn census_cell(a: Vec3, b: Vec3, c: Vec3) -> u32 {
++    let m = (a + b + c) / 3.;
++    let bin = |x: f32| (((x + 24576.) / 64.).floor() as i64).clamp(0, CENSUS_SIDE as i64 - 1) as u32;
++    bin(m.x) + CENSUS_SIDE as u32 * bin(m.z)
++}
++
++/// L12: why a footprint does not fit at a site (`fits` with a reason).
++fn fits_why(city: &Mesh, b: &OBox, skip: &[usize]) -> Result<f32, String> {
++    let pts = b.corners();
++    let centre = Vec2::new(b.c.x, b.c.z);
++    if !pts.iter().copied().chain(std::iter::once(centre)).all(dry) {
++        return Err("wet-or-reserved".into());
++    }
++    let hs = pts.map(ground);
++    let lo = hs.iter().copied().fold(f32::INFINITY, f32::min);
++    let hi = hs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
++    if hi - lo > 15. {
++        return Err(format!("slope {:.1}m", hi - lo));
++    }
++    let reach = b.radius() + 2.;
++    let blocked = city.shells.iter().enumerate().find(|(i, s)| {
++        let o = OBox::of(s);
++        !skip.contains(i) && Vec2::new(o.c.x - b.c.x, o.c.z - b.c.z).length() < reach + o.radius() && b.overlaps(&o, 1.)
++    });
++    match blocked {
++        Some((i, _)) => Err(format!("blocked-by#{i}")),
++        None => Ok(lo),
++    }
++}
++
++/// L12: frontage owner of every lamp, or `None` when ambiguous or far.
++fn frontage_owners(city: &Mesh, own_gap: f32) -> Vec<Option<usize>> {
++    let boxes: Vec<OBox> = city.shells.iter().map(OBox::of).collect();
++    let screens: Vec<OBox> = city.screens.iter().map(OBox::of).collect();
++    city.lamps
++        .iter()
++        .map(|l| {
++            let p = l.truncate();
++            if !p.is_finite() {
++                return None;
++            }
++            let (mut best, mut first, mut second) = (usize::MAX, f32::INFINITY, f32::INFINITY);
++            for (i, b) in boxes.iter().enumerate() {
++                // Cheap reject before the exact gap.
++                if Vec2::new(b.c.x - p.x, b.c.z - p.z).length() - b.radius() > LAMP_REACH + OWN_CLEAR {
++                    continue;
++                }
++                let g = b.gap(p);
++                if g < first {
++                    (second, first, best) = (first, g, i);
++                } else if g < second {
++                    second = g;
++                }
++            }
++            let screen = screens.iter().map(|b| b.gap(p)).fold(f32::INFINITY, f32::min);
++            (best != usize::MAX && first > 0.5 && first <= own_gap && second >= first + OWN_CLEAR && screen >= first + OWN_CLEAR)
++                .then_some(best)
++        })
++        .collect()
++}
++
++/// L12: other shells and screens within `LAMP_REACH` of a lamp.
++fn receivers(city: &Mesh, p: Vec3, skip: usize) -> usize {
++    let near = |o: &OBox| o.gap(p) < LAMP_REACH;
++    city.shells.iter().enumerate().filter(|&(i, s)| i != skip && near(&OBox::of(s))).count()
++        + city.screens.iter().filter(|s| near(&OBox::of(s))).count()
++}
++
++struct Seen {
++    lamp: usize,
++    shell: usize,
++    view: usize,
++    q: Vec2,
++    face: Vec2,
++    street: f32,
++    px: f32,
++    sole: bool,
++}
++
++/// L12: choose the `Lit` building. Every stage is counted, so a failure
++/// carries its proof. `pages` are the decoded district pages and the base
++/// mesh is scanned too; both are only read.
++fn survey_lit(
++    city: &Mesh,
++    pages: &[Mesh],
++    views: &[LitView],
++    radius: f32,
++    owner: &[Option<usize>],
++) -> Result<(LitPick, Vec<String>), String> {
++    if views.is_empty() {
++        return Err("Lit target without a night view".into());
++    }
++    if pages.is_empty() {
++        return Err("Lit target without decoded pages".into());
++    }
++    let boxes: Vec<OBox> = city.shells.iter().chain(&city.screens).map(OBox::of).collect();
++    let focal = |v: &LitView| v.size.y * 0.5 / (FOV_Y.to_radians() * 0.5).tan();
++    let clear = |v: &LitView, q: Vec3, skip: usize| -> bool {
++        // Chase aircraft in front of the lens.
++        let seg = q - v.eye;
++        let t = ((v.origin - v.eye).dot(seg) / seg.length_squared()).clamp(0., 1.);
++        if (v.eye + seg * t).distance(v.origin) < PLANE_R {
++            return false;
++        }
++        // Terrain along the sight line.
++        for s in 1..48 {
++            let r = v.eye + seg * (s as f32 / 48.);
++            if r.y < ground(Vec2::new(r.x, r.z)) - 0.5 {
++                return false;
++            }
++        }
++        // Every other shell and screen (the owner itself is the target).
++        !boxes.iter().enumerate().any(|(i, b)| {
++            i != skip
++                && Vec2::new(b.c.x - (v.eye.x + q.x) * 0.5, b.c.z - (v.eye.z + q.z) * 0.5).length()
++                    <= b.radius() + seg.length() * 0.5 + 1.
++                && b.blocks(v.eye, q, 0.5)
++        })
++    };
++    // stages: lamps, near an eye, owned, wall at street level, faces a
++    // camera, on screen, clear sight, big enough, lamp-lit wall faces.
++    let mut n = [0usize; 9];
++    let mut seen: Vec<Seen> = vec![];
++    for (k, l) in city.lamps.iter().enumerate() {
++        n[0] += 1;
++        let p = l.truncate();
++        if !views.iter().any(|v| Vec2::new(p.x - v.eye.x, p.z - v.eye.z).length() <= radius) {
++            continue;
++        }
++        n[1] += 1;
++        let Some(i) = owner.get(k).copied().flatten() else { continue };
++        n[2] += 1;
++        let b = OBox::of(&city.shells[i]);
++        let street = l.w;
++        if b.bottom() > street + 3. || b.c.y + b.e.y < street + 6. {
++            continue;
++        }
++        n[3] += 1;
++        let (q, face) = b.nearest_face(p);
++        let mut best: Option<Seen> = None;
++        let mut stage = [false; 3];
++        for (vi, v) in views.iter().enumerate() {
++            if face.dot(Vec2::new(v.eye.x - q.x, v.eye.z - q.y)) <= 0. {
++                continue;
++            }
++            stage[0] = true;
++            for h in [3f32, 9.] {
++                let w = Vec3::new(q.x + face.x * 0.3, street + h, q.y + face.y * 0.3);
++                let c = v.vp * (w - v.origin).extend(1.);
++                if c.w <= 0.5 || (c.x / c.w).abs() > 0.92 || (c.y / c.w).abs() > 0.92 {
++                    continue;
++                }
++                stage[1] = true;
++                if !clear(v, w, i) {
++                    continue;
++                }
++                stage[2] = true;
++                let d = w.distance(v.eye);
++                let cos = face.dot(Vec2::new(v.eye.x - w.x, v.eye.z - w.z).normalize_or_zero()).max(0.);
++                let lit_w = (2. * b.half_wall(face)).min(24.);
++                let px = (focal(v) / d).powi(2) * lit_w * 12. * cos;
++                if best.as_ref().map_or(true, |s| px > s.px) {
++                    let sole = receivers(city, p, i) == 0;
++                    best = Some(Seen { lamp: k, shell: i, view: vi, q, face, street, px, sole });
++                }
++            }
++        }
++        n[4] += usize::from(stage[0]);
++        n[5] += usize::from(stage[1]);
++        n[6] += usize::from(stage[2]);
++        if let Some(s) = best.filter(|s| s.px >= MIN_PX) {
++            n[7] += 1;
++            seen.push(s);
++        }
++    }
++    // Faces of every candidate shell: structural triangles held by the box
++    // (the same rule that cuts them), their trace classes, and the
++    // lamp-receiving walls (part 3.5 or 1) facing each seen lamp.
++    let shells: Vec<usize> = {
++        let mut v: Vec<usize> = seen.iter().map(|s| s.shell).collect();
++        v.sort_unstable();
++        v.dedup();
++        v
++    };
++    let mut grid: std::collections::HashMap<u32, Vec<usize>> = Default::default();
++    for (ci, &i) in shells.iter().enumerate() {
++        let (lo, hi) = OBox::of(&city.shells[i]).aabb();
++        let (lo, hi) = (lo - Vec3::splat(MARGIN), hi + Vec3::splat(MARGIN));
++        let (a, b) = (census_cell(lo, lo, lo), census_cell(hi, hi, hi));
++        let side = CENSUS_SIDE as u32;
++        for z in a / side..=b / side {
++            for x in a % side..=b % side {
++                grid.entry(x + side * z).or_default().push(ci);
++            }
++        }
++    }
++    let mut tris = vec![0usize; shells.len()];
++    let mut classes = vec![[0usize; 4]; shells.len()];
++    let mut walls = vec![0usize; seen.len()];
++    for m in pages.iter().chain(std::iter::once(city)) {
++        for (t, tri) in m.indices.chunks_exact(3).enumerate() {
++            let Some(v) = corners(m, tri) else { continue };
++            let p = v.map(|x| Vec3::from(x.p));
++            let Some(list) = grid.get(&census_cell(p[0], p[0], p[0])) else { continue };
++            if !structural(&v[0]) {
++                continue;
++            }
++            let top = p[0].y.max(p[1].y).max(p[2].y);
++            for &ci in list {
++                let b = OBox::of(&city.shells[shells[ci]]);
++                if !(top > b.bottom() + 1. && p.iter().all(|&q| b.holds(q, MARGIN, ABOVE))) {
++                    continue;
++                }
++                tris[ci] += 1;
++                if rt_solid(&v) {
++                    classes[ci][rt_class(m, 3 * t as u32).min(3)] += 1;
++                }
++                let part = v[0].part;
++                if !((3.495..3.535).contains(&part) || part == 1.) {
++                    break;
++                }
++                let nn = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
++                let mid = (p[0] + p[1] + p[2]) / 3.;
++                for (si, s) in seen.iter().enumerate() {
++                    if s.shell == shells[ci]
++                        && nn.y.abs() < 0.7
++                        && Vec2::new(nn.x, nn.z).dot(s.face).abs() > 0.6
++                        && Vec2::new(mid.x - s.q.x, mid.z - s.q.y).length() < 14.
++                        && p.iter().any(|q| q.y < s.street + 20.)
++                        && p.iter().any(|q| q.y > s.street)
++                    {
++                        walls[si] += 1;
++                    }
++                }
++                break;
++            }
++        }
++    }
++    for (si, w) in walls.iter().enumerate() {
++        n[8] += usize::from(*w > 0 && seen[si].px >= MIN_PX);
++    }
++    // Score per shell and view; prefer a BLAS member, then a sole receiver.
++    let mut best: Option<(bool, bool, f32, usize, usize)> = None; // blas, sole, px, shell, view
++    let mut table: Vec<(f32, String)> = vec![];
++    for (ci, &i) in shells.iter().enumerate() {
++        for vi in 0..views.len() {
++            let mine: Vec<usize> =
++                (0..seen.len()).filter(|&s| seen[s].shell == i && seen[s].view == vi && walls[s] > 0).collect();
++            if mine.is_empty() {
++                continue;
++            }
++            let px: f32 = mine.iter().map(|&s| seen[s].px).sum();
++            let sole = mine.iter().any(|&s| seen[s].sole);
++            let blas = classes[ci][..3].iter().sum::<usize>() > 0;
++            table.push((
++                px,
++                format!(
++                    "shell#{i};{};px={px:.0};sole={sole};tris={};classes={:?};lamps={}",
++                    views[vi].name,
++                    tris[ci],
++                    classes[ci],
++                    mine.iter().map(|&s| seen[s].lamp.to_string()).collect::<Vec<_>>().join("+")
++                ),
++            ));
++            let key = (blas, sole, px, i, vi);
++            let better = match best {
++                None => true,
++                Some(b) => (key.0, key.1).cmp(&(b.0, b.1)).then(key.2.total_cmp(&b.2)).then(b.3.cmp(&key.3)).is_gt(),
++            };
++            if better {
++                best = Some(key);
++            }
++        }
++    }
++    let survey = format!(
++        "lamps={};near={};owned={};street-wall={};facing={};on-screen={};clear={};large={};lit-walls={};candidates={}",
++        n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8], table.len()
++    );
++    let Some((_, sole, px, shell, vi)) = best else {
++        return Err(format!("no real building with a visible owned street lamp: {survey}"));
++    };
++    let ci = shells.binary_search(&shell).unwrap_or(0);
++    let mine: Vec<usize> = (0..seen.len())
++        .filter(|&s| seen[s].shell == shell && seen[s].view == vi && walls[s] > 0)
++        .collect();
++    let top = mine.iter().copied().max_by(|&a, &b| seen[a].px.total_cmp(&seen[b].px)).unwrap_or(0);
++    let b = OBox::of(&city.shells[shell]);
++    let (lo, hi) = b.aabb();
++    let pick = LitPick {
++        shell,
++        lamps: (0..owner.len()).filter(|&k| owner[k] == Some(shell)).collect(),
++        seen: mine.iter().map(|&s| seen[s].lamp).collect(),
++        view: views[vi].name,
++        shot: views[vi].shot,
++        face: seen[top].face,
++        lit: Vec3::new(seen[top].q.x, seen[top].street + 3., seen[top].q.y),
++        street: seen[top].street,
++        px,
++        sole,
++        tris: tris[ci],
++        blas_classes: classes[ci],
++        walls: mine.iter().map(|&s| walls[s]).sum(),
++        lo,
++        hi,
++    };
++    table.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
++    let mut lines = vec![survey];
++    lines.extend(table.into_iter().take(12).map(|(_, t)| t));
++    Ok((pick, lines))
++}
++
+ /// LIGHT09: drop or shift members of a cut, keeping the order of the rest.
+ fn edit<T: Copy>(items: &mut Vec<T>, of: &[Option<usize>], cuts: &[Cut], shift: impl Fn(&mut T, Vec3)) {
+     let old = std::mem::take(items);
+@@ -502,9 +1002,16 @@
+ }
+ 
+ impl Revision {
++    #[cfg_attr(not(test), allow(dead_code))] // The scene calls `resolve_with`.
+     pub(crate) fn resolve(&self, city: &Mesh) -> Result<Plan, String> {
++        self.resolve_with(city, &[])
++    }
++    /// L12: `pages` are the decoded district pages (read only). Only
++    /// `Target::Lit` reads them; every other target behaves as before.
++    pub(crate) fn resolve_with(&self, city: &Mesh, pages: &[Mesh]) -> Result<Plan, String> {
+         let mut plan = Plan { id: self.id, ..Default::default() };
+         let mut taken: Vec<OBox> = vec![];
++        let views = &self.views[..];
+         for op in self.ops.iter().cloned() {
+             match op {
+                 Op::Tower { label, near, along, size } => {
+@@ -539,78 +1046,43 @@
+                     plan.towers.push(Placed { label, b, base, height: size.y, lit: true });
+                 }
+                 Op::Swap { label, a, radius } => {
+-                    let ia = plan.claim(city, label, a)?;
+-                    let ba = OBox::of(&city.shells[ia]);
+-                    let lit = matches!(a, Target::Beacon { .. });
+-                    let flat = |o: &OBox| Vec2::new(o.c.x - ba.c.x, o.c.z - ba.c.z).length();
+-                    let mut order: Vec<usize> = (0..city.shells.len())
+-                        .filter(|&j| j != ia && !plan.cuts.iter().any(|c| c.index == j))
+-                        .filter(|&j| {
+-                            let o = OBox::of(&city.shells[j]);
+-                            let r = o.radius() / ba.radius();
+-                            let d = flat(&o);
+-                            (0.75..=1.33).contains(&r) && d >= ba.radius() + o.radius() + 10. && d <= radius
+-                        })
+-                        .collect();
+-                    order.sort_by(|&x, &y| {
+-                        flat(&OBox::of(&city.shells[x]))
+-                            .total_cmp(&flat(&OBox::of(&city.shells[y])))
+-                            .then(x.cmp(&y))
+-                    });
+-                    let found = order.into_iter().find_map(|j| {
+-                        let bb = OBox::of(&city.shells[j]);
+-                        // A partner must not carry a beacon of its own.
+-                        if city.lights.iter().any(|l| bb.owns_light(beacon_at(l))) {
+-                            return None;
+-                        }
+-                        let d = Vec3::new(bb.c.x - ba.c.x, 0., bb.c.z - ba.c.z);
+-                        let (to_b, to_a) = (ba.shifted(d), bb.shifted(-d));
+-                        if taken.iter().any(|t| t.overlaps(&to_b, 1.) || t.overlaps(&to_a, 1.)) {
+-                            return None;
+-                        }
+-                        let lo_b = fits(city, &to_b, &[ia, j])?;
+-                        let lo_a = fits(city, &to_a, &[ia, j])?;
+-                        Some((j, bb, Vec3::new(d.x, lo_b - lowest(&ba), d.z), Vec3::new(-d.x, lo_a - lowest(&bb), -d.z)))
+-                    });
+-                    let (j, bb, by_a, by_b) =
+-                        found.ok_or_else(|| format!("{label}: no exchange partner within {radius} m of shell {ia}"))?;
+-                    for b in [ba, bb, ba.shifted(by_a), bb.shifted(by_b)] {
+-                        taken.push(b);
+-                    }
+-                    let mut first = Cut::new(label, ia, ba, Some(by_a));
+-                    first.lit = lit;
+-                    first.need_beacon = lit;
+-                    let mut second = Cut::new(label, j, bb, Some(by_b));
+-                    second.lit = lit;
+-                    plan.picks.push((label, ia));
+-                    plan.picks.push((label, j));
+-                    plan.cuts.push(first);
+-                    plan.cuts.push(second);
++                    plan.swap(city, pages, views, &mut taken, label, a, radius, None)?;
+                 }
+-                Op::BeaconsOnly { label, target } | Op::LampsOnly { label, target } => {
+-                    let index = plan.claim(city, label, target)?;
++                Op::SwapOr { label, a, radius, fallback } => {
++                    plan.swap(city, pages, views, &mut taken, label, a, radius, Some(fallback))?;
++                }
++                Op::BeaconsOnly { label, target } | Op::LampsOnly { label, target } | Op::Relight { label, target } => {
++                    let index = plan.take(city, pages, views, label, target)?;
+                     if plan.lights_only.iter().any(|e| e.index == index) {
+                         return Err(format!("{label}: shell {index} already has a light edit"));
+                     }
+                     let beacons = matches!(op, Op::BeaconsOnly { .. });
++                    let relight = matches!(op, Op::Relight { .. });
++                    let lit = matches!(target, Target::Lit { .. });
++                    if relight && !lit {
++                        return Err(format!("{label}: relight needs a Lit target"));
++                    }
+                     plan.picks.push((label, index));
+                     let b = OBox::of(&city.shells[index]);
+-                    plan.lights_only.push(LightEdit { label, index, b, beacons, hits: 0 });
++                    let owned = (lit && !beacons).then(|| plan.lit.as_ref().map(|p| p.lamps.clone()).unwrap_or_default());
++                    let relight = if relight { plan.relight_lamps(&b) } else { vec![] };
++                    plan.lights_only.push(LightEdit { label, index, b, beacons, hits: 0, owned, relight });
+                 }
+                 Op::Remove { label, target } => {
+-                    let index = plan.claim(city, label, target)?;
++                    let index = plan.take(city, pages, views, label, target)?;
+                     let b = OBox::of(&city.shells[index]);
+                     taken.push(b);
+                     let mut cut = Cut::new(label, index, b, None);
+-                    cut.lit = matches!(target, Target::Beacon { .. });
+-                    cut.need_beacon = cut.lit;
+-                    if cut.lit {
+-                        plan.picks.push((label, index));
+-                    }
++                    plan.mark(&mut cut, target);
+                     plan.cuts.push(cut);
+                 }
+                 Op::Move { label, target, along } => {
+-                    let index = plan.claim(city, label, target)?;
++                    let index = plan.take(city, pages, views, label, target)?;
++                    // L12: a zero axis on a Lit target slides along the lit wall.
++                    let along = match (&plan.lit, along == Vec3::ZERO) {
++                        (Some(p), true) if matches!(target, Target::Lit { .. }) => Vec3::new(-p.face.y, 0., p.face.x),
++                        _ => along,
++                    };
+                     let b = OBox::of(&city.shells[index]);
+                     let mut avoid = taken.clone();
+                     avoid.push(b);
+@@ -622,11 +1094,7 @@
+                     taken.push(b);
+                     taken.push(b.shifted(by));
+                     let mut cut = Cut::new(label, index, b, Some(by));
+-                    cut.lit = matches!(target, Target::Beacon { .. });
+-                    cut.need_beacon = cut.lit;
+-                    if cut.lit {
+-                        plan.picks.push((label, index));
+-                    }
++                    plan.mark(&mut cut, target);
+                     plan.cuts.push(cut);
+                 }
+             }
+@@ -647,6 +1115,7 @@
+             lit: false,
+             need_beacon: false,
+             beacons: 0,
++            own_lamps: None,
+         }
+     }
+ }
+@@ -657,6 +1126,233 @@
+             return Err(format!("{label}: shell {index} is already edited in this revision"));
+         }
+         Ok(index)
++    }
++    /// L12: `claim`, with `Target::Lit` resolved once per revision.
++    fn take(&mut self, city: &Mesh, pages: &[Mesh], views: &[LitView], label: &str, target: Target) -> Result<usize, String> {
++        let Target::Lit { radius } = target else {
++            return self.claim(city, label, target);
++        };
++        if self.lit.is_none() {
++            // Strict frontage first; the wide tier only when nothing is seen.
++            let mut proof = vec![];
++            let mut found = None;
++            for gap in [OWN_GAP, OWN_GAP_WIDE] {
++                let owner = frontage_owners(city, gap);
++                match survey_lit(city, pages, views, radius, &owner) {
++                    Ok(r) => {
++                        found = Some((gap, owner, r));
++                        break;
++                    }
++                    Err(e) => proof.push(format!("gap {gap} m: {e}")),
++                }
++            }
++            let Some((gap, owner, (pick, lines))) = found else {
++                return Err(format!("{label}: {}", proof.join(" | ")));
++            };
++            self.owner = owner;
++            for p in proof {
++                self.lit_lines.push(format!("{},lit-survey,{label},{},-,-,-,-,-,-,-", self.id, p.replace(',', ";")));
++            }
++            self.lit_lines.push(format!("{},lit-ownership,{label},frontage gap<={gap}m clear>={OWN_CLEAR}m,-,-,-,-,-,-,-", self.id));
++            for line in lines {
++                self.lit_lines.push(format!("{},lit-survey,{label},{},-,-,-,-,-,-,-", self.id, line.replace(',', ";")));
++            }
++            self.lit_lines.push(format!(
++                "{},lit-pick,{label},shell#{} view={} shot={},{},{},-,-,{},px={:.0} sole={},lamps={} seen={} walls={} classes={:?}",
++                self.id,
++                pick.shell,
++                pick.view,
++                pick.shot,
++                v3(pick.lo),
++                v3(pick.hi),
++                pick.tris,
++                pick.px,
++                pick.sole,
++                pick.lamps.iter().map(|k| k.to_string()).collect::<Vec<_>>().join("+"),
++                pick.seen.iter().map(|k| k.to_string()).collect::<Vec<_>>().join("+"),
++                pick.walls,
++                pick.blas_classes
++            ));
++            self.lit = Some(pick);
++        }
++        let index = self.lit.as_ref().map_or(usize::MAX, |p| p.shell);
++        if self.cuts.iter().any(|c| c.index == index) {
++            return Err(format!("{label}: shell {index} is already edited in this revision"));
++        }
++        Ok(index)
++    }
++    /// LIGHT09 beacon cuts keep their rule; L12 lit cuts own frontage lamps.
++    fn mark(&mut self, cut: &mut Cut, target: Target) {
++        match target {
++            Target::Beacon { .. } => {
++                cut.lit = true;
++                cut.need_beacon = true;
++            }
++            Target::Lit { .. } => {
++                cut.lit = true;
++                cut.own_lamps = Some(self.owned_by(cut.index));
++            }
++            _ => return,
++        }
++        self.picks.push((cut.label, cut.index));
++    }
++    /// L12: frontage lamps of shell `i` (empty before any `Lit` survey).
++    fn owned_by(&self, i: usize) -> Vec<usize> {
++        (0..self.owner.len()).filter(|&k| self.owner[k] == Some(i)).collect()
++    }
++    /// L12: two new 6 m lamps, 5 m in front of the lit wall, ±10 m from its
++    /// centre (one centred lamp on a short wall), at the old street level.
++    fn relight_lamps(&self, b: &OBox) -> Vec<Vec4> {
++        let Some(p) = &self.lit else { return vec![] };
++        let along = Vec2::new(-p.face.y, p.face.x);
++        let depth = if p.face.dot(b.a).abs() > 0.5 { b.e.x } else { b.e.z };
++        let centre = Vec2::new(b.c.x, b.c.z) + p.face * (depth + 5.);
++        let off = (b.half_wall(p.face) - 3.).min(10.);
++        let spots: Vec<f32> = if off < 2. { vec![0.] } else { vec![-off, off] };
++        spots
++            .into_iter()
++            .map(|s| {
++                let q = centre + along * s;
++                Vec4::new(q.x, p.street + 6., q.y, p.street)
++            })
++            .collect()
++    }
++    /// LIGHT09 `Swap` (no proof, same error) and L12 `SwapOr` (proof lines,
++    /// optional chain substitute). Lit cuts carry their frontage lamps.
++    #[allow(clippy::too_many_arguments)]
++    fn swap(
++        &mut self,
++        city: &Mesh,
++        pages: &[Mesh],
++        views: &[LitView],
++        taken: &mut Vec<OBox>,
++        label: &'static str,
++        a: Target,
++        radius: f32,
++        proof: Option<bool>,
++    ) -> Result<(), String> {
++        let ia = self.take(city, pages, views, label, a)?;
++        let ba = OBox::of(&city.shells[ia]);
++        let beacon_rule = matches!(a, Target::Beacon { .. });
++        let lit = beacon_rule || matches!(a, Target::Lit { .. });
++        let flat = |o: &OBox| Vec2::new(o.c.x - ba.c.x, o.c.z - ba.c.z).length();
++        // shells, not edited, footprint ratio, distance band, beacon-free,
++        // sites untaken, `a` fits at the partner, partner fits at `a`.
++        let mut n = [0usize; 8];
++        let mut why: Vec<(f32, usize, String)> = vec![];
++        let mut order: Vec<usize> = vec![];
++        for j in 0..city.shells.len() {
++            n[0] += 1;
++            if j == ia || self.cuts.iter().any(|c| c.index == j) {
++                continue;
++            }
++            n[1] += 1;
++            let o = OBox::of(&city.shells[j]);
++            let (r, d) = (o.radius() / ba.radius(), flat(&o));
++            if !(0.75..=1.33).contains(&r) {
++                if d <= radius.min(250.) {
++                    why.push((d, j, format!("footprint-ratio {r:.2}")));
++                }
++                continue;
++            }
++            n[2] += 1;
++            if d < ba.radius() + o.radius() + 10. || d > radius {
++                if d <= radius {
++                    why.push((d, j, format!("too-close {d:.0}m")));
++                }
++                continue;
++            }
++            n[3] += 1;
++            order.push(j);
++        }
++        order.sort_by(|&x, &y| {
++            flat(&OBox::of(&city.shells[x]))
++                .total_cmp(&flat(&OBox::of(&city.shells[y])))
++                .then(x.cmp(&y))
++        });
++        let mut found: Option<(usize, OBox, Vec3, Vec3)> = None;
++        let mut chain: Option<(usize, OBox, Vec3)> = None;
++        for &j in &order {
++            let bb = OBox::of(&city.shells[j]);
++            let d = flat(&bb);
++            // A beacon partner must not carry a beacon of its own (LIGHT09).
++            if beacon_rule && city.lights.iter().any(|l| bb.owns_light(beacon_at(l))) {
++                why.push((d, j, "owns-beacon".into()));
++                continue;
++            }
++            n[4] += 1;
++            let dv = Vec3::new(bb.c.x - ba.c.x, 0., bb.c.z - ba.c.z);
++            let (to_b, to_a) = (ba.shifted(dv), bb.shifted(-dv));
++            if taken.iter().any(|t| t.overlaps(&to_b, 1.) || t.overlaps(&to_a, 1.)) {
++                why.push((d, j, "site-taken".into()));
++                continue;
++            }
++            n[5] += 1;
++            let there = fits_why(city, &to_b, &[ia, j]);
++            let here = fits_why(city, &to_a, &[ia, j]);
++            n[6] += usize::from(there.is_ok());
++            n[7] += usize::from(here.is_ok());
++            if let (Ok(lo_b), Ok(lo_a)) = (&there, &here) {
++                found = Some((j, bb, Vec3::new(dv.x, lo_b - lowest(&ba), dv.z), Vec3::new(-dv.x, lo_a - lowest(&bb), -dv.z)));
++                break;
++            }
++            if let (None, Ok(lo_a)) = (&chain, &here) {
++                chain = Some((j, bb, Vec3::new(-dv.x, lo_a - lowest(&bb), -dv.z)));
++            }
++            let text = |r: &Result<f32, String>| r.as_ref().map_or_else(|e| e.clone(), |_| "ok".to_string());
++            why.push((d, j, format!("a-at-partner:{} partner-at-a:{}", text(&there), text(&here))));
++        }
++        why.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
++        let summary = format!(
++            "shells={} other={} ratio={} band={} beacon-free={} untaken={} a-fits-there={} partner-fits-here={}",
++            n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7]
++        );
++        if proof.is_some() {
++            self.lit_lines.push(format!("{},swap-proof,{label},shell#{ia},-,-,-,-,-,{summary},radius={radius}", self.id));
++            for (d, j, w) in why.iter().take(10) {
++                self.lit_lines.push(format!("{},swap-reject,{label},shell#{j},-,-,-,-,{d:.0}m,{},-", self.id, w.replace(',', ";")));
++            }
++        }
++        let own = |plan: &Plan, i: usize| if matches!(a, Target::Lit { .. }) { Some(plan.owned_by(i)) } else { None };
++        let (j, bb, by_a, by_b) = match (found, chain, proof) {
++            (Some(f), _, _) => f,
++            (None, Some((j, bb, by_b)), Some(true)) => {
++                // Chain substitute: `a` to the first free dry site (searched
++                // towards the partner), the partner onto `a`'s old site.
++                let mut avoid = taken.clone();
++                avoid.extend([ba, bb, bb.shifted(by_b)]);
++                let along = Vec3::new(bb.c.x - ba.c.x, 0., bb.c.z - ba.c.z);
++                let step = 2. * ba.radius() + 16.;
++                let (dest, lo) = search(city, &avoid, ba, along, step, Some(ia), true).ok_or_else(|| {
++                    format!("{label}: no exchange partner and no free site for shell {ia} within the search: {summary}")
++                })?;
++                self.substitute = Some("chain");
++                self.lit_lines.push(format!(
++                    "{},swap-substitute,{label},chain shell#{ia}->free site; shell#{j}->site of #{ia},-,-,-,-,-,{summary},-",
++                    self.id
++                ));
++                (j, bb, Vec3::new(dest.c.x - ba.c.x, lo - lowest(&ba), dest.c.z - ba.c.z), by_b)
++            }
++            _ => {
++                let extra = if proof.is_some() { format!(": {summary}") } else { String::new() };
++                return Err(format!("{label}: no exchange partner within {radius} m of shell {ia}{extra}"));
++            }
++        };
++        for b in [ba, bb, ba.shifted(by_a), bb.shifted(by_b)] {
++            taken.push(b);
++        }
++        let mut first = Cut::new(label, ia, ba, Some(by_a));
++        first.lit = lit;
++        first.need_beacon = beacon_rule;
++        first.own_lamps = own(self, ia);
++        let mut second = Cut::new(label, j, bb, Some(by_b));
++        second.lit = lit;
++        second.own_lamps = own(self, j);
++        self.picks.push((label, ia));
++        self.picks.push((label, j));
++        self.cuts.push(first);
++        self.cuts.push(second);
++        Ok(())
+     }
+     fn hit(&self, v: &[Vertex; 3]) -> Option<usize> {
+         if !structural(&v[0]) {
+@@ -689,6 +1385,12 @@
+             };
+             keep[t] = false;
+             any = true;
++            // L12: the trace builder would have held this face here.
++            if rt_solid(&v) {
++                let class = rt_class(&m, 3 * t as u32);
++                let p = v.map(|x| Vec3::from(x.p));
++                self.census(census_cell(p[0], p[1], p[2]), class, &v[0], -1);
++            }
+             let c = &mut self.cuts[ci];
+             c.removed += 1;
+             for q in v {
+@@ -720,8 +1422,28 @@
+         let first = |p: Vec3, light: bool| cuts.iter().position(|c| c.b.holds(p, MARGIN, band(c, light)));
+         let shell_of: Vec<Option<usize>> = city.shells.iter().map(|s| first(s.center, false)).collect();
+         let screen_of: Vec<Option<usize>> = city.screens.iter().map(|s| first(s.center, false)).collect();
+-        let lamp_of: Vec<Option<usize>> = city.lamps.iter().map(|l| first(l.truncate(), true)).collect();
++        // L12: a lit cut also owns its frontage lamps; the positional rule
++        // still applies to every cut (identical to LIGHT09/DYN without them).
++        let lamp_of: Vec<Option<usize>> = city
++            .lamps
++            .iter()
++            .enumerate()
++            .map(|(k, l)| {
++                cuts.iter()
++                    .position(|c| c.own_lamps.as_ref().is_some_and(|v| v.contains(&k)))
++                    .or_else(|| first(l.truncate(), true))
++            })
++            .collect();
+         let light_of: Vec<Option<usize>> = city.lights.iter().map(|l| first(beacon_at(l), true)).collect();
++        // L12: owned-lamp light edits, decided on the unedited lamp list.
++        let lamp_edit: Vec<Option<usize>> = (0..city.lamps.len())
++            .map(|k| {
++                if lamp_of[k].is_some() {
++                    return None;
++                }
++                self.lights_only.iter().position(|e| e.owned.as_ref().is_some_and(|v| v.contains(&k)))
++            })
++            .collect();
+         for (ci, c) in cuts.iter_mut().enumerate() {
+             let n = |of: &[Option<usize>]| of.iter().filter(|o| **o == Some(ci)).count();
+             let (shells, lamps, lights) = (n(&shell_of) + n(&screen_of), n(&lamp_of), n(&light_of));
+@@ -801,7 +1523,34 @@
+         }
+         edit(&mut city.shells, &shell_of, &cuts, |s, by| s.center += by);
+         edit(&mut city.screens, &screen_of, &cuts, |s, by| s.center += by);
+-        edit(&mut city.lamps, &lamp_of, &cuts, |l, by| *l += by.extend(by.y));
++        if lamp_edit.iter().all(Option::is_none) {
++            edit(&mut city.lamps, &lamp_of, &cuts, |l, by| *l += by.extend(by.y));
++        } else {
++            // Same as `edit`, plus the owned-lamp light edits in one pass.
++            let old = std::mem::take(&mut city.lamps);
++            for (k, mut l) in old.into_iter().enumerate() {
++                if let Some(ci) = lamp_of[k] {
++                    if let Some(by) = cuts[ci].by {
++                        l += by.extend(by.y);
++                        city.lamps.push(l);
++                    }
++                    continue;
++                }
++                if let Some(ei) = lamp_edit[k] {
++                    let e = &mut self.lights_only[ei];
++                    e.hits += 1;
++                    let p = l.truncate();
++                    self.count.lamps_removed += 1;
++                    self.lamps_old.push(p);
++                    self.light_lines.push(format!(
++                        "{},lamp,{},shell#{} lamp#{k} owned street={:.1},{},-,-,-,-,-,-",
++                        self.id, e.label, e.index, l.w, v3(p)
++                    ));
++                    continue;
++                }
++                city.lamps.push(l);
++            }
++        }
+         edit(&mut city.lights, &light_of, &cuts, |l, by| {
+             let q = beacon_at(l) + by;
+             [l[0], l[1], l[2]] = q.to_array();
+@@ -809,6 +1558,20 @@
+         self.cuts = cuts;
+         let mut edits = std::mem::take(&mut self.lights_only);
+         for e in &mut edits {
++            if e.owned.is_some() {
++                // L12: owned lamps were removed above; install the new ones.
++                for (j, l) in e.relight.iter().enumerate() {
++                    let p = l.truncate();
++                    self.light_lines.push(format!(
++                        "{},lamp,{},shell#{} relight#{j} lamp#{} street={:.1},-,-,{},-,-,-,-",
++                        self.id, e.label, e.index, city.lamps.len(), l.w, v3(p)
++                    ));
++                    city.lamps.push(*l);
++                    self.lamps_new.push(p);
++                    self.count.lamps_added += 1;
++                }
++                continue;
++            }
+             if e.beacons {
+                 let mut keep = Vec::with_capacity(city.lights.len());
+                 for (k, l) in city.lights.iter().enumerate() {
+@@ -899,8 +1662,24 @@
+             out.push(moved_page(std::mem::take(&mut self.moved)));
+         }
+         self.added = out.iter().map(|m| m.indices.len() / 3).sum();
++        // L12: what the trace builder will hold from the new pages.
++        for m in &out {
++            for (t, tri) in m.indices.chunks_exact(3).enumerate() {
++                let Some(v) = corners(m, tri) else { continue };
++                if !structural(&v[0]) || !rt_solid(&v) {
++                    continue;
++                }
++                let p = v.map(|x| Vec3::from(x.p));
++                self.census(census_cell(p[0], p[1], p[2]), rt_class(m, 3 * t as u32), &v[0], 1);
++            }
++        }
+         out
+     }
++    /// L12: one expected census entry, with both tier rules.
++    fn census(&mut self, cell: u32, class: usize, v: &Vertex, delta: i64) {
++        let key = (cell, class.min(255) as u8, rt_tier_low(class, v).min(255) as u8);
++        *self.blas.entry(key).or_insert(0) += delta;
++    }
+     pub(crate) fn finish(self) -> Result<Ledger, String> {
+         let mut lines = vec![];
+         let mut boxes = vec![];
+@@ -959,12 +1738,18 @@
+             ));
+         }
+         for e in &self.lights_only {
+-            if e.hits == 0 {
++            if e.hits == 0 && e.owned.is_some() {
++                return Err(format!("{}: shell {} has no owned street lamp to edit", e.label, e.index));
++            }
++            if e.hits == 0 && e.owned.is_none() {
+                 return Err(format!("{}: shell {} has no {} to edit", e.label, e.index, if e.beacons { "beacon" } else { "street lamp in reach" }));
+             }
+         }
+         lines.extend(self.notes);
+         lines.extend(self.light_lines);
++        lines.extend(self.lit_lines);
++        let blas: Vec<(u32, u8, u8, i64)> =
++            self.blas.iter().filter(|(_, d)| **d != 0).map(|(&(c, hi, lo), &d)| (c, hi, lo, d)).collect();
+         for line in &lines {
+             eprintln!("DYN ledger {line}");
+         }
+@@ -987,6 +1772,9 @@
+             beacons_new: self.beacons_new,
+             lamps_old: self.lamps_old,
+             lamps_new: self.lamps_new,
++            lit: self.lit,
++            blas,
++            substitute: self.substitute,
+         })
+     }
+ }
+@@ -1012,6 +1800,7 @@
+         let (mut city, page) = two_buildings();
+         let rev = Revision {
+             id: 7,
++            views: vec![],
+             ops: vec![Op::Remove { label: "t", target: Target::Nearest { near: Vec3::ZERO } }],
+         };
+         let mut plan = rev.resolve(&city).unwrap();
+@@ -1039,12 +1828,14 @@
+         let (city, _) = two_buildings();
+         let rev = Revision {
+             id: 8,
++            views: vec![],
+             ops: vec![Op::Remove { label: "t", target: Target::Nearest { near: Vec3::ZERO } }],
+         };
+         let plan = rev.resolve(&city).unwrap();
+         assert!(plan.finish().is_err());
+         let none = Revision {
+             id: 9,
++            views: vec![],
+             ops: vec![Op::Remove {
+                 label: "x",
+                 target: Target::Tallest { near: Vec3::ZERO, radius: 1., min_height: 1.0e4 },
+@@ -1116,6 +1907,7 @@
+         let (mut city, page) = lit_city();
+         let rev = Revision {
+             id: 21,
++            views: vec![],
+             ops: vec![Op::Remove { label: "lit", target: Target::Beacon { near: Vec3::ZERO, radius: 50. } }],
+         };
+         let mut plan = rev.resolve(&city).unwrap();
+@@ -1129,7 +1921,7 @@
+         assert_eq!(l.beacons_old.len(), 2);
+         // The DYN plain remove keeps the 12 m band: the mast beacon stays.
+         let (mut city, page) = lit_city();
+-        let rev = Revision { id: 22, ops: vec![Op::Remove { label: "p", target: Target::Nearest { near: Vec3::ZERO } }] };
++        let rev = Revision { id: 22, views: vec![], ops: vec![Op::Remove { label: "p", target: Target::Nearest { near: Vec3::ZERO } }] };
+         let mut plan = rev.resolve(&city).unwrap();
+         let _ = plan.page(page);
+         plan.base(&mut city);
+@@ -1169,6 +1961,7 @@
+         let (mut city, page) = lit_city();
+         let rev = Revision {
+             id: 24,
++            views: vec![],
+             ops: vec![Op::BeaconsOnly { label: "b", target: Target::Beacon { near: Vec3::ZERO, radius: 50. } }],
+         };
+         let mut plan = rev.resolve(&city).unwrap();
+@@ -1181,6 +1974,7 @@
+         let (mut city, _) = lit_city();
+         let rev = Revision {
+             id: 25,
++            views: vec![],
+             ops: vec![Op::LampsOnly { label: "l", target: Target::Nearest { near: Vec3::ZERO } }],
+         };
+         let mut plan = rev.resolve(&city).unwrap();
+@@ -1214,4 +2008,146 @@
+         assert!(city.lights.iter().all(|b| b[1] > 150. && OBox::of(&city.shells[0]).owns_light(beacon_at(b))));
+         assert!(city.lamps.iter().all(|v| (3.5..7.).contains(&(v.y - v.w))));
+     }
++
++    // L12 · CPU-only checks. The synthetic buildings stand on the real map
++    // at the old-town street of shell #2210 (about 22 m), because the sight
++    // line, `dry` and slope checks read the real terrain.
++    fn l12_city(partner: f32) -> (Mesh, Mesh, LitView, f32) {
++        let base = Vec2::new(2381., -3666.);
++        let street = ground(base);
++        let mut city = Mesh::default();
++        let mut page = Mesh::default();
++        for (dx, w) in [(0f32, 20f32), (100., partner)] {
++            let c = Vec3::new(base.x + dx, street - 2., base.y);
++            page.block(c, Vec3::new(w, 40., w), [0.5, 0.5, 0.5, 1.], 3.5);
++            city.reflector(c + Vec3::Y * 20., Vec3::new(w, 40., w), Vec3::X, [0.5, 0.5, 0.5, 1.]);
++        }
++        page.cluster(0);
++        page.casters = 0..page.indices.len() as u32;
++        // Lamp 0: 6 m in front of building 0's +z wall (owned, sole).
++        // Lamp 1: 64 m from both buildings (no owner).
++        city.lamps.push(Vec4::new(base.x, street + 6., base.y + 16., street));
++        city.lamps.push(Vec4::new(base.x + 50., street + 6., base.y + 60., street));
++        // Camera 80 m out on +z, 30 m up; the chase aircraft (origin) sits
++        // 25 m below the eye, off the sight line.
++        let target = Vec3::new(base.x, street + 6., base.y + 10.);
++        let eye = Vec3::new(base.x + 10., street + 30., base.y + 80.);
++        let origin = eye - Vec3::new(0., 25., 0.);
++        let size = Vec2::new(1536., 1081.);
++        let vp = Mat4::perspective_infinite_reverse_rh(FOV_Y.to_radians(), size.x / size.y, 0.55)
++            * Mat4::look_at_rh(eye - origin, target - origin, Vec3::Y);
++        (city, page, LitView { name: "test-night", shot: 2, eye, origin, vp, size }, street)
++    }
++    fn l12_rev(id: u64, op: Op, view: LitView) -> Revision {
++        Revision { id, ops: vec![op], views: vec![view] }
++    }
++    const LIT: Target = Target::Lit { radius: 2000. };
++
++    #[test]
++    fn l12_frontage_owner_needs_a_clear_margin() {
++        let (city, ..) = l12_city(20.);
++        assert_eq!(frontage_owners(&city, OWN_GAP), vec![Some(0), None]);
++        assert_eq!(frontage_owners(&city, OWN_GAP_WIDE), vec![Some(0), None]);
++        let (mut crowded, ..) = l12_city(20.);
++        // A second shell 6 m from the lamp makes the owner ambiguous.
++        crowded.reflector(Vec3::new(2381. + 14., 40., -3666. + 22.), Vec3::new(4., 40., 4.), Vec3::X, [0.5; 4]);
++        assert_eq!(frontage_owners(&crowded, OWN_GAP)[0], None);
++    }
++
++    #[test]
++    fn l12_lit_target_and_lamps_only() {
++        let (mut city, page, view, _) = l12_city(20.);
++        let rev = l12_rev(40, Op::LampsOnly { label: "off", target: LIT }, view);
++        let mut plan = rev.resolve_with(&city, std::slice::from_ref(&page)).unwrap();
++        let n = page.indices.len();
++        assert_eq!(plan.page(page).indices.len(), n);
++        plan.base(&mut city);
++        assert!(plan.extra().is_empty());
++        let l = plan.finish().unwrap();
++        let pick = l.lit.clone().unwrap();
++        assert_eq!((pick.shell, pick.lamps.clone(), pick.seen.clone(), pick.sole), (0, vec![0], vec![0], true));
++        assert!(pick.walls > 0 && pick.px > MIN_PX && pick.blas_classes[0] == 10);
++        assert_eq!((l.lights.lamps_removed, l.lights.lamps_added, city.lamps.len()), (1, 0, 1));
++        assert!(l.blas.is_empty());
++        assert!(l.lines.iter().any(|x| x.contains(",lit-pick,off,shell#0 view=test-night shot=2")));
++        // Without views the same revision is an error, not a silent pick.
++        let (city, page, ..) = l12_city(20.);
++        let bad = Revision { id: 41, ops: vec![Op::LampsOnly { label: "off", target: LIT }], views: vec![] };
++        assert!(bad.resolve_with(&city, &[page]).is_err());
++    }
++
++    #[test]
++    fn l12_relight_replaces_owned_lamps_in_front_of_the_lit_wall() {
++        let (mut city, page, view, street) = l12_city(20.);
++        let rev = l12_rev(42, Op::Relight { label: "re", target: LIT }, view);
++        let mut plan = rev.resolve_with(&city, std::slice::from_ref(&page)).unwrap();
++        let _ = plan.page(page);
++        plan.base(&mut city);
++        let l = plan.finish().unwrap();
++        assert_eq!((l.lights.lamps_removed, l.lights.lamps_added, city.lamps.len()), (1, 2, 3));
++        for v in &city.lamps[1..] {
++            assert!((v.z - (-3666. + 15.)).abs() < 0.01 && (v.x - 2381.).abs() > 6.9 && v.w == street && v.y == street + 6.);
++        }
++        assert_eq!(l.lamps_old.len(), 1);
++        assert_eq!(l.lamps_new.len(), 2);
++    }
++
++    #[test]
++    fn l12_lit_remove_retires_faces_lamp_and_census() {
++        let (mut city, page, view, _) = l12_city(20.);
++        let rev = l12_rev(43, Op::Remove { label: "rm", target: LIT }, view);
++        let mut plan = rev.resolve_with(&city, std::slice::from_ref(&page)).unwrap();
++        let page = plan.page(page);
++        assert_eq!(page.indices.len(), 30);
++        plan.base(&mut city);
++        let l = plan.finish().unwrap();
++        assert_eq!((l.lights.lamps_removed, city.lamps.len(), city.shells.len()), (1, 1, 1));
++        assert_eq!(l.blas.iter().map(|e| e.3).sum::<i64>(), -10);
++        assert!(l.blas.iter().all(|e| e.1 == 0 && e.2 == 0));
++    }
++
++    #[test]
++    fn l12_swap_carries_owned_lamps_and_keeps_census_total() {
++        let (mut city, page, view, _) = l12_city(20.);
++        let rev = l12_rev(44, Op::SwapOr { label: "sw", a: LIT, radius: 700., fallback: true }, view);
++        let mut plan = rev.resolve_with(&city, std::slice::from_ref(&page)).unwrap();
++        let _ = plan.page(page);
++        plan.base(&mut city);
++        assert_eq!(plan.extra().len(), 1);
++        let l = plan.finish().unwrap();
++        assert_eq!(l.substitute, None);
++        assert_eq!(l.lights.lamps_moved, 1);
++        assert_eq!(l.blas.iter().map(|e| e.3).sum::<i64>(), 0);
++        assert!(l.lines.iter().any(|x| x.contains(",swap-proof,sw,shell#0,")));
++        let xs: Vec<f32> = city.shells.iter().map(|s| s.center.x - 2381.).collect();
++        assert!((xs[0] - 100.).abs() < 0.01 && xs[1].abs() < 0.01, "{xs:?}");
++        assert!((city.lamps.iter().filter(|v| (v.x - 2481.).abs() < 0.01).count()) == 1);
++    }
++
++    #[test]
++    fn l12_failed_swap_has_proof_and_chain_substitute() {
++        // Partner 16 m wide; a thin blocker 1.5 m east of it lets the
++        // partner stand there but not the 20 m building.
++        let blocked = || {
++            let (mut city, page, view, street) = l12_city(16.);
++            city.reflector(Vec3::new(2381. + 100. + 8. + 1.5 + 2., street + 18., -3666.), Vec3::new(4., 40., 20.), Vec3::X, [0.5; 4]);
++            (city, page, view)
++        };
++        let (city, page, view) = blocked();
++        let strict = l12_rev(45, Op::SwapOr { label: "sw", a: LIT, radius: 700., fallback: false }, view);
++        let err = strict.resolve_with(&city, &[page]).err().unwrap();
++        assert!(err.contains("no exchange partner") && err.contains("a-fits-there=0") && err.contains("partner-fits-here=1"), "{err}");
++        let (mut city, page, view) = blocked();
++        let rev = l12_rev(46, Op::SwapOr { label: "sw", a: LIT, radius: 700., fallback: true }, view);
++        let mut plan = rev.resolve_with(&city, std::slice::from_ref(&page)).unwrap();
++        let _ = plan.page(page);
++        plan.base(&mut city);
++        let l = plan.finish().unwrap();
++        assert_eq!(l.substitute, Some("chain"));
++        assert!(l.lines.iter().any(|x| x.contains(",swap-substitute,sw,chain shell#0->free site; shell#1->site of #0")));
++        assert!((city.shells[1].center.x - 2381.).abs() < 0.01, "partner on the old site");
++        let c0 = city.shells[0].center;
++        assert!(Vec2::new(c0.x - 2381., c0.z + 3666.).length() > 30., "building 0 moved away");
++        assert_eq!(l.lights.lamps_moved, 1);
++    }
+ }
+--- dynextraLights09/graphics/src/apple/dyn_world.rs
++++ dynextraLights12/graphics/src/apple/dyn_world.rs
+@@ -11,7 +11,7 @@
+     super::{render::Gate, route::nora},
+     Scene,
+ };
+-use crate::world::revision::{Op, Revision, Target};
++use crate::world::revision::{LitView, Op, Revision, Target};
+ use glam::Vec3;
+ use std::{
+     sync::mpsc,
+@@ -120,7 +120,7 @@
+             target: Target::Tallest { near: dome, radius: 1., min_height: 1.0e4 },
+         }],
+     };
+-    Revision { id, ops }
++    Revision { id, ops, views: vec![] }
+ }
+ 
+ /// LIGHT09 · lit revisions. A separate enum keeps `Case`, the DYN test and
+@@ -207,7 +207,55 @@
+         LitCase::BeaconsOnly => vec![Op::BeaconsOnly { label: "LIGHT-B1 dome", target: dome_pick() }],
+         LitCase::LampsOnly => vec![Op::LampsOnly { label: "LIGHT-L1 dome", target: dome_pick() }],
+     };
+-    Revision { id, ops }
++    Revision { id, ops, views: vec![] }
++}
++
++/// L12 · owned street lamps on one real building. Separate from `Case` and
++/// `LitCase`; the same case and views always resolve to the same edit. The
++/// views are the exact night shot cameras of the offscreen test; they only
++/// choose the test building and never cull anything.
++#[cfg_attr(not(test), allow(dead_code))]
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(in crate::apple) enum LampCase {
++    Off,
++    Relight,
++    Remove,
++    Move,
++    Swap,
++}
++#[cfg_attr(not(test), allow(dead_code))]
++impl LampCase {
++    pub(in crate::apple) const ALL: [Self; 5] = [Self::Off, Self::Relight, Self::Remove, Self::Move, Self::Swap];
++    pub(in crate::apple) fn parse(s: &str) -> Option<Self> {
++        Self::ALL.into_iter().find(|c| c.name() == s)
++    }
++    pub(in crate::apple) fn name(self) -> &'static str {
++        match self {
++            Self::Off => "lamp-off",
++            Self::Relight => "lamp-relight",
++            Self::Remove => "lamp-remove",
++            Self::Move => "lamp-move",
++            Self::Swap => "lamp-swap",
++        }
++    }
++}
++/// L12: owned lamps within this distance of a view's eye are candidates.
++#[cfg_attr(not(test), allow(dead_code))]
++pub(in crate::apple) const LAMP_RADIUS: f32 = 1500.;
++
++/// L12: one revision per case. `Move` with a zero axis slides the building
++/// along its lit wall; `Swap` records its proof and falls back to a chain.
++#[cfg_attr(not(test), allow(dead_code))]
++pub(in crate::apple) fn lamp_revision(case: LampCase, id: u64, views: Vec<LitView>) -> Revision {
++    let target = Target::Lit { radius: LAMP_RADIUS };
++    let ops = match case {
++        LampCase::Off => vec![Op::LampsOnly { label: "L12-off", target }],
++        LampCase::Relight => vec![Op::Relight { label: "L12-relight", target }],
++        LampCase::Remove => vec![Op::Remove { label: "L12-remove", target }],
++        LampCase::Move => vec![Op::Move { label: "L12-move", target, along: Vec3::ZERO }],
++        LampCase::Swap => vec![Op::SwapOr { label: "L12-swap", a: target, radius: 700., fallback: true }],
++    };
++    Revision { id, ops, views }
+ }
+ 
+ /// Only the newest request may install, and only once.
+@@ -818,12 +866,12 @@
+     /// output; reuses the DYN helpers above. Hardware RT is required: a scene
+     /// without it is a failure, never a raster fallback.
+     mod light {
+-        use super::super::{lit_revision, revision, Case, LitCase, DOME_T, EAST_T, LAKE_T};
++        use super::super::{lamp_revision, lit_revision, revision, Case, LampCase, LitCase, DOME_T, EAST_T, LAKE_T};
+         use super::{diff, hash, read, stamp, Frame, Scene, Targets, View, nora};
+         use crate::period::TimeOfDay;
+         use crate::session::Session;
+-        use crate::world::revision::{Ledger, Op, Revision, Target, HEADER};
+-        use glam::{Mat4, Vec3};
++        use crate::world::revision::{Ledger, LitPick, LitView, Op, Revision, Target, CENSUS_SIDE, HEADER};
++        use glam::{Mat4, Vec2, Vec3};
+         use metal::*;
+         use std::{env, fs, io::Write, path::PathBuf, time::Instant};
+ 
+@@ -869,7 +917,10 @@
+             pages: u64,
+             rt: u64,
+             ledger: Option<Ledger>,
++            /// L12: BLAS census by 64 m cell, open classes, device cap.
++            census: Option<(Vec<u32>, usize, usize)>,
+         }
++        type ShotSpec = (&'static str, f32, u8, bool);
+         #[derive(Clone, Copy)]
+         enum Rect {
+             Off,
+@@ -954,8 +1005,12 @@
+         }
+         impl LRun {
+             fn one(&self, s: &mut Scene, i: usize) -> Shot {
+-                let (_, time, period, flip) = SHOTS[i];
+-                if FRESH.contains(&i) {
++                self.shoot(s, SHOTS[i], FRESH.contains(&i))
++            }
++            /// L12: `one` for any shot list (same camera, same encode path).
++            fn shoot(&self, s: &mut Scene, shot: ShotSpec, fresh: bool) -> Shot {
++                let (_, time, period, flip) = shot;
++                if fresh {
+                     s.invalidate_shadows();
+                 }
+                 let mut session = Session::new(10, true);
+@@ -1022,6 +1077,18 @@
+                 (n, mirror)
+             }
+             fn scene(&mut self, label: &str, case: &str, rev: &Revision) -> Option<Done> {
++                self.scene_with(label, case, rev, &SHOTS, &FRESH, &SAME)
++            }
++            /// L12: `scene` with any shot list, fresh set and same-pairs.
++            fn scene_with(
++                &mut self,
++                label: &str,
++                case: &str,
++                rev: &Revision,
++                list: &[ShotSpec],
++                fresh: &[usize],
++                same: &[(usize, usize)],
++            ) -> Option<Done> {
+                 let started = Instant::now();
+                 let mut s = match Scene::build_world(&self.d, &self.q, Default::default(), Some(rev)) {
+                     Ok(s) => s,
+@@ -1049,9 +1116,10 @@
+                         writeln!(self.ledger, "{label},{line}").unwrap();
+                     }
+                 }
+-                let shots: Vec<Shot> = (0..SHOTS.len()).map(|i| self.one(&mut s, i)).collect();
++                let census = s.rt.as_ref().map(|(_, t)| (t.census.clone(), t.open, t.cap));
++                let shots: Vec<Shot> = (0..list.len()).map(|i| self.shoot(&mut s, list[i], fresh.contains(&i))).collect();
+                 for (i, x) in shots.iter().enumerate() {
+-                    let (name, time, period, flip) = SHOTS[i];
++                    let (name, time, period, flip) = list[i];
+                     let file = format!("{label}-{i:02}-{name}");
+                     let keep = self.save && !label.starts_with('R') && label != "A2";
+                     if keep {
+@@ -1071,14 +1139,14 @@
+                     )
+                     .unwrap();
+                 }
+-                for (a, b) in SAME {
+-                    let check = format!("{label}:{}={}", SHOTS[a].0, SHOTS[b].0);
+-                    self.compare(&check, SHOTS[a].0, &shots[a].f, &shots[b].f, true);
++                for &(a, b) in same {
++                    let check = format!("{label}:{}={}", list[a].0, list[b].0);
++                    self.compare(&check, list[a].0, &shots[a].f, &shots[b].f, true);
+                 }
+                 let ledger = s.revision.clone();
+                 drop(s);
+                 writeln!(self.scenes, "{label}-dropped,{},{case},-,-,-,{}", rev.id, self.d.current_allocated_size() >> 20).unwrap();
+-                Some(Done { shots, stamp, pages, rt, ledger })
++                Some(Done { shots, stamp, pages, rt, ledger, census })
+             }
+             /// Attribute every changed pixel of one shot to the first region
+             /// that holds it: edited object (old or new box), beacon sprite,
+@@ -1283,6 +1351,7 @@
+                 {
+                     let bad = Revision {
+                         id: 2,
++                        views: vec![],
+                         ops: vec![Op::Remove {
+                             label: "LIGHT-X1 invalid",
+                             target: Target::Beacon { near: Vec3::new(-20000., 0., -20000.), radius: 1. },
+@@ -1412,8 +1481,399 @@
+                     }
+                     if a2.stamp != a.stamp {
+                         run.failures.push("A2 stamp differs from A".into());
++                    }
++                }
++                failures = std::mem::take(&mut run.failures);
++            });
++            fs::write(out.join("failures.txt"), failures.join("\n") + "\n").unwrap();
++            assert!(failures.is_empty(), "{failures:#?}");
++        }
++
++        // ------------------------------------------------------------ L12 --
++        /// L12 shots: the LIGHT09 list plus cache-free references for the
++        /// lake and east cameras, so every candidate view has a fresh pair.
++        const L12_SHOTS: [ShotSpec; 23] = [
++            SHOTS[0], SHOTS[1], SHOTS[2], SHOTS[3], SHOTS[4], SHOTS[5], SHOTS[6], SHOTS[7], SHOTS[8], SHOTS[9],
++            SHOTS[10], SHOTS[11], SHOTS[12], SHOTS[13], SHOTS[14], SHOTS[15], SHOTS[16], SHOTS[17], SHOTS[18],
++            ("lake-night-fresh", LAKE_T, 3, false),
++            ("lake-dusk-fresh", LAKE_T, 1, false),
++            ("east-night-fresh", EAST_T, 3, false),
++            ("east-dusk-fresh", EAST_T, 1, false),
++        ];
++        const L12_FRESH: [usize; 6] = [17, 18, 19, 20, 21, 22];
++        const L12_SAME: [(usize, usize); 9] = [(0, 3), (0, 7), (12, 16), (2, 17), (0, 18), (9, 19), (8, 20), (12, 21), (10, 22)];
++        /// Candidate night views: (name, night shot, dusk shot, fresh night, fresh dusk).
++        const L12_VIEWS: [(&str, usize, usize, usize, usize); 3] =
++            [("dome-night", 2, 0, 17, 18), ("lake-night", 9, 8, 19, 20), ("east-night", 12, 10, 21, 22)];
++
++        /// The night shot cameras exactly as `LRun::shoot` builds them.
++        fn lit_views(size: [u32; 2]) -> Vec<LitView> {
++            L12_VIEWS
++                .iter()
++                .map(|&(name, shot, ..)| {
++                    let (_, time, _, flip) = L12_SHOTS[shot];
++                    let mut session = Session::new(10, true);
++                    session.set_weather(0);
++                    session.visibility = 0;
++                    let mut pose = nora::fly(&mut session, time);
++                    if flip {
++                        pose.yaw += 180.;
++                    }
++                    let (eye, vp) = nora::camera(pose, size[0] as f32 / size[1] as f32);
++                    LitView { name, shot, eye: pose.p + eye, origin: pose.p, vp, size: Vec2::new(size[0] as f32, size[1] as f32) }
++                })
++                .collect()
++        }
++
++        impl LRun {
++            /// L12: changed pixels of `x` against `base` inside a world box.
++            fn inside(&self, base: &Shot, x: &Shot, lo: Vec3, hi: Vec3) -> usize {
++                let (w, h) = (self.t.size[0] as f32, self.t.size[1] as f32);
++                let r = project(base, lo, hi, w, h, 2., false);
++                let width = self.t.size[0] as usize;
++                base.f
++                    .color
++                    .chunks_exact(4)
++                    .zip(x.f.color.chunks_exact(4))
++                    .enumerate()
++                    .filter(|(i, (p, q))| p != q && r.holds((i % width) as f32 + 0.5, (i / width) as f32 + 0.5))
++                    .count()
++            }
++            /// L12: raster, lamp and snapshot identity per case. The RT
++            /// count is checked exactly by `lamp_blas`, not here.
++            fn lamp_identity(&mut self, label: &str, case: LampCase, a: &Done, done: &Done, l: &Ledger, pick: &LitPick) {
++                let dp = done.pages as i64 - a.pages as i64;
++                let dr = done.rt as i64 - a.rt as i64;
++                let want = l.added as i64 - l.removed as i64;
++                let owned = pick.lamps.len();
++                let c = l.lights;
++                let shape = match case {
++                    LampCase::Off => want == 0 && l.removed == 0 && c.lamps_removed == owned && c.lamps_added == 0 && c.lamps_moved == 0,
++                    LampCase::Relight => want == 0 && l.removed == 0 && c.lamps_removed == owned && c.lamps_added >= 1 && c.lamps_moved == 0,
++                    LampCase::Remove => l.removed > 0 && l.added == 0 && c.lamps_removed >= owned,
++                    LampCase::Move => l.moved > 0 && want == 0 && c.lamps_moved >= owned,
++                    LampCase::Swap => l.moved > 0 && want == 0 && l.picks.len() == 2 && c.lamps_moved >= owned,
++                };
++                let pass = shape && dp == want && done.stamp != a.stamp && !pick.seen.is_empty();
++                writeln!(
++                    self.pairs,
++                    "identity:{},raster={dp} rt={dr} ledger={want} removed={} added={} moved={} lamps -{} m{} +{} owned={owned} seen={} substitute={},snapshot,{:016x}>{:016x},-,-,-,{pass}",
++                    case.name(),
++                    l.removed,
++                    l.added,
++                    l.moved,
++                    c.lamps_removed,
++                    c.lamps_moved,
++                    c.lamps_added,
++                    pick.seen.len(),
++                    l.substitute.unwrap_or("-"),
++                    a.stamp,
++                    done.stamp
++                )
++                .unwrap();
++                if !pass {
++                    self.failures.push(format!(
++                        "{label} identity {}: raster {dp} ledger {want} lamps -{} m{} +{} owned {owned} stamp changed {}",
++                        case.name(),
++                        c.lamps_removed,
++                        c.lamps_moved,
++                        c.lamps_added,
++                        done.stamp != a.stamp
++                    ));
++                }
++            }
++            /// L12: the real trace set against the ledger, cell by cell.
++            /// Selection = the building's faces that the budget keeps;
++            /// retirement = those faces leave their old cells; coverage =
++            /// moved or new faces arrive in their new cells; nothing else
++            /// may change (a budget tier flip would show up everywhere).
++            #[allow(clippy::too_many_arguments)]
++            fn lamp_blas(&mut self, out: &mut fs::File, label: &str, case: LampCase, a: &Done, x: &Done, l: &Ledger, pick: &LitPick) -> bool {
++                let (Some((ca, oa, capa)), Some((cx, ox, capx))) = (&a.census, &x.census) else {
++                    self.failures.push(format!("{label} blas {}: census unavailable", case.name()));
++                    return false;
++                };
++                let low = *capx < 7_500_000;
++                let mut want = vec![0i64; ca.len()];
++                let (mut retired, mut covered) = (0i64, 0i64);
++                for &(cell, hi, lo, d) in &l.blas {
++                    let tier = usize::from(if low { lo } else { hi });
++                    if tier < *ox && (cell as usize) < want.len() {
++                        want[cell as usize] += d;
++                        if d < 0 {
++                            retired -= d;
++                        } else {
++                            covered += d;
++                        }
++                    }
++                }
++                let (mut changed, mut bad, mut seen_total, mut want_total) = (0usize, 0usize, 0i64, 0i64);
++                let mut first = String::from("-");
++                for i in 0..ca.len().min(cx.len()) {
++                    let obs = i64::from(cx[i]) - i64::from(ca[i]);
++                    seen_total += obs;
++                    want_total += want[i];
++                    changed += usize::from(obs != 0);
++                    if obs != want[i] {
++                        bad += 1;
++                        if bad == 1 {
++                            first = format!("cell {}:{} observed {obs} expected {}", i % CENSUS_SIDE, i / CENSUS_SIDE, want[i]);
++                        }
++                    }
++                }
++                let dr = x.rt as i64 - a.rt as i64;
++                // Desktop tiers equal classes; the mobile split is not modelled here.
++                let selected: usize = if low { usize::MAX } else { pick.blas_classes.iter().take(*ox).sum() };
++                let budget = (oa, capa) == (ox, capx);
++                let select_ok = match case {
++                    LampCase::Remove if !low => retired as usize == selected,
++                    LampCase::Move | LampCase::Swap if !low => retired as usize >= selected && retired == covered,
++                    LampCase::Off | LampCase::Relight => retired == 0 && covered == 0,
++                    _ => true,
++                };
++                let pass = budget && bad == 0 && seen_total == dr && want_total == dr && select_ok;
++                writeln!(
++                    out,
++                    "{label},{},{oa}>{ox},{capa}>{capx},{},{retired},{covered},{want_total},{seen_total},{dr},{changed},{bad},{first},{pass}",
++                    case.name(),
++                    if selected == usize::MAX { "-".to_string() } else { selected.to_string() }
++                )
++                .unwrap();
++                if !pass {
++                    self.failures.push(format!(
++                        "{label} blas {}: budget same {budget}, mismatched cells {bad} ({first}), expected {want_total}, census {seen_total}, rt {dr}, selected {selected}, retired {retired}, covered {covered}",
++                        case.name()
++                    ));
++                }
++                pass
++            }
++        }
++
++        #[test]
++        #[ignore = "Mac Metal L12: owned street lamps on a real building, same-snapshot comparison"]
++        fn dyn_lamp_rebuild() {
++            let out = PathBuf::from(env::var_os("SKYARC_LAMP_OUT").expect("SKYARC_LAMP_OUT"));
++            fs::create_dir(&out).unwrap();
++            let size = match env::var("SKYARC_LAMP_SIZE").as_deref() {
++                Ok("q2") => [2853, 2007],
++                _ => [1536, 1081],
++            };
++            let list = |var: &str| -> Vec<LampCase> {
++                match env::var(var).as_deref() {
++                    Ok("none") => vec![],
++                    Ok(s) => s.split(',').map(|x| LampCase::parse(x.trim()).unwrap_or_else(|| panic!("unknown L12 case {x:?}"))).collect(),
++                    Err(_) => LampCase::ALL.to_vec(),
++                }
++            };
++            let (cases, twice) = (list("SKYARC_LAMP_CASES"), list("SKYARC_LAMP_TWICE"));
++            let require_blas = env::var_os("SKYARC_LAMP_REQUIRE_BLAS").is_some();
++            let file = |name: &str| fs::File::create_new(out.join(name)).unwrap();
++            let mut failures = vec![];
++            objc::rc::autoreleasepool(|| {
++                let d = Device::system_default().unwrap();
++                let q = d.new_command_queue();
++                let t = Targets::new(&d, size).unwrap();
++                fs::write(
++                    out.join("dims.csv"),
++                    format!("kind,w,h\ncolor,{},{}\nmirror,{},{}\n", size[0], size[1], t.mirror.width(), t.mirror.height()),
++                )
++                .unwrap();
++                let mut run = LRun {
++                    d,
++                    q,
++                    t,
++                    save: env::var_os("SKYARC_LAMP_NOSAVE").is_none(),
++                    out: out.clone(),
++                    frames: file("frames.csv"),
++                    pairs: file("pairs.csv"),
++                    scenes: file("scenes.csv"),
++                    ledger: file("ledger.csv"),
++                    regions: file("regions.csv"),
++                    summary: file("summary.csv"),
++                    failures: vec![],
++                };
++                let mut blas = file("blas.csv");
++                let mut gates = file("gates.csv");
++                let mut notes = file("notes.txt");
++                writeln!(run.frames, "scene,revision,stamp,shot,t,period,flip,planar,color,mirror,file").unwrap();
++                writeln!(run.pairs, "check,shot,expect,diff_px,bbox,mirror_px,district_px,pass").unwrap();
++                writeln!(run.scenes, "scene,revision,case,stamp,summary,build_s,mib").unwrap();
++                writeln!(run.ledger, "scene,{HEADER}").unwrap();
++                writeln!(run.regions, "scene,case,shot,period,flip,diff_px,object_px,sprite_px,lamp_px,shade_px,other_px,mirror_px,object_view").unwrap();
++                writeln!(run.summary, "scene,case,revision,shell,view,owned,seen,sole,px,walls,blas_classes,lamps_removed,lamps_moved,lamps_added,raster_delta,rt_delta,shots_changed,view_px,wall_px,dusk_px,mirror_changed_shots,substitute").unwrap();
++                writeln!(blas, "scene,case,open,cap,selected,retired,covered,expected,census,rt_delta,cells_changed,cells_mismatched,first_mismatch,pass").unwrap();
++                writeln!(gates, "scene,case,gate,value,pass").unwrap();
++                let views = lit_views(size);
++                for v in &views {
++                    writeln!(notes, "view {} shot {} eye {:.1},{:.1},{:.1} pose {:.1},{:.1},{:.1}", v.name, v.shot, v.eye.x, v.eye.y, v.eye.z, v.origin.x, v.origin.y, v.origin.z).unwrap();
++                }
++
++                // A: empty revision through the same plumbing.
++                let Some(a) = run.scene_with("A", "baseline", &revision(Case::Baseline, 1), &L12_SHOTS, &L12_FRESH, &L12_SAME) else {
++                    failures = std::mem::take(&mut run.failures);
++                    return;
++                };
++                // Negative controls, both must fail and leave A: the LIGHT09
++                // invalid beacon revision unchanged, and a Lit revision
++                // without any night view.
++                {
++                    let bad = Revision {
++                        id: 2,
++                        views: vec![],
++                        ops: vec![Op::Remove {
++                            label: "LIGHT-X1 invalid",
++                            target: Target::Beacon { near: Vec3::new(-20000., 0., -20000.), radius: 1. },
++                        }],
++                    };
++                    match Scene::build_world(&run.d, &run.q, Default::default(), Some(&bad)) {
++                        Ok(_) => run.failures.push("invalid lit revision built".into()),
++                        Err(e) => writeln!(run.scenes, "rollback,2,invalid-lit,-,{},-,-", e.replace(',', ";")).unwrap(),
+                     }
++                    match Scene::build_world(&run.d, &run.q, Default::default(), Some(&lamp_revision(LampCase::Off, 3, vec![]))) {
++                        Ok(_) => run.failures.push("lamp revision without views built".into()),
++                        Err(e) => writeln!(run.scenes, "rollback,3,invalid-lamp,-,{},-,-", e.replace(',', ";")).unwrap(),
++                    }
+                 }
++                let mut gate = |run: &mut LRun, label: &str, case: &str, name: &str, value: String, pass: bool| {
++                    writeln!(gates, "{label},{case},{name},{value},{pass}").unwrap();
++                    if !pass {
++                        run.failures.push(format!("{label} {case}: gate {name} failed ({value})"));
++                    }
++                };
++                let mut kept: Vec<(LampCase, Done)> = vec![];
++                for (k, &case) in cases.iter().enumerate() {
++                    let label = format!("P{}", k + 1);
++                    let rev = lamp_revision(case, 70 + k as u64, views.clone());
++                    let Some(done) = run.scene_with(&label, case.name(), &rev, &L12_SHOTS, &L12_FRESH, &L12_SAME) else { continue };
++                    let l = done.ledger.clone().unwrap_or_default();
++                    let Some(pick) = l.lit.clone() else {
++                        run.failures.push(format!("{label} {}: no lit pick in the ledger", case.name()));
++                        continue;
++                    };
++                    run.lamp_identity(&label, case, &a, &done, &l, &pick);
++                    run.lamp_blas(&mut blas, &label, case, &a, &done, &l, &pick);
++                    let in_blas: usize = pick.blas_classes.iter().take(3).sum();
++                    if in_blas == 0 {
++                        writeln!(notes, "{label} {}: shell#{} has no face in trace classes 0-2; RT retirement and coverage are vacuous for it", case.name(), pick.shell).unwrap();
++                        if require_blas {
++                            run.failures.push(format!("{label} {}: chosen building is not in the BLAS", case.name()));
++                        }
++                    }
++                    let (_, night, dusk, ..) = L12_VIEWS.iter().copied().find(|v| v.1 == pick.shot).unwrap_or(L12_VIEWS[0]);
++                    let light_only = matches!(case, LampCase::Off | LampCase::Relight);
++                    let (mut changed, mut mirrored, mut view_px, mut wall_px, mut dusk_px) = (0, 0, 0, 0, 0);
++                    for (i, &(name, _, period, flip)) in L12_SHOTS.iter().enumerate() {
++                        // Lamps light nothing before night: light-only edits
++                        // must leave every day, dusk and sunset shot equal.
++                        let expect_equal = light_only && period < 3;
++                        let (n, m) = run.compare(&format!("{label}:{}-vs-A", case.name()), name, &a.shots[i].f, &done.shots[i].f, expect_equal);
++                        let sp = run.split(&a.shots[i], &done.shots[i], &l, period);
++                        writeln!(
++                            run.regions,
++                            "{label},{},{name},{period},{flip},{},{},{},{},{},{},{},{}",
++                            case.name(),
++                            sp.total,
++                            sp.object,
++                            sp.sprite,
++                            sp.lamp,
++                            sp.shade,
++                            sp.other,
++                            m.map_or("-".into(), |m| m.to_string()),
++                            sp.view
++                        )
++                        .unwrap();
++                        changed += usize::from(n > 0);
++                        mirrored += usize::from(m.unwrap_or(0) > 0);
++                        if i == night {
++                            view_px = n;
++                            wall_px = run.inside(&a.shots[i], &done.shots[i], pick.lo, pick.hi);
++                        }
++                        if i == dusk {
++                            dusk_px = n;
++                        }
++                    }
++                    let name = case.name();
++                    gate(&mut run, &label, name, "chosen-view-changed", format!("{}={view_px}", pick.view), view_px > 0);
++                    if case == LampCase::Off {
++                        // The owned lamp really lights the building's own wall.
++                        gate(&mut run, &label, name, "owned-lamp-lights-own-wall", format!("{wall_px}px in shell#{}", pick.shell), wall_px > 0);
++                    }
++                    if !light_only {
++                        // Geometry edits are also visible under low sun.
++                        gate(&mut run, &label, name, "chosen-view-dusk-changed", format!("{dusk_px}"), dusk_px > 0);
++                    }
++                    let c = l.lights;
++                    writeln!(
++                        run.summary,
++                        "{label},{name},{},{},{},{},{},{},{:.0},{},{},{},{},{},{},{},{changed},{view_px},{wall_px},{dusk_px},{mirrored},{}",
++                        rev.id,
++                        pick.shell,
++                        pick.view,
++                        pick.lamps.len(),
++                        pick.seen.len(),
++                        pick.sole,
++                        pick.px,
++                        pick.walls,
++                        pick.blas_classes.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(";"),
++                        c.lamps_removed,
++                        c.lamps_moved,
++                        c.lamps_added,
++                        done.pages as i64 - a.pages as i64,
++                        done.rt as i64 - a.rt as i64,
++                        l.substitute.unwrap_or("-")
++                    )
++                    .unwrap();
++                    kept.push((case, done));
++                }
++                // The same building, lamps and view in every case.
++                let picks: Vec<(usize, Vec<usize>, &str)> = kept
++                    .iter()
++                    .filter_map(|(_, d)| d.ledger.as_ref()?.lit.as_ref().map(|p| (p.shell, p.lamps.clone(), p.view)))
++                    .collect();
++                writeln!(notes, "picks {picks:?}").unwrap();
++                if picks.windows(2).any(|w| w[0] != w[1]) {
++                    run.failures.push(format!("L12 pick unstable across cases: {picks:?}"));
++                }
++                // Relight installs light that lamp-off does not have.
++                if let (Some((_, off)), Some((_, re))) =
++                    (kept.iter().find(|(c, _)| *c == LampCase::Off), kept.iter().find(|(c, _)| *c == LampCase::Relight))
++                {
++                    if let Some(p) = off.ledger.as_ref().and_then(|l| l.lit.clone()) {
++                        let (n, _) = run.compare("relight-vs-off", L12_SHOTS[p.shot].0, &off.shots[p.shot].f, &re.shots[p.shot].f, false);
++                        gate(&mut run, "P*", "lamp-relight", "new-lamps-visible", format!("{n}"), n > 0);
++                    }
++                }
++                // Same revision rebuilt from scratch: identical snapshot,
++                // ledger (object and lamp ids included) and every image.
++                for (k, &case) in twice.iter().enumerate() {
++                    let Some((_, first)) = kept.iter().find(|(c, _)| *c == case) else { continue };
++                    let label = format!("R{}", k + 1);
++                    let Some(again) =
++                        run.scene_with(&label, case.name(), &lamp_revision(case, 90 + k as u64, views.clone()), &L12_SHOTS, &L12_FRESH, &L12_SAME)
++                    else {
++                        continue;
++                    };
++                    for (i, &(name, ..)) in L12_SHOTS.iter().enumerate() {
++                        run.compare(&format!("{label}={}", case.name()), name, &first.shots[i].f, &again.shots[i].f, true);
++                    }
++                    let lines = |d: &Done| {
++                        d.ledger.as_ref().map(|l| l.lines.iter().map(|x| x.split_once(',').map_or(x.clone(), |y| y.1.to_string())).collect::<Vec<_>>())
++                    };
++                    let census = |d: &Done| d.census.as_ref().map(|c| hash(bytemuck::cast_slice(&c.0)));
++                    if first.stamp != again.stamp || lines(first) != lines(&again) || census(first) != census(&again) {
++                        run.failures.push(format!("{}: rebuild differs (stamp, ledger or census)", case.name()));
++                    }
++                }
++                // Switch back: the empty revision again reproduces A exactly.
++                if let Some(a2) = run.scene_with("A2", "baseline", &revision(Case::Baseline, 99), &L12_SHOTS, &L12_FRESH, &L12_SAME) {
++                    for (i, &(name, ..)) in L12_SHOTS.iter().enumerate() {
++                        run.compare("A2=A", name, &a.shots[i].f, &a2.shots[i].f, true);
++                    }
++                    let census = |d: &Done| d.census.as_ref().map(|c| c.0.clone());
++                    if a2.stamp != a.stamp || census(&a2) != census(&a) {
++                        run.failures.push("A2 stamp or census differs from A".into());
++                    }
++                }
+                 failures = std::mem::take(&mut run.failures);
+             });
+             fs::write(out.join("failures.txt"), failures.join("\n") + "\n").unwrap();
+--- dynextraLights09/graphics/src/apple/scene.rs
++++ dynextraLights12/graphics/src/apple/scene.rs
+@@ -549,7 +549,8 @@
+         let ledger = match revision {
+             None => None,
+             Some(rev) => {
+-                let mut plan = rev.resolve(&city)?;
++                // L12: the held pages let a Lit target read face materials.
++                let mut plan = rev.resolve_with(&city, &held)?;
+                 for m in held.drain(..) {
+                     let m = plan.page(m);
+                     if let Some(b) = builder.as_mut() {
+--- dynextraLights09/graphics/src/apple/trace.rs
++++ dynextraLights12/graphics/src/apple/trace.rs
+@@ -107,6 +107,14 @@
+     // at 1 when present) plus the quadcopter. Selected per bind, no global.
+     jets: Vec<Vehicle>,
+     drone: Vehicle,
++    // L12 (Metal217 offscreen test): building trace set by 64 m cell, the
++    // classes still open after the budget, and the device cap.
++    #[cfg(all(test, target_os = "macos"))]
++    pub(super) census: Vec<u32>,
++    #[cfg(all(test, target_os = "macos"))]
++    pub(super) open: usize,
++    #[cfg(all(test, target_os = "macos"))]
++    pub(super) cap: usize,
+ }
+ 
+ struct Vehicle {
+@@ -531,6 +539,21 @@
+         if total > (1 << 24) {
+             return Err(format!("trace: {total} triangles exceed Metal limits"));
+         }
++        // L12: census of exactly the soup that goes into the BLAS.
++        #[cfg(all(test, target_os = "macos"))]
++        let census = {
++            let side = crate::world::revision::CENSUS_SIDE;
++            let mut cells = vec![0u32; side * side];
++            for store in &self.classes {
++                for t in store.points.chunks_exact(3) {
++                    let c = crate::world::revision::census_cell(Vec3::from(t[0]), Vec3::from(t[1]), Vec3::from(t[2]));
++                    cells[c as usize] += 1;
++                }
++            }
++            cells
++        };
++        #[cfg(all(test, target_os = "macos"))]
++        let (open, cap) = (self.open, self.cap);
+         // Build the largest AS before any other structures are resident.
+         // Each input class is consumed in the original primitive order.
+         let points = concatenate(
+@@ -567,6 +590,12 @@
+             surfaces,
+             jets,
+             drone,
++            #[cfg(all(test, target_os = "macos"))]
++            census,
++            #[cfg(all(test, target_os = "macos"))]
++            open,
++            #[cfg(all(test, target_os = "macos"))]
++            cap,
+         })
+     }
+ }

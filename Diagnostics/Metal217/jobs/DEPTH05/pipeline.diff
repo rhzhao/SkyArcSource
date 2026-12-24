@@ -1,0 +1,57 @@
+--- /Volumes/SkyArcStorage/Diagnostics/Metal217/template/graphics/src/apple/pipeline.rs	2026-12-18 20:06:42
++++ /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/DEPTH05/selftest-2/occ_d05_pure/graphics/src/apple/pipeline.rs	2026-12-19 18:03:15
+@@ -118,6 +118,38 @@
+ pub(super) fn compose(d: &DeviceRef) -> Result<Pipe, String> {
+     let l = d.new_library_with_source(include_str!("composite.metal"), &CompileOptions::new())?;
+     make(d, &l, "compose_vs", "compose_fs", false)
++}
++// DEPTH05: the terrain prepass uses this library's own ridge_vs and land_vs
++// with no fragment stage (ridge_fs and terrain_fs never discard or write
++// depth; patch.check_msl verifies). Probes keep colour writes off and run an
++// empty fragment function. Built only when SKYARC_DEPTH05 selects a mode.
++fn depth05_probe(d: &DeviceRef, lib: &LibraryRef, probe: &LibraryRef, vs: &str) -> Result<Pipe, String> {
++    let p = RenderPipelineDescriptor::new();
++    p.set_label(&format!("{vs} + depth05_probe_fs"));
++    p.set_vertex_function(Some(&*lib.get_function(vs, None)?));
++    p.set_vertex_descriptor(descriptors(vs));
++    p.set_depth_attachment_pixel_format(DEPTH);
++    p.set_fragment_function(Some(&*probe.get_function("depth05_probe_fs", None)?));
++    let a = p.color_attachments().object_at(0).unwrap();
++    a.set_pixel_format(COLOR);
++    a.set_write_mask(MTLColorWriteMask::None);
++    d.new_render_pipeline_state(&p)
++        .map_err(|e| format!("{vs} + depth05_probe_fs: {e}"))
++}
++fn depth05_pipes(d: &DeviceRef, shader: &LibraryRef) -> Option<super::depth05::Pipes> {
++    if !super::depth05::wanted() {
++        return None;
++    }
++    let built = (|| -> Result<super::depth05::Pipes, String> {
++        let probe = d.new_library_with_source(super::depth05::PROBE_MSL, &CompileOptions::new())?;
++        Ok(super::depth05::Pipes {
++            ridge: make(d, shader, "ridge_vs", "", false)?,
++            land: make(d, shader, "land_vs", "", false)?,
++            town_probe: depth05_probe(d, shader, &probe, "settlement_vs")?,
++            facade_probe: depth05_probe(d, shader, &probe, "facade_vs")?,
++        })
++    })();
++    built.map_err(|e| eprintln!("DEPTH05 FALLBACK pipelines: {e}")).ok()
+ }
+ pub(super) struct Programs {
+     pub air: Pipe,
+@@ -154,6 +186,7 @@
+     pub traffic: Pipe,
+     pub headlights: Pipe,
+     pub post: Pipe,
++    pub d05: Option<super::depth05::Pipes>,
+ }
+ impl Programs {
+     pub fn new(d: &DeviceRef, rt: bool) -> Result<Self, String> {
+@@ -234,6 +267,7 @@
+             traffic: pipe("traffic_vs", "traffic_fs")?,
+             headlights: alpha("headlights_vs", "headlights_fs")?,
+             post: make(d, &post, "vs", "fs", false)?,
++            d05: depth05_pipes(d, &shader),
+         })
+     }
+ }

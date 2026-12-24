@@ -1,0 +1,180 @@
+--- a/host.rs
++++ b/host.rs
+@@ -113,6 +113,16 @@
+         scene.add_protocol(Protocol::get("UIWindowSceneDelegate").unwrap());
+         scene.register();
+     }
++    #[cfg(target_os = "macos")]
++    let events = if super::pace::enabled() {
++        use winit::platform::macos::EventLoopBuilderExtMacOS;
++        // PACE06: never activate over the app the operator is using.
++        EventLoop::builder().with_activate_ignoring_other_apps(false).build()
++    } else {
++        EventLoop::new()
++    }
++    .expect("event loop");
++    #[cfg(not(target_os = "macos"))]
+     let events = EventLoop::new().expect("event loop");
+     events.run_app(&mut Host::default()).expect("event loop");
+ }
+@@ -139,7 +149,7 @@
+ 
+ impl Stage {
+     fn open(el: &ActiveEventLoop) -> Self {
+-        let window = el.create_window(attributes()).expect("window");
++        let window = el.create_window(super::pace::window(attributes())).expect("window");
+         let view = match window.window_handle().expect("window handle").as_raw() {
+             #[cfg(target_os = "macos")]
+             RawWindowHandle::AppKit(h) => h.ns_view.as_ptr() as Id,
+@@ -167,6 +177,7 @@
+             region_check: Instant::now(),
+         };
+         stage.fit();
++        super::pace::order_front(stage.view);
+         stage
+     }
+ 
+@@ -391,6 +402,8 @@
+     keys: HashSet<KeyCode>,
+     mods: ModifiersState,
+     typing: bool,
++    /// PACE06: due time and actual time of the last scheduled frame.
++    fired: (Instant, Instant),
+ }
+ 
+ impl Default for Host {
+@@ -409,6 +422,7 @@
+             keys: Default::default(),
+             mods: Default::default(),
+             typing: false,
++            fired: (Instant::now(), Instant::now()),
+         }
+     }
+ }
+@@ -416,6 +430,41 @@
+ impl Host {
+     fn drawing(&self) -> bool {
+         self.client.is_some() && self.running && !self.hidden
++    }
++
++    /// PACE06: the trial's cadence, None outside a pacing run.
++    fn pace(&self) -> Option<Duration> {
++        self.client.as_ref().and_then(|c| c.trial.as_ref()).and_then(|t| t.pace_interval(FRAME))
++    }
++
++    /// PACE06: log a window lifecycle change into the run.
++    fn pace_note(&mut self, what: &str, on: bool) {
++        if let Some(t) = self.client.as_mut().and_then(|c| c.trial.as_mut()) {
++            t.pace_note(what, if on { "1" } else { "0" });
++        }
++    }
++
++    /// PACE06: stamp a discrete input for the event → present latency.
++    fn input_mark(&mut self) {
++        if self.pace().is_none() {
++            return;
++        }
++        #[cfg(target_os = "macos")]
++        // SAFETY: main thread, inside AppKit event dispatch. No ownership taken.
++        let at: f64 = unsafe {
++            let app: Id = msg_send![class!(NSApplication), sharedApplication];
++            let e: Id = msg_send![app, currentEvent];
++            if e.is_null() {
++                -1.
++            } else {
++                msg_send![e, timestamp]
++            }
++        };
++        #[cfg(not(target_os = "macos"))]
++        let at = -1.;
++        if let Some(t) = self.client.as_mut().and_then(|c| c.trial.as_mut()) {
++            t.pace_input(at);
++        }
+     }
+ 
+     /// Apply a lifecycle change. A visible macOS window without focus is
+@@ -426,7 +475,8 @@
+             self.next = Instant::now();
+         }
+         self.awake.set(drawing);
+-        let active = drawing && self.focused;
++        // PACE06: an unfocused but visible window keeps flying while pacing.
++        let active = drawing && (self.focused || self.pace().is_some());
+         if active == self.active {
+             return;
+         }
+@@ -595,10 +645,12 @@
+                 self.next = Instant::now();
+             }
+             WindowEvent::Occluded(hidden) => {
++                self.pace_note("occluded", hidden);
+                 self.hidden = hidden;
+                 self.lifecycle();
+             }
+             WindowEvent::Focused(on) if cfg!(target_os = "macos") => {
++                self.pace_note("focus", on);
+                 self.focused = on;
+                 self.lifecycle();
+             }
+@@ -622,6 +674,9 @@
+                 self.pointer(RIGHT, MOVE, p.x, p.y);
+             }
+             WindowEvent::MouseInput { state, button, .. } => {
++                if state == ElementState::Pressed {
++                    self.input_mark();
++                }
+                 let id = match button {
+                     MouseButton::Left => LEFT,
+                     MouseButton::Right => RIGHT,
+@@ -647,7 +702,12 @@
+                 }
+             }
+             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+-            WindowEvent::KeyboardInput { event, .. } => self.key(event),
++            WindowEvent::KeyboardInput { event, .. } => {
++                if event.state == ElementState::Pressed && !event.repeat {
++                    self.input_mark();
++                }
++                self.key(event)
++            }
+             WindowEvent::Ime(Ime::Commit(text)) => {
+                 if let Some(c) = &mut self.client {
+                     typed(c, &text);
+@@ -660,14 +720,25 @@
+     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+         autoreleasepool(|| {
+             self.sync_text_input();
++            if super::pace::quit_requested() {
++                el.exit();
++                return;
++            }
+             if !self.drawing() {
+                 el.set_control_flow(ControlFlow::Wait);
+                 return;
+             }
+             let now = Instant::now();
++            // PACE06: None keeps the original scheduler exactly.
++            let pace = self.pace();
++            if let Some(interval) = pace {
++                // A shorter interval (city entry) releases the cap at once.
++                self.next = self.next.min((self.fired.0 + interval).max(self.fired.1));
++            }
+             if now >= self.next {
++                self.fired = (self.next, now);
+                 // Hold the cadence, but do not chase frames already missed.
+-                self.next = (self.next + FRAME).max(now);
++                self.next = (self.next + pace.unwrap_or(FRAME)).max(now);
+                 // A redraw request on iOS goes through drawRect:, which makes
+                 // UIKit fill and upload a full-screen bitmap behind the layer.
+                 #[cfg(target_os = "ios")]
+@@ -687,6 +758,10 @@
+             self.lifecycle();
+             if let Some(c) = &mut self.client {
+                 c.gpu.drain();
++                // PACE06: save a run cut short by a closed window or quit.
++                if let Some(t) = c.trial.as_mut() {
++                    t.pace_exit();
++                }
+             }
+             self.client = None;
+         })

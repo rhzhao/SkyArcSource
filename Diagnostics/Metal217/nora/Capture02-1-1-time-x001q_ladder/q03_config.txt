@@ -1,0 +1,24 @@
+task=QX03 (Q03 interface)
+mode=ladder
+parsed=["A", "A16", "Ac", "A'", "B", "C"]
+device=Apple M5 Pro
+size=1536x1081
+batch=16x16
+batches=96x68
+arm=verify
+cap=256
+drain_tg=64
+split=1
+tol=0
+inject=none
+pso_simd/max: direct=32/1024 enqueue_A'=32/1024 enqueue_B=32/1024 enqueue_C=32/1024 drain=32/1024 check=32/1024
+bytes: out=13283328 visits=6641664 queue=53477376 counts=26112 stamps=6641664
+timestamps=stage-boundary
+msl_bytes=37000 msl_fnv=a3d6aae0b8860614
+bias=0.11 function=reflectedHit (verbatim, parent-prepended)
+
+qx03: item_text=ladder env_Q03_OPTS="" sent=0 census=0 neg=none ladder_tg=64
+qx03 pso_simd/max: a16=32/1024 ac=32/1024 null=- compare=- audit=32/1024 spoil=- swap=-
+qx03 bytes: compare=0 audit=1253376 (shared, untimed passes only)
+qx03 sentinel=0xEEEEEEEE fill outside timing; compare/audit atomic-free per-batch partial sums
+

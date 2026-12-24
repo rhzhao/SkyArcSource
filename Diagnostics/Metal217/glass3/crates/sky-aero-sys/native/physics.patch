@@ -1,0 +1,234 @@
+--- a/include/AeroPhysicsCore.h
++++ b/include/AeroPhysicsCore.h
+@@ -3,7 +3,7 @@
+ 
+ #include <stdbool.h>
+ #include <stdint.h>
+-#include <simd/simd.h>
++#include "arc_vectors.h"
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -41,6 +41,7 @@
+     float       tempRatioTheta;        // T0 / 288.15
+     float       dynamicViscosityPaS;   // Sutherland's law dynamic viscosity mu (Pa*s)
+     simd_float3 windVelocityWorld;     // Ambient wind vector in world space (m/s)
++    bool        skySectionFlow;
+ } AeroAtmosphereState;
+ 
+ AeroAtmosphereState aero_atmosphere_isa(float altitudeMetersMSL, simd_float3 windWorld);
+@@ -253,6 +254,7 @@
+     bool        onGround;
+     float       compressionM;
+     simd_float3 lastContactForceWorld;
++    bool progressiveContact;
+ } AeroLandingGear;
+ 
+ // ----------------------------------------------------------------------------
+@@ -370,6 +372,9 @@
+     simd_float3           ambientWindWorld;
+     AeroFlightTelemetry   telemetry;
+     AeroVisualRigState    visualRig;
++    unsigned skyProfile; // 0 recorded, 1 SIM, 2 ARCADE+
++    float skyHumidity;
++    unsigned skyStarterTick;
+ } AeroAircraftModel;
+ 
+ // 64-byte cache-aligned allocation helpers
+--- a/src/AeroAtmosphere.c
++++ b/src/AeroAtmosphere.c
+@@ -75,6 +75,7 @@
+     state.tempRatioTheta      = temperatureK / T_SL;
+     state.dynamicViscosityPaS = dynamicViscosityPaS;
+     state.windVelocityWorld   = windWorld;
++    state.skySectionFlow      = false;
+     return state;
+ }
+ 
+--- a/src/AeroPropulsionGear.c
++++ b/src/AeroPropulsionGear.c
+@@ -331,7 +331,7 @@
+     }
+ 
+     float penetration = (groundHeightY - wheelPosWorld.y) * fmaxf(0.1f, groundNormal.y);
+-    if (penetration <= 0.0f) {
++    if (!(penetration > 0.0f) || !isfinite(penetration)) {
+         gear->onGround              = false;
+         gear->compressionM          = 0.0f;
+         gear->lastContactForceWorld = simd_make_float3(0.0f, 0.0f, 0.0f);
+@@ -351,7 +351,12 @@
+     float strokeFrac = comp / fmaxf(gear->strutLengthM, 0.2f);
+     float oleoGain   = 1.0f + 0.55f * strokeFrac * strokeFrac;
+     float vNormal    = simd_dot(vContactWorld, groundNormal);
+-    float fNormal    = (gear->springStiffnessNpm * oleoGain) * comp - gear->damperNsPm * vNormal;
++    // Engage damping progressively on compression. Retain rebound damping.
++    float ramp = gear->progressiveContact && vNormal < 0.0f ? fminf(1.0f, comp / 0.115f) : 1.f;
++    if (gear->progressiveContact && vNormal < 0.f)
++        vNormal = 3.2f * tanhf(vNormal / 3.2f);
++    float fNormal = (gear->springStiffnessNpm * oleoGain) * comp
++                  - gear->damperNsPm * (ramp * ramp * (3.f - 2.f * ramp)) * vNormal;
+     if (fNormal < 0.0f) {
+         fNormal = 0.0f;
+     }
+--- a/src/AeroAircraft.c
++++ b/src/AeroAircraft.c
+@@ -1,4 +1,5 @@
+ #include "AeroPhysicsCore.h"
++#include "airmass.h"
+ #include <math.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -271,11 +272,7 @@
+ ) {
+     aero_body_clear_forces(evalBody);
+ 
+-    AeroAtmosphereState atmo = aero_atmosphere_isa_with_offset(
+-        evalBody->positionWorld.y,
+-        ac->isaTempOffsetK,
+-        ac->ambientWindWorld
+-    );
++    AeroAtmosphereState atmo = sky_local_air(ac, evalBody->positionWorld.y);
+     simd_float3 vAirWorld = evalBody->velocityWorld - ac->ambientWindWorld;
+     simd_float3 vAirBody  = simd_act(simd_conjugate(evalBody->orientation), vAirWorld);
+     float tas             = simd_length(vAirBody);
+@@ -355,6 +352,16 @@
+         }
+     }
+ 
++    // Arc 07 game assistance. Evaluate a small damped moment on every
++    // trial body, never writing orientation or velocity after integration.
++    if (ac->skyProfile == 2 && !ac->telemetry.weightOnWheels) {
++        float authority = aero_ac_clampf((agl - 3.f) / 20.f, 0.f, 1.f);
++        float blend = authority * authority * (3.f - 2.f * authority);
++        simd_float3 aid = simd_make_float3(1.8f * ac->actuatedPitch,
++                                          -0.72f * ac->actuatedYaw, -1.1f * ac->actuatedRoll);
++        evalBody->accumulatedTorqueBody += (aid - evalBody->angularVelocityBody * .16f)
++                                          * evalBody->inertiaBody * blend;
++    }
+     // 3. Tricycle oleo-pneumatic landing gear ground contact
+     for (uint32_t i = 0; i < ac->gearCount; ++i) {
+         if (commitComponentTelemetry) {
+@@ -429,11 +436,7 @@
+     AeroGroundQueryFn groundFn,
+     void *groundContext
+ ) {
+-    AeroAtmosphereState atmo = aero_atmosphere_isa_with_offset(
+-        ac->body.positionWorld.y,
+-        ac->isaTempOffsetK,
+-        ac->ambientWindWorld
+-    );
++    AeroAtmosphereState atmo = sky_local_air(ac, ac->body.positionWorld.y);
+     simd_float3 vAirWorld = ac->body.velocityWorld - ac->ambientWindWorld;
+     simd_float3 vAirBody  = simd_act(simd_conjugate(ac->body.orientation), vAirWorld);
+     float tas             = simd_length(vAirBody);
+@@ -442,7 +445,8 @@
+ 
+     float easMps   = tas * sqrtf(fmaxf(0.0f, atmo.densityRatioSigma));
+     float easKnots = easMps * 1.94384449f;
+-    float casMps   = aero_airdata_calibrated_airspeed_mps(mach, atmo.pressurePa);
++    float casMps = atmo.skySectionFlow ? sky_calibrated_speed(mach, atmo.pressurePa)
++                                        : aero_airdata_calibrated_airspeed_mps(mach, atmo.pressurePa);
+     float casKnots = casMps * 1.94384449f;
+ 
+     float alphaRad = 0.0f;
+@@ -1001,11 +1005,7 @@
+     float pilotAirbrake = aero_ac_clampf(inputs->airbrake,    0.0f, 1.0f);
+     float pilotBrake    = aero_ac_clampf(inputs->wheelBrake,  0.0f, 1.0f);
+ 
+-    AeroAtmosphereState atmoNow = aero_atmosphere_isa_with_offset(
+-        ac->body.positionWorld.y,
+-        ac->isaTempOffsetK,
+-        ac->ambientWindWorld
+-    );
++    AeroAtmosphereState atmoNow = sky_local_air(ac, ac->body.positionWorld.y);
+ 
+     // 0. FADEC Auto-Throttle (Mach / CAS Speed-Hold Controller) when engaged in flight
+     float commandedPLA = pilotThrottle;
+@@ -1064,7 +1064,7 @@
+             float qCmd   = 0.0f;
+             float ffTrim = 0.0f;
+             if (fabsf(pilotPitch) <= 0.02f && tas > 60.0f) {
+-                float climbRate = ac->body.velocityWorld.y;
++                float climbRate = ac->body.velocityWorld.y * (ac->skyProfile ? upBody.y : 1.f);
+                 qCmd = 0.10f * aero_ac_clampf(upBody.y - currentG, -0.8f, 0.8f)
+                      - 0.0025f * aero_ac_clampf(climbRate, -40.0f, 40.0f);
+                 ffTrim = 0.0f;
+@@ -1110,7 +1110,7 @@
+                 qCmd = aero_ac_clampf(qCmd, qLower, qUpper);
+             }
+ 
+-            float gainScale = aero_ac_clampf(24000.0f / fmaxf(qDyn, 3000.0f), 0.70f, 3.20f);
++            float gainScale = aero_ac_clampf(24000.0f / fmaxf(qDyn, 3000.0f), ac->skyProfile ? 0.25f : 0.70f, 3.20f);
+             cmdPitch = ffTrim + (3.6f * ac->sas.pitchRateGain) * gainScale * (qCmd - omega.x);
+         }
+     }
+@@ -1134,6 +1134,10 @@
+         ac->gearDeployRatio = fmaxf(gearTarget, ac->gearDeployRatio - gearStep);
+     }
+ 
++    if (ac->skyStarterTick) {
++        commandedPLA = 0.f;
++        pilotBrake = 1.f;
++    }
+     // 3. Apply control mixing to surface panels & Dual-Spool FADEC/2D-TVC thrusters
+     for (uint32_t i = 0; i < ac->surfaceCount; ++i) {
+         AeroSurfaceElement *s = &ac->surfaces[i];
+@@ -1156,11 +1160,14 @@
+             ac->actuatedYaw,
+             &atmoNow,
+             ac->telemetry.machNumber,
+-            ac->telemetry.weightOnWheels,
++            ac->skyStarterTick || ac->telemetry.weightOnWheels,
+             ac->massFuel.fuelStarved,
+-            stepDt
++            ac->skyStarterTick ? 0.f : stepDt
+         );
+-    }
++        if (ac->skyStarterTick && !ac->massFuel.fuelStarved)
++            sky_start_phase(&ac->thrusters[i], atmoNow.temperatureK, ac->skyStarterTick);
++    }
++    if (ac->skyStarterTick && ++ac->skyStarterTick > 720u) ac->skyStarterTick = 0u;
+ 
+     // 4. Advance 6-DoF rigid-body dynamics (Symplectic Euler or 4th-Order Runge-Kutta)
+     if (ac->integrator == AeroIntegratorSymplecticEuler) {
+--- a/src/AeroSurface.c
++++ b/src/AeroSurface.c
+@@ -128,6 +128,15 @@
+     float sigmaSafe = fmaxf(atmo->densityRatioSigma, 0.02f);
+     float reynoldsSkinFactor = aero_clampf(powf(sigmaSafe, -0.06f), 0.98f, 1.22f);
+ 
++    if (atmo->skySectionFlow) {
++        // Mean chord from area and aspect ratio. Replace density-only
++        // drag scaling by a bounded turbulent skin friction correction.
++        float chord = sqrtf(surface->areaM2 / fmaxf(.25f, surface->aspectRatio));
++        float re = atmo->densityKgM3 * V * chord / fmaxf(atmo->dynamicViscosityPaS, 1.e-6f);
++        float ref = 1.225f * 180.f * chord / 1.7894e-5f;
++        float friction = powf(log10f(fmaxf(ref, 1.e5f)) / log10f(fmaxf(re, 1.e5f)), 2.58f);
++        reynoldsSkinFactor = aero_clampf(.65f + .35f * friction, .92f, 1.18f);
++    }
+     float brakeNorm = aero_clampf(airbrakeNormalized, 0.0f, 1.0f);
+     float cd0 = surface->profile.cd0Subsonic * reynoldsSkinFactor
+               + transonicPeak
+@@ -139,9 +148,13 @@
+     float geDrag = aero_clampf(groundEffectDragFactor, 0.35f, 1.0f);
+     float cdi    = ((cl * cl) / ((float)M_PI * eSafe * arSafe)) * geDrag;
+ 
++    // Section lift and induced drag use only chord-normal flow.
++    // Skin friction and airbrake drag still see the entire velocity.
++    float section = atmo->skySectionFlow ? aero_clampf(v2DLen*v2DLen / (V*V), 0.f, 1.f) : 1.f;
+     float sinAlpha = sinf(alpha);
+     float cdStall  = 1.15f * sinAlpha * sinAlpha * stallFrac;
+-    float cd       = cd0 + cdi + cdStall;
++    float cd = atmo->skySectionFlow ? cd0 + section * (cdi + cdStall)
++                                     : cd0 + cdi + cdStall;
+ 
+     // Universal lift direction: normalize(spanAxis x v2D)
+     simd_float3 liftForce = simd_make_float3(0.0f, 0.0f, 0.0f);
+@@ -150,6 +163,6 @@
+         float liftRawLen    = simd_length(liftRaw);
+         if (liftRawLen > 1e-6f) {
+             simd_float3 liftDir = liftRaw / liftRawLen;
+-            liftForce = liftDir * (qDyn * surface->areaM2 * cl);
++            liftForce = liftDir * (qDyn * surface->areaM2 * cl * section);
+         }
+     }

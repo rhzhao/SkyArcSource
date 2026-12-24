@@ -1,0 +1,100 @@
+{
+  "apply": {
+    "task": "O04",
+    "root": "/Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/O04/selftest1/copy1",
+    "module": {
+      "path": "graphics/src/apple/o04.rs",
+      "sha256": "f2ceb9ce013a949c44197f6fe31f19d1395e805507a1f6c173e800b12b2bdeb3"
+    },
+    "files": {
+      "graphics/src/apple/geometry.rs": {
+        "before": "0842da1b9e051c82c74e8939cd7b02f870c0bd5407a979f99b89fe2833d0825f",
+        "after": "083d82d2cca18c5d228996f5faad5fc4fb38541e39097f0e2a783394542c79f6"
+      },
+      "graphics/src/apple/mod.rs": {
+        "before": "07ddcaaf5e9d1d2ea573cbf4014927fadff46abacbf55279ef5b7a0eb7d1e234",
+        "after": "fa58b2073857af9243492b7cfabd35e7c784147b310f6c1b398e4fe500a14240"
+      },
+      "graphics/src/apple/scene.rs": {
+        "before": "3fcdec0d07ad022046f4022c192b4c727fc6052244019a41befc3942e59272a2",
+        "after": "7dc2d0a2f5dd278431c32efe642219b0b532ee37a66bb7c0a5ead35c04cf3f9a"
+      }
+    },
+    "switches": {
+      "O04_OUT": "unset = off; 1 = NORA_OUT; /dir = existing dir"
+    }
+  },
+  "second_call": "O04 already applied: /Volumes/SkyArcStorage/Diagnostics/Metal217/jobs/O04/selftest1/copy1/graphics/src/apple/o04.rs exists",
+  "opcodes": {
+    "graphics/src/apple/geometry.rs": [
+      "insert",
+      "insert",
+      "insert",
+      "insert",
+      "insert",
+      "insert",
+      "insert",
+      "replace",
+      "insert",
+      "insert",
+      "insert",
+      "insert",
+      "insert",
+      "insert",
+      "insert",
+      "replace"
+    ],
+    "graphics/src/apple/scene.rs": [
+      "insert"
+    ],
+    "graphics/src/apple/mod.rs": [
+      "insert"
+    ]
+  },
+  "tile04_unchanged": true,
+  "tile04_hooks_kept": false,
+  "balance": {
+    "graphics/src/apple/geometry.rs": {
+      "brace": -3,
+      "paren": -2,
+      "bracket": 0
+    },
+    "graphics/src/apple/scene.rs": {
+      "brace": 0,
+      "paren": 0,
+      "bracket": 0
+    },
+    "graphics/src/apple/mod.rs": {
+      "brace": 0,
+      "paren": 0,
+      "bracket": 0
+    },
+    "graphics/src/apple/o04.rs": {
+      "brace": -2,
+      "paren": -2,
+      "bracket": 0
+    }
+  },
+  "hooks_used": [
+    "Sent",
+    "advance",
+    "frame",
+    "handed",
+    "inline",
+    "on",
+    "received",
+    "send",
+    "skip",
+    "stream_new",
+    "take",
+    "uploaded"
+  ],
+  "hooks_missing": [],
+  "drift": "O04 anchor drift: graphics/src/apple/geometry.rs has 0 copies of 'self.complete.try_recv()\\n            };'",
+  "drift_left_files_untouched": true,
+  "tile04_sha": "O04: graphics/src/apple/tile04.rs sha256 503b3b98ea303ff5b529e9002e3621ac54887487e68a411734defb1cff252fbd differs from the D/tile TILE04 probe",
+  "refuse_tile": "O04 refuses a master, D/tile itself, archive or workspace tree: /Volumes/SkyArcStorage/Diagnostics/Metal217/tile",
+  "refuse_template": "O04 refuses a master, D/tile itself, archive or workspace tree: /Volumes/SkyArcStorage/Diagnostics/Metal217/template",
+  "refuse_workspace": "O04 refuses a master, D/tile itself, archive or workspace tree: /Volumes/SkyArcStorage/Workspace/SkyArcEngine/bench",
+  "ok": false
+}

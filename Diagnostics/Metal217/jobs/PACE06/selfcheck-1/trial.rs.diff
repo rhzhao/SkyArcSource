@@ -1,0 +1,307 @@
+--- a/trial.rs
++++ b/trial.rs
+@@ -38,6 +38,7 @@
+ struct Row {
+     prefix: String,
+     stamp: Arc<Mutex<Stamp>>,
++    pace: super::pace::Cols,
+ }
+ pub(super) struct Trial {
+     pub photos: bool,
+@@ -72,6 +73,9 @@
+     picture: Option<Texture>,
+     thermal: (isize, i8),
+     checked: Option<Instant>,
++    pace: Option<super::pace::Pace>,
++    /// Rows already streamed to disk by a pacing run (always 0 otherwise).
++    drained: usize,
+ }
+ impl Trial {
+     pub fn new(args: &[String]) -> Option<Self> {
+@@ -81,6 +85,10 @@
+                 .map(|p| p[1].as_str())
+         };
+         let mode = arg("--duo")?;
++        let pace = super::pace::config(mode).unwrap_or_else(|e| {
++            eprintln!("PACE06 {e}");
++            std::process::exit(2)
++        });
+         let airframe = mode == "airframe" && cfg!(feature = "arc49");
+         let nora = if matches!(mode, "nora" | "nora-photos" | "nora-stages") {
+             if args.iter().any(|a| matches!(a.as_str(), "--only-shot" | "--photo-weather" | "--mist-test" | "--full-mirror")) {
+@@ -140,15 +148,30 @@
+                     && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+             })
+             .unwrap_or(mode);
+-        let path = PathBuf::from(std::env::var_os("HOME")?)
+-            .join("Documents/SkyTrials")
+-            .join(label);
++        let path = match pace.as_ref() {
++            Some(p) => p.out.clone(),
++            None => PathBuf::from(std::env::var_os("HOME")?)
++                .join("Documents/SkyTrials")
++                .join(label),
++        };
+         if let Err(e) = fs::create_dir_all(&path) {
+             eprintln!("Duo directory: {e}");
++            if pace.is_some() {
++                std::process::exit(2);
++            }
+             return None;
+         }
++        let pace = pace
++            .map(|c| super::pace::Pace::open(c, &path, nora.is_some(), mode))
++            .transpose()
++            .unwrap_or_else(|e| {
++                eprintln!("PACE06 output: {e}");
++                std::process::exit(2)
++            });
+         eprintln!("Duo start mode={mode} run={label} legs={}", order.len());
+         Some(Self {
++            pace,
++            drained: 0,
+             photos,
+             airframe,
+             photo_weather,
+@@ -208,6 +231,10 @@
+         (eye, vp, 0)
+     }
+     pub fn interrupt(&mut self) {
++        // PACE06: lifecycle pauses are logged by pace_active, not ended.
++        if self.pace.is_some() {
++            return;
++        }
+         if self.epoch.is_some() {
+             self.interrupted = true;
+         }
+@@ -221,7 +248,7 @@
+     }
+     fn capture(&self) -> bool {
+         self.photos && (self.nora.is_none() ||
+-            nora::PHOTOS.contains(&self.frames.len().wrapping_sub((nora::LEAD * 30.) as usize)))
++            nora::PHOTOS.contains(&self.count().wrapping_sub((nora::LEAD * 30.) as usize)))
+     }
+     // Clock, simulation, chase, caches and streaming stay live at all markers.
+     // Index deterministic captures by committed frames, retrying a lost drawable.
+@@ -232,9 +259,9 @@
+             self.epoch = Some(now);
+         }
+         self.period = period;
+-        self.local = if self.frames.is_empty() || self.photos || self.diagnostic {
++        self.local = if self.count() == 0 || self.photos || self.diagnostic {
+             // Keep exact frame boundaries shared with the offline 30 Hz replay.
+-            nora::frame_time(self.frames.len())
++            nora::frame_time(self.count())
+         } else {
+             now.duration_since(self.epoch.unwrap()).as_secs_f32() - nora::LEAD
+         };
+@@ -257,6 +284,7 @@
+         } else {
+             self.advance_survey(s, now)
+         };
++        let ready = self.pace_step(s, now, ready);
+         if ready && self.checked.is_none_or(|prev| now.duration_since(prev).as_secs_f32() >= 0.5) {
+             unsafe {
+                 let info: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
+@@ -342,7 +370,7 @@
+         stream: bool,
+     ) {
+         let aircraft = if v.pose.arc49 { "Arc49" } else { "Arc07" };
+-        if self.frames.is_empty() {
++        if self.count() == 0 {
+             eprintln!("Duo aircraft={aircraft}");
+         }
+         if v.pose.arc49 != self.airframe {
+@@ -415,7 +443,7 @@
+         self.thermal.0,self.thermal.1,d.current_allocated_size(),stream as u8,std::mem::take(&mut self.rejected),
+         v.quality,v.rays as u8,fx as u8,input[0],input[1],out[0],out[1]);
+         if self.nora.is_some() {
+-            if self.frames.is_empty() {
++            if self.count() == 0 {
+                 // Anchor real time at the first successful submission. Exclude
+                 // pipeline creation, first-city initialization and retry waits.
+                 let now = Instant::now();
+@@ -423,12 +451,17 @@
+                 eprintln!("Nora startup_ms={:.3}", now.duration_since(start).as_secs_f64() * 1000.);
+             }
+             let (tiles, bytes, planar) = std::mem::take(&mut self.nora_stats);
+-            let (serial, shot) = (self.frames.len()+1, self.capture());
++            let (serial, shot) = (self.count()+1, self.capture());
+             let c = v.pose.p + v.eye;
+             self.telemetry.push(format!("{serial},{:02},{:.5},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.4},{},{aircraft},{:.4}",
+                 self.id,self.local,tiles,bytes,planar as u8,c.x,c.y,c.z,self.pose.agl(),v.pose.act[3],shot as u8,self.nora_throttle));
+         }
+-        self.frames.push(Row { prefix, stamp });
++        let pace = match self.pace.as_mut() {
++            Some(p) => p.cols(),
++            None => Default::default(),
++        };
++        self.frames.push(Row { prefix, stamp, pace });
++        self.pace_drain(false);
+     }
+     pub fn start_diagnostic(&mut self, d: &DeviceRef) {
+         if !self.initialized {
+@@ -514,10 +547,10 @@
+             return false;
+         }
+         super::stages::reset();
+-        match self.flush() {
++        match if self.pace.is_some() { self.pace_close() } else { self.flush() } {
+             Ok(()) => eprintln!(
+                 "Duo done rows={} interrupted={}",
+-                self.frames.len(),
++                self.count(),
+                 self.interrupted
+             ),
+             Err(e) => eprintln!("Duo save error {e}"),
+@@ -560,3 +593,150 @@
+         out.flush()
+     }
+ }
++
++// PACE06 · opt-in pacing probe. Every method is inert without SKYARC_PACE_FPS
++// (pace is None and drained stays 0, so count() == frames.len()).
++impl Trial {
++    fn count(&self) -> usize {
++        self.drained + self.frames.len()
++    }
++    pub fn pace_interval(&self, frame: Duration) -> Option<Duration> {
++        self.pace.as_ref().map(|p| p.interval(frame))
++    }
++    pub fn pace_input(&mut self, event: f64) {
++        if let Some(p) = self.pace.as_mut() {
++            p.input(event)
++        }
++    }
++    pub fn pace_note(&mut self, what: &str, detail: &str) {
++        let serial = self.drained + self.frames.len() + 1;
++        if let Some(p) = self.pace.as_mut() {
++            p.event(serial, what, detail)
++        }
++    }
++    pub fn pace_active(&mut self, on: bool) {
++        let serial = self.drained + self.frames.len() + 1;
++        if let Some(p) = self.pace.as_mut() {
++            p.active(on, serial, &mut self.epoch)
++        }
++    }
++    /// Stop at the requested run time, or start the next lap of the same
++    /// route (fixed 01–56 / Nora numbering) until it is reached. Light legs
++    /// are paced, city legs (the route's own city flag; all of Nora) are not.
++    fn pace_step(&mut self, s: &mut Session, now: Instant, ready: bool) -> bool {
++        let Some(p) = self.pace.as_mut() else {
++            return ready;
++        };
++        if p.done {
++            return false;
++        }
++        if p.expired(now) {
++            p.done = true;
++            p.reason = "seconds";
++            return false;
++        }
++        let mut ready = ready;
++        if !ready && !self.interrupted && p.more(now) {
++            p.lap += 1;
++            let serial = self.drained + self.frames.len() + 1;
++            p.event(serial, "lap", "");
++            if self.nora.is_some() {
++                self.epoch = None;
++            } else {
++                self.cursor = 0;
++            }
++            ready = match self.nora {
++                Some(period) => self.advance_nora(s, now, period),
++                None => self.advance_survey(s, now),
++            };
++        }
++        let city = self.nora.is_some() || (self.id > 0 && LEGS[(self.id - 1) % LEGS.len()].city);
++        let (thermal, serial, interrupted) =
++            (self.thermal.0, self.drained + self.frames.len() + 1, self.interrupted);
++        let Some(p) = self.pace.as_mut() else {
++            return ready;
++        };
++        if !ready {
++            p.done = true;
++            p.reason = if interrupted { "interrupted" } else { "route" };
++            return false;
++        }
++        p.begin(city, now, thermal, serial);
++        true
++    }
++    /// Stream settled rows (presented and completed, or older than 4 s) in
++    /// batches of about a second. `all` writes everything that is left.
++    fn pace_drain(&mut self, all: bool) {
++        let Some(p) = self.pace.as_mut() else {
++            return;
++        };
++        let now = super::pace::media();
++        let settled = |r: &Row| {
++            let s = *r.stamp.lock().unwrap();
++            (s.present.is_some() && s.gpu.is_some()) || r.pace.age(now) > 4.
++        };
++        let n = if all {
++            self.frames.len()
++        } else {
++            self.frames.iter().take_while(|&r| settled(r)).count()
++        };
++        if n == 0 || (!all && n < 60) {
++            return;
++        }
++        let (interrupted, mist, full, weather) = (
++            self.interrupted as u8,
++            self.mist_test as u8,
++            self.full_mirror as u8,
++            self.photo_weather,
++        );
++        let mut result = Ok(());
++        for (k, r) in self.frames.drain(..n).enumerate() {
++            let s = *r.stamp.lock().unwrap();
++            let (a, b, code) = s.gpu.unwrap_or_default();
++            // Same columns and format as write_rows.
++            let line = format!(
++                "{},{:.8},{a:.8},{b:.8},{code},{interrupted},{mist},{full},{weather}",
++                r.prefix,
++                s.present.unwrap_or(-1.)
++            );
++            if result.is_ok() {
++                result = p.write(self.drained + k + 1, &line, s.present, s.gpu, &r.pace);
++            }
++        }
++        if self.nora.is_some() {
++            let k = n.min(self.telemetry.len());
++            for line in self.telemetry.drain(..k) {
++                if result.is_ok() {
++                    result = p.write_nora(&line);
++                }
++            }
++        }
++        self.drained += n;
++        if let Err(e) = result.and_then(|_| p.flush_files()) {
++            eprintln!("PACE06 write error {e}");
++            self.interrupted = true;
++        }
++    }
++    fn pace_close(&mut self) -> io::Result<()> {
++        self.pace_drain(true);
++        let (interrupted, rows) = (self.interrupted, self.drained);
++        match self.pace.as_mut() {
++            Some(p) => p.close(interrupted, rows),
++            None => Ok(()),
++        }
++    }
++    /// The window closed or the app quit before the route finished.
++    pub fn pace_exit(&mut self) {
++        let open = self.pace.as_mut().is_some_and(|p| {
++            if !p.closed() && !p.done {
++                p.reason = "closed";
++            }
++            !p.closed()
++        });
++        if open {
++            if let Err(e) = self.pace_close() {
++                eprintln!("PACE06 save error {e}");
++            }
++        }
++    }
++}

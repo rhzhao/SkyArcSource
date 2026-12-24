@@ -1,0 +1,32 @@
+--- a/mod.rs
++++ b/mod.rs
+@@ -10,6 +10,7 @@
+ mod instruments;
+ mod mirror_crop;
+ mod notes;
++mod pace;
+ mod pipeline;
+ mod ray;
+ #[cfg(all(test, target_os = "macos"))]
+@@ -293,6 +294,11 @@
+                 .and_then(|a| a[1].parse::<u8>().ok())
+         };
+         let trial = trial::Trial::new(&args);
++        if trial.is_none() && pace::enabled() {
++            // PACE06: never fall back to the normal game on a pacing request.
++            eprintln!("PACE06 trial rejected; check --duo and its options");
++            std::process::exit(2);
++        }
+         let drone = trial.is_none() && args.iter().any(|s| s == "--drone");
+         let arc49 = cfg!(feature = "arc49") && !drone && trial.as_ref().map_or_else(
+             || args.iter().any(|s| s == "--arc49"), |t| t.inspecting_arc49());
+@@ -347,6 +353,9 @@
+         c
+     }
+     fn active(&mut self, on: bool) {
++        if let Some(t) = self.trial.as_mut() {
++            t.pace_active(on);
++        }
+         self.active = on;
+         self.frames = 0;
+         self.last_fps = Instant::now();

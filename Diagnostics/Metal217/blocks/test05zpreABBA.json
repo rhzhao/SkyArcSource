@@ -1,0 +1,23 @@
+{
+  "name": "test05zpre",
+  "x": "A",
+  "y": "A",
+  "order": "ABBA",
+  "specs": [
+    "A:1:1:time:test05zpreABBA1",
+    "A:1:1:time:test05zpreABBA2",
+    "A:1:1:time:test05zpreABBA3",
+    "A:1:1:time:test05zpreABBA4"
+  ],
+  "exe": "depth1",
+  "meter": true,
+  "setup": "zpre",
+  "params": [
+    {
+      "DEPTH05": "off"
+    },
+    {
+      "DEPTH05": "depth"
+    }
+  ]
+}
