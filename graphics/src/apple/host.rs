@@ -24,9 +24,7 @@ use objc::{
 };
 use winit::{
     application::ApplicationHandler,
-    event::{
-        ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
-    },
+    event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{KeyCode, ModifiersState, PhysicalKey},
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
@@ -241,7 +239,8 @@ impl Awake {
         #[cfg(target_os = "ios")]
         unsafe {
             let app: Id = msg_send![class!(UIApplication), sharedApplication];
-            let _: () = msg_send![app, setIdleTimerDisabled: if on { YES } else { objc::runtime::NO }];
+            let _: () =
+                msg_send![app, setIdleTimerDisabled: if on { YES } else { objc::runtime::NO }];
         }
         #[cfg(target_os = "macos")]
         unsafe {
@@ -498,7 +497,11 @@ impl ApplicationHandler for Host {
                     MouseButton::Right => RIGHT,
                     _ => return,
                 };
-                let phase = if state == ElementState::Pressed { DOWN } else { END };
+                let phase = if state == ElementState::Pressed {
+                    DOWN
+                } else {
+                    END
+                };
                 self.pointer(id, phase, self.cursor.0, self.cursor.1);
             }
             WindowEvent::MouseWheel { delta, .. } => {

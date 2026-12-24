@@ -146,7 +146,6 @@ enum Style {
     Plain,
     Primary,
     Selected,
-    Quiet,
     Disabled,
 }
 
@@ -404,7 +403,6 @@ impl Canvas {
             Style::Primary => ([0.96, 0.97, 0.98, 0.94], None, [0.04, 0.06, 0.09, 1.0], Wt::Bold),
             Style::Selected => (ACCENT_BG, Some((with_a(ACCENT, 0.7), 1.0)), INK, Wt::Medium),
             Style::Plain => (GLASS, Some((LINE, 1.0)), INK, Wt::Medium),
-            Style::Quiet => ([0.0, 0.0, 0.0, 0.0], None, DIM, Wt::Regular),
             Style::Disabled => (GLASS, Some((LINE, 1.0)), FAINT, Wt::Medium),
         };
         if bg[3] > 0.0 || stroke.is_some() {
@@ -846,9 +844,9 @@ fn paused(c: &mut Canvas, _s: &Ui) {
     let pw = 260.0 * k;
     let bh = 44.0 * k;
     let gap = 10.0 * k;
-    let ph = 44.0 * k + (bh + gap) * 3.0 + 14.0 * k;
+    let ph = 48.0 * k + bh * 3.0 + gap * 2.0 + 18.0 * k;
     let pr = R::new(w * 0.5 - pw * 0.5, h * 0.5 - ph * 0.5, pw, ph);
-    c.round(pr, 22.0, Some(GLASS_HI), Some((LINE, 1.0)));
+    c.round(pr, 24.0, Some([0.06, 0.08, 0.11, 0.94]), Some((LINE, 1.0)));
     c.text("已暂停", Wt::Bold, 18.0, pr.cx(), pr.y + 26.0 * k, Al::C, INK);
     let bx = pr.x + 18.0;
     let bw = pw - 36.0;
