@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 use sky_arc::{capture, gpu, hud, session};
+use sky_battle::{Command, Kind};
+mod battle_check;
 mod window_test;
 use gpu::{Gpu, Renderer, Settings};
 use session::Session;
@@ -66,6 +68,42 @@ struct Game {
     soak: Option<window_test::WindowTest>,
     frames: u32,
     intervals: Vec<u128>,
+    /// Message on the tactical display, until this battle time.
+    notice: Option<(&'static str, f32)>,
+    /// Key that asked to leave the battle, waiting for a second press.
+    leaving: Option<(Key, f32)>,
+    /// Option was let go a moment ago without completing a chord.
+    option_up: Option<Instant>,
+    chorded: bool,
+}
+/// The scenario over the bay, heading north. Same start as CLOUDS.
+const BATTLE: usize = 10;
+/// Keys that replace the flight. During a battle they ask once first.
+fn replaces_flight(k: Key) -> bool {
+    use Key::*;
+    matches!(
+        k,
+        F1 | Backquote | F5 | KeyU | F6 | BracketLeft | F7 | BracketRight | F8 | Backslash | F9
+            | Quote | Digit1 | Digit2 | Digit3 | Digit4 | Digit5 | Digit6 | Digit7 | Digit8
+            | Digit9 | KeyO | KeyY | KeyP
+    )
+}
+/// One displayed frame of simulation, shared by the window and the check.
+/// Edges stay queued until a step has run: a 120 Hz display has empty frames.
+fn advance(s: &mut Session, elapsed: std::time::Duration, input: PilotInput, gun: bool) {
+    let before = s.battle.as_mut().map(|b| {
+        b.input.gun = gun;
+        b.snap.time
+    });
+    s.update(elapsed, input);
+    if let Some(b) = s.battle.as_mut() {
+        if before != Some(b.snap.time) {
+            b.input = Command {
+                gun,
+                ..Command::default()
+            };
+        }
+    }
 }
 impl Game {
     fn new(args: &[String]) -> Self {
@@ -74,14 +112,15 @@ impl Game {
             .iter()
             .position(|a| a == "--soak")
             .map(|i| window_test::WindowTest::new(args.get(i + 1).expect("--soak PATH")));
+        let battle = flags("--battle") && soak.is_none();
         let index = args
             .windows(2)
             .find(|a| a[0] == "--preset")
             .and_then(|a| a[1].parse::<usize>().ok())
             .filter(|n| (1..=sky_arc::session::DEMOS.len()).contains(n))
-            .unwrap_or(1)
+            .unwrap_or(if battle { BATTLE + 1 } else { 1 })
             - 1;
-        let live = flags("--live") && soak.is_none();
+        let live = (flags("--live") || battle) && soak.is_none();
         let drone = flags("--drone") && soak.is_none();
         let mut s = if drone {
             Session::quadcopter(index)
@@ -94,6 +133,9 @@ impl Game {
             Session::for_jet(index, live, mode, flags("--arc49"))
         };
         s.stop_at_end = soak.is_some();
+        if battle {
+            s.start_battle();
+        }
         Self {
             d: None,
             s,
@@ -104,12 +146,12 @@ impl Game {
                 } else if flags("--sunset") || flags("--twilight") {
                     gpu::TimeOfDay::Sunset
                 } else {
-                    flags("--day").into()
+                    (flags("--day") || battle && !flags("--dusk")).into()
                 },
                 look: if flags("--studio") { 0.32 } else { 0. },
                 camera: if drone || flags("--studio") || flags("--follow") {
                     1
-                } else if flags("--chase") && !flags("--cockpit") {
+                } else if (flags("--chase") || battle) && !flags("--cockpit") {
                     0
                 } else {
                     7
@@ -127,6 +169,182 @@ impl Game {
             soak,
             frames: 0,
             intervals: Vec::new(),
+            notice: None,
+            leaving: None,
+            option_up: None,
+            chorded: false,
+        }
+    }
+    fn down(&self, k: Key) -> bool {
+        self.keys.contains(&k)
+    }
+    fn option_down(&self) -> bool {
+        self.down(Key::AltLeft) || self.down(Key::AltRight)
+    }
+    fn gun(&self) -> bool {
+        self.s.battle.is_some() && !self.s.paused && self.down(Key::Enter)
+    }
+    fn battle_time(&self) -> f32 {
+        self.s.battle.as_ref().map_or(0., |b| b.snap.time)
+    }
+    fn say(&mut self, msg: &'static str) {
+        self.notice = Some((msg, self.battle_time() + 2.));
+    }
+    fn message(&self) -> Option<&'static str> {
+        self.notice
+            .filter(|v| self.battle_time() < v.1)
+            .map(|v| v.0)
+    }
+    /// Start a battle from the present position. Live Arc 07 only.
+    fn engage(&mut self) {
+        self.s.start_battle();
+        self.notice = None;
+        self.leaving = None;
+        if self.s.battle.is_some() && self.opt.camera >= 8 {
+            self.opt.camera = 0;
+        }
+    }
+    /// True once the same key has been pressed twice within three seconds.
+    fn confirm(&mut self, k: Key) -> bool {
+        let now = self.battle_time();
+        if self.leaving.take().is_some_and(|v| v.0 == k && now < v.1) {
+            self.notice = None;
+            return true;
+        }
+        self.leaving = Some((k, now + 3.));
+        self.notice = Some(("PRESS AGAIN TO LEAVE THE BATTLE", now + 3.));
+        false
+    }
+    /// Launch only with ammunition and a contact the player's Scope still holds.
+    /// The battle engine checks the lock again.
+    fn launch(&mut self, kind: Kind) {
+        let Some(b) = self.s.battle.as_mut() else {
+            return;
+        };
+        if let Some(msg) = hud::tactical::refusal(b, kind) {
+            self.say(msg);
+            return;
+        }
+        if kind == Kind::Ground {
+            let me = b.snap.player().pose;
+            b.input.aim = hud::tactical::ground_aim(me.p, me.forward());
+        }
+        b.input.launch = Some(kind);
+    }
+    /// Combat keys. Plain flight keys are never claimed: the additions are
+    /// Tab, Enter and Delete, unused in live flight, and an Option layer.
+    /// Returns true when the key belongs to the battle.
+    fn combat(&mut self, k: Key) -> bool {
+        use Key::*;
+        let option = self.option_down();
+        // A quick chord may let go of Option just before its key arrives. Do
+        // not turn that into the throttle hold or a recorded route.
+        let chord = option
+            || self
+                .option_up
+                .is_some_and(|t| t.elapsed().as_millis() < 180);
+        let Some(b) = self.s.battle.as_mut() else {
+            if option && k == KeyB && self.s.live && !self.s.crashed() {
+                self.engage();
+                return self.s.battle.is_some();
+            }
+            return false;
+        };
+        let lost = b.snap.player().status != sky_battle::Status::Flying;
+        let flying = !lost && !self.s.paused;
+        match k {
+            KeyR => {
+                let mut next = Session::for_jet(self.s.demo, true, self.s.profile(), false);
+                next.start_battle();
+                self.reload(next);
+                self.notice = None;
+                self.leaving = None;
+            }
+            KeyB if option => {
+                if self.confirm(k) {
+                    // Keep flying from here. A lost jet needs a fresh start.
+                    if lost || self.s.crashed() {
+                        self.reload(Session::for_jet(
+                            self.s.demo,
+                            true,
+                            self.s.profile(),
+                            false,
+                        ));
+                    }
+                    self.s.battle = None;
+                    // Nothing held for the fight may carry on afterwards.
+                    self.keys.remove(&Enter);
+                }
+            }
+            // A press from before the pause must not act after it.
+            Space => {
+                b.input = Command::default();
+                return false;
+            }
+            Tab | Enter | Backspace => {
+                if flying {
+                    match k {
+                        Tab if hud::tactical::hostiles(b).next().is_none() => {
+                            self.say("NO CONTACTS")
+                        }
+                        Tab => b.input.next_target = true,
+                        Backspace => {
+                            b.input.flare = b.snap.player().flares > 0;
+                            if !b.input.flare {
+                                self.say("NO FLARES LEFT");
+                            }
+                        }
+                        _ if b.snap.player().gun == 0 => self.say("GUN EMPTY"),
+                        _ => {}
+                    }
+                }
+            }
+            Digit1 | Digit2 | Digit3 | KeyT if chord => {
+                self.chorded = true;
+                self.option_up = None;
+                if flying {
+                    match k {
+                        Digit1 => self.launch(Kind::Radar),
+                        Digit2 => self.launch(Kind::Infrared),
+                        Digit3 => self.launch(Kind::Ground),
+                        _ => b.input.toggle_radar = true,
+                    }
+                }
+            }
+            _ if replaces_flight(k) => return !self.confirm(k),
+            _ => return false,
+        }
+        true
+    }
+    /// A new key press. Automatic repeats never get here.
+    fn press(&mut self, k: Key) {
+        if matches!(k, Key::AltLeft | Key::AltRight) && !self.option_down() {
+            self.chorded = false;
+            self.option_up = None;
+        }
+        self.keys.insert(k);
+        // Option B is not the wheel brake.
+        let chord = k == Key::KeyB && self.option_down();
+        self.key(k);
+        if chord {
+            self.chorded = true;
+            self.keys.remove(&k);
+        }
+    }
+    fn release(&mut self, k: Key) {
+        let held = self.option_down();
+        self.keys.remove(&k);
+        if held && !self.option_down() && !self.chorded {
+            self.option_up = Some(Instant::now());
+        }
+    }
+    /// The window lost the keyboard: their releases will never arrive.
+    fn drop_keys(&mut self) {
+        self.keys.clear();
+        self.drag = false;
+        self.option_up = None;
+        if let Some(b) = self.s.battle.as_mut() {
+            b.input = Command::default();
         }
     }
     fn input(&self) -> PilotInput {
@@ -192,6 +410,9 @@ impl Game {
     }
     fn key(&mut self, k: Key) {
         use Key::*;
+        if self.combat(k) {
+            return;
+        }
         if matches!(k, F1 | Backquote) {
             self.next_vehicle();
             return;
@@ -362,7 +583,7 @@ impl Game {
             }
             self.handle(event);
         }
-        let input = self.input();
+        let (input, gun, notice) = (self.input(), self.gun(), self.message());
         if self.opt.camera >= 8 && self.s.live {
             self.opt.camera = 0;
         }
@@ -393,12 +614,13 @@ impl Game {
         // The first drawable can block while the OS attaches the Metal layer.
         // Show step 1 through that handoff. Start real time at the next present.
         if self.frames >= 2 && !loading {
-            self.s.update(now - d.last, input);
+            advance(&mut self.s, now - d.last, input, gun);
         }
         d.destination = Some(destination);
         d.last = now;
         let view = frame.texture.create_view(&Default::default());
         let mut e = d.gpu.device.create_command_encoder(&Default::default());
+        d.hud.notice.set(notice);
         let overlay = self
             .hud
             .then(|| d.hud.prepare(&d.gpu, &self.s, self.opt, (d.dim, d.fps)));
@@ -563,16 +785,14 @@ impl Game {
                 d.hidden = hidden;
                 d.last = Instant::now();
                 if hidden {
-                    self.keys.clear();
-                    self.drag = false;
+                    self.drop_keys();
                     if self.s.live {
                         self.s.paused = true
                     }
                 }
             }
             WindowEvent::Focused(false) => {
-                self.keys.clear();
-                self.drag = false;
+                self.drop_keys();
                 if self.s.live {
                     self.s.paused = true
                 }
@@ -591,6 +811,26 @@ impl Game {
                         self.keys.remove(&key);
                     }
                 }
+                // Not a flight control: it never takes over a recording.
+                if m.state().alt_key() {
+                    if !self.option_down() {
+                        self.press(Key::AltLeft);
+                    }
+                } else {
+                    self.release(Key::AltLeft);
+                    self.release(Key::AltRight);
+                }
+            }
+            // Second button: the missile that suits the locked range.
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } if self.s.battle.is_some() && !self.s.paused => {
+                match self.s.battle.as_ref().and_then(hud::tactical::best_missile) {
+                    Some(kind) => self.launch(kind),
+                    None => self.say("NO TARGET IN RANGE"),
+                }
             }
             WindowEvent::MouseInput {
                 state,
@@ -603,8 +843,14 @@ impl Game {
                 } else {
                     if self.drag && (self.x - self.press[0]).hypot(self.y - self.press[1]) < 5. {
                         let [w, h] = d.dim.map(|v| v as f32);
-                        self.opt
-                            .tap(&mut self.s, self.x as f32 / w, self.y as f32 / h, w / h);
+                        let (x, y) = (self.x as f32 / w, self.y as f32 / h);
+                        let used = self.opt.tap(&mut self.s, x, y, w / h);
+                        let contact = (!used && self.hud && !self.s.paused)
+                            .then(|| hud::tactical::pick(&self.s, self.opt, w / h, x, y))
+                            .flatten();
+                        if let (Some(b), Some(id)) = (self.s.battle.as_mut(), contact) {
+                            b.input.select = Some(id);
+                        }
                     }
                     self.drag = false;
                 }
@@ -622,14 +868,13 @@ impl Game {
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(k) = event.physical_key {
                     if event.state == ElementState::Released {
-                        self.keys.remove(&k);
+                        self.release(k);
                         return;
                     }
                     if event.repeat {
                         return;
                     }
-                    self.keys.insert(k);
-                    self.key(k);
+                    self.press(k);
                 }
             }
             _ => {}
@@ -744,6 +989,17 @@ impl ApplicationHandler<Notice> for Host {
     }
 }
 fn launch_args(mut args: Vec<String>) -> Result<Vec<String>, &'static str> {
+    // Opening the Mac app goes straight to 4v4. Any other command is explicit.
+    if args.is_empty() && cfg!(target_os = "macos") {
+        args.push("--battle".into());
+    }
+    let has = |name: &str| args.iter().any(|v| v == name);
+    if has("--battle") || has("--battle-check") {
+        if has("--arc49") || has("--drone") || has("--solo") {
+            return Err("a battle flies Arc 07 only, without --arc49, --drone or --solo");
+        }
+    }
+    args.retain(|v| v != "--solo");
     if args.iter().any(|v| v == "--arc49") {
         if !cfg!(any()) {
             return Err("--arc49 requires a build with the arc49 feature");
@@ -803,6 +1059,13 @@ fn main() {
         capture::run(&args);
         return;
     }
+    if let Some(i) = args.iter().position(|v| v == "--battle-check") {
+        let Some(dir) = args.get(i + 1).filter(|v| !v.starts_with("--")) else {
+            eprintln!("SkyArc: --battle-check needs an output directory");
+            std::process::exit(2)
+        };
+        std::process::exit(i32::from(!battle_check::run(dir.as_ref(), &args)));
+    }
 
     let events = EventLoop::<Notice>::with_user_event().build().unwrap();
     let mut app = Host {
@@ -832,6 +1095,151 @@ mod tests {
             assert!(parsed.is_err());
         }
         assert!(launch_args(["--drone", "--arc49"].map(String::from).to_vec()).is_err());
+    }
+
+    #[test]
+    fn opening_the_mac_app_starts_a_battle_and_solo_is_unchanged() {
+        let opened = launch_args(Vec::new()).unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(opened, ["--battle"]);
+        }
+        let app = Game::new(&["--battle".into()]);
+        assert!(app.s.battle.is_some() && app.s.live && !app.s.is_arc49());
+        assert_eq!((app.s.demo, app.opt.camera), (BATTLE, 0));
+        assert!(app.opt.time_of_day.daylight());
+        let solo = launch_args(vec!["--solo".into()]).unwrap();
+        assert!(solo.is_empty());
+        let app = Game::new(&solo);
+        assert!(app.s.battle.is_none() && !app.s.live);
+        assert_eq!((app.s.demo, app.opt.camera), (0, 7));
+        for bad in ["--arc49", "--drone", "--solo"] {
+            assert!(launch_args(["--battle", bad].map(String::from).to_vec()).is_err());
+        }
+    }
+
+    #[test]
+    fn combat_keys_are_single_edges_and_leave_flight_keys_alone() {
+        let mut app = Game::new(&["--battle".into()]);
+        let sent = |app: &Game| app.s.battle.as_ref().unwrap().input;
+        let contacts = |app: &mut Game, on: bool| {
+            let b = app.s.battle.as_mut().unwrap();
+            if b.snap.plane(5).is_none() {
+                b.snap.planes.push(sky_battle::Plane {
+                    id: 5,
+                    team: sky_battle::Team::Red,
+                    ..Default::default()
+                });
+            }
+            let track = sky_battle::Track {
+                id: 5,
+                ..Default::default()
+            };
+            b.scope.tracks = vec![track; usize::from(on)];
+        };
+        contacts(&mut app, false);
+        app.press(Key::Tab);
+        assert!(!sent(&app).next_target && app.message() == Some("NO CONTACTS"));
+        contacts(&mut app, true);
+        app.press(Key::Tab);
+        app.press(Key::Backspace);
+        assert!(sent(&app).next_target && sent(&app).flare);
+        // T alone is still the throttle hold. Option T is the radar.
+        app.press(Key::KeyT);
+        assert!(!sent(&app).toggle_radar);
+        assert_eq!(app.s.events.pop_back(), Some(Event::ToggleHold));
+        app.press(Key::AltLeft);
+        app.press(Key::KeyT);
+        assert!(sent(&app).toggle_radar && app.s.events.is_empty());
+        // An unlocked missile is refused, with a message.
+        app.press(Key::Digit1);
+        assert!(sent(&app).launch.is_none() && app.message().is_some());
+        app.press(Key::Digit3);
+        assert_eq!(sent(&app).launch, Some(Kind::Ground));
+        assert_eq!(app.s.demo, BATTLE);
+        app.keys.clear();
+        // Nothing queues while paused, and the gun is a hold.
+        app.s.battle.as_mut().unwrap().input = Command::default();
+        app.press(Key::Enter);
+        assert!(app.gun());
+        app.press(Key::Space);
+        app.press(Key::Tab);
+        assert!(!app.gun() && !sent(&app).next_target);
+        app.press(Key::Space);
+        app.keys.remove(&Key::Enter);
+        assert!(!app.gun());
+        // All flight axes still arrive.
+        app.keys.extend([Key::KeyS, Key::KeyD, Key::KeyQ, Key::KeyX, Key::ShiftLeft]);
+        assert_eq!(app.input().keys, [1, 1, -1]);
+        assert!(app.input().air_brake && app.input().throttle_rate > 0.);
+    }
+
+    #[test]
+    fn a_sloppy_option_chord_and_a_lost_window_leave_nothing_behind() {
+        let mut app = Game::new(&["--battle".into()]);
+        let sent = |app: &Game| app.s.battle.as_ref().unwrap().input;
+        // Option let go just before T: still the radar, never the throttle hold.
+        app.press(Key::AltLeft);
+        app.release(Key::AltLeft);
+        app.press(Key::KeyT);
+        assert!(sent(&app).toggle_radar && app.s.events.is_empty());
+        app.release(Key::KeyT);
+        // After a completed chord the next plain T is the throttle hold at once.
+        app.press(Key::AltRight);
+        app.press(Key::KeyT);
+        app.release(Key::AltRight);
+        app.release(Key::KeyT);
+        app.press(Key::KeyT);
+        assert_eq!(app.s.events.pop_back(), Some(Event::ToggleHold));
+        // Unused edges do not survive a pause.
+        app.press(Key::Space);
+        assert!(app.s.paused && !sent(&app).toggle_radar);
+        app.press(Key::Space);
+        // Losing the window releases the gun, Option and every queued edge.
+        app.press(Key::Backspace);
+        app.keys.extend([Key::Enter, Key::AltLeft, Key::KeyB, Key::KeyW]);
+        app.drop_keys();
+        assert!(!sent(&app).flare && !app.gun() && !app.option_down());
+        assert_eq!(app.input().keys, [0; 3]);
+        assert!(!app.input().wheel_brake);
+        // A held gun ends with the battle.
+        app.press(Key::Enter);
+        for _ in 0..2 {
+            app.press(Key::AltLeft);
+            app.press(Key::KeyB);
+            app.release(Key::AltLeft);
+            app.release(Key::KeyB);
+        }
+        assert!(app.s.battle.is_none() && app.s.live);
+        assert!(app.keys.is_empty() && !app.input().wheel_brake);
+    }
+
+    #[test]
+    fn leaving_a_battle_takes_two_presses_and_restart_takes_one() {
+        let mut app = Game::new(&["--battle".into()]);
+        app.press(Key::Digit2);
+        assert!(app.s.battle.is_some() && app.message().is_some());
+        // A different key starts its own question.
+        app.press(Key::KeyO);
+        assert!(app.s.battle.is_some());
+        app.press(Key::KeyO);
+        assert!(app.s.battle.is_none() && !app.s.live);
+        assert_eq!(app.s.demo, 12);
+
+        let mut app = Game::new(&["--battle".into()]);
+        for _ in 0..40 {
+            app.s.tick(Default::default());
+        }
+        app.press(Key::KeyR);
+        assert!(app.s.battle.is_some() && app.s.live && app.s.cur().tick == 1);
+        let at = app.s.sample().p;
+        app.press(Key::AltLeft);
+        app.press(Key::KeyB);
+        app.press(Key::KeyB);
+        assert!(app.s.battle.is_none() && app.s.live);
+        assert_eq!(app.s.sample().p, at);
+        assert!(!app.input().wheel_brake);
+        app.press(Key::KeyB);
+        assert!(app.s.battle.is_some());
     }
 
     #[test]

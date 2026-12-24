@@ -4,15 +4,19 @@ use crate::{
 };
 use sky_sim::End;
 use wgpu::{self as w, util::DeviceExt};
+mod strokes;
+pub mod tactical;
 type Color = [f32; 4];
 const WHITE: Color = [0.95, 0.98, 1., 1.];
 const SEA: Color = [0.19, 1., 0.77, 1.];
 const AMBER: Color = [1., 0.55, 0.12, 1.];
 const PANEL: Color = [0.004, 0.02, 0.042, 0.63];
+const GLYPHS: usize = 2048;
 struct Draw {
     w: f32,
     h: f32,
     items: Vec<[f32; 9]>,
+    ink: strokes::Ink,
 }
 impl Draw {
     fn glyph(&mut self, r: [f32; 4], c: Color, ch: f32) {
@@ -47,14 +51,25 @@ impl Draw {
     fn label(&mut self, x: f32, y: f32, c: Color, msg: &str) {
         self.text(x, y, 14., c, msg)
     }
-    fn build(s: &Session, settings: Settings, dim: [u32; 2], fps: u32) -> Self {
+    fn build(
+        s: &Session,
+        settings: Settings,
+        dim: [u32; 2],
+        fps: u32,
+        notice: Option<&str>,
+    ) -> Self {
         let w = 1440.;
         let h = w * dim[1] as f32 / dim[0] as f32;
         let mut d = Self {
             w,
             h,
             items: Vec::with_capacity(400),
+            ink: strokes::Ink::new(w, h),
         };
+        if let Some(battle) = &s.battle {
+            tactical::build(&mut d, s, battle, settings, fps, notice);
+            return d;
+        }
         let f = s.cur();
         if s.is_quad() || settings.camera == 7 {
             d.glyph([w - 217., 22., 198., 27.], PANEL, -1.);
@@ -327,6 +342,9 @@ pub struct Hud {
     pipe: w::RenderPipeline,
     group: w::BindGroup,
     items: w::Buffer,
+    strokes: strokes::Layer,
+    /// Short message from the input layer, shown only in a battle.
+    pub notice: std::cell::Cell<Option<&'static str>>,
 }
 impl Hud {
     pub fn new(gpu: &Gpu) -> Self {
@@ -392,11 +410,17 @@ impl Hud {
         });
         let items = d.create_buffer(&w::BufferDescriptor {
             label: None,
-            size: 36 * 700,
+            size: 36 * GLYPHS as u64,
             usage: w::BufferUsages::VERTEX | w::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Self { pipe, group, items }
+        Self {
+            pipe,
+            group,
+            items,
+            strokes: strokes::Layer::new(gpu),
+            notice: Default::default(),
+        }
     }
     pub fn prepare(
         &self,
@@ -405,12 +429,15 @@ impl Hud {
         settings: Settings,
         info: ([u32; 2], u32),
     ) -> (&Self, u32) {
-        let draw = Draw::build(s, settings, info.0, info.1);
+        let draw = Draw::build(s, settings, info.0, info.1, self.notice.get());
+        let glyphs = &draw.items[..draw.items.len().min(GLYPHS)];
         gpu.queue
-            .write_buffer(&self.items, 0, bytemuck::cast_slice(&draw.items));
-        (self, draw.items.len() as u32)
+            .write_buffer(&self.items, 0, bytemuck::cast_slice(glyphs));
+        self.strokes.upload(gpu, &draw.ink.items);
+        (self, glyphs.len() as u32)
     }
     pub fn overlay(&self, p: &mut w::RenderPass, count: u32) {
+        self.strokes.draw(p);
         p.set_pipeline(&self.pipe);
         p.set_bind_group(0, &self.group, &[]);
         p.set_vertex_buffer(0, self.items.slice(..));
