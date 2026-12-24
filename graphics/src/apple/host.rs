@@ -65,6 +65,12 @@ pub(super) fn text_input(on: bool) {
 
 /// Run the app. On iOS this never returns.
 pub(super) fn run() {
+    #[cfg(target_os="ios")] {
+        use objc::{declare::ClassDecl, runtime::Protocol};
+        let mut scene=ClassDecl::new("SkyArcSceneDelegate",class!(NSObject)).unwrap();
+        scene.add_protocol(Protocol::get("UIWindowSceneDelegate").unwrap());
+        scene.register();
+    }
     let events = EventLoop::new().expect("event loop");
     events.run_app(&mut Host::default()).expect("event loop");
 }
@@ -177,35 +183,37 @@ impl Stage {
 /// The foreground window scene, or any connected one.
 #[cfg(target_os = "ios")]
 unsafe fn front_scene() -> Id {
-    use objc::runtime::{BOOL, NO};
-    let app: Id = msg_send![class!(UIApplication), sharedApplication];
-    let scenes: Id = msg_send![app, connectedScenes];
-    let scenes: Id = msg_send![scenes, allObjects];
-    let count: usize = msg_send![scenes, count];
-    let mut found: Id = std::ptr::null_mut();
-    for i in 0..count {
-        let scene: Id = msg_send![scenes, objectAtIndex: i];
-        let fits: BOOL = msg_send![scene, isKindOfClass: class!(UIWindowScene)];
-        if fits == NO {
-            continue;
+    unsafe {
+        use objc::runtime::{BOOL, NO};
+        let app: Id = msg_send![class!(UIApplication), sharedApplication];
+        let scenes: Id = msg_send![app, connectedScenes];
+        let scenes: Id = msg_send![scenes, allObjects];
+        let count: usize = msg_send![scenes, count];
+        let mut found: Id = std::ptr::null_mut();
+        for i in 0..count {
+            let scene: Id = msg_send![scenes, objectAtIndex: i];
+            let fits: BOOL = msg_send![scene, isKindOfClass: class!(UIWindowScene)];
+            if fits == NO {
+                continue;
+            }
+            // UISceneActivationStateForegroundActive
+            let state: isize = msg_send![scene, activationState];
+            if state == 0 {
+                return scene;
+            }
+            if found.is_null() {
+                found = scene;
+            }
         }
-        // UISceneActivationStateForegroundActive
-        let state: isize = msg_send![scene, activationState];
-        if state == 0 {
-            return scene;
-        }
-        if found.is_null() {
-            found = scene;
-        }
+        found
     }
-    found
 }
 
 #[cfg(target_os = "macos")]
 fn attributes() -> WindowAttributes {
     use winit::dpi::LogicalSize;
     Window::default_attributes()
-        .with_title("SkyArc")
+        .with_title("SkyArc Apple")
         .with_inner_size(LogicalSize::new(1280., 800.))
         .with_min_inner_size(LogicalSize::new(720., 420.))
 }
@@ -216,7 +224,7 @@ fn attributes() -> WindowAttributes {
     // Edge deferral keeps a thumb on the controls from opening a system panel.
     // UIKit ignores it if the home indicator is also set to hide.
     Window::default_attributes()
-        .with_title("SkyArc")
+        .with_title("SkyArc Apple")
         .with_valid_orientations(ValidOrientations::Landscape)
         .with_prefers_status_bar_hidden(true)
         .with_preferred_screen_edges_deferring_system_gestures(ScreenEdge::ALL)

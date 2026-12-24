@@ -101,82 +101,86 @@ impl Scaler {
 }
 
 unsafe fn os_supported() -> bool {
-    let Some(info) = Class::get("NSProcessInfo") else {
-        return false;
-    };
-    let info: *mut Object = msg_send![info, processInfo];
-    if info.is_null() {
-        return false;
+    unsafe {
+        let Some(info) = Class::get("NSProcessInfo") else {
+            return false;
+        };
+        let info: *mut Object = msg_send![info, processInfo];
+        if info.is_null() {
+            return false;
+        }
+        let v: OsVersion = msg_send![info, operatingSystemVersion];
+        let need = if cfg!(target_os = "ios") { 17 } else { 13 };
+        v.major >= need
     }
-    let v: OsVersion = msg_send![info, operatingSystemVersion];
-    let need = if cfg!(target_os = "ios") { 17 } else { 13 };
-    v.major >= need
 }
 
 unsafe fn create(d: &DeviceRef, input: [u32; 2], output: [u32; 2]) -> Option<Scaler> {
-    if !os_supported() {
-        return None;
-    }
-    if dlopen(METALFX_PATH.as_ptr().cast(), RTLD_LAZY | RTLD_LOCAL).is_null() {
-        return None;
-    }
-    let class = Class::get("MTLFXSpatialScalerDescriptor")?;
-    let device = d.as_ptr() as *mut Object;
-
-    let probe: BOOL = msg_send![class, respondsToSelector: sel!(supportsDevice:)];
-    if probe != NO {
-        let ok: BOOL = msg_send![class, supportsDevice: device];
-        if ok == NO {
+    unsafe {
+        if !os_supported() {
             return None;
         }
-    }
+        if dlopen(METALFX_PATH.as_ptr().cast(), RTLD_LAZY | RTLD_LOCAL).is_null() {
+            return None;
+        }
+        let class = Class::get("MTLFXSpatialScalerDescriptor")?;
+        let device = d.as_ptr() as *mut Object;
 
-    let desc: *mut Object = msg_send![class, alloc];
-    let desc: *mut Object = msg_send![desc, init];
-    if desc.is_null() {
-        return None;
-    }
-    let _desc = Retained(desc);
-    let _: () = msg_send![desc, setInputWidth: input[0] as usize];
-    let _: () = msg_send![desc, setInputHeight: input[1] as usize];
-    let _: () = msg_send![desc, setOutputWidth: output[0] as usize];
-    let _: () = msg_send![desc, setOutputHeight: output[1] as usize];
-    let _: () = msg_send![desc, setColorTextureFormat: FORMAT as u64];
-    let _: () = msg_send![desc, setOutputTextureFormat: FORMAT as u64];
-    let _: () = msg_send![desc, setColorProcessingMode: PERCEPTUAL];
-    let raw: *mut Object = msg_send![desc, newSpatialScalerWithDevice: device];
-    if raw.is_null() {
-        return None;
-    }
-    // Released on every early return below.
-    let scaler = Retained(raw);
+        let probe: BOOL = msg_send![class, respondsToSelector: sel!(supportsDevice:)];
+        if probe != NO {
+            let ok: BOOL = msg_send![class, supportsDevice: device];
+            if ok == NO {
+                return None;
+            }
+        }
 
-    // The source is a render target + shader read; MetalFX must not need more.
-    let color_usage: u64 = msg_send![raw, colorTextureUsage];
-    let color_usage = MTLTextureUsage::from_bits_truncate(color_usage);
-    let source_usage = MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead;
-    if !source_usage.contains(color_usage) {
-        return None;
-    }
-    let out_usage: u64 = msg_send![raw, outputTextureUsage];
-    let out_usage = MTLTextureUsage::from_bits_truncate(out_usage);
+        let desc: *mut Object = msg_send![class, alloc];
+        let desc: *mut Object = msg_send![desc, init];
+        if desc.is_null() {
+            return None;
+        }
+        let _desc = Retained(desc);
+        let _: () = msg_send![desc, setInputWidth: input[0] as usize];
+        let _: () = msg_send![desc, setInputHeight: input[1] as usize];
+        let _: () = msg_send![desc, setOutputWidth: output[0] as usize];
+        let _: () = msg_send![desc, setOutputHeight: output[1] as usize];
+        let _: () = msg_send![desc, setColorTextureFormat: FORMAT as u64];
+        let _: () = msg_send![desc, setOutputTextureFormat: FORMAT as u64];
+        let _: () = msg_send![desc, setColorProcessingMode: PERCEPTUAL];
+        let raw: *mut Object = msg_send![desc, newSpatialScalerWithDevice: device];
+        if raw.is_null() {
+            return None;
+        }
+        // Released on every early return below.
+        let scaler = Retained(raw);
 
-    let td = TextureDescriptor::new();
-    td.set_texture_type(MTLTextureType::D2);
-    td.set_pixel_format(FORMAT);
-    td.set_width(output[0] as u64);
-    td.set_height(output[1] as u64);
-    td.set_mipmap_level_count(1);
-    td.set_storage_mode(MTLStorageMode::Private);
-    td.set_usage(out_usage | MTLTextureUsage::ShaderRead);
-    let texture = d.new_texture(&td);
-    if (texture.as_ptr() as *mut Object).is_null() {
-        return None;
+        // The source is a render target + shader read; MetalFX must not need more.
+        let color_usage: u64 = msg_send![raw, colorTextureUsage];
+        let color_usage = MTLTextureUsage::from_bits_truncate(color_usage);
+        let source_usage = MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead;
+        if !source_usage.contains(color_usage) {
+            return None;
+        }
+        let out_usage: u64 = msg_send![raw, outputTextureUsage];
+        let out_usage = MTLTextureUsage::from_bits_truncate(out_usage);
+
+        let td = TextureDescriptor::new();
+        td.set_texture_type(MTLTextureType::D2);
+        td.set_pixel_format(FORMAT);
+        td.set_width(output[0] as u64);
+        td.set_height(output[1] as u64);
+        td.set_mipmap_level_count(1);
+        td.set_storage_mode(MTLStorageMode::Private);
+        td.set_usage(out_usage | MTLTextureUsage::ShaderRead);
+        let texture = d.new_texture(&td);
+        if (texture.as_ptr() as *mut Object).is_null() {
+            return None;
+        }
+        texture.set_label("MetalFX spatial output");
+        Some(Scaler {
+            scaler,
+            output: texture,
+            input,
+        })
     }
-    texture.set_label("MetalFX spatial output");
-    Some(Scaler {
-        scaler,
-        output: texture,
-        input,
-    })
 }

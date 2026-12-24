@@ -90,19 +90,25 @@ fn support(d: &DeviceRef) -> Result<(), String> {
         || !responds(obj, sel!(supportsRaytracingFromRender))
         || !responds(obj, sel!(accelerationStructureSizesWithDescriptor:))
     {
-        return Err("ray: OS lacks Metal render-stage ray tracing (needs macOS 12 / iOS 15+)".into());
+        return Err(
+            "ray: OS lacks Metal render-stage ray tracing (needs macOS 12 / iOS 15+)".into(),
+        );
     }
     // Hardware: Apple9 (A17 Pro / M3 and later) is the first family with
     // dedicated ray-tracing units; earlier GPUs only emulate.
     if !d.supports_family(MTLGPUFamily::Apple9) {
-        return Err(format!("ray: {name} is below Apple9, no hardware ray tracing"));
+        return Err(format!(
+            "ray: {name} is below Apple9, no hardware ray tracing"
+        ));
     }
     if !d.supports_raytracing() {
         return Err(format!("ray: {name} reports no ray tracing support"));
     }
     let from_render: BOOL = unsafe { msg_send![obj, supportsRaytracingFromRender] };
     if from_render == NO {
-        return Err(format!("ray: {name} cannot ray trace from render pipelines"));
+        return Err(format!(
+            "ray: {name} cannot ray trace from render pipelines"
+        ));
     }
     Ok(())
 }
@@ -174,7 +180,10 @@ fn build_inner(
     let size = unsafe { *(compacted.contents() as *const u32) } as u64;
     if size == 0 || size >= sizes.acceleration_structure_size {
         // Compaction would not help; keep the full structure.
-        return Ok(Rays { structure: full, triangles });
+        return Ok(Rays {
+            structure: full,
+            triangles,
+        });
     }
 
     // Pass 2: compact into a tight allocation; `full`/`scratch` drop after.
@@ -187,13 +196,18 @@ fn build_inner(
     cb.commit();
     cb.wait_until_completed();
     finished(cb, "compact")?;
-    Ok(Rays { structure, triangles })
+    Ok(Rays {
+        structure,
+        triangles,
+    })
 }
 
 fn new_structure(d: &DeviceRef, size: u64) -> Result<AccelerationStructure, String> {
     let s = d.new_acceleration_structure_with_size(size);
     if s.as_ptr().is_null() {
-        return Err(format!("ray: acceleration structure allocation of {size} bytes failed"));
+        return Err(format!(
+            "ray: acceleration structure allocation of {size} bytes failed"
+        ));
     }
     Ok(s)
 }
@@ -212,7 +226,9 @@ fn finished(cb: &metal::CommandBufferRef, stage: &str) -> Result<(), String> {
                     if utf8.is_null() {
                         String::new()
                     } else {
-                        std::ffi::CStr::from_ptr(utf8).to_string_lossy().into_owned()
+                        std::ffi::CStr::from_ptr(utf8)
+                            .to_string_lossy()
+                            .into_owned()
                     }
                 }
             };

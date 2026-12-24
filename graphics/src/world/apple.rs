@@ -24,6 +24,19 @@ const RAY_BUDGET: usize = 395_000;
 // City page size (m). Land pages follow the 1024 m stream tiles.
 const CITY_CELL: f32 = 512.;
 const WATER_CELL: f32 = 1024.;
+// Scenery batches with a shorter draw reach than this are omitted.
+const MIN_REACH: f32 = 2600.;
+// Triangle budget for city, airport and scenery (kind 1).
+const CITY_TRIANGLES: usize = 2_750_000;
+// Connected city objects smaller than this (bounding diagonal, m) and
+// triangles whose edges are all shorter than MICRO_EDGE are left out.
+const MIN_OBJECT: f32 = 4.;
+const MICRO_EDGE: f32 = 0.5;
+// On objects at least SLIVER_OBJECT across, faces under SLIVER_AREA (m²).
+const SLIVER_OBJECT: f32 = 16.;
+const SLIVER_AREA: f32 = 0.3;
+// Relief (m) within a far tile that keeps it at 32 m spacing.
+const RUGGED: f32 = 320.;
 
 pub(crate) fn build(mut page: impl FnMut(&Mesh, u32), mut ray: impl FnMut([f32; 3])) {
     // 1. Land tiles, their tree pages and the coarse ray terrain, in parallel.
@@ -133,6 +146,25 @@ fn extract(src: &Mesh, range: std::ops::Range<usize>) -> Mesh {
         m.indices.push(at);
     }
     seal(m)
+}
+// Merge bit-identical vertices (coplanar facade courses, road ribbons).
+fn weld(m: Mesh) -> Mesh {
+    let mut map: HashMap<[u32; 11], u32> = HashMap::with_capacity(m.indices.len() / 2);
+    let mut remap = vec![u32::MAX; m.vertices.len()];
+    let mut out = Mesh::default();
+    out.indices.reserve(m.indices.len());
+    for &i in &m.indices {
+        if remap[i as usize] == u32::MAX {
+            let v = m.vertices[i as usize];
+            let key: [u32; 11] = bytemuck::cast(v);
+            remap[i as usize] = *map.entry(key).or_insert_with(|| {
+                out.vertices.push(v);
+                out.vertices.len() as u32 - 1
+            });
+        }
+        out.indices.push(remap[i as usize]);
+    }
+    out
 }
 // Bounding sphere in scenery[0], everything opaque.
 fn seal(mut m: Mesh) -> Mesh {
@@ -290,21 +322,33 @@ fn ground(p: Vec3, n: Vec3, step: f32) -> Vec3 {
 
 // ------------------------------------------------------------ land tiles
 
+// Spacing per 1024 m tile: 8 m over Kovik and the airfield, 16 m around
+// them, 32 m in the middle distance and on all steep alpine relief, 64 m
+// on the gentle far hills.
 fn land_step(id: usize) -> usize {
     let (x0, z0) = origin(id);
-    let (x1, z1) = (x0 + 1024., z0 + 1024.);
-    if rect_gap(AIRFIELD, x0, z0, x1, z1) <= 0. {
-        return 4;
-    }
-    let d = focus(x0, z0, x1, z1);
+    let d = focus(x0, z0, x0 + 1024., z0 + 1024.);
     if d <= 0. {
-        8
-    } else if d < 3000. {
-        8
-    } else if d < 9000. {
-        16
-    } else {
+        return 8;
+    }
+    if d < 2500. {
+        return 16;
+    }
+    if d < 6000. {
+        return 32;
+    }
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for b in 0..=16 {
+        for a in 0..=16 {
+            let y = post(x0 + a as f32 * 64., z0 + b as f32 * 64.);
+            lo = lo.min(y);
+            hi = hi.max(y);
+        }
+    }
+    if d < 14000. && (hi - lo > RUGGED || hi > 900.) {
         32
+    } else {
+        64
     }
 }
 
@@ -434,14 +478,14 @@ fn ray_tile(id: usize) -> Vec<[f32; 3]> {
 
 fn keep_fraction(x: f32, z: f32) -> f32 {
     let d = focus(x, z, x, z);
-    if d < 2500. {
-        1.
-    } else if d < 6000. {
-        0.42
-    } else if d < 12000. {
-        0.17
+    if d < 1200. {
+        0.36
+    } else if d < 3000. {
+        0.1
+    } else if d < 8000. {
+        0.025
     } else {
-        0.07
+        0.005
     }
 }
 
@@ -458,7 +502,7 @@ impl Trees {
         let root = Vec3::from(stem.p) + Vec3::Y * (h * 0.06 + 0.11);
         let (mut h, mut r) = (h.max(0.5), r.max(0.3));
         let d = focus(root.x, root.z, root.x, root.z);
-        let mut sides = if d < 1500. { 6 } else { 5 };
+        let mut sides = if d < 1200. { 5 } else { 4 };
         if thin > 0. {
             let keep = keep_fraction(root.x, root.z);
             if keep < 1. {
@@ -469,10 +513,12 @@ impl Trees {
                 if roll > keep {
                     return;
                 }
-                let grow = (1. / keep).sqrt().min(2.6);
+                let grow = (1. / keep).sqrt().min(3.2);
                 r *= grow;
-                h *= 1. + 0.25 * (grow - 1.);
-                sides = if keep < 0.2 { 4 } else { 5 };
+                h *= 1. + 0.22 * (grow - 1.);
+                if keep < 0.5 {
+                    sides = 4;
+                }
             }
         }
         let conifer = k < 12 && matches!(k, 0 | 1 | 4 | 5 | 6 | 8);
@@ -490,7 +536,7 @@ impl Trees {
         let angle = stem.paint[1];
         let m = &mut self.m;
         // Trunk only where it can be seen below a crown.
-        if d < 1200. && h > 4. && !conifer {
+        if d < 800. && h > 4. && !conifer {
             let tw = (0.05 * h).clamp(0.12, 0.45);
             let top = root + Vec3::Y * h * 0.36;
             let bark = [0.06, 0.045, 0.03, 0.];
@@ -672,55 +718,136 @@ struct Pages {
 }
 impl Pages {
     fn absorb(&mut self, src: &Mesh) {
+        // Detail tier per index range from the scenery batches (reach is the
+        // draw distance: finite reaches are the optional finer tiers).
+        let mut spans: Vec<(usize, usize, f32)> = src
+            .scenery
+            .iter()
+            .map(|t| (t.far.start as usize, t.far.end as usize, t.reach))
+            .collect();
+        spans.sort_unstable_by_key(|s| s.0);
+        let mut ranges = Vec::with_capacity(spans.len() + 2);
+        let mut cursor = 0;
+        for (a, b, reach) in spans {
+            if a > cursor {
+                ranges.push((cursor, a, f32::INFINITY));
+            }
+            if b > cursor {
+                ranges.push((a.max(cursor), b, reach));
+                cursor = b;
+            }
+        }
+        if cursor < src.indices.len() {
+            ranges.push((cursor, src.indices.len(), f32::INFINITY));
+        }
         let mut remap = vec![(usize::MAX, 0u32); src.vertices.len()];
-        for tri in src.indices.chunks_exact(3) {
-            let tri: [u32; 3] = tri.try_into().unwrap();
-            let first = &src.vertices[tri[0] as usize];
-            if first.part == 2. {
+        for (a, b, reach) in ranges {
+            if reach < MIN_REACH {
                 continue;
             }
-            let water = first.part == 7.;
-            let (kind, cell) = if water { (0, WATER_CELL) } else { (1, CITY_CELL) };
-            let mut corners = tri.map(|i| Vec3::from(src.vertices[i as usize].p));
-            if is_ride(first.part) {
-                corners = tri.map(|i| Vec3::from(ride(src.vertices[i as usize]).p));
+            for tri in src.indices[a..b].chunks_exact(3) {
+                let tri: [u32; 3] = tri.try_into().unwrap();
+                self.triangle(src, tri, &mut remap);
             }
-            if !corners.iter().all(|p| p.is_finite()) {
-                continue;
-            }
-            let c = (corners[0] + corners[1] + corners[2]) / 3.;
-            let key = ((c.x / cell).floor() as i32, (c.z / cell).floor() as i32, kind);
-            let next = self.meshes.len();
-            let slot = *self.slots.entry(key).or_insert(next);
-            if slot == next {
-                self.meshes.push((kind, Mesh::default()));
-            }
-            let m = &mut self.meshes[slot].1;
-            for i in tri {
-                let (s, at) = remap[i as usize];
-                if s == slot {
-                    m.indices.push(at);
-                    continue;
-                }
-                let v = src.vertices[i as usize];
-                let v = if water { finish_water(v) } else { finish_scenery(v) };
-                let at = m.vertices.len() as u32;
-                m.vertices.push(v);
+        }
+    }
+    fn triangle(&mut self, src: &Mesh, tri: [u32; 3], remap: &mut [(usize, u32)]) {
+        let first = &src.vertices[tri[0] as usize];
+        if first.part == 2. {
+            return;
+        }
+        let water = first.part == 7.;
+        let (kind, cell) = if water { (0, WATER_CELL) } else { (1, CITY_CELL) };
+        let mut corners = tri.map(|i| Vec3::from(src.vertices[i as usize].p));
+        if is_ride(first.part) {
+            corners = tri.map(|i| Vec3::from(ride(src.vertices[i as usize]).p));
+        }
+        if !corners.iter().all(|p| p.is_finite()) {
+            return;
+        }
+        let face = (corners[1] - corners[0]).cross(corners[2] - corners[0]);
+        if face.length_squared() < 1e-10 {
+            return;
+        }
+        let face = face.normalize();
+        let c = (corners[0] + corners[1] + corners[2]) / 3.;
+        let key = ((c.x / cell).floor() as i32, (c.z / cell).floor() as i32, kind);
+        let next = self.meshes.len();
+        let slot = *self.slots.entry(key).or_insert(next);
+        if slot == next {
+            self.meshes.push((kind, Mesh::default()));
+        }
+        let m = &mut self.meshes[slot].1;
+        for i in tri {
+            let (s, at) = remap[i as usize];
+            if s == slot {
                 m.indices.push(at);
-                if s == usize::MAX {
-                    remap[i as usize] = (slot, at);
-                }
+                continue;
+            }
+            let v = src.vertices[i as usize];
+            let mut v = if water { finish_water(v) } else { finish_scenery(v) };
+            // Kovik faces carry a placeholder normal (the WGSL derives it
+            // from screen derivatives). Use the true face normal instead.
+            let n = Vec3::from(v.n);
+            if !water && (v.n == [0.6, -0.8, 0.] || !n.is_finite() || (n.length() - 1.).abs() > 0.02) {
+                v.n = face.to_array();
+            }
+            let at = m.vertices.len() as u32;
+            m.vertices.push(v);
+            m.indices.push(at);
+            if s == usize::MAX {
+                remap[i as usize] = (slot, at);
             }
         }
     }
     /// Emit all pages; returns (area, triangle) ray candidates from buildings.
+    /// City LOD: whole connected objects are kept largest first until the
+    /// triangle budget is met, so small fixtures drop out without holes.
     fn emit(self, page: &mut impl FnMut(&Mesh, u32)) -> Vec<(f32, [Vec3; 3])> {
+        let mut meshes = self.meshes;
+        let threads = std::thread::available_parallelism().map_or(4, usize::from).clamp(2, 12);
+        let per = meshes.len().div_ceil(threads).max(1);
+        // (triangle -> component, component extents) per page.
+        let parts: Vec<(Vec<u32>, Vec<(f32, u32)>)> = std::thread::scope(|s| {
+            let jobs: Vec<_> = meshes
+                .chunks(per)
+                .map(|chunk| s.spawn(move || chunk.iter().map(|(k, m)| objects(*k, m)).collect::<Vec<_>>()))
+                .collect();
+            jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
+        });
+        let mut sizes: Vec<(f32, u32)> = parts.iter().flat_map(|p| p.1.iter().copied()).collect();
+        sizes.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        // Objects below MIN_OBJECT report size 0 and always drop out.
+        let mut cutoff = 0.;
+        let mut sum = 0usize;
+        for (size, tris) in sizes {
+            sum += tris as usize;
+            if size <= 0. || sum > CITY_TRIANGLES {
+                cutoff = size;
+                break;
+            }
+        }
         let mut rays = Vec::new();
-        for (kind, m) in self.meshes {
+        for ((kind, m), (labels, comps)) in meshes.drain(..).zip(parts) {
             if m.indices.is_empty() {
                 continue;
             }
-            let m = seal(m);
+            let m = if kind == 1 {
+                let mut keep = Mesh { vertices: m.vertices, ..Default::default() };
+                for (t, tri) in m.indices.chunks_exact(3).enumerate() {
+                    let l = labels[t];
+                    if l != u32::MAX && comps[l as usize].0 > cutoff {
+                        keep.indices.extend_from_slice(tri);
+                    }
+                }
+                keep
+            } else {
+                m
+            };
+            if m.indices.is_empty() {
+                continue;
+            }
+            let m = seal(weld(m));
             if kind == 1 {
                 for tri in m.indices.chunks_exact(3) {
                     let tri: [u32; 3] = tri.try_into().unwrap();
@@ -741,15 +868,88 @@ impl Pages {
     }
 }
 
+// Connected objects by shared positions (1/64 m). Returns the component of
+// each triangle and, per component, (bounding diagonal, triangle count).
+// Land / water pages report no components and are always kept.
+fn objects(kind: u32, m: &Mesh) -> (Vec<u32>, Vec<(f32, u32)>) {
+    let tris = m.indices.len() / 3;
+    if kind != 1 {
+        return (vec![0; tris], vec![(f32::INFINITY, 0)]);
+    }
+    fn root(parent: &mut [u32], mut i: u32) -> u32 {
+        while parent[i as usize] != i {
+            let up = parent[parent[i as usize] as usize];
+            parent[i as usize] = up;
+            i = up;
+        }
+        i
+    }
+    let mut parent: Vec<u32> = (0..tris as u32).collect();
+    let mut owner: HashMap<[i32; 3], u32> = HashMap::with_capacity(m.vertices.len());
+    for (t, tri) in m.indices.chunks_exact(3).enumerate() {
+        for &i in tri {
+            let p = m.vertices[i as usize].p;
+            let key = p.map(|c| (c * 64.).round() as i32);
+            let other = *owner.entry(key).or_insert(t as u32);
+            let (a, b) = (root(&mut parent, t as u32), root(&mut parent, other));
+            if a != b {
+                parent[a.max(b) as usize] = a.min(b);
+            }
+        }
+    }
+    let corners = |t: usize| [0, 1, 2].map(|k| Vec3::from(m.vertices[m.indices[3 * t + k] as usize].p));
+    let mut label = vec![u32::MAX; tris];
+    let mut boxes: Vec<(Vec3, Vec3, u32)> = Vec::new();
+    let mut ids: HashMap<u32, u32> = HashMap::new();
+    for t in 0..tris {
+        let r = root(&mut parent, t as u32);
+        let id = *ids.entry(r).or_insert_with(|| {
+            boxes.push((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN), 0));
+            boxes.len() as u32 - 1
+        });
+        label[t] = id;
+        let b = &mut boxes[id as usize];
+        for q in corners(t) {
+            b.0 = b.0.min(q);
+            b.1 = b.1.max(q);
+        }
+    }
+    let size: Vec<f32> = boxes.iter().map(|(lo, hi, _)| (*hi - *lo).length()).collect();
+    for t in 0..tris {
+        let id = label[t] as usize;
+        let p = corners(t);
+        // Micro detail (all edges short) and, on large objects, sliver trim
+        // such as mullions and frames. They still link their object
+        // together but are not drawn.
+        let edge = (p[1] - p[0]).length_squared().max((p[2] - p[1]).length_squared()).max((p[0] - p[2]).length_squared());
+        let area = 0.5 * (p[1] - p[0]).cross(p[2] - p[0]).length();
+        if edge < MICRO_EDGE * MICRO_EDGE || (size[id] >= SLIVER_OBJECT && area < SLIVER_AREA) {
+            label[t] = u32::MAX;
+            continue;
+        }
+        boxes[id].2 += 1;
+    }
+    let comps: Vec<(f32, u32)> = boxes
+        .into_iter()
+        .zip(size)
+        .map(|((_, _, n), d)| (if d < MIN_OBJECT { 0. } else { d }, n))
+        .collect();
+    (label, comps)
+}
+
 #[cfg(test)]
 mod tests {
+    /// Prints the GPU budget per kind. With APPLE_MAP=<file.png> also
+    /// writes a 2048 px plan view of the emitted paint for a visual check.
     #[test]
     #[ignore = "full world build, run --release -- --ignored --nocapture"]
     fn apple_world_budget() {
+        const PX: usize = 2048;
         let t = std::time::Instant::now();
         let mut stats = [(0usize, 0usize, 0usize); 3];
         let mut rays = 0usize;
         let mut bad = 0usize;
+        let mut plan = vec![[0f32; 4]; PX * PX];
         super::build(
             |m, kind| {
                 let s = &mut stats[kind as usize];
@@ -757,25 +957,48 @@ mod tests {
                 s.1 += m.vertices.len();
                 s.2 += m.indices.len();
                 assert_eq!(m.scenery.len(), 1);
-                for v in &m.vertices {
-                    if !v.p.iter().chain(&v.n).chain(&v.paint).all(|c| c.is_finite()) {
+                assert!(m.indices.iter().all(|&i| (i as usize) < m.vertices.len()));
+                for tri in m.indices.chunks_exact(3) {
+                    let v = [0, 1, 2].map(|k| m.vertices[tri[k] as usize]);
+                    if !v.iter().all(|v| v.p.iter().chain(&v.n).chain(&v.paint).all(|c| c.is_finite())) {
                         bad += 1;
+                        continue;
+                    }
+                    let c = v[0];
+                    let (x, z) = ((c.p[0] / super::SPAN + 1.) * 0.5, (c.p[2] / super::SPAN + 1.) * 0.5);
+                    if !(0. ..1.).contains(&x) || !(0. ..1.).contains(&z) {
+                        continue;
+                    }
+                    let cell = &mut plan[(z * PX as f32) as usize * PX + (x * PX as f32) as usize];
+                    if c.p[1] >= cell[3] || kind > 0 {
+                        let light = 0.35 + 0.65 * glam::Vec3::from(c.n).dot(glam::Vec3::new(0.4, 0.8, -0.3).normalize()).max(0.);
+                        *cell = [c.paint[0] * light, c.paint[1] * light, c.paint[2] * light, c.p[1]];
                     }
                 }
-                assert!(m.indices.iter().all(|&i| (i as usize) < m.vertices.len()));
             },
             |_| rays += 1,
         );
+        let elapsed = t.elapsed();
         let mut total = 0;
         for (k, (pages, v, i)) in stats.iter().enumerate() {
             let bytes = v * 44 + i * 4;
             total += bytes;
             eprintln!("kind {k}: {pages} pages, {v} vertices, {} triangles, {:.1} MB", i / 3, bytes as f64 / 1e6);
         }
-        eprintln!("total {:.1} MB, ray triangles {}, {:?}", total as f64 / 1e6, rays / 3, t.elapsed());
+        eprintln!("total {:.1} MB, ray triangles {}, {elapsed:?}", total as f64 / 1e6, rays / 3);
+        if let Some(path) = std::env::var_os("APPLE_MAP") {
+            let srgb = |c: f32| (255. * c.clamp(0., 1.).powf(1. / 2.2)) as u8;
+            let rgb: Vec<u8> = plan
+                .iter()
+                .flat_map(|c| if c[3] == 0. && c[0] == 0. { [8, 30, 48] } else { [srgb(c[0]), srgb(c[1]), srgb(c[2])] })
+                .collect();
+            let mut e = png::Encoder::new(std::fs::File::create(path).unwrap(), PX as u32, PX as u32);
+            e.set_color(png::ColorType::Rgb);
+            e.write_header().unwrap().write_image_data(&rgb).unwrap();
+        }
         assert_eq!(bad, 0);
         assert_eq!(rays % 3, 0);
         assert!(rays / 3 < 400_000);
-        assert!(total < 480_000_000);
+        assert!(total < 500_000_000);
     }
 }

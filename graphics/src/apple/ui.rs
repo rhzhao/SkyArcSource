@@ -50,7 +50,14 @@ extern "C" {
     static kCFTypeDictionaryValueCallBacks: u8;
     fn CFRelease(r: CRef);
     fn CFStringCreateWithBytes(a: CRef, b: *const u8, n: isize, enc: u32, bom: u8) -> Ref;
-    fn CFDictionaryCreate(a: CRef, k: *const CRef, v: *const CRef, n: isize, kc: *const u8, vc: *const u8) -> Ref;
+    fn CFDictionaryCreate(
+        a: CRef,
+        k: *const CRef,
+        v: *const CRef,
+        n: isize,
+        kc: *const u8,
+        vc: *const u8,
+    ) -> Ref;
     fn CFAttributedStringCreate(a: CRef, s: CRef, attrs: CRef) -> Ref;
 }
 
@@ -58,7 +65,15 @@ extern "C" {
 extern "C" {
     fn CGColorSpaceCreateDeviceRGB() -> Ref;
     fn CGColorSpaceRelease(s: Ref);
-    fn CGBitmapContextCreate(d: *mut c_void, w: usize, h: usize, bpc: usize, bpr: usize, cs: Ref, info: u32) -> Ref;
+    fn CGBitmapContextCreate(
+        d: *mut c_void,
+        w: usize,
+        h: usize,
+        bpc: usize,
+        bpr: usize,
+        cs: Ref,
+        info: u32,
+    ) -> Ref;
     fn CGContextRelease(c: Ref);
     fn CGContextFlush(c: Ref);
     fn CGContextTranslateCTM(c: Ref, x: f64, y: f64);
@@ -86,9 +101,15 @@ extern "C" {
     fn CGContextFillRect(c: Ref, r: CGRect);
     fn CGContextSetTextMatrix(c: Ref, t: CGAffineTransform);
     fn CGContextSetTextPosition(c: Ref, x: f64, y: f64);
-    fn CGPathCreateWithRoundedRect(r: CGRect, cw: f64, ch: f64, t: *const CGAffineTransform) -> Ref;
+    fn CGPathCreateWithRoundedRect(r: CGRect, cw: f64, ch: f64, t: *const CGAffineTransform)
+        -> Ref;
     fn CGPathRelease(p: Ref);
-    fn CGGradientCreateWithColorComponents(cs: Ref, comps: *const f64, locs: *const f64, n: usize) -> Ref;
+    fn CGGradientCreateWithColorComponents(
+        cs: Ref,
+        comps: *const f64,
+        locs: *const f64,
+        n: usize,
+    ) -> Ref;
     fn CGGradientRelease(g: Ref);
     fn CGContextDrawLinearGradient(c: Ref, g: Ref, a: CGPoint, b: CGPoint, opts: u32);
 }
@@ -105,7 +126,15 @@ extern "C" {
 }
 
 fn cfstr(s: &str) -> Ref {
-    unsafe { CFStringCreateWithBytes(std::ptr::null(), s.as_ptr(), s.len() as isize, 0x0800_0100, 0) }
+    unsafe {
+        CFStringCreateWithBytes(
+            std::ptr::null(),
+            s.as_ptr(),
+            s.len() as isize,
+            0x0800_0100,
+            0,
+        )
+    }
 }
 
 // ------------------------------------------------------------- palette ----
@@ -163,8 +192,14 @@ impl R {
     }
     fn cg(self) -> CGRect {
         CGRect {
-            o: CGPoint { x: self.x as f64, y: self.y as f64 },
-            s: CGSize { w: self.w as f64, h: self.h as f64 },
+            o: CGPoint {
+                x: self.x as f64,
+                y: self.y as f64,
+            },
+            s: CGSize {
+                w: self.w as f64,
+                h: self.h as f64,
+            },
         }
     }
     fn cx(self) -> f32 {
@@ -193,7 +228,9 @@ struct Canvas {
 
 impl Canvas {
     fn fill_color(&self, c: Rgba) {
-        unsafe { CGContextSetRGBFillColor(self.c, c[0] as f64, c[1] as f64, c[2] as f64, c[3] as f64) }
+        unsafe {
+            CGContextSetRGBFillColor(self.c, c[0] as f64, c[1] as f64, c[2] as f64, c[3] as f64)
+        }
     }
     fn stroke_color(&self, c: Rgba, w: f32) {
         unsafe {
@@ -213,7 +250,12 @@ impl Canvas {
             }
             if let Some((s, w)) = stroke {
                 let inset = R::new(r.x + w * 0.5, r.y + w * 0.5, r.w - w, r.h - w);
-                let q = CGPathCreateWithRoundedRect(inset.cg(), (rad - w as f64 * 0.5).max(0.0), (rad - w as f64 * 0.5).max(0.0), std::ptr::null());
+                let q = CGPathCreateWithRoundedRect(
+                    inset.cg(),
+                    (rad - w as f64 * 0.5).max(0.0),
+                    (rad - w as f64 * 0.5).max(0.0),
+                    std::ptr::null(),
+                );
                 self.stroke_color(s, w);
                 CGContextAddPath(self.c, q);
                 CGContextStrokePath(self.c);
@@ -233,13 +275,29 @@ impl Canvas {
             if let Some(f) = fill {
                 self.fill_color(f);
                 CGContextBeginPath(self.c);
-                CGContextAddArc(self.c, x as f64, y as f64, rad as f64, 0.0, std::f64::consts::TAU, 0);
+                CGContextAddArc(
+                    self.c,
+                    x as f64,
+                    y as f64,
+                    rad as f64,
+                    0.0,
+                    std::f64::consts::TAU,
+                    0,
+                );
                 CGContextFillPath(self.c);
             }
             if let Some((s, w)) = stroke {
                 self.stroke_color(s, w);
                 CGContextBeginPath(self.c);
-                CGContextAddArc(self.c, x as f64, y as f64, rad as f64, 0.0, std::f64::consts::TAU, 0);
+                CGContextAddArc(
+                    self.c,
+                    x as f64,
+                    y as f64,
+                    rad as f64,
+                    0.0,
+                    std::f64::consts::TAU,
+                    0,
+                );
                 CGContextStrokePath(self.c);
             }
         }
@@ -285,12 +343,19 @@ impl Canvas {
         }
         unsafe {
             let cs = CGColorSpaceCreateDeviceRGB();
-            let g = CGGradientCreateWithColorComponents(cs, comps.as_ptr(), locs.as_ptr(), stops.len());
+            let g =
+                CGGradientCreateWithColorComponents(cs, comps.as_ptr(), locs.as_ptr(), stops.len());
             CGContextDrawLinearGradient(
                 self.c,
                 g,
-                CGPoint { x: a.0 as f64, y: a.1 as f64 },
-                CGPoint { x: b.0 as f64, y: b.1 as f64 },
+                CGPoint {
+                    x: a.0 as f64,
+                    y: a.1 as f64,
+                },
+                CGPoint {
+                    x: b.0 as f64,
+                    y: b.1 as f64,
+                },
                 3,
             );
             CGGradientRelease(g);
@@ -321,10 +386,17 @@ impl Canvas {
             let mut font = CTFontCreateWithName(name, size, std::ptr::null());
             CFRelease(name);
             if font.is_null() {
-                font = CTFontCreateUIFontForLanguage(if wt == Wt::Bold { 3 } else { 2 }, size, std::ptr::null());
+                font = CTFontCreateUIFontForLanguage(
+                    if wt == Wt::Bold { 3 } else { 2 },
+                    size,
+                    std::ptr::null(),
+                );
             }
             let text = cfstr(s);
-            let keys = [kCTFontAttributeName, kCTForegroundColorFromContextAttributeName];
+            let keys = [
+                kCTFontAttributeName,
+                kCTForegroundColorFromContextAttributeName,
+            ];
             let vals = [font as CRef, kCFBooleanTrue];
             let dict = CFDictionaryCreate(
                 std::ptr::null(),
@@ -376,7 +448,17 @@ impl Canvas {
             // Optical centre: cap-height sits a little above the box centre.
             let base = cy + ((a - d) as f32) * 0.5;
             self.fill_color(c);
-            CGContextSetTextMatrix(self.c, CGAffineTransform { a: 1.0, b: 0.0, c: 0.0, d: -1.0, tx: 0.0, ty: 0.0 });
+            CGContextSetTextMatrix(
+                self.c,
+                CGAffineTransform {
+                    a: 1.0,
+                    b: 0.0,
+                    c: 0.0,
+                    d: -1.0,
+                    tx: 0.0,
+                    ty: 0.0,
+                },
+            );
             CGContextSetTextPosition(self.c, x0 as f64, base as f64);
             CTLineDraw(l, self.c);
             CFRelease(l);
@@ -390,7 +472,13 @@ impl Canvas {
         // Visuals may be compact; touch targets never drop below 44 pt.
         let min = 44.0;
         let (w, h) = (r.w.max(min), r.h.max(min));
-        self.hits.push(Hit { x: r.cx() - w * 0.5, y: r.cy() - h * 0.5, w, h, action });
+        self.hits.push(Hit {
+            x: r.cx() - w * 0.5,
+            y: r.cy() - h * 0.5,
+            w,
+            h,
+            action,
+        });
     }
 
     fn panel(&self, r: R, rad: f32) {
@@ -400,7 +488,12 @@ impl Canvas {
     fn button(&mut self, r: R, label: &str, size: f32, style: Style, action: Option<Action>) {
         let rad = r.h * 0.5;
         let (bg, stroke, fg, wt) = match style {
-            Style::Primary => ([0.96, 0.97, 0.98, 0.94], None, [0.04, 0.06, 0.09, 1.0], Wt::Bold),
+            Style::Primary => (
+                [0.96, 0.97, 0.98, 0.94],
+                None,
+                [0.04, 0.06, 0.09, 1.0],
+                Wt::Bold,
+            ),
             Style::Selected => (ACCENT_BG, Some((with_a(ACCENT, 0.7), 1.0)), INK, Wt::Medium),
             Style::Plain => (GLASS, Some((LINE, 1.0)), INK, Wt::Medium),
             Style::Disabled => (GLASS, Some((LINE, 1.0)), FAINT, Wt::Medium),
@@ -415,7 +508,17 @@ impl Canvas {
     }
 
     /// Pill button sized to its label.
-    fn pill(&mut self, x: f32, y: f32, h: f32, label: &str, size: f32, style: Style, action: Option<Action>, al: Al) -> R {
+    fn pill(
+        &mut self,
+        x: f32,
+        y: f32,
+        h: f32,
+        label: &str,
+        size: f32,
+        style: Style,
+        action: Option<Action>,
+        al: Al,
+    ) -> R {
         let w = (self.measure(label, Wt::Medium, size) + h * 0.9).max(h);
         let x0 = match al {
             Al::L => x,
@@ -428,7 +531,14 @@ impl Canvas {
     }
 
     /// Segmented control; returns its rect.
-    fn segments(&mut self, r: R, labels: &[&str], sel: usize, size: f32, act: impl Fn(usize) -> Action) {
+    fn segments(
+        &mut self,
+        r: R,
+        labels: &[&str],
+        sel: usize,
+        size: f32,
+        act: impl Fn(usize) -> Action,
+    ) {
         self.round(r, r.h * 0.5, Some(GLASS), Some((LINE, 1.0)));
         let n = labels.len() as f32;
         let pad = 3.0;
@@ -437,7 +547,15 @@ impl Canvas {
             let c = R::new(r.x + pad + cw * i as f32, r.y + pad, cw, r.h - pad * 2.0);
             if i == sel {
                 self.round(c, c.h * 0.5, Some([0.96, 0.97, 0.98, 0.92]), None);
-                self.text(l, Wt::Bold, size, c.cx(), c.cy(), Al::C, [0.04, 0.06, 0.09, 1.0]);
+                self.text(
+                    l,
+                    Wt::Bold,
+                    size,
+                    c.cx(),
+                    c.cy(),
+                    Al::C,
+                    [0.04, 0.06, 0.09, 1.0],
+                );
             } else {
                 self.text(l, Wt::Regular, size, c.cx(), c.cy(), Al::C, DIM);
             }
@@ -464,14 +582,39 @@ impl Canvas {
 
 fn icon_pause(c: &Canvas, x: f32, y: f32, s: f32, col: Rgba) {
     let bw = s * 0.22;
-    c.round(R::new(x - s * 0.3, y - s * 0.4, bw, s * 0.8), 1.5, Some(col), None);
-    c.round(R::new(x + s * 0.08, y - s * 0.4, bw, s * 0.8), 1.5, Some(col), None);
+    c.round(
+        R::new(x - s * 0.3, y - s * 0.4, bw, s * 0.8),
+        1.5,
+        Some(col),
+        None,
+    );
+    c.round(
+        R::new(x + s * 0.08, y - s * 0.4, bw, s * 0.8),
+        1.5,
+        Some(col),
+        None,
+    );
 }
 fn icon_play(c: &Canvas, x: f32, y: f32, s: f32, col: Rgba) {
-    c.poly(&[(x - s * 0.3, y - s * 0.42), (x + s * 0.42, y), (x - s * 0.3, y + s * 0.42)], col);
+    c.poly(
+        &[
+            (x - s * 0.3, y - s * 0.42),
+            (x + s * 0.42, y),
+            (x - s * 0.3, y + s * 0.42),
+        ],
+        col,
+    );
 }
 fn icon_back(c: &Canvas, x: f32, y: f32, s: f32, col: Rgba) {
-    c.line(&[(x + s * 0.15, y - s * 0.38), (x - s * 0.22, y), (x + s * 0.15, y + s * 0.38)], col, 2.0);
+    c.line(
+        &[
+            (x + s * 0.15, y - s * 0.38),
+            (x - s * 0.22, y),
+            (x + s * 0.15, y + s * 0.38),
+        ],
+        col,
+        2.0,
+    );
 }
 
 // ----------------------------------------------------------------- entry ----
@@ -486,7 +629,15 @@ pub(super) fn paint(s: &Ui, width: usize, height: usize, scale: f32) -> (Vec<u8>
     unsafe {
         let cs = CGColorSpaceCreateDeviceRGB();
         // kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little => BGRA8.
-        let ctx = CGBitmapContextCreate(px.as_mut_ptr() as *mut c_void, width, height, 8, width * 4, cs, 2 | (2 << 12));
+        let ctx = CGBitmapContextCreate(
+            px.as_mut_ptr() as *mut c_void,
+            width,
+            height,
+            8,
+            width * 4,
+            cs,
+            2 | (2 << 12),
+        );
         CGColorSpaceRelease(cs);
         if ctx.is_null() {
             return (px, Vec::new());
@@ -499,7 +650,13 @@ pub(super) fn paint(s: &Ui, width: usize, height: usize, scale: f32) -> (Vec<u8>
         CGContextSetInterpolationQuality(ctx, 3);
 
         let k = (h.min(w * 0.6) / 375.0).clamp(1.0, 1.3);
-        let mut c = Canvas { c: ctx, w, h, k, hits: Vec::new() };
+        let mut c = Canvas {
+            c: ctx,
+            w,
+            h,
+            k,
+            hits: Vec::new(),
+        };
         let ins = insets(w, h);
         match s.mode {
             1 => map(&mut c, s, ins),
@@ -532,7 +689,11 @@ const TOOLS: [&str; 4] = ["平移", "标点", "绘制", "区域"];
 fn status_line(c: &Canvas, s: &Ui, x: f32, cy: f32, al: Al) {
     let rt = if s.rt { "光追" } else { "光追 关" };
     let q = QUALITY[(s.quality as usize).min(2)];
-    let text = format!("{}  ·  {}  ·  {} FPS", q, rt, s.fps);
+    let text = if s.mode == 1 {
+        format!("{q}  ·  {rt}")
+    } else {
+        format!("{}  ·  {}  ·  {} FPS", q, rt, s.fps)
+    };
     let tw = c.measure(&text, Wt::Regular, 11.0);
     let h = 22.0 * c.k;
     let x0 = match al {
@@ -540,7 +701,12 @@ fn status_line(c: &Canvas, s: &Ui, x: f32, cy: f32, al: Al) {
         Al::C => x - tw * 0.5 - 10.0,
         Al::R => x - tw - 20.0,
     };
-    c.round(R::new(x0, cy - h * 0.5, tw + 20.0, h), h * 0.5, Some([0.02, 0.03, 0.05, 0.38]), None);
+    c.round(
+        R::new(x0, cy - h * 0.5, tw + 20.0, h),
+        h * 0.5,
+        Some([0.02, 0.03, 0.05, 0.38]),
+        None,
+    );
     c.text(&text, Wt::Regular, 11.0, x0 + 10.0, cy, Al::L, DIM);
 }
 
@@ -549,14 +715,26 @@ fn status_line(c: &Canvas, s: &Ui, x: f32, cy: f32, al: Al) {
 fn menu(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
     let (w, h, k) = (c.w, c.h, c.k);
     // Left-weighted scrim keeps the scene visible on the right.
-    c.gradient((0.0, 0.0), (w * 0.62, 0.0), &[(0.0, 0.62), (0.55, 0.30), (1.0, 0.0)]);
+    c.gradient(
+        (0.0, 0.0),
+        (w * 0.62, 0.0),
+        &[(0.0, 0.62), (0.55, 0.30), (1.0, 0.0)],
+    );
     c.gradient((0.0, h), (0.0, h * 0.68), &[(0.0, 0.45), (1.0, 0.0)]);
 
     let x = l + 8.0;
     let mut y = t + (h - t - b) * 0.16;
     c.text("天弧", Wt::Bold, 40.0, x, y + 22.0 * k, Al::L, INK);
     y += 62.0 * k;
-    c.text("SKY ARC  ·  飞行", Wt::Light, 13.0, x + 2.0, y, Al::L, DIM);
+    c.text(
+        "SKYARC   /   APPLE     162",
+        Wt::Light,
+        13.0,
+        x + 2.0,
+        y,
+        Al::L,
+        DIM,
+    );
     y += 28.0 * k;
 
     let bw = (w * 0.26).clamp(190.0, 300.0);
@@ -567,34 +745,90 @@ fn menu(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
         c.round(rr, bh * 0.5, Some(GLASS), Some((LINE, 1.0)));
         c.text("载入中…", Wt::Medium, 16.0, rr.cx(), rr.cy(), Al::C, DIM);
     } else {
-        c.button(R::new(x, y, bw, bh), "开始飞行", 16.0, Style::Primary, Some(Action::Start));
+        c.button(
+            R::new(x, y, bw, bh),
+            "开始飞行",
+            16.0,
+            Style::Primary,
+            Some(Action::Start),
+        );
     }
     y += bh + gap;
     let hw = (bw - gap) * 0.5;
-    c.button(R::new(x, y, hw, bh * 0.86), "地图", 14.0, Style::Plain, Some(Action::Map));
+    c.button(
+        R::new(x, y, hw, bh * 0.86),
+        "地图",
+        14.0,
+        Style::Plain,
+        Some(Action::Map),
+    );
     let craft = if s.drone { "无人机" } else { "固定翼" };
-    c.button(R::new(x + hw + gap, y, hw, bh * 0.86), craft, 14.0, Style::Plain, Some(Action::Aircraft));
+    c.button(
+        R::new(x + hw + gap, y, hw, bh * 0.86),
+        craft,
+        14.0,
+        Style::Plain,
+        Some(Action::Aircraft),
+    );
     y += bh * 0.86 + 10.0 * k;
-    if s.cold {
-        c.text("冷舱启动", Wt::Regular, 11.0, x + hw + gap + hw * 0.5, y + 6.0, Al::C, WARM);
-    }
+    c.button(
+        R::new(x, y, bw, bh * 0.8),
+        if s.cold {
+            "起点   ·   冷启动"
+        } else {
+            "起点   ·   掠海"
+        },
+        13.,
+        Style::Plain,
+        Some(Action::Cold),
+    );
 
     // Bottom-right: time of day + quality.
     let sh = 34.0 * k;
     let segw = (44.0 * k * 4.0).min(w * 0.42);
     let sx = w - r - segw;
     let sy = h - b - sh;
-    c.segments(R::new(sx, sy, segw, sh), &PERIODS, (s.period as usize).min(3), 13.0, |i| Action::Period(i as u8));
+    c.segments(
+        R::new(sx, sy, segw, sh),
+        &PERIODS,
+        (s.period as usize).min(3),
+        13.0,
+        |i| Action::Period(i as u8),
+    );
     let ql = format!("画质 {}", QUALITY[(s.quality as usize).min(2)]);
-    let qr = c.pill(sx - 10.0, sy, sh, &ql, 13.0, Style::Plain, Some(Action::Quality), Al::R);
+    let qr = c.pill(
+        sx - 10.0,
+        sy,
+        sh,
+        &ql,
+        13.0,
+        Style::Plain,
+        Some(Action::Quality),
+        Al::R,
+    );
     let _ = qr;
 
     // Top-right status.
+    c.hit(R::new(w - r - 160., t - 6., 160., 36.), Action::RT);
     let rt_col = if s.rt { GO } else { FAINT };
     let rt = if s.rt { "硬件光追" } else { "光追 关" };
-    let fw = c.text(&format!("{} FPS", s.fps), Wt::Regular, 11.0, w - r, t + 10.0, Al::R, FAINT);
-    c.circle(w - r - fw - 22.0 - c.measure(rt, Wt::Regular, 11.0), t + 10.0, 3.0, Some(rt_col), None);
-    c.text(rt, Wt::Regular, 11.0, w - r - fw - 14.0, t + 10.0, Al::R, if s.rt { DIM } else { FAINT });
+    let fw = c.text("METAL", Wt::Regular, 11.0, w - r, t + 10.0, Al::R, FAINT);
+    c.circle(
+        w - r - fw - 22.0 - c.measure(rt, Wt::Regular, 11.0),
+        t + 10.0,
+        3.0,
+        Some(rt_col),
+        None,
+    );
+    c.text(
+        rt,
+        Wt::Regular,
+        11.0,
+        w - r - fw - 14.0,
+        t + 10.0,
+        Al::R,
+        if s.rt { DIM } else { FAINT },
+    );
 
     c.toast(&s.message, h - b - sh - 34.0 * k);
 }
@@ -605,13 +839,32 @@ fn map(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
     let (w, h, k) = (c.w, c.h, c.k);
     c.gradient((0.0, 0.0), (0.0, 70.0 * k + t), &[(0.0, 0.5), (1.0, 0.0)]);
 
+    for (area, pts) in &s.lines {
+        if pts.len() > 1 {
+            if *area && pts.len() > 2 {
+                c.poly(pts, with_a(ACCENT, 0.2));
+                c.line(&[pts[0], pts[pts.len() - 1]], ACCENT, 2.);
+            }
+            c.line(pts, ACCENT, 2.);
+        }
+    }
     // Marks first so controls stay on top.
     for (i, (mx, my, label)) in s.marks.iter().enumerate() {
         let (mx, my) = (*mx, *my);
         c.line(&[(mx, my), (mx, my - 14.0)], with_a(INK, 0.9), 1.5);
-        c.circle(mx, my - 18.0, 6.5, Some(ACCENT), Some(([1.0, 1.0, 1.0, 0.95], 2.0)));
+        c.circle(
+            mx,
+            my - 18.0,
+            6.5,
+            Some(ACCENT),
+            Some(([1.0, 1.0, 1.0, 0.95], 2.0)),
+        );
         c.circle(mx, my, 2.0, Some(INK), None);
-        let name = if label.is_empty() { format!("{}", i + 1) } else { label.clone() };
+        let name = if label.is_empty() {
+            format!("{}", i + 1)
+        } else {
+            label.clone()
+        };
         let tw = c.measure(&name, Wt::Medium, 11.0);
         let pr = R::new(mx + 10.0, my - 28.0, tw + 14.0, 20.0);
         c.round(pr, 10.0, Some(GLASS_HI), None);
@@ -625,23 +878,72 @@ fn map(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
     c.round(back, bh * 0.5, Some(GLASS), Some((LINE, 1.0)));
     icon_back(c, back.cx(), back.cy(), 14.0 * k, INK);
     c.hit(back, Action::Home);
-    c.text("地图", Wt::Bold, 17.0, back.right() + 12.0, back.cy(), Al::L, INK);
+    c.text(
+        "地图",
+        Wt::Bold,
+        17.0,
+        back.right() + 12.0,
+        back.cy(),
+        Al::L,
+        INK,
+    );
     let tw = c.measure("地图", Wt::Bold, 17.0);
     if s.count > 0 {
-        c.text(&format!("{} 项", s.count), Wt::Regular, 12.0, back.right() + 20.0 + tw, back.cy(), Al::L, DIM);
+        c.text(
+            &format!("{} 项", s.count),
+            Wt::Regular,
+            12.0,
+            back.right() + 20.0 + tw,
+            back.cy(),
+            Al::L,
+            DIM,
+        );
     }
 
     // Tools centred.
     let segw = (58.0 * k * 4.0).min(w * 0.4);
-    c.segments(R::new(w * 0.5 - segw * 0.5, y, segw, bh), &TOOLS, (s.tool as usize).min(3), 13.0, |i| Action::Tool(i as u8));
+    c.segments(
+        R::new(w * 0.5 - segw * 0.5, y, segw, bh),
+        &TOOLS,
+        (s.tool as usize).min(3),
+        13.0,
+        |i| Action::Tool(i as u8),
+    );
 
     // Edit actions on the right.
     let mut x = w - r;
-    let ex = c.pill(x, y, bh, "导出", 13.0, Style::Plain, Some(Action::Export), Al::R);
+    let ex = c.pill(
+        x,
+        y,
+        bh,
+        "导出",
+        13.0,
+        Style::Plain,
+        Some(Action::Export),
+        Al::R,
+    );
     x = ex.x - 8.0;
-    let cl = c.pill(x, y, bh, "清除", 13.0, Style::Plain, Some(Action::Clear), Al::R);
+    let cl = c.pill(
+        x,
+        y,
+        bh,
+        "清除",
+        13.0,
+        Style::Plain,
+        Some(Action::Clear),
+        Al::R,
+    );
     x = cl.x - 8.0;
-    c.pill(x, y, bh, "撤销", 13.0, Style::Plain, Some(Action::Undo), Al::R);
+    c.pill(
+        x,
+        y,
+        bh,
+        "撤销",
+        13.0,
+        Style::Plain,
+        Some(Action::Undo),
+        Al::R,
+    );
 
     // Zoom column, right edge.
     let zw = 40.0 * k;
@@ -657,6 +959,28 @@ fn map(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
     c.hit(zi, Action::ZoomIn);
     c.hit(zo, Action::ZoomOut);
 
+    c.button(
+        R::new(l, h * 0.5 - 46., 46., 42.),
+        "升",
+        14.,
+        Style::Plain,
+        Some(Action::Up),
+    );
+    c.button(
+        R::new(l, h * 0.5 + 4., 46., 42.),
+        "降",
+        14.,
+        Style::Plain,
+        Some(Action::Down),
+    );
+    c.segments(
+        R::new(w * 0.5 - 96., h - b - 40. * k, 192., 38. * k),
+        &PERIODS,
+        s.period as usize,
+        12.,
+        |i| Action::Period(i as u8),
+    );
+    c.hit(R::new(l, h - b - 44. * k, 148., 44. * k), Action::Quality);
     // Fly from here.
     let fh = 44.0 * k;
     if s.loading {
@@ -664,7 +988,13 @@ fn map(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
         c.round(fr, fh * 0.5, Some(GLASS), Some((LINE, 1.0)));
         c.text("载入中…", Wt::Medium, 15.0, fr.cx(), fr.cy(), Al::C, DIM);
     } else {
-        c.button(R::new(w - r - 140.0 * k, h - b - fh, 140.0 * k, fh), "从这里起飞", 15.0, Style::Primary, Some(Action::Fly));
+        c.button(
+            R::new(w - r - 140.0 * k, h - b - fh, 140.0 * k, fh),
+            "进入飞行",
+            15.0,
+            Style::Primary,
+            Some(Action::Fly),
+        );
     }
     status_line(c, s, l, h - b - fh * 0.5, Al::L);
 
@@ -691,7 +1021,10 @@ fn compass(c: &mut Canvas, r: R, heading: i32) {
             let major = dd % 30 == 0;
             let fade = 1.0 - ((x - r.cx()).abs() / (r.w * 0.5)).powf(2.0);
             let tick_h = if major { 6.0 } else { 3.5 };
-            c.rect(R::new(x - 0.5, r.bottom() - 4.0 - tick_h, 1.0, tick_h), with_a(INK, 0.55 * fade));
+            c.rect(
+                R::new(x - 0.5, r.bottom() - 4.0 - tick_h, 1.0, tick_h),
+                with_a(INK, 0.55 * fade),
+            );
             if major {
                 let (lbl, col, wt) = match dd {
                     0 => ("北".to_string(), ACCENT, Wt::Bold),
@@ -700,15 +1033,35 @@ fn compass(c: &mut Canvas, r: R, heading: i32) {
                     270 => ("西".to_string(), INK, Wt::Medium),
                     _ => (format!("{}", dd / 10), DIM, Wt::Regular),
                 };
-                c.text(&lbl, wt, 11.0, x, r.y + r.h * 0.38, Al::C, with_a(col, col[3] * fade));
+                c.text(
+                    &lbl,
+                    wt,
+                    11.0,
+                    x,
+                    r.y + r.h * 0.38,
+                    Al::C,
+                    with_a(col, col[3] * fade),
+                );
             }
         }
     });
     // Lubber line and readout.
-    c.poly(&[(r.cx() - 5.0, r.bottom() + 6.0), (r.cx() + 5.0, r.bottom() + 6.0), (r.cx(), r.bottom() + 1.0)], ACCENT);
+    c.poly(
+        &[
+            (r.cx() - 5.0, r.bottom() + 6.0),
+            (r.cx() + 5.0, r.bottom() + 6.0),
+            (r.cx(), r.bottom() + 1.0),
+        ],
+        ACCENT,
+    );
     let lbl = format!("{:03}°", heading.rem_euclid(360));
     let tw = c.measure(&lbl, Wt::Bold, 13.0);
-    let rr = R::new(r.cx() - tw * 0.5 - 8.0, r.bottom() + 8.0, tw + 16.0, 20.0 * c.k);
+    let rr = R::new(
+        r.cx() - tw * 0.5 - 8.0,
+        r.bottom() + 8.0,
+        tw + 16.0,
+        20.0 * c.k,
+    );
     c.round(rr, rr.h * 0.5, Some(GLASS_HI), None);
     c.text(&lbl, Wt::Bold, 13.0, rr.cx(), rr.cy(), Al::C, INK);
 }
@@ -762,9 +1115,27 @@ fn flight(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
 
     // Top-right: map, view, reset.
     let mut x = w - r;
-    let a = c.pill(x, t, bh, "地图", 13.0, Style::Plain, Some(Action::Map), Al::R);
+    let a = c.pill(
+        x,
+        t,
+        bh,
+        "地图",
+        13.0,
+        Style::Plain,
+        Some(Action::Map),
+        Al::R,
+    );
     x = a.x - 8.0;
-    c.pill(x, t, bh, "视角", 13.0, Style::Plain, Some(Action::View), Al::R);
+    c.pill(
+        x,
+        t,
+        bh,
+        "视角",
+        13.0,
+        Style::Plain,
+        Some(Action::View),
+        Al::R,
+    );
 
     // Centre column: compass and primary readouts.
     let col_w = (w / 3.0).max(250.0).min(w - l - r);
@@ -775,9 +1146,25 @@ fn flight(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
     let ry = t + 30.0 * k + 36.0 * k;
     let rw = (cw - 10.0) * 0.5;
     let rh = 54.0 * k;
-    readout(c, R::new(cx - 5.0 - rw, ry, rw, rh), "空速", &format!("{}", s.speed), "km/h", Al::L, INK);
+    readout(
+        c,
+        R::new(cx - 5.0 - rw, ry, rw, rh),
+        "空速",
+        &format!("{}", s.speed),
+        "km/h",
+        Al::L,
+        INK,
+    );
     let alt_col = if s.alt < 30 && !s.drone { WARM } else { INK };
-    readout(c, R::new(cx + 5.0, ry, rw, rh), "高度", &format!("{}", s.alt), "m", Al::R, alt_col);
+    readout(
+        c,
+        R::new(cx + 5.0, ry, rw, rh),
+        "高度",
+        &format!("{}", s.alt),
+        "m",
+        Al::R,
+        alt_col,
+    );
 
     // Bottom centre: throttle and systems (sticks own the outer thirds).
     let bw = cw;
@@ -792,18 +1179,36 @@ fn flight(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
     let plr = R::new(tr.right() - row_h, tr.y, row_h, row_h);
     let a = 6.0 * k;
     c.line(&[(mr.cx() - a, mr.cy()), (mr.cx() + a, mr.cy())], INK, 2.0);
-    c.line(&[(plr.cx() - a, plr.cy()), (plr.cx() + a, plr.cy())], INK, 2.0);
-    c.line(&[(plr.cx(), plr.cy() - a), (plr.cx(), plr.cy() + a)], INK, 2.0);
+    c.line(
+        &[(plr.cx() - a, plr.cy()), (plr.cx() + a, plr.cy())],
+        INK,
+        2.0,
+    );
+    c.line(
+        &[(plr.cx(), plr.cy() - a), (plr.cx(), plr.cy() + a)],
+        INK,
+        2.0,
+    );
     c.hit(mr, Action::ThrottleDown);
     c.hit(plr, Action::ThrottleUp);
     let thr = s.throttle.clamp(0, 100) as f32 / 100.0;
     let lbl = format!("推力 {}%", s.throttle.clamp(0, 100));
     let lw = c.measure("推力 100%", Wt::Medium, 12.0);
-    let track = R::new(mr.right() + 4.0, tr.cy() - 3.0, plr.x - mr.right() - 12.0 - lw, 6.0);
+    let track = R::new(
+        mr.right() + 4.0,
+        tr.cy() - 3.0,
+        plr.x - mr.right() - 12.0 - lw,
+        6.0,
+    );
     c.round(track, 3.0, Some([1.0, 1.0, 1.0, 0.14]), None);
     let fill_col = if thr > 0.95 { WARM } else { ACCENT };
     if thr > 0.0 {
-        c.round(R::new(track.x, track.y, (track.w * thr).max(6.0), track.h), 3.0, Some(fill_col), None);
+        c.round(
+            R::new(track.x, track.y, (track.w * thr).max(6.0), track.h),
+            3.0,
+            Some(fill_col),
+            None,
+        );
     }
     c.text(&lbl, Wt::Medium, 12.0, plr.x - 4.0, tr.cy(), Al::R, INK);
 
@@ -813,17 +1218,45 @@ fn flight(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
     let sw = (bw - gap * (n - 1.0)) / n;
     let mut bx = cx - bw * 0.5;
     if s.drone {
-        c.button(R::new(bx, y2, sw, row_h), "上升", 13.0, Style::Plain, Some(Action::Up));
+        c.button(
+            R::new(bx, y2, sw, row_h),
+            "上升",
+            13.0,
+            Style::Plain,
+            Some(Action::Up),
+        );
         bx += sw + gap;
-        c.button(R::new(bx, y2, sw, row_h), "下降", 13.0, Style::Plain, Some(Action::Down));
+        c.button(
+            R::new(bx, y2, sw, row_h),
+            "下降",
+            13.0,
+            Style::Plain,
+            Some(Action::Down),
+        );
     } else {
-        let (gl, gs) = if s.gear { ("起落架 放", Style::Selected) } else { ("起落架 收", Style::Plain) };
+        let (gl, gs) = if s.gear {
+            ("起落架 放", Style::Selected)
+        } else {
+            ("起落架 收", Style::Plain)
+        };
         c.button(R::new(bx, y2, sw, row_h), gl, 13.0, gs, Some(Action::Gear));
         bx += sw + gap;
-        c.button(R::new(bx, y2, sw, row_h), "刹车", 13.0, Style::Plain, Some(Action::Brake));
+        c.button(
+            R::new(bx, y2, sw, row_h),
+            "刹车",
+            13.0,
+            Style::Plain,
+            Some(Action::Brake),
+        );
     }
     bx += sw + gap;
-    c.button(R::new(bx, y2, sw, row_h), "重置", 13.0, Style::Plain, Some(Action::Reset));
+    c.button(
+        R::new(bx, y2, sw, row_h),
+        "重置",
+        13.0,
+        Style::Plain,
+        Some(Action::Reset),
+    );
 
     if s.loading {
         c.toast("载入场景…", h * 0.5);
@@ -847,13 +1280,39 @@ fn paused(c: &mut Canvas, _s: &Ui) {
     let ph = 48.0 * k + bh * 3.0 + gap * 2.0 + 18.0 * k;
     let pr = R::new(w * 0.5 - pw * 0.5, h * 0.5 - ph * 0.5, pw, ph);
     c.round(pr, 24.0, Some([0.06, 0.08, 0.11, 0.94]), Some((LINE, 1.0)));
-    c.text("已暂停", Wt::Bold, 18.0, pr.cx(), pr.y + 26.0 * k, Al::C, INK);
+    c.text(
+        "已暂停",
+        Wt::Bold,
+        18.0,
+        pr.cx(),
+        pr.y + 26.0 * k,
+        Al::C,
+        INK,
+    );
     let bx = pr.x + 18.0;
     let bw = pw - 36.0;
     let mut y = pr.y + 48.0 * k;
-    c.button(R::new(bx, y, bw, bh), "继续飞行", 15.0, Style::Primary, Some(Action::Pause));
+    c.button(
+        R::new(bx, y, bw, bh),
+        "继续飞行",
+        15.0,
+        Style::Primary,
+        Some(Action::Pause),
+    );
     y += bh + gap;
-    c.button(R::new(bx, y, bw, bh), "重新开始", 15.0, Style::Plain, Some(Action::Reset));
+    c.button(
+        R::new(bx, y, bw, bh),
+        "重新开始",
+        15.0,
+        Style::Plain,
+        Some(Action::Reset),
+    );
     y += bh + gap;
-    c.button(R::new(bx, y, bw, bh), "返回主菜单", 15.0, Style::Plain, Some(Action::Home));
+    c.button(
+        R::new(bx, y, bw, bh),
+        "返回主菜单",
+        15.0,
+        Style::Plain,
+        Some(Action::Home),
+    );
 }

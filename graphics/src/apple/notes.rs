@@ -83,12 +83,21 @@ mod points {
         (v as f64 * 1000.0).round() / 1000.0
     }
     pub fn serialize<S: Serializer>(p: &[[f32; 3]], s: S) -> Result<S::Ok, S::Error> {
-        let v: Vec<Point> = p.iter().map(|q| Point { x: mm(q[0]), y: mm(q[1]), z: mm(q[2]) }).collect();
+        let v: Vec<Point> = p
+            .iter()
+            .map(|q| Point {
+                x: mm(q[0]),
+                y: mm(q[1]),
+                z: mm(q[2]),
+            })
+            .collect();
         v.serialize(s)
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<[f32; 3]>, D::Error> {
         let v = Vec::<Point>::deserialize(d)?;
-        Ok(v.into_iter().map(|p| [p.x as f32, p.y as f32, p.z as f32]).collect())
+        Ok(v.into_iter()
+            .map(|p| [p.x as f32, p.y as f32, p.z as f32])
+            .collect())
     }
 }
 
@@ -144,9 +153,10 @@ impl Book {
         self.format == FORMAT
             && (self.map == MAP || OLDER_MAPS.contains(&self.map.as_str()))
             && ids.len() == self.annotations.len()
-            && self.annotations.iter().all(|n| {
-                n.id > 0 && n.id < self.next_id && n.points.len() >= n.kind.minimum()
-            })
+            && self
+                .annotations
+                .iter()
+                .all(|n| n.id > 0 && n.id < self.next_id && n.points.len() >= n.kind.minimum())
     }
     fn find(&mut self, id: usize) -> Option<&mut Note> {
         self.annotations.iter_mut().find(|n| n.id == id)
@@ -193,10 +203,7 @@ fn number(id: usize) -> String {
 
 fn support_folder() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    Some(
-        PathBuf::from(home)
-            .join("Library/Application Support/org.skyarc.flightlab/Apple"),
-    )
+    Some(PathBuf::from(home).join("Library/Application Support/org.skyarc.flightlab/Apple"))
 }
 
 /// Keeps both endpoints when thinning a long stroke, as the Swift surface does.
@@ -205,7 +212,9 @@ fn thin(points: Vec<[f32; 3]>) -> Vec<[f32; 3]> {
     if n <= MAX_POINTS {
         return points;
     }
-    (0..MAX_POINTS).map(|i| points[i * (n - 1) / (MAX_POINTS - 1)]).collect()
+    (0..MAX_POINTS)
+        .map(|i| points[i * (n - 1) / (MAX_POINTS - 1)])
+        .collect()
 }
 
 /// `camera[5]` is the lens magnification (1 = 60° vertical field of view). A
@@ -238,18 +247,20 @@ impl Notes {
             return notes;
         };
         let file = folder.join("MapNotes.json");
-        let loaded = std::fs::create_dir_all(&folder).map_err(|_| ()).and_then(|_| {
-            if !file.exists() {
-                return Ok(None);
-            }
-            let data = std::fs::read(&file).map_err(|_| ())?;
-            let book: Book = serde_json::from_slice(&data).map_err(|_| ())?;
-            if book.valid() {
-                Ok(Some(book))
-            } else {
-                Err(())
-            }
-        });
+        let loaded = std::fs::create_dir_all(&folder)
+            .map_err(|_| ())
+            .and_then(|_| {
+                if !file.exists() {
+                    return Ok(None);
+                }
+                let data = std::fs::read(&file).map_err(|_| ())?;
+                let book: Book = serde_json::from_slice(&data).map_err(|_| ())?;
+                if book.valid() {
+                    Ok(Some(book))
+                } else {
+                    Err(())
+                }
+            });
         match loaded {
             Ok(Some(mut book)) => {
                 book.map = MAP.into();
@@ -397,8 +408,8 @@ impl Notes {
             return;
         }
         // No window to present from: leave a copy beside the app's documents.
-        let path = std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join("Documents").join(EXPORT_NAME));
+        let path =
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Documents").join(EXPORT_NAME));
         match path.map(|p| std::fs::write(&p, json.as_bytes()).map(|_| p)) {
             Some(Ok(p)) => self.say(format!("已导出到 {}", p.display())),
             _ => self.say("导出失败，请重试"),
@@ -408,7 +419,10 @@ impl Notes {
     /// Call once per frame. Applies alert results and returns the next
     /// message for the user, if any.
     pub(super) fn poll(&mut self) -> Option<String> {
-        let events = EVENTS.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
+        let events = EVENTS
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
         for event in events {
             match event {
                 Event::Text(id, text) => {
@@ -416,7 +430,9 @@ impl Notes {
                         self.prompting = None;
                     }
                     let Some(text) = text else { continue };
-                    let Some(note) = self.book.find(id) else { continue };
+                    let Some(note) = self.book.find(id) else {
+                        continue;
+                    };
                     if note.text == text {
                         continue;
                     }
@@ -458,9 +474,14 @@ impl Notes {
         let Some(note) = self.book.annotations.iter().find(|n| n.id == id) else {
             return false;
         };
-        let fresh = matches!(self.history.last(), Some(Op::Added(a)) if *a == id) && note.text.is_empty();
+        let fresh =
+            matches!(self.history.last(), Some(Op::Added(a)) if *a == id) && note.text.is_empty();
         let title = format!("#{} · {}", number(id), note.kind.label());
-        let (message, dismiss) = if fresh { ("添加说明（可选）", "跳过") } else { ("编辑说明", "取消") };
+        let (message, dismiss) = if fresh {
+            ("添加说明（可选）", "跳过")
+        } else {
+            ("编辑说明", "取消")
+        };
         let text = note.text.clone();
         if ui::ask(id, &title, message, &text, "说明", "保存", dismiss) {
             self.prompting = Some(id);
@@ -484,9 +505,13 @@ impl Notes {
     /// Atomic: write a sibling file, then rename over the original.
     fn write(&self, book: &Book) -> bool {
         let Some(file) = &self.file else { return false };
-        let Ok(data) = serde_json::to_vec(book) else { return false };
+        let Ok(data) = serde_json::to_vec(book) else {
+            return false;
+        };
         let tmp = file.with_extension("json.tmp");
-        std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, file)).is_ok()
+        std::fs::write(&tmp, data)
+            .and_then(|_| std::fs::rename(&tmp, file))
+            .is_ok()
     }
 }
 
@@ -532,16 +557,20 @@ mod rt {
     }
 
     pub unsafe fn nsstring(s: &str) -> Id {
-        let c = CString::new(s.replace('\0', "")).unwrap_or_default();
-        send!(class("NSString"), "stringWithUTF8String:", c.as_ptr() => *const c_char; Id)
+        unsafe {
+            let c = CString::new(s.replace('\0', "")).unwrap_or_default();
+            send!(class("NSString"), "stringWithUTF8String:", c.as_ptr() => *const c_char; Id)
+        }
     }
 
     pub unsafe fn string(obj: Id) -> Option<String> {
-        if obj.is_null() {
-            return None;
+        unsafe {
+            if obj.is_null() {
+                return None;
+            }
+            let p: *const c_char = send!(obj, "UTF8String"; *const c_char);
+            (!p.is_null()).then(|| CStr::from_ptr(p).to_string_lossy().into_owned())
         }
-        let p: *const c_char = send!(obj, "UTF8String"; *const c_char);
-        (!p.is_null()).then(|| CStr::from_ptr(p).to_string_lossy().into_owned())
     }
 
     #[repr(C)]
@@ -565,9 +594,21 @@ mod rt {
     }
 
     const SIZE: usize = std::mem::size_of::<Block>();
-    static OBJECT: Descriptor = Descriptor { reserved: 0, size: SIZE, signature: b"v16@?0@8\0".as_ptr() as *const c_char };
-    static INTEGER: Descriptor = Descriptor { reserved: 0, size: SIZE, signature: b"v16@?0q8\0".as_ptr() as *const c_char };
-    static ACTIVITY: Descriptor = Descriptor { reserved: 0, size: SIZE, signature: b"v40@?0@8B16@24@32\0".as_ptr() as *const c_char };
+    static OBJECT: Descriptor = Descriptor {
+        reserved: 0,
+        size: SIZE,
+        signature: b"v16@?0@8\0".as_ptr() as *const c_char,
+    };
+    static INTEGER: Descriptor = Descriptor {
+        reserved: 0,
+        size: SIZE,
+        signature: b"v16@?0q8\0".as_ptr() as *const c_char,
+    };
+    static ACTIVITY: Descriptor = Descriptor {
+        reserved: 0,
+        size: SIZE,
+        signature: b"v40@?0@8B16@24@32\0".as_ptr() as *const c_char,
+    };
 
     #[allow(dead_code)]
     pub enum Shape {
@@ -580,13 +621,13 @@ mod rt {
     }
 
     unsafe extern "C" fn object(b: *mut Block, a: Id) {
-        ((*b).call)(a as usize)
+        unsafe { ((*b).call)(a as usize) }
     }
     unsafe extern "C" fn integer(b: *mut Block, a: isize) {
-        ((*b).call)(a as usize)
+        unsafe { ((*b).call)(a as usize) }
     }
     unsafe extern "C" fn activity(b: *mut Block, _: Id, done: u8, _: Id, _: Id) {
-        ((*b).call)(done as usize)
+        unsafe { ((*b).call)(done as usize) }
     }
 
     pub fn block(shape: Shape, call: impl Fn(usize) + 'static) -> Id {
@@ -596,7 +637,7 @@ mod rt {
             Shape::Activity => (activity as *const c_void, &ACTIVITY),
         };
         Box::into_raw(Box::new(Block {
-            isa: unsafe { std::ptr::addr_of!(_NSConcreteGlobalBlock) },
+            isa: std::ptr::addr_of!(_NSConcreteGlobalBlock),
             flags: (1 << 28) | (1 << 30), // BLOCK_IS_GLOBAL | BLOCK_HAS_SIGNATURE
             reserved: 0,
             invoke,
@@ -626,49 +667,59 @@ mod ui {
     /// Top-most view controller of the key window, preferring a foreground
     /// active scene (the Duo can have one per display).
     unsafe fn presenter() -> Id {
-        let app: Id = send!(class("UIApplication"), "sharedApplication"; Id);
-        if app.is_null() {
-            return NIL;
+        unsafe {
+            let app: Id = send!(class("UIApplication"), "sharedApplication"; Id);
+            if app.is_null() {
+                return NIL;
+            }
+            let scenes: Id = send!(app, "connectedScenes"; Id);
+            let all: Id = send!(scenes, "allObjects"; Id);
+            let n: usize = send!(all, "count"; usize);
+            let kind = class("UIWindowScene");
+            let (mut best, mut best_active) = (NIL, false);
+            for i in 0..n {
+                let s: Id = send!(all, "objectAtIndex:", i => usize; Id);
+                if kind.is_null() || send!(s, "isKindOfClass:", kind => Id; u8) == 0 {
+                    continue;
+                }
+                let active = send!(s, "activationState"; isize) == 0;
+                let mut w = NIL;
+                if send!(s, "respondsToSelector:", sel("keyWindow") => Sel; u8) != 0 {
+                    w = send!(s, "keyWindow"; Id);
+                }
+                if w.is_null() {
+                    let ws: Id = send!(s, "windows"; Id);
+                    w = send!(ws, "firstObject"; Id);
+                }
+                if !w.is_null() && (best.is_null() || (active && !best_active)) {
+                    best = w;
+                    best_active = active;
+                }
+            }
+            if best.is_null() {
+                return NIL;
+            }
+            let mut vc: Id = send!(best, "rootViewController"; Id);
+            while !vc.is_null() {
+                let next: Id = send!(vc, "presentedViewController"; Id);
+                if next.is_null() || send!(next, "isBeingDismissed"; u8) != 0 {
+                    break;
+                }
+                vc = next;
+            }
+            vc
         }
-        let scenes: Id = send!(app, "connectedScenes"; Id);
-        let all: Id = send!(scenes, "allObjects"; Id);
-        let n: usize = send!(all, "count"; usize);
-        let kind = class("UIWindowScene");
-        let (mut best, mut best_active) = (NIL, false);
-        for i in 0..n {
-            let s: Id = send!(all, "objectAtIndex:", i => usize; Id);
-            if kind.is_null() || send!(s, "isKindOfClass:", kind => Id; u8) == 0 {
-                continue;
-            }
-            let active = send!(s, "activationState"; isize) == 0;
-            let mut w = NIL;
-            if send!(s, "respondsToSelector:", sel("keyWindow") => Sel; u8) != 0 {
-                w = send!(s, "keyWindow"; Id);
-            }
-            if w.is_null() {
-                let ws: Id = send!(s, "windows"; Id);
-                w = send!(ws, "firstObject"; Id);
-            }
-            if !w.is_null() && (best.is_null() || (active && !best_active)) {
-                best = w;
-                best_active = active;
-            }
-        }
-        if best.is_null() {
-            return NIL;
-        }
-        let mut vc: Id = send!(best, "rootViewController"; Id);
-        while !vc.is_null() {
-            let next: Id = send!(vc, "presentedViewController"; Id);
-            if next.is_null() || send!(next, "isBeingDismissed"; u8) != 0 {
-                break;
-            }
-            vc = next;
-        }
-        vc
     }
 
-    pub fn ask(id: usize, title: &str, message: &str, text: &str, placeholder: &str, confirm: &str, dismiss: &str) -> bool {
+    pub fn ask(
+        id: usize,
+        title: &str,
+        message: &str,
+        text: &str,
+        placeholder: &str,
+        confirm: &str,
+        dismiss: &str,
+    ) -> bool {
         unsafe {
             let vc = presenter();
             if vc.is_null() {
@@ -693,7 +744,11 @@ mod ui {
             let save = block(Shape::Object, move |_| {
                 let fields: Id = send!(a as Id, "textFields"; Id);
                 let field: Id = send!(fields, "firstObject"; Id);
-                let text = if field.is_null() { None } else { string(send!(field, "text"; Id)) };
+                let text = if field.is_null() {
+                    None
+                } else {
+                    string(send!(field, "text"; Id))
+                };
                 push(Event::Text(id, Some(text.unwrap_or_default())));
             });
             let skip = block(Shape::Object, move |_| push(Event::Text(id, None)));
@@ -740,7 +795,12 @@ mod ui {
                 #[cfg(target_arch = "aarch64")]
                 {
                     let b: Rect = send!(view, "bounds"; Rect);
-                    let centre = Rect { x: b.x + b.w / 2.0, y: b.y + b.h / 2.0, w: 0.0, h: 0.0 };
+                    let centre = Rect {
+                        x: b.x + b.w / 2.0,
+                        y: b.y + b.h / 2.0,
+                        w: 0.0,
+                        h: 0.0,
+                    };
                     send!(pop, "setSourceRect:", centre => Rect; ());
                     send!(pop, "setPermittedArrowDirections:", 0usize => usize; ());
                 }
@@ -774,25 +834,35 @@ mod ui {
 
     /// A window to hang a sheet from; nil means run the panel app-modal.
     unsafe fn window() -> Id {
-        let app: Id = send!(class("NSApplication"), "sharedApplication"; Id);
-        if app.is_null() {
-            return NIL;
+        unsafe {
+            let app: Id = send!(class("NSApplication"), "sharedApplication"; Id);
+            if app.is_null() {
+                return NIL;
+            }
+            let mut w: Id = send!(app, "keyWindow"; Id);
+            if w.is_null() {
+                w = send!(app, "mainWindow"; Id);
+            }
+            if w.is_null() {
+                let ws: Id = send!(app, "windows"; Id);
+                w = send!(ws, "firstObject"; Id);
+            }
+            if !w.is_null() && !send!(w, "attachedSheet"; Id).is_null() {
+                return NIL;
+            }
+            w
         }
-        let mut w: Id = send!(app, "keyWindow"; Id);
-        if w.is_null() {
-            w = send!(app, "mainWindow"; Id);
-        }
-        if w.is_null() {
-            let ws: Id = send!(app, "windows"; Id);
-            w = send!(ws, "firstObject"; Id);
-        }
-        if !w.is_null() && !send!(w, "attachedSheet"; Id).is_null() {
-            return NIL;
-        }
-        w
     }
 
-    pub fn ask(id: usize, title: &str, message: &str, text: &str, placeholder: &str, confirm: &str, dismiss: &str) -> bool {
+    pub fn ask(
+        id: usize,
+        title: &str,
+        message: &str,
+        text: &str,
+        placeholder: &str,
+        confirm: &str,
+        dismiss: &str,
+    ) -> bool {
         unsafe {
             let alert: Id = send!(class("NSAlert"), "alloc"; Id);
             let alert: Id = send!(alert, "init"; Id);
@@ -850,9 +920,15 @@ mod ui {
                 let panel = p as Id;
                 let result = if response as isize == MODAL_OK {
                     let url: Id = send!(panel, "URL"; Id);
-                    let path = if url.is_null() { None } else { string(send!(url, "path"; Id)) };
+                    let path = if url.is_null() {
+                        None
+                    } else {
+                        string(send!(url, "path"; Id))
+                    };
                     Some(match path {
-                        Some(path) => std::fs::write(&path, json.as_bytes()).map_err(|e| e.to_string()),
+                        Some(path) => {
+                            std::fs::write(&path, json.as_bytes()).map_err(|e| e.to_string())
+                        }
                         None => Err("无效的保存位置".into()),
                     })
                 } else {
