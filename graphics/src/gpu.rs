@@ -674,6 +674,8 @@ pub struct Renderer {
     mirror_layout: w::BindGroupLayout,
     mirror_group: w::BindGroup,
     mirror_cover: Option<mirror_taps::Cover>,
+    cpu_log: bool,
+    cpu_frame: std::cell::Cell<u64>,
     reflected: [w::RenderPipeline; 2],
     shadow_group: w::BindGroup,
     sky_pipe: w::RenderPipeline,
@@ -1336,6 +1338,8 @@ impl Renderer {
             mirror_layout,
             mirror_group,
             mirror_cover,
+            cpu_log: std::env::var_os("SKYARC_DTMIXCPU_LOG").is_some(),
+            cpu_frame: std::cell::Cell::new(0),
             reflected,
             dim: size,
             samples,
@@ -1532,6 +1536,7 @@ impl Renderer {
         settings: Settings,
         model: Model,
         quality: SceneQuality,
+        pr: &mut mirror_taps::Probe,
     ) -> Option<mirror_taps::Taps<'_>> {
         if !use_mirror_taps(
             settings.time_of_day,
@@ -1544,7 +1549,7 @@ impl Renderer {
         ) {
             return None;
         }
-        self.mirror_cover.as_ref()?.taps(
+        self.mirror_cover.as_ref()?.taps_probed(
             vp,
             eye,
             origin + eye,
@@ -1556,6 +1561,7 @@ impl Renderer {
             mirror_dim(self.dim),
             self.samples,
             cutoff,
+            pr,
         )
     }
     pub fn draw(
@@ -1955,6 +1961,10 @@ impl Renderer {
                 if proxy_end > 0 { proxy.draw(&mut p, 0..proxy_end); }
             }
         }
+        let mut dtmix_probe = mirror_taps::Probe::default();
+        let (mut dt_unread_ns, mut dt_in, mut dt_small, mut dt_test, mut dt_cull, mut dt_brem) = (0u64, 0u32, 0u32, 0u32, 0u32, 0u32);
+        let (mut dt_vis, mut dt_g0, mut dt_wet, mut dt_exh, mut dt_act) = (0u32, 0u32, 0u32, false, false);
+        let (mut dt_mtri_in, mut dt_mtri_cull, mut dt_mtri_sub) = (0u64, 0u64, 0u64);
         let mut sea = world::water::visible(
             &self.water, Vec3::new(eye.x, -s.p.y, eye.z), &main_planes, cutoff,
         ).peekable();
@@ -2003,7 +2013,10 @@ impl Renderer {
                 settings,
                 model,
                 quality,
+                &mut dtmix_probe,
             );
+            dt_act = taps.is_some();
+            let t_unr = std::time::Instant::now();
             for page in &self.places {
                 page.bind(&mut r);
                 let pure = if !page.facade {
@@ -2018,15 +2031,48 @@ impl Renderer {
                     &page.above_water.scenery,
                     &page.pure35,
                     |t| {
-                        in_view(&reflection_planes, t)
-                            && near_enough(t, 0.18)
-                            && !taps.as_mut().is_some_and(|c| {
+                        if !(in_view(&reflection_planes, t) && near_enough(t, 0.18)) {
+                            return false;
+                        }
+                        let ix_len = t.far.end.saturating_sub(t.far.start);
+                        let tris = u64::from(ix_len) / 3;
+                        dt_in += 1;
+                        dt_mtri_in += tris;
+                        if ix_len < mirror_taps::MIN_CULL_INDICES {
+                            dt_small += 1;
+                            dt_mtri_sub += tris;
+                            return true;
+                        }
+                        let drop_tile = if let Some(c) = taps.as_mut() {
+                            if c.exhausted() {
+                                dt_brem += 1;
+                                false
+                            } else {
+                                dt_test += 1;
                                 mirror_taps::slot(&page.scenery, t)
                                     .and_then(|i| page.occ.get(i))
                                     .is_some_and(|b| c.unread(b))
-                            })
+                            }
+                        } else {
+                            false
+                        };
+                        if drop_tile {
+                            dt_cull += 1;
+                            dt_mtri_cull += tris;
+                        } else {
+                            dt_mtri_sub += tris;
+                        }
+                        !drop_tile
                     },
                 );
+            }
+            dt_unread_ns = t_unr.elapsed().as_nanos() as u64;
+            if let Some(c) = taps.as_ref() {
+                dt_vis = c.visits();
+                dt_exh = c.exhausted();
+                let (g0r, awe) = c.counters();
+                dt_g0 = g0r;
+                dt_wet = awe;
             }
             self.land.bind(&mut r);
             for (tiles, flags) in [
@@ -2129,6 +2175,27 @@ impl Renderer {
                         submitted += ix.len() as u64;
                         p.draw_indexed(ix, 0, 0..1)
                     },
+                );
+            }
+        }
+        if self.cpu_log {
+            let f = self.cpu_frame.get() + 1;
+            self.cpu_frame.set(f);
+            if f <= 8 || f % 30 == 0 {
+                eprintln!(
+                    "DTMIXCPU f={} act={} above_ok={} above_us={:.1} setup_us={:.1} unread_us={:.1} refine={} posts={} tiles=in:{}/sm:{}/tst:{}/cull:{}/brem:{} vis={} exh={} g0={} wet={} mtri=in:{}/cull:{}/sub:{} main_tri={}",
+                    f,
+                    u8::from(dt_act),
+                    u8::from(dtmix_probe.above_ok),
+                    dtmix_probe.above_ns as f64 * 1e-3,
+                    dtmix_probe.setup_ns as f64 * 1e-3,
+                    dt_unread_ns as f64 * 1e-3,
+                    dtmix_probe.refine_hits,
+                    dtmix_probe.coast_posts,
+                    dt_in, dt_small, dt_test, dt_cull, dt_brem,
+                    dt_vis, u8::from(dt_exh), dt_g0, dt_wet,
+                    dt_mtri_in, dt_mtri_cull, dt_mtri_sub,
+                    submitted / 3,
                 );
             }
         }
