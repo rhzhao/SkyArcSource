@@ -155,6 +155,77 @@ pub fn run(a: &[String]) {
     if a[0] != "--video" {
         std::fs::create_dir_all(root).unwrap();
     }
+    if a[0] == "--video" && a.iter().any(|v| v == "--showcase") {
+        let mut out = BufWriter::new(std::io::stdout().lock());
+        let mut s = Session::new(0, false);
+        // A camera reel, independent from the unchanged 30 s parity replay.
+        // Only the second view of the condensation is at quarter speed.
+        for i in 0..900u32 {
+            let t = i as f32;
+            let (demo, tick, camera, day, orbit, look) = match i {
+                0..130 => (0, 156 + i * 4, 7, true, -0.025 + 0.00049 * t, 0.),
+                130..250 => {
+                    let a = ((t - 130.) / 119. * std::f32::consts::PI).sin();
+                    (4, 40 + (i - 130) * 4, 7, false, 0.17 * a, -0.405 * a)
+                }
+                250..400 => (
+                    12,
+                    4 + (i - 250) * 4,
+                    1,
+                    true,
+                    -0.26 + (t - 250.) * 0.0041,
+                    0.,
+                ),
+                400..535 => (
+                    11,
+                    8 + (i - 400) * 4,
+                    2,
+                    true,
+                    0.37 - (t - 400.) * 0.0041,
+                    0.,
+                ),
+                535..648 => (11, 211 + i - 535, 1, true, -0.13 + (t - 535.) * 0.0039, 0.),
+                648..750 => (
+                    1,
+                    670 + (i - 648) * 4,
+                    0,
+                    true,
+                    -0.31 + (t - 648.) * 0.0061,
+                    0.,
+                ),
+                _ => (
+                    0,
+                    2175 + (i - 750) * 4,
+                    0,
+                    false,
+                    0.22 - (t - 750.) * 0.0022,
+                    0.,
+                ),
+            };
+            if s.demo != demo {
+                s = Session::new(demo, false);
+            }
+            s.seek(tick);
+            let mut opt = Settings {
+                camera,
+                day,
+                orbit,
+                look,
+                ..Default::default()
+            };
+            if (153..238).contains(&i) {
+                opt.panel.select(1);
+            }
+            if (169..231).contains(&i) {
+                opt.panel.select(2);
+            }
+            if (183..220).contains(&i) {
+                opt.panel.select(0);
+            }
+            out.write_all(&cap.render(&s, opt)).unwrap();
+        }
+        return;
+    }
     if a[0] == "--video" {
         let mut s = Session::new(0, false);
         let mut out = BufWriter::new(std::io::stdout().lock());
@@ -187,9 +258,36 @@ pub fn run(a: &[String]) {
         crate::probes::waves(&cap.gpu, root);
         crate::probes::spray(&cap, root, w);
         crate::probes::stereo(&cap, root, dim);
+        crate::probes::visual_effects(&cap, root, dim);
     }
     if a.iter().any(|q| q == "--bench") {
         cap.bench(root);
+    }
+    if a.iter().any(|v| v == "--gallery") {
+        for (name, index, tick, camera, day, orbit, look) in [
+            ("261-cockpit", 0, 488, 7, true, 0., 0.),
+            ("262-console", 4, 175, 7, false, 0.156, -0.37),
+            ("263-vortex", 12, 265, 1, true, -0.09, 0.),
+            ("264-transonic", 11, 251, 2, true, 0.15, 0.),
+            ("265-dissipation", 11, 310, 1, true, 0.13, 0.),
+            ("266-sea", 0, 2546, 0, false, -0.25, 0.),
+        ] {
+            let mut s = Session::new(index, false);
+            s.seek(tick);
+            let mut opt = Settings {
+                camera,
+                day,
+                orbit,
+                look,
+                ..Default::default()
+            };
+            if name.starts_with("262") {
+                opt.panel.select(1);
+                opt.panel.select(2);
+            }
+            cap.shot(&s, opt, &root.join(format!("{name}.png")));
+        }
+        return;
     }
     if a.iter().any(|v| v == "--tour") {
         for (name, index, tick, camera, day, orbit, look) in [

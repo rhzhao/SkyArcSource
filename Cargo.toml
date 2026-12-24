@@ -12,3 +12,7 @@ publish = false
 lto = "thin"
 codegen-units = 8
 strip = "debuginfo"
+
+# objc 0.2.7 predates visionOS. Use the Apple message ABI on Apple targets.
+[patch.crates-io]
+objc = {path="vendor/objc-0.2.7"}

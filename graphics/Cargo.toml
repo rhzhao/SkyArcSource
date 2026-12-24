@@ -1,6 +1,6 @@
 [package]
 name = "sky-arc"
-version = "0.9.1"
+version = "0.9.2"
 edition = "2021"
 publish = false
 
@@ -10,11 +10,16 @@ sky-replay = { path = "../apps/sky-replay" }
 sky-sim = { path = "../crates/sky-sim" }
 sky-world = { path = "../crates/sky-world" }
 wgpu = { version = "24.0", default-features = false, features = ["metal","wgsl"] }
-winit = { version = "0.30", default-features = false, features = ["rwh_06","x11","wayland","wayland-dlopen"] }
 glam = "0.29"
 bytemuck = {version = "1", features = ["derive"]}
 pollster = "0.4"
 png = "0.17"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[target.'cfg(not(any(target_os = "ios", target_os = "visionos")))'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["rwh_06","x11","wayland","wayland-dlopen"] }
 
 [dev-dependencies]
 naga={version="24",features=["wgsl-in"]}

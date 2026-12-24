@@ -231,3 +231,96 @@ pub fn stereo(cap: &Capture, dir: &Path, dim: [u32; 2]) {
     eprint!("{log}");
     fs::write(dir.join("stereo.csv"), log).unwrap();
 }
+
+pub fn visual_effects(cap: &Capture, dir: &Path, dim: [u32; 2]) {
+    // The exact same sky, terrain, pose and camera, plus/minus only the effect.
+    let mut report = String::from("case,tick,changed_pixels,pixel_count,mean_rgb_delta\n");
+    for (name, demo, tick, cam, visible) in [
+        ("approach", 11, 145, 2, false),
+        ("condensation", 11, 251, 2, true),
+        ("breakup", 11, 310, 1, true),
+        ("supersonic", 11, 530, 1, false),
+        ("tip", 12, 265, 1, true),
+        ("map", 0, 215, 7, true),
+        ("flight", 0, 215, 7, true),
+        ("tanks", 0, 215, 7, true),
+        ("dimmer", 0, 215, 7, true),
+    ] {
+        let mut s = Session::new(demo, false);
+        s.seek(tick);
+        let mut opt = Settings {
+            camera: cam,
+            day: true,
+            ..Default::default()
+        };
+        let a = cap.render(&s, opt);
+        match name {
+            "map" => opt.panel.select(0),
+            "flight" => opt.panel.select(1),
+            "tanks" => opt.panel.select(2),
+            "dimmer" => opt.panel.select(3),
+            _ => opt.fx = false,
+        }
+        let b = cap.render(&s, opt);
+        let mut changed = 0;
+        let mut sum = 0u64;
+        for (p, q) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+            let delta = p[..3]
+                .iter()
+                .zip(q)
+                .map(|(x, y)| x.abs_diff(*y) as u64)
+                .sum::<u64>();
+            changed += u32::from(delta > 18);
+            sum += delta;
+        }
+        let total = dim[0] * dim[1];
+        writeln!(
+            report,
+            "{name},{tick},{changed},{total},{:.6}",
+            sum as f64 / (3. * total as f64)
+        )
+        .unwrap();
+        assert!(
+            if visible {
+                changed > total / 2000
+            } else {
+                changed == 0
+            },
+            "{name}: {changed}/{total}"
+        );
+    }
+    fs::write(dir.join("visibility.csv"), report).unwrap();
+    let mut csv = String::from(
+        "route,tick,x,y,z,speed,mach,alpha,slip,load,cloud,wing,strength,shed,breakup,sequence\n",
+    );
+    for demo in [11, 12, 10] {
+        let mut s = Session::new(demo, false);
+        loop {
+            let f = s.cur();
+            let m = s.mist.back().unwrap();
+            let [x, y, z] = crate::session::point(f).to_array();
+            let cloud = crate::vapour::cloud(crate::session::point(f), f.tick as f32 / 120.);
+            writeln!(
+                csv,
+                "{demo},{},{x},{y},{z},{},{},{},{},{},{cloud},{},{},{},{},{}",
+                f.tick,
+                f.extra[6],
+                f.state[16],
+                f.state[18],
+                f.state[19],
+                f.state[17],
+                m.wing,
+                m.strength,
+                m.shed,
+                m.breakup,
+                m.seq
+            )
+            .unwrap();
+            if s.finished() {
+                break;
+            }
+            s.tick(Default::default());
+        }
+    }
+    fs::write(dir.join("mist.csv"), csv).unwrap();
+}

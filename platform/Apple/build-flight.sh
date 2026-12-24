@@ -1,0 +1,42 @@
+#!/bin/bash
+# Builds the actual SwiftUI application, with the shared Rust/Metal renderer.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+. ./tools/rust-env.sh
+unset MACOSX_DEPLOYMENT_TARGET IPHONEOS_DEPLOYMENT_TARGET XROS_DEPLOYMENT_TARGET
+out="${SKYARC_APP_DIR:-${TMPDIR:-/tmp}/skyarc-flight-$UID}"
+src=platform/Apple/FlightLab
+case "${1:-}" in
+    iphone-sim) target=ios-sim; sdk=iphonesimulator; os=ios17.0-simulator; platform=iPhoneSimulator ;;
+    vision-sim) target=visionos-sim; sdk=xrsimulator; os=xros2.0-simulator; platform=XRSimulator ;;
+    iphone) target=ios; sdk=iphoneos; os=ios17.0; platform=iPhoneOS ;;
+    vision) target=visionos; sdk=xros; os=xros2.0; platform=XROS ;;
+    *) echo 'build-flight.sh iphone-sim | vision-sim | iphone | vision' >&2; exit 2 ;;
+esac
+app="$out/$1/SkyArc.app"
+mkdir -p "$app"
+archive=$(platform/Apple/compile-engine.sh "$sdk")
+sdkPath=$(xcrun --sdk "$sdk" --show-sdk-path)
+xcrun --sdk "$sdk" swiftc -sdk "$sdkPath" -target "arm64-apple-$os" -parse-as-library -O -whole-module-optimization \
+    -Xlinker -dead_strip -import-objc-header "$src/Game.h" "$src"/*.swift "$archive" \
+    -framework Metal -framework MetalKit -framework QuartzCore -framework UIKit -framework CoreGraphics \
+    -o "$app/SkyArc"
+python3 - "$app" "$platform" <<'PY'
+import plistlib,sys
+app,platform=sys.argv[1:]
+xr=platform.startswith('XR')
+p=dict(CFBundleExecutable='SkyArc',CFBundleIdentifier='org.skyarc.flightlab',CFBundlePackageType='APPL',
+    CFBundleName='SkyArc',CFBundleDisplayName='SkyArc',CFBundleShortVersionString='0.9.2',CFBundleVersion='92',
+    CFBundleInfoDictionaryVersion='6.0',CFBundleSupportedPlatforms=[platform],UIDeviceFamily=[7 if xr else 1],
+    MinimumOSVersion='2.0' if xr else '17.0',LSRequiresIPhoneOS=True,UILaunchScreen={},
+    UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False))
+if not xr:
+    p.update(UISupportedInterfaceOrientations=['UIInterfaceOrientationLandscapeRight','UIInterfaceOrientationLandscapeLeft'],
+             UIStatusBarHidden=True,UIRequiresFullScreen=True)
+with open(app+'/Info.plist','wb') as f: plistlib.dump(p,f)
+PY
+if [[ "$target" == *-sim ]]; then
+    codesign --force --sign - "$app"
+    codesign --verify --strict "$app"
+fi
+echo "$app"

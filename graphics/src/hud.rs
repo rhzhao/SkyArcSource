@@ -239,6 +239,29 @@ impl Draw {
         d
     }
 }
+pub fn instrument_font(gpu: &Gpu) -> w::TextureView {
+    let d = &gpu.device;
+    let font = d.create_texture_with_data(
+        &gpu.queue,
+        &w::TextureDescriptor {
+            label: Some("Instrument atlas"),
+            size: w::Extent3d {
+                width: 512,
+                height: 288,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: w::TextureFormat::R8Unorm,
+            usage: w::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+        w::util::TextureDataOrder::LayerMajor,
+        include_bytes!("../assets/flight.a8"),
+    );
+    font.create_view(&Default::default())
+}
 pub struct Hud {
     pipe: w::RenderPipeline,
     group: w::BindGroup,
@@ -247,26 +270,7 @@ pub struct Hud {
 impl Hud {
     pub fn new(gpu: &Gpu) -> Self {
         let d = &gpu.device;
-        let font = d.create_texture_with_data(
-            &gpu.queue,
-            &w::TextureDescriptor {
-                label: Some("Instrument atlas"),
-                size: w::Extent3d {
-                    width: 512,
-                    height: 288,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: w::TextureDimension::D2,
-                format: w::TextureFormat::R8Unorm,
-                usage: w::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-            w::util::TextureDataOrder::LayerMajor,
-            include_bytes!("../assets/flight.a8"),
-        );
-        let view = font.create_view(&Default::default());
+        let view = instrument_font(gpu);
         let sampler = d.create_sampler(&w::SamplerDescriptor {
             min_filter: w::FilterMode::Linear,
             mag_filter: w::FilterMode::Linear,

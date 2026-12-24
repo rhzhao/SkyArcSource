@@ -2,11 +2,13 @@ struct Globals {
  vp:mat4x4f, inv:mat4x4f, body:mat4x4f, light:mat4x4f,district:mat4x4f,
  eye:vec4f, origin:vec4f, sun:vec4f, controls:vec4f, power:vec4f, gear:vec4f,
  size:vec4f, direction:vec4f, pavement:array<vec4f,3>, flight:vec4f, panel:vec4f, engine:vec4f, seat:vec4f,
+ page:vec4f,system:vec4f,tanks:vec4f,pulse:vec4f,aero:vec4f,
 }
 @group(0) @binding(0) var<uniform> g:Globals;
 @group(0) @binding(1) var noise_tex:texture_2d<f32>;
 @group(0) @binding(2) var repeat_samp:sampler;
 @group(0) @binding(3) var height_tex:texture_2d<f32>;
+@group(0) @binding(4) var letters:texture_2d<f32>;
 @group(1) @binding(0) var shadow_tex:texture_depth_2d;
 @group(1) @binding(1) var shadow_sampler:sampler_comparison;
 @group(1) @binding(2) var sky_volume:texture_2d<f32>;

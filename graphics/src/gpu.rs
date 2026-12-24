@@ -7,10 +7,12 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use std::{ops::Range, sync::Arc};
 use wgpu::{self as w, util::DeviceExt};
+#[cfg(not(any(target_os = "ios", target_os = "visionos")))]
 use winit::window::Window;
 const SCENE: &str = concat!(
     include_str!("../shaders/waves.wgsl"),
     include_str!("../shaders/common.wgsl"),
+    include_str!("../shaders/vapour.wgsl"),
     include_str!("../shaders/air.wgsl"),
     include_str!("../shaders/scene.wgsl"),
     include_str!("../shaders/spray.wgsl"),
@@ -39,6 +41,11 @@ struct Uniforms {
     panel: [f32; 4],
     engine: [f32; 4],
     seat: [f32; 4],
+    page: [f32; 4],
+    system: [f32; 4],
+    tanks: [f32; 4],
+    pulse: [f32; 4],
+    aero: [f32; 4],
 }
 pub struct Gpu {
     pub device: w::Device,
@@ -49,16 +56,37 @@ pub struct Gpu {
     pub name: String,
 }
 impl Gpu {
-    pub async fn open(window: Option<Arc<Window>>, size: [u32; 2]) -> Self {
-        let instance = w::Instance::new(&w::InstanceDescriptor {
+    fn instance() -> w::Instance {
+        w::Instance::new(&w::InstanceDescriptor {
             backends: if cfg!(target_vendor = "apple") {
                 w::Backends::METAL
             } else {
                 w::Backends::VULKAN
             },
             ..Default::default()
-        });
+        })
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "visionos")))]
+    pub async fn open(window: Option<Arc<Window>>, size: [u32; 2]) -> Self {
+        let instance = Self::instance();
         let surface = window.map(|win| instance.create_surface(win).unwrap());
+        Self::connect(instance, surface, size).await
+    }
+    #[cfg(any(target_os = "ios", target_os = "visionos"))]
+    pub(crate) unsafe fn apple(layer: *mut std::ffi::c_void, size: [u32; 2]) -> Self {
+        let instance = Self::instance();
+        // SAFETY: UIView owns this CAMetalLayer throughout the bound session.
+        let surface = unsafe {
+            instance.create_surface_unsafe(w::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
+        }
+        .expect("Apple display");
+        pollster::block_on(Self::connect(instance, Some(surface), size))
+    }
+    async fn connect(
+        instance: w::Instance,
+        surface: Option<w::Surface<'static>>,
+        size: [u32; 2],
+    ) -> Self {
         let adapter = instance
             .request_adapter(&w::RequestAdapterOptions {
                 compatible_surface: surface.as_ref(),
@@ -69,7 +97,7 @@ impl Gpu {
             .expect("No compatible native GPU found");
         let info = adapter.get_info();
         let name = format!("{} / {:?}", info.name, info.backend);
-        eprintln!("SkyArc 0.9.1    {name}");
+        eprintln!("SkyArc 0.9.2    {name}");
         let (device, queue) = adapter
             .request_device(&w::DeviceDescriptor::default(), None)
             .await
@@ -181,6 +209,9 @@ pub struct Renderer {
     clouds: w::RenderPipeline,
     uniforms: w::Buffer,
     instances: w::Buffer,
+    eddies: w::Buffer,
+    eddy_pipe: w::RenderPipeline,
+    mist_pipe: w::RenderPipeline,
     land: Geometry,
     terrain: std::cell::RefCell<stream::Stream>,
     plane: Geometry,
@@ -211,6 +242,7 @@ pub struct Renderer {
 #[derive(Clone, Copy)]
 pub struct Settings {
     pub camera: u8,
+    pub panel: crate::panel::Panel,
     pub orbit: f32,
     pub look: f32,
     pub day: bool,
@@ -221,6 +253,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             camera: 0,
+            panel: Default::default(),
             orbit: 0.,
             look: 0.,
             day: false,
@@ -397,13 +430,8 @@ impl Renderer {
             w::TextureFormat::R32Float,
             bytemuck::cast_slice(&heights),
         );
-        let mut rng = 723899_u32;
-        let seed: Vec<u8> = (0..65536)
-            .map(|_| {
-                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
-                (rng >> 24) as u8
-            })
-            .collect();
+        let seed = crate::vapour::seed();
+        let letters = crate::hud::instrument_font(gpu);
         let noise: Vec<u8> = (0..65536)
             .flat_map(|i| {
                 [
@@ -437,6 +465,7 @@ impl Renderer {
                 tex(w::TextureSampleType::Float { filterable: true }),
                 w::BindingType::Sampler(w::SamplerBindingType::Filtering),
                 tex(w::TextureSampleType::Float { filterable: false }),
+                tex(w::TextureSampleType::Float { filterable: true }),
             ],
         );
         use w::BindingResource::{Sampler, TextureView};
@@ -448,6 +477,7 @@ impl Renderer {
                 TextureView(&map),
                 Sampler(&sampler),
                 TextureView(&height),
+                TextureView(&letters),
             ],
         );
         let mirror_buf = array(
@@ -464,6 +494,7 @@ impl Renderer {
                 TextureView(&map),
                 Sampler(&sampler),
                 TextureView(&height),
+                TextureView(&letters),
             ],
         );
         let mirror_layout =
@@ -624,6 +655,14 @@ impl Renderer {
             clouds,
             uniforms,
             instances,
+            eddies: d.create_buffer(&w::BufferDescriptor {
+                label: Some("Historical wing trails"),
+                size: (crate::vapour::CAP * 48) as u64,
+                usage: w::BufferUsages::VERTEX | w::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            eddy_pipe: pipe("eddy_vs", "eddy_fs", &trail, true),
+            mist_pipe: pipe("sky_vs", "mist_fs", &[], true),
             land,
             terrain: std::cell::RefCell::new(stream::Stream::new()),
             plane,
@@ -697,8 +736,7 @@ impl Renderer {
         let cabin = settings.camera == 7;
         let (eye, vp) = if cabin {
             let base = sky_view::Eye::desktop(aspect);
-            let manual = Mat4::from_rotation_y(-settings.orbit)
-                * Mat4::from_rotation_x(settings.look - 0.081);
+            let manual = settings.head();
             // A runtime pose replaces mouse rotation. Never add camera sway
             // or advance flight for the second eye.
             settings
@@ -753,7 +791,26 @@ impl Renderer {
             * Mat4::from_translation(shift)
             * light_basis;
         let direction = s.v.normalize_or_zero();
+        let mist = if settings.fx && !cabin {
+            *session.mist.back().unwrap()
+        } else {
+            Default::default()
+        };
+        let trails = if settings.fx && !cabin {
+            crate::vapour::segments(session, s)
+        } else {
+            Vec::new()
+        };
+        if !trails.is_empty() {
+            gpu.queue
+                .write_buffer(&self.eddies, 0, bytemuck::cast_slice(&trails));
+        }
         let u = Uniforms {
+            page: settings.panel.pack(),
+            system: [f.state[16], f.state[50], f.state[53], f.state[54]],
+            tanks: f.state[66..70].try_into().unwrap(),
+            pulse: [mist.strength, mist.shed, mist.breakup, mist.phase],
+            aero: [mist.wing, f.state[18], f.state[19], s.v.y],
             pavement: sky_world::FIELD,
             flight: [
                 s.p.y,
@@ -995,6 +1052,15 @@ impl Renderer {
         }
         p.set_pipeline(&self.plume_pipe);
         p.draw(0..6 * 80, 0..1);
+        if !trails.is_empty() {
+            p.set_pipeline(&self.eddy_pipe);
+            p.set_vertex_buffer(0, self.eddies.slice(..));
+            p.draw(0..6, 0..trails.len() as u32);
+        }
+        if mist.strength.max(mist.shed).max(mist.wing) > 0.007 {
+            p.set_pipeline(&self.mist_pipe);
+            p.draw(0..3, 0..1);
+        }
         if cabin {
             p.set_pipeline(&self.glass_pipe);
             p.draw(0..6, 0..1);

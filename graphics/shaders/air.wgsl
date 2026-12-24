@@ -90,5 +90,9 @@ fn brdf(n:vec3f,v:vec3f,l:vec3f,rough:f32,f0:vec3f)->vec3f{
    let k=g.power.y*.23+g.power.z*2.4;
    color+=vec3f(1.,.239,.038)*k*(.65+.35*sin(z*73.+g.eye.w*31.));
  }
+ if max(g.aero.x,max(g.pulse.x,g.pulse.y))>.007 {
+   let mist=mist_volume(-v,length(g.eye.xyz-s.p),s.clip.xy);
+   color=mix(color,mist.color.rgb,mist.color.a);
+ }
  return tonemap(color);
 }

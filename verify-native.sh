@@ -63,4 +63,9 @@ if [ "$window" -eq 1 ]; then
     echo '30 秒窗口内的 3,600 步与离线物理逐字节相同。'
 fi
 "$app" --shots "$out" 1920 --check --bench --tour
+"$app" --shots "$out" 1920 --gallery --quality
+if [ -n "$browser" ]; then
+    node tools/compare-mist.mjs "$out/mist.csv" >"$out/web-mist.json"
+    cat "$out/web-mist.json"
+fi
 echo "原生自测通过。详细记录在 $out"

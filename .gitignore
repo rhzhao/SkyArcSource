@@ -9,3 +9,8 @@ bin/
 *.dSYM/
 /SkyArc.app/
 *.blend[0-9]*
+
+# Local Xcode state
+xcuserdata/
+*.xcuserstate
+DerivedData/

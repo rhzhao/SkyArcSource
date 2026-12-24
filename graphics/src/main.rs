@@ -1,14 +1,6 @@
 #![forbid(unsafe_code)]
-mod capture;
-mod gpu;
-mod harbour;
-mod hud;
-mod post;
-mod probes;
-mod session;
+use sky_arc::{capture, gpu, hud, session};
 mod window_test;
-mod world;
-
 use gpu::{Gpu, Renderer, Settings};
 use session::Session;
 use sky_sim::{Event, PilotInput};
@@ -53,6 +45,7 @@ struct Game {
     hud: bool,
     fast: bool,
     drag: bool,
+    press: [f64; 2],
     x: f64,
     y: f64,
     smoke: bool,
@@ -86,6 +79,7 @@ impl Game {
             hud: !flags("--clean"),
             fast: !flags("--quality"),
             drag: false,
+            press: [0.; 2],
             x: 0.,
             y: 0.,
             smoke: flags("--smoke") && soak.is_none(),
@@ -163,6 +157,19 @@ impl Game {
                         self.opt.camera = if self.opt.camera == 7 { 0 } else { 7 };
                         self.opt.orbit = 0.;
                         self.opt.look = 0.;
+                    }
+                    Digit9 | KeyO => {
+                        let demo = if k == Digit9 { 11 } else { 12 };
+                        self.s = Session::new(demo, false);
+                        self.keys.clear();
+                        self.opt.center();
+                        self.opt.camera = if demo == 11 { 2 } else { 1 };
+                    }
+                    KeyI => self.opt.panel.select(3),
+                    KeyN => {
+                        self.opt.center();
+                        self.opt.camera = 7;
+                        self.opt.look = -0.37;
                     }
                     KeyZ => {
                         self.opt.orbit = 0.;
@@ -308,7 +315,7 @@ impl ApplicationHandler<Ready> for Game {
         let start = Instant::now();
         let attrs = Window::default_attributes()
             .with_visible(false)
-            .with_title("SkyArc   /   Flight Lab   0.9.1")
+            .with_title("SkyArc   /   Flight Lab   0.9.2")
             .with_inner_size(LogicalSize::new(1120, 660))
             .with_min_inner_size(LogicalSize::new(720, 420));
         let window = Arc::new(el.create_window(attrs).unwrap());
@@ -438,7 +445,19 @@ impl ApplicationHandler<Ready> for Game {
                 state,
                 button: MouseButton::Left,
                 ..
-            } => self.drag = state == ElementState::Pressed,
+            } => {
+                if state == ElementState::Pressed {
+                    self.drag = true;
+                    self.press = [self.x, self.y];
+                } else {
+                    if self.drag && (self.x - self.press[0]).hypot(self.y - self.press[1]) < 5. {
+                        let [w, h] = d.dim.map(|v| v as f32);
+                        self.opt
+                            .tap(&mut self.s, self.x as f32 / w, self.y as f32 / h, w / h);
+                    }
+                    self.drag = false;
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 if self.drag {
                     self.opt.orbit += ((position.x - self.x) / d.dim[0] as f64 * 5.4) as f32;
@@ -514,6 +533,19 @@ mod tests {
         assert_eq!(app.opt.camera, 0);
         app.key(Key::Digit0);
         assert_eq!(app.opt.camera, 7);
+    }
+    #[test]
+    fn console_shortcut_keeps_existing_controls() {
+        let mut app = Game::new(&[]);
+        app.key(Key::Digit9);
+        assert_eq!((app.s.demo, app.opt.camera), (11, 2));
+        app.key(Key::KeyO);
+        assert_eq!((app.s.demo, app.opt.camera), (12, 1));
+        app.key(Key::KeyN);
+        assert_eq!(app.opt.camera, 7);
+        assert!(!app.s.live && app.opt.look < -0.3);
+        app.key(Key::KeyJ);
+        assert_eq!(app.s.events.back(), Some(&Event::ToggleBoost));
     }
     #[test]
     fn keyboard_maps_and_pauses() {

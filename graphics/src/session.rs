@@ -3,7 +3,7 @@ use sky_replay::Scenario;
 use sky_sim::{clock::StepClock, End, Event, Flight, Frame, PilotInput, Profile};
 use std::{collections::VecDeque, time::Duration};
 
-pub const DEMOS: [(&str, &str); 11] = [
+pub const DEMOS: [(&str, &str); 13] = [
     (
         "SEA RUN",
         include_str!("../../fixtures/inputs/00-skimming.csv"),
@@ -36,6 +36,8 @@ pub const DEMOS: [(&str, &str); 11] = [
         "CLOUDS",
         "skyarc-1,1,4800,1420,2410,2360,0,235,0.45,0,1,0,1\n0,0,0,0,-,-",
     ),
+    ("TRANSONIC", "skyarc-1,1,1440,137,850,9380,0,317,1.2,0,1,0,1\n0,0,0,0,-,-"),
+    ("VORTEX", "skyarc-1,1,1080,137,1250,9380,0,276,0.72,0,1,0,1\n0,0,0,0,-,-\n96,0.6,0.35,0,-,-\n175,0.65,0,0,-,-\n504,0,0,0,-,-"),
 ];
 pub fn point(f: &Frame) -> Vec3 {
     Vec3::from_slice(&f.state[..3])
@@ -66,6 +68,8 @@ fn transport(prev: Quat, front: Vec3) -> Quat {
 
 pub struct Session {
     tracking: [Quat; 2],
+    pulse: crate::vapour::Pulse,
+    pub mist: VecDeque<crate::vapour::Mist>,
     pub frames: VecDeque<Frame>,
     pub demo: usize,
     pub live: bool,
@@ -74,6 +78,7 @@ pub struct Session {
     pub clock: StepClock,
     pub blend: f32,
     pub wheel: f32,
+    pub throttle_target: Option<f64>,
     flight: Flight,
     scenario: Scenario,
     pub events: VecDeque<Event>,
@@ -102,6 +107,8 @@ impl Session {
         let mut flight = Flight::new(scenario.start).unwrap();
         flight.set_profile(mode);
         let mut s = Self {
+            pulse: Default::default(),
+            mist: VecDeque::with_capacity(304),
             frames: VecDeque::with_capacity(304),
             demo,
             live,
@@ -110,6 +117,7 @@ impl Session {
             clock: StepClock::default(),
             blend: 1.,
             wheel: 0.,
+            throttle_target: None,
             flight,
             tracking: [Quat::from_rotation_y(-scenario.start.launch.heading_deg.to_radians()); 2],
             scenario,
@@ -139,6 +147,13 @@ impl Session {
         self.cur().end != End::Flying
             || (!self.live && self.cur().tick as usize >= self.scenario.inputs.len())
     }
+    pub fn toggle_gear(&mut self) {
+        self.control(if self.cur().extra[12] > 0.5 {
+            Event::GearUp
+        } else {
+            Event::GearDown
+        });
+    }
     pub fn control(&mut self, event: Event) {
         if !self.live {
             self.flight.set_profile(Profile::Arcade);
@@ -154,6 +169,9 @@ impl Session {
             input = self.scenario.inputs[index]
         } else {
             input.event = self.events.pop_front().unwrap_or_default();
+            if let (Some(target), Some(f)) = (self.throttle_target, self.frames.back()) {
+                input.throttle_rate = ((target - f.extra[0]) * 120.).clamp(-2.4, 2.4);
+            }
         }
         let f = self.flight.step(input).expect("flight integration");
         if f.state[27] > 0.5 {
@@ -161,6 +179,7 @@ impl Session {
         }
         if self.frames.len() == 301 {
             self.frames.pop_front();
+            self.mist.pop_front();
         }
         let next = transport(self.tracking[1], attitude(&f) * Vec3::NEG_Z);
         self.tracking = if self.frames.is_empty() {
@@ -168,6 +187,7 @@ impl Session {
         } else {
             [self.tracking[1], next]
         };
+        self.mist.push_back(self.pulse.step(&f));
         self.frames.push_back(f);
     }
     pub fn update(&mut self, elapsed: Duration, input: PilotInput) {

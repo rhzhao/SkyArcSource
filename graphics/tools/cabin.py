@@ -20,7 +20,7 @@ def export():
         for i,loop in enumerate(me.loops):
             v=M@me.vertices[loop.vertex_index].co
             n=(R@me.corner_normals[i].vector).normalized()
-            color=ob.active_material.diffuse_color
+            color=tuple(ob.active_material.diffuse_color[:3])+(ob.active_material.roughness,)
             out.extend(struct.pack('<11f',v.x,v.z,-v.y,n.x,n.z,-n.y,*color,ob['part']))
         for t in me.loop_triangles: idx.extend(base+j for j in t.loops)
         ev.to_mesh_clear()
@@ -38,6 +38,8 @@ else:
     def material(name,r,g,b):
         m=bpy.data.materials.new(name)
         m.diffuse_color=(r,g,b,1)
+        m.metallic={'Brushed edge':.89,'Midnight anodised':.61,'Charcoal weave':.24}.get(name,.06)
+        m.roughness={'Rubber':.83,'Charcoal weave':.56,'Midnight anodised':.39,'Brushed edge':.27}.get(name,.47)
         return m
     carbon=material('Charcoal weave',.048,.065,.080)
     black=material('Rubber',.014,.020,.023)
@@ -146,14 +148,14 @@ else:
         box('HUD foot',(s*.166,-.069,-.761),(.037,.047,.087),black,b=.006)
         bolt(s*.165,-.067,-.715)
     for i in range(11):
-        box('Annunciator',((i-5)*.025,-.092,-.603),(.019,.007,.003),amber if i in [1,9] else ice if i in [3,4,5] else carbon, 15 if i in [1,3,4,5,9] else 10,b=.001)
+        box('Annunciator',((i-5)*.025,-.092,-.603),(.019,.007,.003),amber if i in [1,9] else ice if i in [3,4,5] else carbon, 19+i-3 if 3<=i<=5 else 22 if i in [1,9] else 10,b=.001)
     group('04   Side consoles and controls')
     for s in (-1,1):
-        box('Switch bank',(s*.516,-.332,-.418),(.148,.19,.423),carbon,b=.013)
+        box('Switch bank',(s*.535,-.356,-.418),(.114,.19,.423),carbon,b=.013)
         for j in range(7):
             for i in range(3):
-                x=s*(.469+i*.039);z=-.56+j*.046
-                rod('Switch base',(x,-.239,z),(x,-.224,z),.012,black)
+                x=s*(.491+i*.035);z=-.56+j*.046
+                rod('Switch base',(x,-.265,z),(x,-.224,z),.012,black)
                 rod('Switch',(x,-.224,z),(x,-.201,z+.007*(1-2*(i%2))),.005,alloy)
                 box('Tag',(x,-.234,z+.018),(.021,.002,.003),pearl)
         box('Flank',(s*.548,-.233,-.621),(.067,.21,.083),black,b=.008)
@@ -170,7 +172,114 @@ else:
     for j in range(10):
         rod('Rib',(-.471+j*.012,-.127,-.398),(-.465+j*.012,-.127,-.398),.039,carbon,17,20)
     box('Lock',(-.395,-.092,-.398),(.021,.014,.032),amber,17,.004)
-    group('05   Seat and rear bulkhead')
+    group('05   Rotary collars and stem lighting')
+    for i in range(-1,2):
+        for side in (-1,1):
+            for end in (-1,1):
+                x=i*.338+.126*side;y=-.297+.146*end
+                rod('Recessed collar',(x,y,-.619),(x,y,-.614),.016,alloy,n=24)
+                for j in range(16):
+                    a=j*math.pi/8;xx=x+.0129*math.cos(a);yy=y+.0129*math.sin(a)
+                    rod('Grip flute',(xx,yy,-.611),(xx,yy,-.599),.001,blue,n=5)
+                box('Pointer',(x,y+.006,-.592),(.002,.006,.002),ice,15)
+        # Row of vents under each MFD and isolated panel screws.
+        x=i*.338
+        box('Recess',(x,-.493,-.665),(.31,.063,.071),carbon,b=.007)
+        for n in range(16):
+            box('Fin',(x+(n-7.5)*.012,-.492,-.626),(.006,.039,.016),black,b=.002)
+        for side in (-1,1):
+            bolt(x+.14*side,-.49,-.629)
+            box('Caution LED',(x+.116*side,-.49,-.626),(.014,.005,.004),ice,15)
+    group('06   Glare shield leather and cable conduits')
+    for side in (-1,1):
+        for n in range(36):
+            x=side*(.026+.015*n)
+            rod('Contrast stitch',(x,-.079,-.61),(x+.009*side,-.079,-.61),.00072,alloy,n=5)
+        for j in range(3):
+            nodes=[]
+            for n in range(25):
+                a=n/24
+                nodes.append((side*(.485+.05*a+.012*j),-.236+.095*math.sin(math.pi*a)+.008*j,-.29-.319*a))
+            for a,b in zip(nodes,nodes[1:]):
+                rod('Conduit',a,b,.0055,black if j!=1 else blue,n=8)
+            for n in range(3,24,5):
+                rod('Binder',nodes[n],nodes[n+1],.0061,alloy,n=8)
+        # Matching HUD pivot collars and edge gaskets
+        for j in range(3):
+            x=side*(.161+j*.012)
+            rod('Hinge',(x,-.051,-.724),(x,-.051,-.708),.009,carbon,n=16)
+            bolt(x,-.051,-.708)
+        rod('Frame gasket',(side*.172,-.048,-.752),(side*.19,.114,-.786),.004,black,n=10)
+        for j in range(6):
+            a=side*(.19+.053*j)
+            box('Defrost louvre',(a,-.074,-.704),(.041,.006,.024),black,b=.002)
+    group('07   Controller boots and thumb wheels')
+    for n in range(8):
+        y=-.376+n*.021
+        rod('Accordion',(.401,y,-.381),(.401,y+.015,-.381),.049-n*.0026,carbon,16,20)
+        rod('Lower seal',(.401,y-.004,-.381),(.401,y,-.381),.046-n*.0026,black,16,20)
+    for n in range(5):
+        y=-.165+n*.014
+        box('Thumb groove',(.418,y,-.349),(.023,.003,.004),black,16,.001)
+    for j in range(5):
+        z=-.352+j*.003
+        rod('Finger wheel',(.392,-.112,z),(.392,-.112,z+.002),.013 if j<4 else .009,alloy if j==4 else black,16,20)
+    box('Alignment tab',(.392,-.108,-.338),(.002,.009,.002),ice,16)
+    for lane in (-1,1):
+        x=-.412+.032*lane
+        box('Lever rail',(x,-.298,-.377),(.008,.018,.27),alloy,b=.002)
+        for j in range(16):
+            box('Mark',(x,-.288,-.49+.015*j),(.006,.002,.0015),amber if j<3 else pearl)
+    for k,col in enumerate([alloy,black,blue]):
+        rod('Stop',(-.356+k*.003,-.127,-.398),(-.353+k*.003,-.127,-.398),.034-k*.006,col,17,32)
+    # Bottom legends and live gear indicators
+    for n in range(3):
+        x=-.026+n*.026
+        rod('Gear sleeve',(x,-.539,-.645),(x,-.539,-.623),.011,black,n=14)
+        rod('Gear light',(x,-.539,-.623),(x,-.539,-.621),.008,ice,19+n,16)
+    label('GEAR',-.081,-.54,-.624,.015)
+    group('08   Lower pedestal and controller mounts')
+    # The two control stems terminate inside deep sockets in the console,
+    # including at the extremes of the moving grip and throttle.
+    for side in (-1,1):
+        x=.418*side
+        box('Side plinth',(x,-.578,-.378),(.151,.369,.305),blue,b=.021)
+        box('Inboard lip',(x-.066*side,-.388,-.365),(.018,.028,.240),carbon,b=.007)
+        for i in range(7):
+            z=-.474+i*.036
+            rod('Anchor',(x-.066*side,-.374,z),(x-.066*side,-.371,z),.004,alloy,n=8)
+        box('Pedal stanchion',(.249*side,-.683,-.65),(.079,.065,.1),black,b=.012)
+        for k in range(5):
+            box('Pedal anti-slip',(.25*side,-.623,-.548+k*.009),(.113,.003,.005),black)
+    box('Throttle gate',(-.412,-.347,-.357),(.125,.098,.261),black,b=.012)
+    box('Quadrant',(-.412,-.307,-.365),(.057,.023,.239),blue,b=.01)
+    rod('Stick socket',(.401,-.408,-.381),(.401,-.386,-.381),.061,alloy,n=32)
+    rod('Stick gasket',(.401,-.386,-.381),(.401,-.373,-.381),.059,black,n=32)
+    box('Module tray',(0,-.512,-.423),(.292,.034,.351),blue,b=.008)
+    box('Module mat',(0,-.491,-.407),(.264,.016,.311),black,b=.006)
+    for side in (-1,1):
+        for n in range(6):
+            z=-.562+n*.054
+            rod('Retainer',(side*.139,-.501,z),(side*.139,-.491,z),.0037,alloy,n=8)
+        for j in range(6):
+            z=-.542+j*.046
+            for i in range(2):
+                x=side*(.071+i*.039)
+                box('Module key',(x,-.473,z),(.034,.021,.039),carbon,b=.004)
+                box('Channel',(x,-.461,z-.008),(.02,.002,.003),ice if (i+j)%3==0 else pearl,15 if (i+j)%3==0 else 10)
+                for d in range(2+j%3):
+                    box('Tactile ridge',(x,-.461,z+.003+d*.003),(.017,.001,.001),blue)
+    rod('Centre encoder',(0,-.495,-.34),(0,-.421,-.34),.039,carbon,n=32)
+    rod('Encoder lip',(0,-.425,-.34),(0,-.417,-.34),.0395,alloy,n=32)
+    rod('Encoder face',(0,-.417,-.34),(0,-.414,-.34),.035,black,n=32)
+    box('Encoder index',(0,-.413,-.363),(.003,.003,.018),ice,15)
+    box('Gear recess',(0,-.48,-.494),(.062,.012,.112),carbon,b=.005)
+    box('Gear slot',(0,-.473,-.488),(.014,.004,.096),black)
+    rod('Handle',(0,-.473,-.49),(0,-.409,-.49),.007,alloy,23,18)
+    rod('Gear knob',(-.026,-.409,-.49),(.026,-.409,-.49),.022,pearl,23,24)
+    for i in (-1,1):
+        rod('Gear thumb',(.019*i,-.409,-.49),(.025*i,-.409,-.49),.0228,black,23,22)
+    group('09   Seat and rear bulkhead')
     box('Aft bulkhead',(0,-.25,.61),(1.23,1.1,.084),carbon,b=.02)
     box('Headrest',(0,-.065,.278),(.33,.41,.181),black,b=.045)
     box('Shell',(0,-.51,.317),(.505,.8,.206),blue,b=.025)
