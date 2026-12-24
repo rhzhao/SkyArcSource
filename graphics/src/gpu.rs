@@ -4,7 +4,6 @@ mod benchmark;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
 mod crowns;
-pub(crate) mod far;
 mod flight_rays;
 mod stream;
 mod surf;
@@ -20,6 +19,7 @@ use std::{ops::Range, sync::Arc};
 use wgpu::{self as w, util::DeviceExt};
 #[cfg(not(any(target_os = "ios", target_os = "visionos")))]
 use winit::window::Window;
+mod terrain_bank;
 const SCENE: &str = concat!(
     include_str!("../shaders/waves.wgsl"),
     include_str!("../shaders/common.wgsl"),
@@ -420,8 +420,6 @@ fn mist_crop(clip: Mat4, dim: [u32; 2], wing_only: bool) -> Option<[u32; 4]> {
 
 struct Geometry {
     facade: bool,
-    /// 远处可少画的索引区间，与 `scenery` 同序。
-    far: far::Levels,
     above_water: MirrorFlags,
     stems: Vec<[f32; 4]>,
     v: w::Buffer,
@@ -437,14 +435,14 @@ struct Geometry {
 }
 impl Geometry {
     fn upload(d: &w::Device, m: Mesh) -> Self {
-        Self::page(d, m, false, Default::default())
+        Self::page(d, m, false)
     }
     #[cfg(not(feature = "survey143"))]
-    fn district(d: &w::Device, m: Mesh, far: far::Levels) -> Self {
+    fn district(d: &w::Device, m: Mesh) -> Self {
         let facade = FacadeVertex::supports(&m);
-        Self::page(d, m, facade, far)
+        Self::page(d, m, facade)
     }
-    fn page(d: &w::Device, m: Mesh, facade: bool, far: far::Levels) -> Self {
+    fn page(d: &w::Device, m: Mesh, facade: bool) -> Self {
         let above_water = MirrorFlags::new(&m, facade);
         let v = if facade {
             packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode)
@@ -468,7 +466,6 @@ impl Geometry {
             )
         };
         Self {
-            far,
             v,
             i,
             index_format,
@@ -649,10 +646,10 @@ pub struct Renderer {
     shadow_group: w::BindGroup,
     sky_pipe: w::RenderPipeline,
     air_pipe: w::RenderPipeline,
-    land_pipe: w::RenderPipeline,
-    city: [CityPipelines; 2],
-    ridge_pipe: w::RenderPipeline,
-    mirror_ridge: MirrorPipelines,
+    land_pipe: terrain_bank::Slot<w::RenderPipeline>,
+    city: terrain_bank::Slot<[CityPipelines; 2]>,
+    ridge_pipe: terrain_bank::Slot<w::RenderPipeline>,
+    mirror_ridge: terrain_bank::Slot<MirrorPipelines>,
     trees: w::RenderPipeline,
     sea_pipe: w::RenderPipeline,
     shade_pipe: w::RenderPipeline,
@@ -890,10 +887,7 @@ impl Renderer {
         let mut places = Vec::new();
         #[cfg(not(feature = "survey143"))]
         if districts.is_some() {
-            far::pages(
-                |emit| world::kovik::districts(&mut city, emit),
-                |page, levels| places.push(Geometry::district(d, page, levels)),
-            );
+            world::kovik::districts(&mut city, |page| places.push(Geometry::district(d, page)));
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
@@ -1118,8 +1112,8 @@ impl Renderer {
                 attributes: &w::vertex_attr_array![3=>Float32x4,4=>Float32x4,5=>Float32x4],
             },
         ];
-        let make =
-            |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool, samples: u32| {
+        let make_with =
+            |shader: &w::ShaderModule, vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool, samples: u32| {
                 let shade = fs.is_empty() || fs == "solar_depth";
                 let sky_volume = fs == "cloud_fs";
                 let targets = [Some(w::ColorTargetState {
@@ -1156,13 +1150,13 @@ impl Renderer {
                         &general
                     }),
                     vertex: w::VertexState {
-                        module: &shader,
+                        module: shader,
                         entry_point: Some(vs),
                         buffers,
                         compilation_options: Default::default(),
                     },
                     fragment: (!fs.is_empty()).then_some(w::FragmentState {
-                        module: &shader,
+                        module: shader,
                         entry_point: Some(fs),
                         targets: if shade { &[] } else { &targets },
                         compilation_options: Default::default(),
@@ -1195,6 +1189,9 @@ impl Renderer {
                     cache: None,
                 })
             };
+        let make = |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool, samples: u32| {
+            make_with(&shader, vs, fs, buffers, alpha, samples)
+        };
         let pipe = |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool| {
             make(vs, fs, buffers, alpha, samples)
         };
@@ -1257,6 +1254,10 @@ impl Renderer {
         };
         let ridge_pipe = pipe("ridge_vs", "ridge_fs", &survey, false);
         let mirror_ridge = mirrors("ridge_vs", "ridge_fs", "mirror_ridge_fs", &survey, &ridge_pipe);
+        let (land_pipe, city_pipelines, ridge_pipe, mirror_ridge) = terrain_bank::extend(
+            d, samples, &make_with, [&packed, &survey, &facade],
+            (land_pipe, city_pipelines, ridge_pipe, mirror_ridge),
+        );
         let shade_pipe = pipe("shadow_vs", "", &packed, false);
         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
@@ -1897,10 +1898,8 @@ impl Renderer {
             }
             for page in &self.places {
                 page.bind(&mut r);
-                let far = far::View::mirror(vp * reflect, eye, s.p.y, self.dim);
-                let far = page.far.select(&page.scenery, far.as_ref(), s.p);
                 self.city[page.facade as usize].mirror.draw(
-                    &mut r, far.as_deref().unwrap_or(&page.scenery), &page.above_water.scenery,
+                    &mut r, &page.scenery, &page.above_water.scenery,
                     |t| in_view(&reflection_planes, t) && near_enough(t, 0.18),
                 );
             }
@@ -1975,9 +1974,8 @@ impl Renderer {
         for page in &self.places {
             p.set_pipeline(&self.city[page.facade as usize].main);
             page.bind(&mut p);
-            let far = page.far.select(&page.scenery, far::View::main(vp, eye, self.dim, detail_range).as_ref(), s.p);
             runs(
-                far.as_deref().unwrap_or(&page.scenery),
+                &page.scenery,
                 |t| in_view(&main_planes, t) && near_enough(t, detail_range),
                 |ix| {
                     submitted += ix.len() as u64;

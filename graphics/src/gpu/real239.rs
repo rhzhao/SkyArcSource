@@ -69,11 +69,6 @@ fn route(){
             let mut order=arms.clone(); if rep%2==1{order.reverse()}
             for a in order {
               CHOICE.set(a);
-              if std::env::var_os("SKYARC_CITY_FAR_PREPARE").is_some(){
-                  let px=param("LAB_MAXERR","0.5").parse::<f32>().unwrap();
-                  super::far::set(if a&1!=0{px}else{0.}, if a&2!=0{px}else{0.});
-                  assert!(a<=4);
-              }
               let mut s=Session::for_jet(10,true,sky_sim::Profile::Arcade,false);
               assert!(!s.is_arc49() && !s.is_quad() && s.rays && s.visibility_m()==0.);
               let settings=Settings{fx:true,economy:false,camera:0,time_of_day:period,..Default::default()};
