@@ -3,7 +3,7 @@
   import MetalFX
   import QuartzCore
 
-  // Balanced mode only. The SwiftUI flight instruments stay at screen resolution.
+  // Apple scene upscaling. The SwiftUI flight instruments stay at screen resolution.
   final class FlightFX {
     let output: CGSize
     private let spatial: MTLFXSpatialScaler
@@ -52,13 +52,13 @@
     enum Outcome { case presented, noDrawable, failed }
     // A missing drawable is transient (timeout, all drawables in flight,
     // backgrounding). Callers may drop that frame and keep the scaler.
-    func present(_ f: ArcFXFrame, _ layer: CAMetalLayer) -> Outcome {
+    func present(_ f: ArcFXFrame, _ layer: CAMetalLayer, active: () -> Bool = { true }) -> Outcome {
       guard let q = f.queue, let c = f.color,
         let queue = Unmanaged<AnyObject>.fromOpaque(q).takeUnretainedValue() as? MTLCommandQueue,
         let color = Unmanaged<AnyObject>.fromOpaque(c).takeUnretainedValue() as? MTLTexture,
         let cmd = queue.makeCommandBuffer()
       else { return .failed }
-      guard let drawable = layer.nextDrawable() else { return .noDrawable }
+      guard active(), let drawable = layer.nextDrawable(), active() else { return .noDrawable }
       spatial.colorTexture = color
       spatial.outputTexture = target
       spatial.encode(commandBuffer: cmd)
@@ -71,6 +71,7 @@
       enc.setFragmentTexture(target, index: 0)
       enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
       enc.endEncoding()
+      guard active() else { return .noDrawable }
       cmd.present(drawable)
       lastSubmission = cmd
       cmd.addCompletedHandler { buffer in
@@ -107,6 +108,6 @@
     var failed: Bool { true }
     func submit(_ frame: ArcFXFrame, _ layer: CAMetalLayer) -> Bool { false }
     enum Outcome { case presented, noDrawable, failed }
-    func present(_ frame: ArcFXFrame, _ layer: CAMetalLayer) -> Outcome { .failed }
+    func present(_ frame: ArcFXFrame, _ layer: CAMetalLayer, active: () -> Bool = { true }) -> Outcome { .failed }
   }
 #endif

@@ -149,7 +149,8 @@
     }
     private func deferFX() {
       fx = nil
-      retryCount = min(5, retryCount + 1)
+      retryCount += 1
+      guard retryCount <= 5 else { retryAfter = .infinity; return }
       retryAfter = CACurrentMediaTime() + 0.15 * Double(1 << (retryCount - 1))
     }
     func resumeFX() {
@@ -212,12 +213,14 @@
       guard lease.active else { return -5 }
       if let fx, code == 1 {
         if layer.drawableSize != output { layer.drawableSize = output }
-        if !fx.submit(handles, layer) {
+        switch fx.present(handles, layer, active: { lease.active }) {
+        case .presented: break
+        case .noDrawable: return lease.active ? -3 : -5
+        case .failed:
           MapTrace.shared.event("fxSubmitFailed")
           deferFX()
           return -3
         }
-        retryCount = 0
       }
       return code
     }
@@ -235,6 +238,11 @@
       stop()
       presented = nil
       remaining = false
+      if let request = pending {
+        pending = nil
+        locating = false
+        request.completion(nil)
+      }
       failure = "地图渲染已中断，已保存的标注仍在。"
       MapTrace.shared.event("mapFailed")
       engine.queue.async { [engine] in engine.reset() }
@@ -269,7 +277,6 @@
     private var epoch = 0
     private var lastMotion = -Double.infinity
     private var remaining = false
-    private var lastRefresh = 0.0
     private var clock: Timer?
     private var active = false
     private var choice = Selection(period: 0)
@@ -373,7 +380,7 @@
                         output: screen, preview: preview, epoch: epoch)
       if pending == nil && presented == frame {
         if preview || !keys.isEmpty { return }
-        if remaining && now - lastRefresh < 0.32 {
+        if remaining {
           // Advance the worker queue without redrawing all architecture for each pair of tiles.
           busy = true
           engine.queue.async { [weak self, engine] in
@@ -391,7 +398,7 @@
           return
         }
         // Keep the last full-quality frame, including the completed terrain.
-        if !remaining { stop(); return }
+        stop(); return
       }
       busy = true
       let input = surface
@@ -438,7 +445,6 @@
             self.transientFailures = 0
             self.presented = frame
             self.remaining = terrain != 0
-            self.lastRefresh = now
             if self.displayed != choice { self.displayed = choice }
           } else {
             self.presented = nil
@@ -617,11 +623,16 @@
     private let times = periodsOfDay
     private let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "SkyArc"
     @AppStorage("atlas145.bookmark") private var bookmark = Data()
-    @State private var period = 0
+    #if targetEnvironment(simulator)
+      @State private var period = CommandLine.arguments.contains("--atlas-dusk") ? 1 : 0
+      @State private var economy = CommandLine.arguments.contains("--atlas-eco")
+    #else
+      @State private var period = 0
+      @State private var economy = false
+    #endif
     @State private var panel = false
     @State private var pins = true
     @State private var rotate = false
-    @State private var economy = false
     @State private var tip = ""
     @State private var expiry = Date.distantPast
     @Environment(\.scenePhase) private var phase
