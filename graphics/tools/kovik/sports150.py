@@ -626,7 +626,7 @@ def arena(m, choose, record):
         rod(m, R.p(a, b, 20.5), R.p(a * 1.3, b * 1.3, ry(0.2) - 0.5), 0.06, STEEL, 33, 3)
 
     # Plaza: level with the colonnade at the building line, easing out to the sand.
-    walk_lines = [LineString(w) for w in WALKS]
+    walk_lines = [LineString(w) for w in (WALKS[:3] if getattr(m,'revision152',False) else WALKS)]
     apron = Polygon([E(1.0, 0, t)[::2] for t in np.linspace(T[dock - 2], T[dock + 2], 9)]
                     + [E(-26.0, 0, t)[::2] for t in np.linspace(T[dock + 3], T[dock - 3], 9)]).buffer(0).difference(g)
     plaza = g.buffer(17).difference(g).difference(apron)
@@ -1224,6 +1224,9 @@ def sports(m, revision=None):
     R, main, yS, stands, entry = stadium(m, choose, record)
     courts = tennis(m)
 
+    revised = getattr(m, 'revision152', False)
+    if revised:
+        import revision152 as plan
     # Stadium plaza ramps from the field level down to the sand.
     st_site = OUTDOOR.buffer(15).union(stands.buffer(2))
     st_site = st_site.union(main.poly(-3, 3, 61, 75))
@@ -1263,10 +1266,13 @@ def sports(m, revision=None):
     a0 = promenade.coords[0]
     westdoor = nearest_points(INDOOR, Point(1700, -3650))[0]
     walk(LineString([a0, (a0[0] + 40, a0[1] + 2), (westdoor.x, westdoor.y)]), 5.0, lamps=22)
+    if revised:
+        walk(LineString([entry,(1324,-3640)]),6,lamps=16)
+        walk(LineString([R.xz(48,0),(1515,-3590),nearest_points(r.edge_road,Point(1515,-3590))[0]]),6)
     # West walk passes between the second and third 147 sculptures to the edge road.
     gap = (1576, -3431.5)
     join = nearest_points(r.edge_road, Point(gap))[0]
-    walk(LineString([entry, (1640, -3414), gap, (join.x, join.y)]), 6.0, lamps=22)
+    walk(LineString([(1717,-3414) if revised else entry, (1640, -3414), gap, (join.x, join.y)]), 6.0, lamps=22)
     a1 = promenade.coords[-1]
     walk(LineString([a1, (1672, -3440)]), 4.2, lamps=20)
 
@@ -1274,6 +1280,10 @@ def sports(m, revision=None):
     discs = []
     for i in range(-2, 3):
         x, z = 1580 - i * 8, -3459 + i * 55
+        if revised:
+            if i == -2:
+                x,z = 1585,-3542
+            assert min(c.distance(Point(x,z)) for c in courts)>14
         y = m.ground(x, z)
         m.cyl(x, z, y - 0.18, 13, 0.35, "e3ca9a", n=36)
         p.sculpture(m, x, z, y + 0.17, i)
@@ -1331,6 +1341,15 @@ def sports(m, revision=None):
     sand = r.sportsland.difference(cut)
     # Receiver for the spill footprint on sand outside the playing lines.
     from landscape150 import drape as sand_drape
-    sand_drape(m,sand,SAND,65,.12)
+    if revised:
+        lawn = unary_union([LineString([plan.marks[i][0],plan.marks[i][-1]]).buffer(13,cap_style=2)
+                            for i in (43,44)])
+        surface = plan.park.union(st_site.buffer(4)).difference(cut)
+        lawn = surface.intersection(lawn)
+        sand_drape(m,lawn,'72964c',50,.14)
+        sand_drape(m,surface.difference(lawn),'c0bfb9',65,.12)
+        sand = surface
+    else:
+        sand_drape(m,sand,SAND,65,.12)
     m.trees = [t for t in m.trees if not sand.buffer(-1).intersects(Point(t[0], t[2]))]
     return sand

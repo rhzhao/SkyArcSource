@@ -1244,6 +1244,10 @@ def town_wall(m):
         towers += 1
     for pos, yaw, half, name, street in gates:
         x, z = pos.coords[0]
+        if getattr(m, 'revision152', False) and name == "旧书街":
+            from revision152 import watch
+            watch(m,x,z,yaw,half,street)
+            continue
         f = F(m, x, z, yaw)
         if not town.contains(Point(f.xz(0, 14))):
             f = F(m, x, z, yaw+pi)
