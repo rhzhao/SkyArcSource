@@ -3,9 +3,7 @@ mod benchmark;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
 mod crowns;
-mod ceilings;
 mod flight_rays;
-mod pages;
 mod stream;
 mod surf;
 mod traffic;
@@ -135,12 +133,10 @@ fn scene_source() -> std::borrow::Cow<'static, str> {
                 "if false",
             );
         }
-        let shader = ceilings::source(&shader);
         return shader.into();
     }
-    let shader = ceilings::source(SCENE);
     #[cfg(not(any()))]
-    { shader.into() }
+    { SCENE.into() }
 }
 pub const OUTPUT: w::TextureFormat = w::TextureFormat::Rgba8UnormSrgb;
 const DEPTH: w::TextureFormat = w::TextureFormat::Depth32Float;
@@ -565,7 +561,6 @@ struct SceneBindings {
     grove: w::TextureView,
     ridge_mask: w::TextureView,
     twilight: w::TextureView,
-    ceilings: w::Buffer,
 }
 impl SceneBindings {
     fn group(
@@ -592,7 +587,6 @@ impl SceneBindings {
                 crowns.as_entire_binding(),
                 TextureView(&self.ridge_mask),
                 TextureView(&self.twilight),
-                self.ceilings.as_entire_binding(),
             ],
         )
     }
@@ -860,13 +854,6 @@ impl Renderer {
             label: Some("Arc daylight"),
             source: w::ShaderSource::Wgsl(scene_source()),
         });
-        // The night renderer, shared with twilight, keeps the scene module.
-        let city_pages = (!night_only).then(|| {
-            d.create_shader_module(w::ShaderModuleDescriptor {
-                label: Some("City pages"),
-                source: w::ShaderSource::Wgsl(pages::source(&scene_source()).into()),
-            })
-        });
         let (msaa, depth) = targets(gpu, size, samples);
         let shadow = view(&attachment(
             d,
@@ -919,7 +906,6 @@ impl Renderer {
             w::TextureFormat::R32Float,
             bytemuck::cast_slice(heights),
         );
-        let ceilings = ceilings::buffer(d, heights);
         let seed = crate::vapour::seed();
         let letters = crate::hud::instrument_font(gpu);
         let grove = bytes_map(
@@ -986,11 +972,6 @@ impl Renderer {
                 },
                 tex(w::TextureSampleType::Float { filterable: true }),
                 tex(w::TextureSampleType::Float { filterable: true }),
-                w::BindingType::Buffer {
-                    ty: w::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
             ],
         );
         let twilight = bytes_map(
@@ -1008,7 +989,6 @@ impl Renderer {
             grove,
             ridge_mask,
             twilight,
-            ceilings,
         };
         let base = &shared.base;
         let mirror_buf = array(
@@ -1172,10 +1152,7 @@ impl Renderer {
                         compilation_options: Default::default(),
                     },
                     fragment: (!fs.is_empty()).then_some(w::FragmentState {
-                        module: match &city_pages {
-                            Some(module) if pages::ENTRIES.contains(&fs) => module,
-                            _ => &shader,
-                        },
+                        module: &shader,
                         entry_point: Some(fs),
                         targets: if shade { &[] } else { &targets },
                         compilation_options: Default::default(),
@@ -1219,14 +1196,9 @@ impl Renderer {
             }
         };
         let city_pipes = |vs: &str, depth_vs: &str, layout: &[w::VertexBufferLayout]| {
-            let [plain, clipped] = if vs == "facade_vs" && !night_only {
-                pages::ENTRIES
-            } else {
-                ["land_fs", "mirror_land_fs"]
-            };
-            let main = pipe(vs, plain, layout, false);
+            let main = pipe(vs, "land_fs", layout, false);
             CityPipelines {
-                mirror: mirrors(vs, plain, clipped, layout, &main),
+                mirror: mirrors(vs, "land_fs", "mirror_land_fs", layout, &main),
                 depth: pipe(depth_vs, "", layout, false),
                 main,
             }
@@ -2139,7 +2111,6 @@ impl Renderer {
 fn shaders_are_valid_even_without_a_gpu() {
     for src in [
         scene_source().as_ref(),
-        pages::source(&scene_source()).as_str(),
         include_str!("../shaders/post.wgsl"),
         include_str!("../shaders/hud.wgsl"),
     ] {
