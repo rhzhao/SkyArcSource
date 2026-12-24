@@ -84,7 +84,7 @@ impl<P> Rival<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const ALL: [Pick; 4] = [Pick::A, Pick::F, Pick::D, Pick::Fd];
+    const ALL: [Pick; 6] = [Pick::A, Pick::F, Pick::D, Pick::Fd, Pick::H, Pick::Hf];
 
     #[test]
     fn blocks_of_eight_and_mirrored_phases() {
@@ -104,8 +104,8 @@ mod tests {
 
     #[test]
     fn numbers_match_the_csv_of_frag2() {
-        assert_eq!(ALL.map(|p| number(p, false)), [2, 12, 22, 32]);
-        assert_eq!(ALL.map(|p| number(p, true)), [3, 13, 23, 33]);
+        assert_eq!(ALL.map(|p| number(p, false)), [2, 12, 22, 32, 42, 52]);
+        assert_eq!(ALL.map(|p| number(p, true)), [3, 13, 23, 33, 43, 53]);
     }
 
     #[test]
@@ -142,6 +142,14 @@ mod tests {
         // The generic hardware or raster library was drawn.
         assert!(Use::new(Some(2), 1, false, false).refused);
         assert!(Use::new(Some(13), 0, true, false).refused);
+        // 246: H (42/43) and HF (52/53) accept exact matches and strictly reject A/F/D/generic fallback.
+        for (asked, fallback) in [(42, 2), (43, 3), (52, 2), (53, 3), (52, 12), (53, 13), (42, 22), (43, 23)] {
+            assert!(!Use::new(Some(asked), asked, true, true).refused);
+            assert!(Use::new(Some(asked), fallback, true, false).refused);
+            assert!(Use::new(Some(asked), fallback, true, true).refused);
+            assert!(Use::new(Some(asked), 1, true, false).refused);
+            assert!(Use::new(Some(asked), 0, true, false).refused);
+        }
         // Sunset and night have no such libraries, also for F.
         for library in [1, 4] {
             for wanted in [false, true] {

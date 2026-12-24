@@ -426,6 +426,30 @@ fn source240(source: &str, split: bool, bound: bool) -> String {
     out.push_str(&common);
     out
 }
+/// Daylight text for arm K/KR/KM/KFM/KFRM (leaf_shared.rs): grove_vs and leaf_vs thin plants
+/// below 4 m using one identical conservative test from the shared hub + margin in g.leaf_center.w.
+/// Plants >= 4 m, all other passes, daylight.metal (arm A), and daylight_f.metal (arm F) are untouched.
+fn shared_low(source: &str) -> String {
+    let mut out = source.to_string();
+    for (old, new) in [
+        (
+            "@vertex fn grove_vs(",
+            "fn low_gone(p:vec3f,h:f32,variant:f32,hub:vec3f)->bool{\n return h<4. && distance(p,hub)>grove_reach(h,variant)+g.leaf_center.w;\n}\n@vertex fn grove_vs(",
+        ),
+        (
+            "    if d2>reach*reach || (close &&",
+            "    if (h>=4. && d2>reach*reach) || low_gone(v.p,h,v.c.z,g.leaf_center.xyz) || (close &&",
+        ),
+        (
+            "if v.n.x<4. && distance(v.p,hub)>grove_reach(v.n.x,v.c.z) {",
+            "if low_gone(v.p,v.n.x,v.c.z,hub) {",
+        ),
+    ] {
+        assert_eq!(out.matches(old).count(), 1, "shared_low anchor: {old}");
+        out = out.replacen(old, new, 1);
+    }
+    out
+}
 /// The constants `generate` freezes for a clear dusk, applied to a candidate.
 fn clear_dusk240(day: &str) -> String {
     let mut clear = day.to_string();
@@ -439,6 +463,65 @@ fn clear_dusk240(day: &str) -> String {
         clear = clear.replace(field, value);
     }
     clear
+}
+/// 246: helper-thread early miss on the four safe fragment hardware queries only
+/// (`nativeAny`, `reflectedHit`, `reliefHit`, `airHit`). Leaves `nativeHit` untouched
+/// because Naga emits `material(h.y)` before `h.y >= 0.0` in `reefHit`.
+fn helper246(msl: &str) -> String {
+    const HEAD: &str = "    using namespace metal::raytracing;\n";
+    const MISS: &str = "    if (hit.type == intersection_type::none) ";
+    assert!(!msl.contains("simd_is_helper_thread"), "helper246: already instrumented");
+    let parts = msl.split(HEAD).collect::<Vec<_>>();
+    assert_eq!(parts.len(), 6, "helper246: expected 5 hardware queries");
+    let mut out = String::with_capacity(msl.len() + 256);
+    out.push_str(parts[0]);
+    let mut seen = Vec::with_capacity(5);
+    let mut patched = 0usize;
+    for (i, body) in parts[1..].iter().enumerate() {
+        let prefix = parts[i];
+        let brace = prefix.rfind('{').expect("helper246: missing function brace");
+        let sig = &prefix[..brace];
+        let close = sig.rfind(')').expect("helper246: missing signature close");
+        let open = sig[..close].rfind('(').expect("helper246: missing signature open");
+        let name = sig[..open]
+            .split_whitespace()
+            .last()
+            .expect("helper246: missing query name");
+        let args = sig[open + 1..close]
+            .split(',')
+            .map(|a| a.split_whitespace().last().expect("helper246: missing arg"))
+            .collect::<Vec<_>>();
+        assert_eq!(args.len(), 5, "helper246: {name} arity");
+        seen.push(name);
+        let end = body.find("\n}\n").expect("helper246: end of query");
+        let query = &body[..end];
+        let miss_at = query
+            .find(MISS)
+            .unwrap_or_else(|| panic!("helper246: missing miss return in {name}"));
+        let miss_tail = &query[miss_at + MISS.len()..];
+        let miss = &miss_tail[..miss_tail.find('\n').expect("helper246: miss newline")];
+        let want_miss = format!("return metal::float2({}, -1.0f);", args[2]);
+        assert_eq!(miss, want_miss, "helper246: unexpected miss return in {name}: {miss}");
+        match name {
+            "nativeAny" | "reflectedHit" | "reliefHit" | "airHit" => {
+                out.push_str(&format!("    if (metal::simd_is_helper_thread()) {miss}\n"));
+                patched += 1;
+            }
+            "nativeHit" => {}
+            other => panic!("helper246: unexpected hardware query {other}"),
+        }
+        out.push_str(HEAD);
+        out.push_str(body);
+    }
+    seen.sort_unstable();
+    assert_eq!(
+        seen,
+        ["airHit", "nativeAny", "nativeHit", "reflectedHit", "reliefHit"],
+        "helper246: hardware query set drifted"
+    );
+    assert_eq!(patched, 4, "helper246: patched count");
+    assert_eq!(out.matches("simd_is_helper_thread()").count(), 4);
+    out
 }
 // Build 189 D and Build 191 N both specialize the two predicates in MSL.
 // The sun direction, sky, lamps, RT and material inputs remain frame data.
@@ -503,6 +586,8 @@ pub(super) fn generate() {
             fs::write(dir.join("clear_dusk.metal"), clear).unwrap();
             fs::write(dir.join("daylight.metal"), day).unwrap();
             fs::write(dir.join("nocturnal.metal"), period_library(library, true)).unwrap();
+            let low = period_library(compile(&shared_low(&source), true), false);
+            fs::write(dir.join("daylight_shared.metal"), low).unwrap();
             // The first line tells pick240.rs which text it has compiled.
             for (tag, split, bound) in [("f", true, false), ("d", false, true), ("fd", true, true)] {
                 let day = period_library(compile(&source240(&source, split, bound), true), false);
@@ -510,6 +595,20 @@ pub(super) fn generate() {
                 fs::write(dir.join(format!("daylight_{tag}.metal")), format!("{label}{day}")).unwrap();
                 let clear = clear_dusk240(&day);
                 fs::write(dir.join(format!("clear_dusk_{tag}.metal")), format!("{label}{clear}")).unwrap();
+            }
+            // 246: H (4-query helper skip on A) and HF (4-query helper skip on F).
+            // Keep A, F, D, FD texts untouched; inspectable MSL emitted for both periods.
+            let day_a = fs::read_to_string(dir.join("daylight.metal")).unwrap();
+            let day_f_full = fs::read_to_string(dir.join("daylight_f.metal")).unwrap();
+            let day_f = day_f_full
+                .strip_prefix("// pick240 F\n")
+                .expect("helper246: missing F header");
+            for (tag, base) in [("h", day_a.as_str()), ("hf", day_f)] {
+                let day_h = helper246(base);
+                let label = format!("// pick240 {}\n", tag.to_uppercase());
+                fs::write(dir.join(format!("daylight_{tag}.metal")), format!("{label}{day_h}")).unwrap();
+                let clear_h = clear_dusk240(&day_h);
+                fs::write(dir.join(format!("clear_dusk_{tag}.metal")), format!("{label}{clear_h}")).unwrap();
             }
             // Build from the same hardware source. The runtime guard mirrors this
             // exact predicate, so a change to the WGSL must be reviewed here.

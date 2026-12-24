@@ -10,6 +10,8 @@ pub(super) enum Pick {
     F,
     D,
     Fd,
+    H,
+    Hf,
 }
 
 macro_rules! text {
@@ -22,7 +24,7 @@ impl Pick {
     /// `None` for anything else. The caller must refuse the run, not fall back to A.
     #[allow(dead_code)]
     pub(super) fn parse(s: &str) -> Option<Self> {
-        [Self::A, Self::F, Self::D, Self::Fd].into_iter().find(|p| p.name() == s)
+        [Self::A, Self::F, Self::D, Self::Fd, Self::H, Self::Hf].into_iter().find(|p| p.name() == s)
     }
 
     pub(super) fn name(self) -> &'static str {
@@ -31,6 +33,8 @@ impl Pick {
             Self::F => "F",
             Self::D => "D",
             Self::Fd => "FD",
+            Self::H => "H",
+            Self::Hf => "HF",
         }
     }
 
@@ -45,10 +49,14 @@ impl Pick {
             (Self::F, false) => text!("daylight_f"),
             (Self::D, false) => text!("daylight_d"),
             (Self::Fd, false) => text!("daylight_fd"),
+            (Self::H, false) => text!("daylight_h"),
+            (Self::Hf, false) => text!("daylight_hf"),
             (Self::A, true) => text!("clear_dusk"),
             (Self::F, true) => text!("clear_dusk_f"),
             (Self::D, true) => text!("clear_dusk_d"),
             (Self::Fd, true) => text!("clear_dusk_fd"),
+            (Self::H, true) => text!("clear_dusk_h"),
+            (Self::Hf, true) => text!("clear_dusk_hf"),
         }
     }
 
@@ -92,18 +100,18 @@ fn choose<T>(
 mod tests {
     use super::*;
     use std::cell::RefCell;
-    const ALL: [Pick; 4] = [Pick::A, Pick::F, Pick::D, Pick::Fd];
+    const ALL: [Pick; 6] = [Pick::A, Pick::F, Pick::D, Pick::Fd, Pick::H, Pick::Hf];
 
     #[test]
     fn names_are_closed() {
         for p in ALL {
             assert_eq!(Pick::parse(p.name()), Some(p));
         }
-        for s in ["", "a", "f", "DF", "Fd", "A ", "FD2"] {
+        for s in ["", "a", "f", "h", "hf", "DF", "Fd", "Hf", "FH", "H2", "HFM", "HD", "SH", "A ", "FD2"] {
             assert_eq!(Pick::parse(s), None, "{s}");
         }
         assert_eq!(Pick::default(), Pick::A);
-        assert_eq!(ALL.map(Pick::code), [0, 10, 20, 30]);
+        assert_eq!(ALL.map(Pick::code), [0, 10, 20, 30, 40, 50]);
     }
 
     #[test]
@@ -139,8 +147,10 @@ mod tests {
             for p in ALL {
                 let text = p.source(dusk);
                 assert_eq!(Pick::of(text), p);
-                assert_eq!(text.contains("facade_landscape("), matches!(p, Pick::F | Pick::Fd));
+                assert_eq!(text.contains("facade_landscape("), matches!(p, Pick::F | Pick::Fd | Pick::Hf));
                 assert_eq!(text.contains("detail_clear("), matches!(p, Pick::D | Pick::Fd));
+                let helpers = if matches!(p, Pick::H | Pick::Hf) { 4 } else { 0 };
+                assert_eq!(text.matches("simd_is_helper_thread()").count(), helpers, "{}", p.name());
                 for word in [
                     "tracer.intersect(",
                     "opaque.intersect(",
@@ -154,6 +164,55 @@ mod tests {
                     assert_eq!(text.matches(word).count(), a.matches(word).count(), "{} {word}", p.name());
                 }
                 assert_eq!(Pick::source(p, true), clear(Pick::source(p, false)));
+            }
+        }
+    }
+
+    #[test]
+    fn helper246_edits_only_the_four_safe_queries_and_leaves_native_hit_untouched() {
+        let body_of = |src: &str, name: &str| -> String {
+            let pat = format!(" {name}(\n");
+            assert_eq!(src.matches(&pat).count(), 1, "expected unique {name}");
+            let start = src.find(&pat).unwrap();
+            let open = start + src[start..].find('{').unwrap();
+            let end = open + src[open..].find("\n}\n").unwrap();
+            src[open..end].to_string()
+        };
+        let strip_helper = |src: &str, prefix: &str| -> String {
+            const GUARD: &str = "    if (metal::simd_is_helper_thread()) return metal::float2(";
+            const TAIL: &str = ", -1.0f);\n";
+            let mut rest = src.strip_prefix(prefix).expect("missing pick240 header");
+            let mut removed = 0usize;
+            let mut out = String::with_capacity(rest.len());
+            while let Some(i) = rest.find(GUARD) {
+                out.push_str(&rest[..i]);
+                let after = &rest[i + GUARD.len()..];
+                let end = after.find(TAIL).expect("malformed helper246 guard");
+                let arg = &after[..end];
+                assert!(!arg.is_empty() && arg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+                rest = &after[end + TAIL.len()..];
+                removed += 1;
+            }
+            out.push_str(rest);
+            assert_eq!(removed, 4);
+            out
+        };
+        for dusk in [false, true] {
+            for (pick, base, header, base_header) in [
+                (Pick::H, Pick::A, "// pick240 H\n", ""),
+                (Pick::Hf, Pick::F, "// pick240 HF\n", "// pick240 F\n"),
+            ] {
+                let text = pick.source(dusk);
+                let orig = base.source(dusk);
+                for q in ["nativeAny", "reflectedHit", "reliefHit", "airHit"] {
+                    let b = body_of(text, q);
+                    assert_eq!(b.matches("simd_is_helper_thread()").count(), 1, "{} {q}", pick.name());
+                    assert!(b.find("simd_is_helper_thread()").unwrap() < b.find("ray r;").unwrap(), "{} {q}", pick.name());
+                }
+                assert_eq!(body_of(text, "nativeHit"), body_of(orig, "nativeHit"), "{} nativeHit changed", pick.name());
+                assert!(!body_of(text, "nativeHit").contains("simd_is_helper_thread"), "{} nativeHit touched", pick.name());
+                let want = orig.strip_prefix(base_header).unwrap();
+                assert_eq!(strip_helper(text, header), want, "{} non-helper drift", pick.name());
             }
         }
     }

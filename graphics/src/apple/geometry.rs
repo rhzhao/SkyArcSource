@@ -89,6 +89,8 @@ pub(super) struct Geometry {
     pub occ: Vec<[f32; 6]>,
     /// Bounds of the plants below 4 m in a streamed tile.
     pub low: Option<[Vec3; 2]>,
+    /// Position and base reach of `< 4 m` plants. Populated only for K-family arms.
+    pub low_plants: Vec<[f32; 4]>,
 }
 impl Geometry {
     pub fn upload(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
@@ -135,6 +137,7 @@ impl Geometry {
             facade,
             occ,
             low: None,
+            low_plants: Vec::new(),
         })
     }
     /// Exact bounds of one of this page's own `scenery` ranges. None if a
@@ -194,13 +197,17 @@ impl Geometry {
     }
     /// Trees of a streamed tile. Vertex buffer 0 holds one 44 B `Vertex` per
     /// instance. `eye` is the absolute world position of the camera.
-    pub fn grove(&self, enc: &RenderCommandEncoderRef, tile: &Tile, eye: Vec3) {
-        let (vertices, instances) = world::grove::ranges(
+    /// Plants below 4 m are submitted up to `farther` metres beyond 940 m (K-family arms only).
+    pub fn grove(&self, enc: &RenderCommandEncoderRef, tile: &Tile, eye: Vec3, farther: f32) {
+        let (vertices, mut instances) = world::grove::ranges(
             self.tail,
             self.casters.clone(),
             tile.center - eye,
             tile.radius,
         );
+        if farther > 0. && (tile.center - eye).length() - tile.radius < 940. + farther {
+            instances.end = self.tail;
+        }
         if instances.is_empty() {
             return;
         }
@@ -298,9 +305,17 @@ impl Stream {
         let low = super::scene::leaf_hold::low_bounds(
             m.vertices.get(m.glass_start as usize..).unwrap_or(&[]),
         );
+        let low_plants = if super::rt240::shared_low() {
+            super::scene::leaf_shared::list(
+                m.vertices.get(m.glass_start as usize..).unwrap_or(&[]),
+            )
+        } else {
+            Vec::new()
+        };
         match Geometry::upload(d, m) {
             Ok(mut g) => {
                 g.low = low;
+                g.low_plants = low_plants;
                 self.bytes += size;
                 self.active.insert(id, g);
                 self.uploaded.0 += 1;

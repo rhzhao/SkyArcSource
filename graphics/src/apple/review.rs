@@ -829,7 +829,7 @@ fn lab240(){
     assert_eq!(rt240::route(),id);
     assert_eq!(stress240::selected(),id);
     let mut file=std::io::BufWriter::new(std::fs::File::create(folder.join("rows.csv")).unwrap());
-    writeln!(file,"frame,marker,t,period,arm,route,x,y,z,cx,cy,cz,cpu_ms,gpu_ms,bytes,redraw,before,skipped,main,uploaded,traffic,library,swapped,expected").unwrap();
+    writeln!(file,"frame,marker,t,period,arm,route,x,y,z,cx,cy,cz,cpu_ms,gpu_ms,bytes,redraw,before,skipped,main,uploaded,traffic,library,swapped,expected,shared246,mirror246").unwrap();
     objc::rc::autoreleasepool(||{
         let d=Device::system_default().unwrap();
         let q=d.new_command_queue();
@@ -862,23 +862,28 @@ fn lab240(){
                 assert_eq!(cmd.status(),MTLCommandBufferStatus::Completed);
                 let (a,b):(f64,f64)=unsafe{(msg_send![cmd,GPUStartTime],msg_send![cmd,GPUEndTime])};
                 assert!(b>a&&a>0.);
-                if let Some(im)=picture{im.save();}
                 let (count,bytes)=scene.uploaded();
                 let rec=scene.experiment218;
                 let u=rec.use242;
-                assert!(!u.refused, "wrong library frame {n} {u:?}");
+                assert!(!u.refused, "refused frame {n} {u:?}");
                 assert_eq!(u.asked,rec.library);
-                let cand=phase.map_or(matches!(arm.as_str(),"F"|"FM"|"SF"|"D"|"SD"|"FD"|"SFD"),|j|((n/8)%2)^usize::from(j)==1);
+                let cand=phase.map_or(matches!(arm.as_str(),"F"|"FM"|"KFM"|"KFRM"|"SF"|"D"|"SD"|"FD"|"SFD"|"H"|"HF"|"HFM"),|j|((n/8)%2)^usize::from(j)==1);
                 assert_eq!(cand,u.candidate);
-                let extra=if cand{match arm.as_str(){"F"|"FM"|"SF"=>10,"D"|"SD"=>20,"FD"|"SFD"=>30,_=>0}}else{0};
+                let extra=if cand{match arm.as_str(){"F"|"FM"|"KFM"|"KFRM"|"SF"=>10,"D"|"SD"=>20,"FD"|"SFD"=>30,"H"=>40,"HF"|"HFM"=>50,_=>0}}else{0};
                 assert_eq!(rec.library,2+period+extra);
-                writeln!(file,"{n},{k},{time:.6},{period},{arm},{id},{x},{y},{z},{cx},{cy},{cz},{cpu:.5},{:.5},{},{},{},{},{},{count},{bytes},{},{},{}",
-                    (b-a)*1000.,d.current_allocated_size(),data.redraw,data.reflected,data.skipped,data.main,rec.library,u.candidate as u8,u.asked).unwrap();
+                let want_k=period==0 && matches!(arm.as_str(),"K"|"KR"|"KM"|"KFM"|"KFRM");
+                assert_eq!(data.shared_k,want_k,"shared K mismatch frame {n}");
+                if want_k && matches!(arm.as_str(),"KR"|"KFRM") {assert_eq!(data.redraw,1,"forced redraw missed frame {n}");}
+                let want_m=matches!(arm.as_str(),"M"|"SM"|"FM"|"KM"|"KFM"|"KFRM"|"HFM");
+                assert!(data.skipped<=data.reflected && (!data.mirror_m || want_m) && (data.mirror_m || data.skipped==0),"mirror mismatch frame {n}");
+                if let Some(im)=picture{im.save();}
+                writeln!(file,"{n},{k},{time:.6},{period},{arm},{id},{x},{y},{z},{cx},{cy},{cz},{cpu:.5},{:.5},{},{},{},{},{},{count},{bytes},{},{},{},{},{}",
+                    (b-a)*1000.,d.current_allocated_size(),data.redraw,data.reflected,data.skipped,data.main,rec.library,u.candidate as u8,u.asked,data.shared_k as u8,data.mirror_m as u8).unwrap();
             });
         }
     });
     file.flush().unwrap();
     rt240::stop();
-    assert!(!rt240::mirror()&&!rt240::shadow()&&rt240::route()==0);
+    assert!(!rt240::mirror()&&!rt240::shadow()&&!rt240::shared_low()&&!rt240::force()&&rt240::route()==0);
     eprintln!("Lab240 done Arc07 {arm} {id} {period}");
 }

@@ -56,8 +56,18 @@ pub(crate) struct LeafHold {
     center: [f32; 3],
     /// Absolute position from which low plants are thinned.
     pub(crate) hub: Vec3,
+    /// True for arm K (shared conservative body+shadow hub), false for arm S.
+    shared: bool,
 }
 impl LeafHold {
+    fn place_center(last: Option<Self>, sun: Vec3, eye: Vec3) -> [f32; 3] {
+        let mut at = axes(sun).map(|a| a.dot(eye));
+        at[2] += RISE;
+        match last {
+            Some(l) if (0..3).all(|i| (at[i] - l.center[i]).abs() <= HOLD) => l.center,
+            _ => at.map(|v| (v / STEP).round_ties_even() * STEP),
+        }
+    }
     /// `still(hub)` tells whether thinning from an old hub, however far, draws
     /// exactly the plants that thinning from the camera would.
     pub(crate) fn follow(
@@ -66,13 +76,8 @@ impl LeafHold {
         eye: Vec3,
         still: impl FnOnce(Vec3) -> bool,
     ) -> Self {
-        let last = last.filter(|l| l.sun == sun && l.eye.distance(eye) <= CUT);
-        let mut at = axes(sun).map(|a| a.dot(eye));
-        at[2] += RISE;
-        let center = match last {
-            Some(l) if (0..3).all(|i| (at[i] - l.center[i]).abs() <= HOLD) => l.center,
-            _ => at.map(|v| (v / STEP).round_ties_even() * STEP),
-        };
+        let last = last.filter(|l| !l.shared && l.sun == sun && l.eye.distance(eye) <= CUT);
+        let center = Self::place_center(last, sun, eye);
         let hub = match last {
             Some(l) if l.hub.distance(eye) <= LOW || still(l.hub) => l.hub,
             Some(l) => l.advance(eye),
@@ -83,7 +88,46 @@ impl LeafHold {
             eye,
             center,
             hub,
+            shared: false,
         }
+    }
+    /// Shared conservative hub for `< 4 m` plant bodies and shadows (K-family, see leaf_shared.rs).
+    /// `tiles_changed(&now)` computes the tile bitmap from `now.center` and reports whether
+    /// streaming tile membership already forces a foliage shadow redraw this frame.
+    pub(crate) fn shared(
+        last: Option<Self>,
+        sun: Vec3,
+        eye: Vec3,
+        tiles_changed: impl FnOnce(&Self) -> bool,
+        still: impl FnOnce(Vec3) -> bool,
+        crowd: impl FnOnce(Vec3, Vec3) -> bool,
+    ) -> Self {
+        use super::leaf_shared::{AHEAD, KEEP};
+        let prev = last.filter(|l| l.shared && l.sun == sun && l.eye.distance(eye) <= CUT);
+        let center = Self::place_center(prev, sun, eye);
+        let mut now = Self {
+            sun,
+            eye,
+            center,
+            hub: prev.map_or(eye, |l| l.hub),
+            shared: true,
+        };
+        let streamed = tiles_changed(&now);
+        let Some(l) = prev else {
+            return now;
+        };
+        let new = eye + ((eye - l.eye) * 8.).clamp_length_max(AHEAD);
+        let renew = now.center != l.center
+            || streamed
+            || if now.hub.distance(eye) > KEEP {
+                !still(now.hub)
+            } else {
+                crowd(now.hub, new)
+            };
+        if renew {
+            now.hub = new;
+        }
+        now
     }
     fn advance(&self, eye: Vec3) -> Vec3 {
         let ahead = eye + ((eye - self.eye) * 4.).clamp_length_max(LEAD);
@@ -125,12 +169,12 @@ pub(crate) fn low_bounds(plants: &[Vertex]) -> Option<[Vec3; 2]> {
 }
 
 /// 1: all of these plants are within reach, -1: none is, 0: it depends.
-fn side(b: &[Vec3; 2], from: Vec3) -> i8 {
+fn side(b: &[Vec3; 2], from: Vec3, more: f32) -> i8 {
     let near = from.clamp(b[0], b[1]).distance(from);
     let far = (from - b[0]).abs().max((from - b[1]).abs()).length();
-    if near > BAND[1] + 1. {
+    if near > BAND[1] + more + 1. {
         -1
-    } else if far < BAND[0] - 1. {
+    } else if far < BAND[0] + more - 1. {
         1
     } else {
         0
@@ -138,8 +182,12 @@ fn side(b: &[Vec3; 2], from: Vec3) -> i8 {
 }
 /// Thinning these plants from `hub` or from `eye` draws the same ones.
 pub(crate) fn unaffected(b: &[Vec3; 2], eye: Vec3, hub: Vec3) -> bool {
-    let k = side(b, eye);
-    k != 0 && k == side(b, hub)
+    same(b, eye, hub, 0.)
+}
+/// The same for a reach conservatively enlarged by `more`.
+pub(crate) fn same(b: &[Vec3; 2], one: Vec3, other: Vec3, more: f32) -> bool {
+    let k = side(b, one, more);
+    k != 0 && k == side(b, other, more)
 }
 
 #[cfg(test)]

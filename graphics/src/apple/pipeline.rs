@@ -174,6 +174,16 @@ impl Programs {
 
     // The daylight and clear dusk libraries are chosen in pick240.rs.
 
+    /// Plants and foliage sunlight of arm K/KR/KM/KFM/KFRM, see leaf_shared.rs.
+    pub(super) fn shared_low(d: &DeviceRef) -> Result<[Pipe; 2], String> {
+        let source = include_str!(concat!(env!("OUT_DIR"), "/daylight_shared.metal"));
+        let shader = d.new_library_with_source(source, &CompileOptions::new())?;
+        Ok([
+            make(d, &shader, "grove_vs", "tree_fs", false)?,
+            make(d, &shader, "leaf_vs", "leaf_fs", false)?,
+        ])
+    }
+
     #[cfg(any(target_os = "ios", test))]
     pub(super) fn nocturnal(d: &DeviceRef) -> Result<Self, String> {
         Self::compile(d, true, include_str!(concat!(env!("OUT_DIR"), "/nocturnal.metal")))
@@ -244,7 +254,7 @@ fn apple_pipelines() {
             Programs::night_town(&d).unwrap();
             Programs::nocturnal(&d).unwrap();
             use super::pick240::{load, Pick};
-            for pick in [Pick::A, Pick::F, Pick::D, Pick::Fd] {
+            for pick in [Pick::A, Pick::F, Pick::D, Pick::Fd, Pick::H, Pick::Hf] {
                 for dusk in [false, true] {
                     assert_eq!(load(&d, pick, dusk).unwrap().1, pick);
                 }
