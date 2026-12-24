@@ -7,7 +7,7 @@ use super::{
     inputs::Inputs,
     pipeline::{Programs, CLOUD, COLOR, DEPTH},
     ray,
-    render::{buffer, texture, Gate, View},
+    render::{allocate_texture, buffer, texture, Gate, View},
     trace::{Trace, TraceBuilder},
 };
 use crate::{
@@ -72,6 +72,29 @@ fn mirror_size(size: [u32; 2]) -> [u32; 2] {
     let longest = size[0].max(size[1]).max(3072);
     size.map(|n| (n * 1536).div_ceil(longest).max(1))
 }
+// Only the opaque scene and planar mirror have throwaway depth. Their
+// encoders always clear on load and use DontCare on store. Shadow maps
+// are sampled later, and must keep their private backing stores.
+fn temporary_depth(d: &DeviceRef, size: [u32; 2]) -> Option<Texture> {
+    let desc = TextureDescriptor::new();
+    desc.set_width(size[0] as u64);
+    desc.set_height(size[1] as u64);
+    desc.set_pixel_format(DEPTH);
+    desc.set_usage(MTLTextureUsage::RenderTarget);
+    if !cfg!(all(
+        target_os = "ios",
+        any(target_abi = "sim", target_arch = "x86_64")
+    )) && d.supports_family(MTLGPUFamily::Apple1)
+    {
+        desc.set_storage_mode(MTLStorageMode::Memoryless);
+        if let Some(t) = allocate_texture(d, &desc) {
+            return Some(t);
+        }
+    }
+    desc.set_storage_mode(MTLStorageMode::Private);
+    allocate_texture(d, &desc)
+}
+
 impl Targets {
     pub fn new(d: &DeviceRef, size: [u32; 2]) -> Option<Self> {
         let mirror = mirror_size(size);
@@ -84,9 +107,9 @@ impl Targets {
         });
         Some(Self {
             image: texture(d, size, COLOR, false)?,
-            depth: texture(d, size, DEPTH, false)?,
+            depth: temporary_depth(d, size)?,
             mirror: texture(d, mirror, COLOR, false)?,
-            mirror_depth: texture(d, mirror, DEPTH, false)?,
+            mirror_depth: temporary_depth(d, mirror)?,
             cloud: texture(d, weather, CLOUD, false)?,
             color: texture(d, size, COLOR, false)?,
             size,
@@ -118,8 +141,8 @@ fn pass<'a>(
             MTLStoreAction::Store
         });
     }
-    #[cfg(all(test,target_os="macos"))]
-    super::review::observe(pass,name);
+    #[cfg(all(test, target_os = "macos"))]
+    super::review::observe(pass, name);
     let e = cmd.new_render_command_encoder(pass);
     e.set_label(name);
     e
@@ -152,6 +175,35 @@ fn subset<'a>(
     }
     m.draw(e, ix);
 }
+// Same uniforms, material functions, depth state and triangle order as
+// the clipped pass. Only use the no-discard entry when every primitive
+// in the run has been proved to survive both mirror clip conditions.
+fn reflected_runs(
+    m: &Geometry,
+    e: &Encoder,
+    tiles: &[Tile],
+    opaque: &RenderPipelineStateRef,
+    clipped: &RenderPipelineStateRef,
+    mut visible: impl FnMut(&Tile) -> bool,
+) {
+    let mut ix = 0..0;
+    let mut mode = None;
+    for t in tiles.iter().filter(|t| visible(t)) {
+        let clear = m.above_water.contains(&t.far.start);
+        if ix.end != t.far.start || mode != Some(clear) {
+            m.draw(e, ix);
+            ix = t.far.clone();
+            if mode != Some(clear) {
+                e.set_render_pipeline_state(if clear { opaque } else { clipped });
+                mode = Some(clear);
+            }
+        } else {
+            ix.end = t.far.end;
+        }
+    }
+    m.draw(e, ix);
+}
+
 fn triangle(e: &Encoder, pipe: &RenderPipelineStateRef, n: u64) {
     e.set_render_pipeline_state(pipe);
     e.draw_primitives(TRI, 0, n);
@@ -536,13 +588,22 @@ impl Scene {
                 e.set_render_pipeline_state(&pipes.air);
                 proxy.draw(e, 0..end);
             }
-            e.set_render_pipeline_state(&pipes.mirror_land);
+
             for m in &self.city {
-                subset(m, e, &m.scenery, |t| visible(&sides, t) && range(t, 0.18));
+                reflected_runs(m, e, &m.scenery, &pipes.town, &pipes.mirror_land, |t| {
+                    visible(&sides, t) && range(t, 0.18)
+                });
             }
-            e.set_render_pipeline_state(&pipes.mirror_ridge);
+
             for tiles in [&self.land.scenery, &self.land.tiles] {
-                subset(&self.land, e, tiles, |t| visible(&sides, t));
+                reflected_runs(
+                    &self.land,
+                    e,
+                    tiles,
+                    &pipes.ridge,
+                    &pipes.mirror_ridge,
+                    |t| visible(&sides, t),
+                );
             }
             e.set_depth_stencil_state(&self.alpha);
             triangle(e, &pipes.sky, 3);

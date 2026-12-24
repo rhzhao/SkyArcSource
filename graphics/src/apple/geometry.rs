@@ -76,12 +76,35 @@ pub(super) struct Geometry {
     pub casters: Range<u32>,
     pub tiles: Vec<Tile>,
     pub scenery: Vec<Tile>,
+    pub above_water: HashSet<u32>,
 }
 impl Geometry {
     /// Meshes with survey tiles or scenery use the 28 B `SurveyVertex`.
     /// Aircraft, city pages and streamed tiles keep the 44 B `Vertex`.
     pub fn upload(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
         let count = m.vertices.len();
+        // Evaluate before packing. The 1 m guard keeps the no-discard path
+        // well away from roundoff in camera-relative interpolation. Moving
+        // props, enlarged lamps and RT-only exclusions stay on the original
+        // path. Both coarse ground and architecture keep the exact same LOD.
+        let above_water = m
+            .tiles
+            .iter()
+            .chain(&m.scenery)
+            .filter(|t| {
+                m.indices[t.far.start as usize..t.far.end as usize]
+                    .iter()
+                    .all(|&i| {
+                        let v = &m.vertices[i as usize];
+                        v.p[1] > 1.0
+                            && matches!(
+                                v.part,
+                                0. | 1. | 3. | 3.5 | 7. | 8. | 9. | 85. | 86. | 89. | 90.
+                            )
+                    })
+            })
+            .map(|t| t.far.start)
+            .collect();
         let v = if !m.tiles.is_empty() || !m.scenery.is_empty() {
             let packed: Vec<_> = m
                 .vertices
@@ -109,6 +132,7 @@ impl Geometry {
             casters: m.casters,
             tiles: m.tiles,
             scenery: m.scenery,
+            above_water,
         })
     }
     pub fn draw(&self, enc: &RenderCommandEncoderRef, ix: Range<u32>) {

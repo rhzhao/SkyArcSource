@@ -139,6 +139,10 @@ fn hud_pick(slots: &[([u32; 2], bool)], current: usize, want: [u32; 2]) -> HudPi
     if let Some(i) = (0..slots.len()).find(fits) {
         return HudPick::Reuse(i);
     }
+    // Resizing a window must not fill the pool with stale large images.
+    if let Some(i) = (0..slots.len()).find(|&i| slots[i].1 && i != current) {
+        return HudPick::Replace(i);
+    }
     if slots.len() < HUD_SLOTS {
         return HudPick::Grow;
     }
@@ -190,7 +194,12 @@ impl Hud {
         &self.slots[self.current].tex
     }
     fn used_by(&mut self, cmd: &CommandBufferRef) {
-        self.slots[self.current].users.push(cmd.to_owned());
+        let slot = &mut self.slots[self.current];
+        // A flight can submit many frames between two changes of the HUD.
+        // Release completed buffers even if the bitmap has not changed.
+        slot.idle();
+        slot.users.push(cmd.to_owned());
+        debug_assert!(slot.users.len() < HUD_SLOTS);
     }
     fn upload(&mut self, d: &DeviceRef, size: [u32; 2], data: &[u8]) -> bool {
         let state: Vec<_> = self.slots.iter_mut().map(|s| (s.size, s.idle())).collect();
@@ -351,6 +360,9 @@ impl Renderer {
                 _ => break,
             }
             self.submitted.pop_front();
+            for slot in &mut self.ui.slots {
+                slot.idle();
+            }
         }
         changed |= self.ui.retry(&self.d);
         if self.scene.is_none() && !self.failed {
@@ -379,7 +391,7 @@ impl Renderer {
     }
     /// Uploads the HUD. If every bounded texture is still read by in-flight
     /// frames, or allocation fails, the previous HUD stays visible and the
-    /// newest image is retried from `poll`/`draw`.
+    /// newest image is retried from `poll`.
     pub fn overlay(&mut self, size: [u32; 2], data: &[u8]) {
         let [w, h] = size.map(u64::from);
         assert_eq!(data.len(), (w * h * 4) as usize);
@@ -446,7 +458,6 @@ impl Renderer {
                 fx,
             });
         }
-        self.ui.retry(&self.d);
         let s = self.surface.as_ref().unwrap();
 
         let cmd = self.q.new_command_buffer();
