@@ -1,9 +1,9 @@
 use glam::{Mat4, Quat, Vec3};
 use sky_replay::Scenario;
-use sky_sim::{clock::StepClock, End, Event, Flight, Frame, PilotInput};
+use sky_sim::{clock::StepClock, End, Event, Flight, Frame, PilotInput, Profile};
 use std::{collections::VecDeque, time::Duration};
 
-pub const DEMOS: [(&str, &str); 10] = [
+pub const DEMOS: [(&str, &str); 11] = [
     (
         "SEA RUN",
         include_str!("../../fixtures/inputs/00-skimming.csv"),
@@ -32,6 +32,10 @@ pub const DEMOS: [(&str, &str); 10] = [
     ("LEVEL", include_str!("../../fixtures/inputs/01-level.csv")),
     ("RIGHT", include_str!("../../fixtures/inputs/02-right.csv")),
     ("LEFT", include_str!("../../fixtures/inputs/03-left.csv")),
+    (
+        "CLOUDS",
+        "skyarc-1,1,4800,1420,2410,2360,0,235,0.45,0,1,0,1\n0,0,0,0,-,-",
+    ),
 ];
 pub fn point(f: &Frame) -> Vec3 {
     Vec3::from_slice(&f.state[..3])
@@ -76,8 +80,27 @@ pub struct Session {
 }
 impl Session {
     pub fn new(demo: usize, live: bool) -> Self {
-        let scenario = Scenario::parse(DEMOS[demo].1).unwrap();
-        let flight = Flight::new(scenario.start).unwrap();
+        Self::with_profile(
+            demo,
+            live,
+            if live {
+                Profile::Arcade
+            } else {
+                Profile::Legacy
+            },
+        )
+    }
+    pub fn with_profile(demo: usize, live: bool, mode: Profile) -> Self {
+        // The native landing lesson keeps the Web approach start, then
+        // adds braking. P always restarts the unmodified recording.
+        let source = if demo == 2 && mode != Profile::Legacy && !live {
+            include_str!("../../fixtures/lessons/rollout.csv")
+        } else {
+            DEMOS[demo].1
+        };
+        let scenario = Scenario::parse(source).unwrap();
+        let mut flight = Flight::new(scenario.start).unwrap();
+        flight.set_profile(mode);
         let mut s = Self {
             frames: VecDeque::with_capacity(304),
             demo,
@@ -95,12 +118,16 @@ impl Session {
         s.tick(Default::default());
         s
     }
-    pub fn web_handling(&self) -> bool {
-        self.flight.web_handling()
+    pub fn profile(&self) -> Profile {
+        self.flight.profile()
     }
     pub fn switch_handling(&mut self) {
         self.control(Event::None);
-        self.flight.set_web_handling(!self.flight.web_handling());
+        self.flight.set_profile(match self.profile() {
+            Profile::Arcade => Profile::Sim,
+            Profile::Sim => Profile::Legacy,
+            Profile::Legacy => Profile::Arcade,
+        });
     }
     pub fn route(&self) -> u32 {
         self.scenario.route
@@ -113,6 +140,9 @@ impl Session {
             || (!self.live && self.cur().tick as usize >= self.scenario.inputs.len())
     }
     pub fn control(&mut self, event: Event) {
+        if !self.live {
+            self.flight.set_profile(Profile::Arcade);
+        }
         self.live = true;
         if event != Event::None {
             self.events.push_back(event)
@@ -154,7 +184,7 @@ impl Session {
                     break;
                 }
                 let (clock, blend) = (self.clock, self.blend);
-                *self = Self::new(self.demo, false);
+                *self = Self::with_profile(self.demo, false, self.profile());
                 self.clock = clock;
                 self.blend = blend;
             } else {
@@ -168,7 +198,7 @@ impl Session {
     }
     pub fn seek(&mut self, tick: u32) {
         if self.cur().tick > tick {
-            *self = Self::new(self.demo, false)
+            *self = Self::with_profile(self.demo, false, self.profile())
         }
         while self.cur().tick < tick && !self.finished() {
             self.tick(Default::default());
@@ -306,7 +336,7 @@ mod tests {
         assert!(a[78].abs() > 0.5);
         s.switch_handling();
         assert_eq!(s.cur().channels(), a);
-        assert!(s.live && !s.web_handling());
+        assert!(s.live && s.profile() == Profile::Sim);
         for _ in 0..310 {
             s.tick(PilotInput {
                 keys: [1, 0, 1],
@@ -317,7 +347,9 @@ mod tests {
             assert_eq!(f[79..82], f[6..9]);
         }
         s.switch_handling();
-        assert!(s.web_handling());
+        assert_eq!(s.profile(), Profile::Legacy);
+        s.switch_handling();
+        assert_eq!(s.profile(), Profile::Arcade);
     }
     #[test]
     fn timeline_and_handoff() {
@@ -335,6 +367,10 @@ mod tests {
         }
         session.seek(2480);
         session.control(Event::None);
+        assert_eq!(session.profile(), Profile::Arcade);
+        assert_eq!(session.cur().channels(), base.frames[2479].channels());
+        session.switch_handling();
+        session.switch_handling();
         session.tick(base_input());
         assert_eq!(session.cur().channels(), base.frames[2480].channels());
     }

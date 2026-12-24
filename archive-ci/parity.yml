@@ -6,6 +6,7 @@ on:
       - 'apps/**'
       - 'crates/**'
       - 'graphics/**'
+      - 'platform/**'
       - 'vendor/**'
       - 'fixtures/**'
       - 'tools/**'
@@ -22,8 +23,6 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-15]
     runs-on: ${{ matrix.os }}
-    env:
-      CC: clang
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,13 +31,32 @@ jobs:
         run: |
           rustup toolchain install 1.91.1 --profile minimal --component rustfmt,clippy
           rustup override set 1.91.1
-      - name: Run unit tests and compare two replays against Chrome
-        run: ./verify.sh
-      - name: Verify the native host and shaders without a window
+      - name: Install Linux display and software Vulkan libraries
+        if: runner.os == 'Linux'
         run: |
-          cargo fmt --manifest-path graphics/Cargo.toml -- --check
-          cargo clippy --manifest-path graphics/Cargo.toml --locked --release --all-targets -- -D warnings
-          cargo test --manifest-path graphics/Cargo.toml --locked --release
+          sudo apt-get update
+          sudo apt-get install -y clang patch libxkbcommon-dev libwayland-dev libvulkan1 mesa-vulkan-drivers
+          cargo tree --locked -p sky-arc -e features > "$RUNNER_TEMP/features.txt"
+          grep -i 'wgpu-core feature "vulkan"' "$RUNNER_TEMP/features.txt"
+          grep 'winit feature "wayland"' "$RUNNER_TEMP/features.txt"
+      - run: cargo fetch --locked
+      - name: Test one workspace and compare replays to frozen Chrome traces
+        run: ./verify.sh
+      - name: Check three handling profiles
+        run: cargo run --locked --release --example flight_audit -- out/flight.csv
+      - name: Run the renderer with Mesa Lavapipe
+        if: runner.os == 'Linux'
+        timeout-minutes: 18
+        run: |
+          set -eo pipefail
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)"
+          test -s "$VK_ICD_FILENAMES"
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          cargo build --release -p sky-arc --locked
+          target/release/sky-arc --shots out/lavapipe 960 --check --tour 2>&1 | tee out/vulkan.log
+          grep -iE '(llvmpipe|lavapipe).*Vulkan' out/vulkan.log
+          test -s out/lavapipe/257-runway.png
+          test -s out/lavapipe/252-approach.png
       - name: Keep diagnostic tables
         if: always()
         uses: actions/upload-artifact@v4
@@ -48,3 +66,6 @@ jobs:
             reports/fields.csv
             reports/summary.json
             out/timing.csv
+            out/flight.csv
+            out/vulkan.log
+            out/lavapipe/

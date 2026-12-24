@@ -80,7 +80,12 @@ impl Post {
     pub fn resize(&mut self, gpu: &Gpu, dim: [u32; 2]) {
         (self.target, self.group) = Self::image(gpu, dim, &self.layout);
     }
-    pub fn finish(&self, e: &mut w::CommandEncoder, output: &w::TextureView) {
+    pub fn finish(
+        &self,
+        e: &mut w::CommandEncoder,
+        output: &w::TextureView,
+        overlay: Option<(&crate::hud::Hud, u32)>,
+    ) {
         let mut r = e.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("final AA"),
             color_attachments: &[Some(w::RenderPassColorAttachment {
@@ -96,5 +101,8 @@ impl Post {
         r.set_pipeline(&self.pipe);
         r.set_bind_group(0, &self.group, &[]);
         r.draw(0..3, 0..1);
+        if let Some((hud, n)) = overlay {
+            hud.overlay(&mut r, n);
+        }
     }
 }

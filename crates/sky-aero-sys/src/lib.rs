@@ -1,6 +1,6 @@
 //! Private ABI mirror of native/sky_bridge.h. Use sky-aero for safe ownership.
 use std::ffi::{c_float, c_int};
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const CHANNELS: usize = 76;
 #[repr(C)]
 pub struct SkyAero {
@@ -44,6 +44,7 @@ extern "C" {
         query: Option<extern "C" fn(f32, f32) -> f32>,
     ) -> *mut SkyAero;
     pub fn sky_destroy(p: *mut SkyAero);
+    pub fn sky_profile(p: *mut SkyAero, mode: u32);
     pub fn sky_step(p: *mut SkyAero, c: *const Controls);
     pub fn sky_snapshot(p: *const SkyAero, out: *mut c_float);
     pub fn sky_density(p: *const SkyAero, height: f32) -> c_float;

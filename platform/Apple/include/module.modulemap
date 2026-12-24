@@ -1,0 +1,4 @@
+module SkyArcHost {
+    header "SkyArc.h"
+    export *
+}

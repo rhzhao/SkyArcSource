@@ -22,7 +22,18 @@ use winit::{
     window::{Fullscreen, Window, WindowId},
 };
 
+// A Metal drawable can take much longer than a refresh to become
+// available. Keep input, focus, resize and close events on the main thread.
+struct Ready {
+    request: Instant,
+    acquired: Instant,
+    frame: Result<wgpu::SurfaceTexture, wgpu::SurfaceError>,
+}
 struct Display {
+    acquire: std::sync::mpsc::SyncSender<()>,
+    pending: bool,
+    hidden: bool,
+    wanted: [u32; 2],
     window: Arc<Window>,
     gpu: Gpu,
     renderer: Renderer,
@@ -34,6 +45,7 @@ struct Display {
     fps: u32,
 }
 struct Game {
+    events: Option<winit::event_loop::EventLoopProxy<Ready>>,
     d: Option<Display>,
     s: Session,
     opt: Settings,
@@ -42,6 +54,7 @@ struct Game {
     fast: bool,
     drag: bool,
     x: f64,
+    y: f64,
     smoke: bool,
     soak: Option<window_test::WindowTest>,
     frames: u32,
@@ -58,9 +71,15 @@ impl Game {
         s.stop_at_end = soak.is_some();
         Self {
             d: None,
+            events: None,
             s,
             opt: Settings {
                 day: flags("--day"),
+                camera: if flags("--chase") && !flags("--cockpit") {
+                    0
+                } else {
+                    7
+                },
                 ..Default::default()
             },
             keys: HashSet::new(),
@@ -68,6 +87,7 @@ impl Game {
             fast: !flags("--quality"),
             drag: false,
             x: 0.,
+            y: 0.,
             smoke: flags("--smoke") && soak.is_none(),
             soak,
             frames: 0,
@@ -111,23 +131,27 @@ impl Game {
             KeyF => Event::ToggleSas,
             _ => {
                 match k {
-                    Digit1 | Digit2 | Digit3 | Digit4 | Digit5 | Digit6 | Digit7 => {
+                    Digit1 | Digit2 | Digit3 | Digit4 | Digit5 | Digit6 | Digit7 | Digit8 => {
                         let index = [Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7]
                             .iter()
                             .position(|v| *v == k)
-                            .unwrap();
-                        self.s = Session::new(index, false);
+                            .unwrap_or(10);
+                        self.s = if matches!(index, 1 | 2) {
+                            Session::with_profile(index, false, sky_sim::Profile::Arcade)
+                        } else {
+                            Session::new(index, false)
+                        };
                         self.keys.clear();
-                        self.opt.camera = 0;
+                        if self.opt.camera != 7 {
+                            self.opt.camera = 0;
+                        }
+                        self.opt.look = 0.;
                         self.opt.orbit = 0.;
                     }
                     KeyM if !self.s.finished() => self.s.switch_handling(),
                     KeyR => {
-                        let core = self.s.live && !self.s.web_handling();
-                        self.s = Session::new(self.s.demo, self.s.live);
-                        if core && self.s.web_handling() {
-                            self.s.switch_handling();
-                        }
+                        let m = self.s.profile();
+                        self.s = Session::with_profile(self.s.demo, self.s.live, m);
                         self.keys.clear()
                     }
                     KeyP => {
@@ -135,6 +159,15 @@ impl Game {
                         self.keys.clear()
                     }
                     Space => self.s.paused = !self.s.paused,
+                    KeyK | Digit0 => {
+                        self.opt.camera = if self.opt.camera == 7 { 0 } else { 7 };
+                        self.opt.orbit = 0.;
+                        self.opt.look = 0.;
+                    }
+                    KeyZ => {
+                        self.opt.orbit = 0.;
+                        self.opt.look = 0.;
+                    }
                     KeyC | KeyV => {
                         self.opt.camera = (self.opt.camera + 1) % 5;
                         self.opt.orbit = 0.;
@@ -155,20 +188,24 @@ impl Game {
             self.s.control(event);
         }
     }
-    fn render(&mut self, el: &ActiveEventLoop) {
+    fn render(&mut self, el: &ActiveEventLoop, ready: Ready) {
+        // AppKit can deliver a queued redraw after the final present.
+        if el.exiting() {
+            return;
+        }
         let input = self.input();
         let Some(d) = self.d.as_mut() else { return };
-        let now = Instant::now();
-        if self.smoke && self.frames >= 15 {
-            self.intervals.push((now - d.last).as_micros());
+        d.pending = false;
+        // The old texture is dropped before about_to_wait reconfigures.
+        if d.dim != d.wanted || d.hidden {
+            return;
         }
-        // The first drawable can block while the OS attaches the Metal layer.
-        // Show step 1 through that handoff. Start real time at the next present.
-        if self.frames >= 2 {
-            self.s.update(now - d.last, input);
-        }
-        d.last = now;
-        let frame = match d.gpu.surface.as_ref().unwrap().get_current_texture() {
+        let Ready {
+            request,
+            acquired,
+            frame,
+        } = ready;
+        let frame = match frame {
             Ok(v) => v,
             Err(wgpu::SurfaceError::OutOfMemory) => {
                 el.exit();
@@ -180,21 +217,38 @@ impl Game {
                 return;
             }
         };
+        let now = Instant::now();
+        if self.smoke && self.frames >= 15 {
+            self.intervals.push((now - d.last).as_micros());
+        }
+        // The first drawable can block while the OS attaches the Metal layer.
+        // Show step 1 through that handoff. Start real time at the next present.
+        if self.frames >= 2 {
+            self.s.update(now - d.last, input);
+        }
+        d.last = now;
         let view = frame.texture.create_view(&Default::default());
         let mut e = d.gpu.device.create_command_encoder(&Default::default());
-        d.renderer.draw(&d.gpu, &mut e, &view, &self.s, self.opt);
-        if self.hud {
-            d.hud
-                .draw(&d.gpu, &mut e, &view, &self.s, self.opt, (d.dim, d.fps));
-        }
+        let overlay = self
+            .hud
+            .then(|| d.hud.prepare(&d.gpu, &self.s, self.opt, (d.dim, d.fps)));
+        d.renderer
+            .draw(&d.gpu, &mut e, &view, &self.s, self.opt, overlay);
         d.gpu.queue.submit(Some(e.finish()));
+        let submitted = Instant::now();
         d.window.pre_present_notify();
         frame.present();
         if self.frames < 2 {
             d.last = Instant::now();
         }
         if let Some(test) = &mut self.soak {
-            if test.submitted(&self.s, d.dim, &d.gpu.name) {
+            if test.submitted(
+                &self.s,
+                d.dim,
+                &d.gpu.name,
+                [request, acquired, now, submitted],
+            ) {
+                test.streaming(&d.renderer.stats());
                 el.exit();
                 return;
             }
@@ -209,8 +263,17 @@ impl Game {
         self.frames += 1;
         if self.smoke {
             match self.frames {
+                12 => self.key(Key::KeyK),
                 28 => self.key(Key::KeyC),
                 43 => self.key(Key::KeyL),
+                48 | 56 => {
+                    let size = if self.frames == 48 {
+                        LogicalSize::new(920, 570)
+                    } else {
+                        LogicalSize::new(1120, 660)
+                    };
+                    let _ = d.window.request_inner_size(size);
+                }
                 61 => {
                     self.key(Key::Digit2);
                     self.key(Key::Enter);
@@ -237,13 +300,15 @@ impl Game {
         }
     }
 }
-impl ApplicationHandler for Game {
+impl ApplicationHandler<Ready> for Game {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.d.is_some() {
             return;
         }
+        let start = Instant::now();
         let attrs = Window::default_attributes()
-            .with_title("SkyArc   /   Flight Lab   0.9")
+            .with_visible(false)
+            .with_title("SkyArc   /   Flight Lab   0.9.1")
             .with_inner_size(LogicalSize::new(1120, 660))
             .with_min_inner_size(LogicalSize::new(720, 420));
         let window = Arc::new(el.create_window(attrs).unwrap());
@@ -252,7 +317,55 @@ impl ApplicationHandler for Game {
         let gpu = pollster::block_on(Gpu::open(Some(window.clone()), dim));
         let renderer = Renderer::new(&gpu, dim, if self.fast { 1 } else { 4 });
         let hud = hud::Hud::new(&gpu);
+        renderer.prime(&gpu, &self.s);
+        {
+            let target = gpu::attachment(
+                &gpu.device,
+                dim,
+                gpu.format,
+                1,
+                wgpu::TextureUsages::empty(),
+            );
+            let view = target.create_view(&Default::default());
+            let mut e = gpu.device.create_command_encoder(&Default::default());
+            let overlay = Some(hud.prepare(&gpu, &self.s, self.opt, (dim, 0)));
+            renderer.draw(&gpu, &mut e, &view, &self.s, self.opt, overlay);
+            gpu.queue.submit(Some(e.finish()));
+            let _ = gpu.device.poll(wgpu::Maintain::Wait);
+        }
+        eprintln!(
+            "hidden initialization + offscreen warmup {:.2} ms",
+            start.elapsed().as_secs_f64() * 1000.
+        );
+        window.set_visible(true);
+        let (acquire, requests) = std::sync::mpsc::sync_channel(1);
+        let surface = gpu.surface.as_ref().unwrap().clone();
+        let events = self.events.as_ref().unwrap().clone();
+        std::thread::Builder::new()
+            .name("skyarc-drawable".into())
+            .spawn(move || {
+                while requests.recv().is_ok() {
+                    let request = Instant::now();
+                    let frame = surface.get_current_texture();
+                    let acquired = Instant::now();
+                    if events
+                        .send_event(Ready {
+                            request,
+                            acquired,
+                            frame,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .expect("drawable worker");
         self.d = Some(Display {
+            acquire,
+            pending: false,
+            hidden: false,
+            wanted: dim,
             window,
             gpu,
             renderer,
@@ -264,15 +377,40 @@ impl ApplicationHandler for Game {
             fps: 0,
         });
     }
-    fn about_to_wait(&mut self, _: &ActiveEventLoop) {
-        if let Some(d) = &self.d {
-            d.window.request_redraw();
+    fn user_event(&mut self, el: &ActiveEventLoop, ready: Ready) {
+        self.render(el, ready)
+    }
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let Some(d) = self.d.as_mut() else { return };
+        if el.exiting() || d.pending || d.hidden || d.wanted.contains(&0) {
+            return;
+        }
+        if d.dim != d.wanted {
+            d.dim = d.wanted;
+            d.gpu.resize(d.dim);
+            d.renderer.resize(&d.gpu, d.dim);
+        }
+        // A single outstanding request bounds latency and texture lifetime.
+        if d.acquire.try_send(()).is_ok() {
+            d.pending = true
+        } else {
+            el.exit()
         }
     }
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, e: WindowEvent) {
         let Some(d) = self.d.as_mut() else { return };
         match e {
-            WindowEvent::RedrawRequested => self.render(el),
+            WindowEvent::Occluded(hidden) if self.soak.is_none() && !self.smoke => {
+                d.hidden = hidden;
+                d.last = Instant::now();
+                if hidden {
+                    self.keys.clear();
+                    self.drag = false;
+                    if self.s.live {
+                        self.s.paused = true
+                    }
+                }
+            }
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Focused(false) => {
                 self.keys.clear();
@@ -281,11 +419,7 @@ impl ApplicationHandler for Game {
                     self.s.paused = true
                 }
             }
-            WindowEvent::Resized(sz) if sz.width > 0 && sz.height > 0 => {
-                d.dim = [sz.width, sz.height];
-                d.gpu.resize(d.dim);
-                d.renderer.resize(&d.gpu, d.dim);
-            }
+            WindowEvent::Resized(sz) => d.wanted = [sz.width, sz.height],
             _ if self.soak.is_some() => {}
             WindowEvent::ModifiersChanged(m) => {
                 for (key, pressed) in [
@@ -309,6 +443,13 @@ impl ApplicationHandler for Game {
                 if self.drag {
                     self.opt.orbit += ((position.x - self.x) / d.dim[0] as f64 * 5.4) as f32;
                 }
+                if self.drag && self.opt.camera == 7 {
+                    self.opt.look = (self.opt.look
+                        - ((position.y - self.y) / d.dim[1] as f64 * 2.4) as f32)
+                        .clamp(-1.1, 1.2);
+                    self.opt.orbit = self.opt.orbit.clamp(-1.61, 1.61);
+                }
+                self.y = position.y;
                 self.x = position.x;
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -347,14 +488,33 @@ fn main() {
         capture::run(&args);
         return;
     }
-    EventLoop::new()
-        .unwrap()
-        .run_app(&mut Game::new(&args))
-        .unwrap();
+    let events = EventLoop::<Ready>::with_user_event().build().unwrap();
+    let mut app = Game::new(&args);
+    app.events = Some(events.create_proxy());
+    events.run_app(&mut app).unwrap();
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn landing_lesson_then_web_reset() {
+        let mut app = Game::new(&[]);
+        assert_eq!(app.opt.camera, 7);
+        app.key(Key::Digit3);
+        assert_eq!(app.s.profile(), sky_sim::Profile::Arcade);
+        app.s.seek(3500);
+        assert_eq!(app.s.cur().end, sky_sim::End::Landed);
+        app.s.seek(1);
+        assert_eq!(app.s.profile(), sky_sim::Profile::Arcade);
+        app.key(Key::KeyP);
+        assert_eq!(app.s.profile(), sky_sim::Profile::Legacy);
+        app.key(Key::Digit8);
+        assert_eq!(app.s.demo, 10);
+        app.key(Key::KeyK);
+        assert_eq!(app.opt.camera, 0);
+        app.key(Key::Digit0);
+        assert_eq!(app.opt.camera, 7);
+    }
     #[test]
     fn keyboard_maps_and_pauses() {
         let mut app = Game::new(&[]);

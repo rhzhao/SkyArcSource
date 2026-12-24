@@ -10,3 +10,5 @@
 *.mp4 binary
 vendor/** -text
 fixtures/** -text
+# Unified diffs encode an empty context line as one space.
+*.patch -text whitespace=-blank-at-eol

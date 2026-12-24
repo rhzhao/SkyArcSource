@@ -8,7 +8,7 @@ use assist::{length, smooth, unit, Quat, Turn, Vec3};
 pub use input::{Event, PilotInput};
 use input::{Keyboard, Throttle};
 use sky_aero::{Aircraft, Command, Result};
-pub use sky_aero::{Launch, Snapshot, DT, HZ};
+pub use sky_aero::{Launch, Profile, Snapshot, DT, HZ};
 
 pub const FUEL: [f32; 3] = [0.25, 4500. / 8200., 1.];
 pub const WIDTH: usize = 96;
@@ -31,6 +31,8 @@ pub enum End {
 #[derive(Clone, Copy)]
 pub struct Frame {
     pub tick: u32,
+    // Not part of the frozen 96-channel replay ABI.
+    pub side_g: f64,
     pub state: Snapshot,
     pub extra: [f64; 20],
     pub end: End,
@@ -60,6 +62,7 @@ pub struct Flight {
     plane: Aircraft,
     state: Snapshot,
     tick: u32,
+    mode: Profile,
     assisted: bool,
     sas: bool,
     gear: bool,
@@ -99,6 +102,7 @@ impl Flight {
             plane,
             state,
             tick: 0,
+            mode: Profile::Legacy,
             assisted: start.assisted,
             sas: true,
             grounded: l.grounded,
@@ -117,15 +121,14 @@ impl Flight {
             took_off: !l.grounded,
         })
     }
-    /// Playback uses the authored profile. Interactive comparison may
-    /// switch only the outer Web handling layer, keeping the same C state.
-    pub fn web_handling(&self) -> bool {
-        self.assisted
+    pub fn profile(&self) -> Profile {
+        self.mode
     }
-    pub fn set_web_handling(&mut self, enabled: bool) {
-        if self.assisted != enabled {
+    pub fn set_profile(&mut self, mode: Profile) {
+        if self.mode != mode {
+            self.mode = mode;
             self.turn = Turn::default();
-            self.assisted = enabled;
+            self.plane.handling(mode);
         }
     }
     fn set_hold(&mut self, on: bool) {
@@ -194,7 +197,7 @@ impl Flight {
         let was_ground = self.grounded;
         let prev_vy = self.state[4];
         let near = 8. + 52. * self.state[13] as f64;
-        let air = if was_ground || !self.assisted {
+        let air = if was_ground || (self.mode == Profile::Legacy && !self.assisted) {
             0.
         } else {
             smooth(near, near + 24., above)
@@ -204,7 +207,21 @@ impl Flight {
         } else {
             0.
         };
-        let (cmd, extra) = assist::pitch_command(pitch, speed, density, air, self.sas);
+        let (mut cmd, extra) = assist::pitch_command(pitch, speed, density, air, self.sas);
+        // A short, interruptible, game-only round-out on approach.
+        if self.mode == Profile::Arcade
+            && self.gear
+            && self.sas
+            && !was_ground
+            && self.state[13] > 0.96
+            && self.state[4] < -1.5
+            && pitch.abs() < 0.15
+            && (runway(&self.state)
+                || sky_world::pavement(self.state[0], self.state[2]) == sky_world::Pavement::Taxi)
+        {
+            let ease = (1. - smooth(3., 13., above)) * (1. - smooth(0.01, 0.15, pitch.abs()));
+            cmd += 0.102 * ease * smooth(1.5, 5.5, -f64::from(self.state[4]));
+        }
         let mut state = self.plane.step(Command {
             pitch: cmd as f32,
             roll: roll as f32,
@@ -214,11 +231,16 @@ impl Flight {
             sas: self.sas,
             air_brake: input.air_brake,
             wheel_brake: input.wheel_brake,
-            smooth_trim: self.assisted,
+            smooth_trim: self.mode != Profile::Legacy || self.assisted,
         })?;
         let mut extra_g = 0.;
+        let mut side_g = 0.;
         self.grounded = state[27] != 0.;
-        let scale = if self.grounded { 0. } else { air };
+        let scale = if self.grounded || self.mode != Profile::Legacy {
+            0.
+        } else {
+            air
+        };
         if let Some(corrected) = self.turn.update(
             extra,
             yaw,
@@ -230,6 +252,7 @@ impl Flight {
             state[3..6].copy_from_slice(&corrected.velocity.map(|v| v as f32));
             state[9..13].copy_from_slice(&corrected.q.map(|v| v as f32));
             self.plane.apply_motion(&state)?;
+            side_g = corrected.side_g;
             extra_g = corrected.extra_g;
         }
         self.hold = state[63] != 0.;
@@ -289,6 +312,7 @@ impl Flight {
             return Err("non-finite simulation state");
         }
         Ok(Frame {
+            side_g,
             tick: self.tick,
             state,
             extra,
@@ -297,7 +321,11 @@ impl Flight {
     }
     fn check_contact(&mut self, q: Quat, agl: f64, was_ground: bool, vy: f32, speed: f64) {
         let s = &self.state;
-        let on_strip = runway(s);
+        let on_strip = if self.mode == Profile::Legacy {
+            runway(s)
+        } else {
+            sky_world::pavement(s[0], s[2]) != sky_world::Pavement::Outside
+        };
         if s[0].abs().max(s[2].abs()) > 15400. {
             self.end = End::Outside;
             return;

@@ -78,8 +78,33 @@ pub fn water(x: f64, z: f64) -> f64 {
 pub fn floor(x: f64, z: f64) -> f64 {
     ground(x, z).max(water(x, z))
 }
+// Shared by ground contact and the Metal/Vulkan runway material.
+pub const FIELD: [[f32; 4]; 3] = [
+    [1160., 6200., 47., 1620.], // center and half extents
+    [116., 17., 174., 1640.],   // taxi centerline, half-width and shoulder extents
+    [1190., 370., 0., 0.],      // crossways
+];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pavement {
+    Strip,
+    Taxi,
+    Outside,
+}
+pub fn pavement(x: f32, z: f32) -> Pavement {
+    let [cx, cz, w, d] = FIELD[0];
+    let [t, r, a, b] = FIELD[1];
+    let [c, e, ..] = FIELD[2];
+    let (u, v) = ((x - cx).abs(), (z - cz).abs());
+    if u < w && v < d {
+        Pavement::Strip
+    } else if u <= a && v <= b && ((u - t).abs() < r || (v - c).abs() < r || (v - e).abs() < r) {
+        Pavement::Taxi
+    } else {
+        Pavement::Outside
+    }
+}
 pub extern "C" fn query(x: f32, z: f32) -> f32 {
-    floor(x.into(), z.into()) as f32
+    std::panic::catch_unwind(|| floor(x.into(), z.into()) as f32).unwrap_or(f32::NAN)
 }
 
 #[cfg(test)]

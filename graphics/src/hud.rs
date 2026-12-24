@@ -58,6 +58,31 @@ impl Draw {
         let f = s.cur();
         let state = f.channels();
         let color = if s.live { SEA } else { AMBER };
+        if settings.camera == 7 {
+            let status = if s.paused {
+                "PAUSED"
+            } else if s.finished() {
+                "END   /   R"
+            } else if !s.live && s.profile() == sky_sim::Profile::Arcade {
+                "LESSON"
+            } else if !s.live {
+                "REPLAY"
+            } else {
+                match s.profile() {
+                    sky_sim::Profile::Sim => "SIM",
+                    sky_sim::Profile::Arcade => "ARCADE+",
+                    sky_sim::Profile::Legacy => "LEGACY WEB",
+                }
+            };
+            d.glyph([22., 21., 253., 30.], [0.01, 0.035, 0.055, 0.72], -1.);
+            d.label(
+                33.,
+                31.,
+                color,
+                &format!("{status}  /  {}", DEMOS[s.demo].0),
+            );
+            return d;
+        }
         d.glyph([0., 0., w, 127.], PANEL, -2.);
         d.glyph([0., h - 130., w, 130.], PANEL, -3.);
         d.glyph([31., 29., 4., 39.], color, -1.);
@@ -68,26 +93,31 @@ impl Draw {
             color,
             &format!(
                 "{}   {} {}",
-                if !s.live {
+                if !s.live && s.profile() == sky_sim::Profile::Arcade {
+                    "LESSON"
+                } else if !s.live {
                     "REPLAY"
-                } else if s.web_handling() {
-                    "LIVE / WEB"
                 } else {
-                    "LIVE / CORE"
+                    match s.profile() {
+                        sky_sim::Profile::Sim => "SIM",
+                        sky_sim::Profile::Arcade => "ARCADE+",
+                        sky_sim::Profile::Legacy => "LEGACY WEB",
+                    }
                 },
                 s.demo + 1,
                 DEMOS[s.demo].0
             ),
         );
-        if s.live {
+        if s.live || f.side_g.abs() > 0.01 || f.extra[2].abs() > 0.01 {
             d.label(
                 49.,
                 77.,
                 WHITE,
                 &format!(
-                    "M  HANDLING    SAS {}    EXTRA {:+.1} G",
+                    "M MODE  SAS {}   ADD V {:+.1}  LAT {:+.1} G",
                     if f.extra[13] > 0.5 { "ON" } else { "OFF" },
-                    f.extra[2]
+                    f.extra[2],
+                    f.side_g
                 ),
             );
         }
@@ -303,33 +333,22 @@ impl Hud {
         });
         Self { pipe, group, items }
     }
-    pub fn draw(
+    pub fn prepare(
         &self,
         gpu: &Gpu,
-        enc: &mut w::CommandEncoder,
-        target: &w::TextureView,
         s: &Session,
         settings: Settings,
         info: ([u32; 2], u32),
-    ) {
+    ) -> (&Self, u32) {
         let draw = Draw::build(s, settings, info.0, info.1);
         gpu.queue
             .write_buffer(&self.items, 0, bytemuck::cast_slice(&draw.items));
-        let mut p = enc.begin_render_pass(&w::RenderPassDescriptor {
-            label: Some("Instruments"),
-            color_attachments: &[Some(w::RenderPassColorAttachment {
-                view: target,
-                resolve_target: None,
-                ops: w::Operations {
-                    load: w::LoadOp::Load,
-                    store: w::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
+        (self, draw.items.len() as u32)
+    }
+    pub fn overlay(&self, p: &mut w::RenderPass, count: u32) {
         p.set_pipeline(&self.pipe);
         p.set_bind_group(0, &self.group, &[]);
         p.set_vertex_buffer(0, self.items.slice(..));
-        p.draw(0..6, 0..draw.items.len() as u32);
+        p.draw(0..6, 0..count);
     }
 }

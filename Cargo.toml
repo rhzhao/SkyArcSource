@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/sky-aero-sys", "crates/sky-aero", "crates/sky-world","crates/sky-sim", "apps/sky-replay"]
+members = ["crates/sky-aero-sys", "crates/sky-aero", "crates/sky-world","crates/sky-sim", "apps/sky-replay", "graphics","crates/sky-view", "crates/sky-host"]
 
 [workspace.package]
 edition = "2021"
@@ -10,5 +10,5 @@ publish = false
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
+codegen-units = 8
 strip = "debuginfo"

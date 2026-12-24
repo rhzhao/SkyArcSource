@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define SKY_ABI_VERSION 1u
+#define SKY_ABI_VERSION 2u
 #define SKY_CHANNELS 76u
 typedef struct SkyAero SkyAero;
 typedef struct {
@@ -22,6 +22,7 @@ int sky_check_abi(uint32_t version, size_t launch_size, size_t controls_size,
 typedef float (*SkyHeight)(float x, float z);
 SkyAero *sky_create(const SkyLaunch *launch, SkyHeight query);
 void sky_destroy(SkyAero *plane);
+void sky_profile(SkyAero *plane, uint32_t mode);
 void sky_step(SkyAero *plane, const SkyControls *inputs);
 void sky_snapshot(const SkyAero *plane, float out[SKY_CHANNELS]);
 float sky_density(const SkyAero *plane, float altitude);

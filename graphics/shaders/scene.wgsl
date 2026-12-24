@@ -1,6 +1,12 @@
 @group(2) @binding(0) var reflected:texture_2d<f32>;
+@vertex fn district_vs(v:MeshIn)->@builtin(position) vec4f{return g.district*vec4f(v.p-g.origin.xyz,1.);}
 @vertex fn land_vs(v:MeshIn)->Surface{
  var world=v.p;var normal=v.n;
+ if v.part==2.{
+   // Stable, world-anchored thinning before falling back to the canopy texture.
+   let fade=smoothstep(2720.,3430.,distance(g.origin.xyz,v.p));
+   if fade>v.c.z {return Surface(vec4f(0.,0.,-1.,1.),v.p,v.n,v.c,world,v.part);}
+ }
  if v.part>9.5{
    let k=i32(v.part)-10;
    let park=k/16;let i=f32((k%16)/4);let j=f32(k%4);
@@ -35,10 +41,11 @@
 }
 fn runway(c:vec3f,q:vec2f,grit:f32,dist:f32)->vec3f{
  let p=abs(q);
- if p.x>174.||p.y>1640.{return c;}
+ let field=g.pavement[0];let taxi=g.pavement[1];let crossway=g.pavement[2];
+ if p.x>taxi.z||p.y>taxi.w{return c;}
  let asphalt=vec3f(.082,.098,.115)*(grit*.37+.81);
  var color=c;
- if p.x<47.&&p.y<1620. {
+ if p.x<field.z&&p.y<field.w {
    color=asphalt;
    if p.x>41.||p.y>1580.{color*=1.28;}
    let lane=fract((q.y+5.)/47.)<.57;
@@ -50,19 +57,19 @@ fn runway(c:vec3f,q:vec2f,grit:f32,dist:f32)->vec3f{
    if abs(p.x-38.)<.49||(lane&&p.x<.65)||bars||mark||shortmark{
       color=mix(color,vec3f(.82,.80,.683),.89*(1.-smoothstep(1400.,3800.,dist)));
    }
- }else if abs(p.x-116.)<17.||abs(p.y-1190.)<17.||abs(p.y-370.)<17.{
+ }else if abs(p.x-taxi.x)<taxi.y||abs(p.y-crossway.x)<taxi.y||abs(p.y-crossway.y)<taxi.y{
     color=asphalt*1.35;
-    if abs(p.x-116.)<.4{color=vec3f(.82,.56,.09);}
+    if abs(p.x-taxi.x)<.4{color=vec3f(.82,.56,.09);}
  }
  return color;
 }
 @fragment fn land_fs(s:Surface)->@location(0) vec4f{
  let p=s.local;if g.origin.w>.5&&p.y<0.{discard;}let n=normalize(s.n);let dist=length(s.p-g.eye.xyz);
- let sun=g.sun.xyz;var vis=shadow(s.p,.0004);
+ let sun=g.sun.xyz;var vis=shadow(s.p,.0004)*district_shadow(s.p);
  let footprint=max(.01,length(fwidth(p)));
  var c=s.paint.rgb;
  let shade=fbm(p.xz*.00073);
- let light=.71+.29*smoothstep(.34,.58,shade);
+ let light=(.9+.1*shade)*sun_visibility(p);
  if s.part==7.{
     let a=packet(p.xz,g.eye.w,vec4f(.106,.069,.043,.026),vec4f(.198,.276,.236,.406),vec4f(-.144,-.118,-.279,.082),vec4f(3.24,1.36,4.91,.77));
     let mirror_ray=reflect(normalize(s.p-g.eye.xyz),normalize(vec3f(-a.y,1.,-a.z)));
@@ -101,7 +108,7 @@ fn runway(c:vec3f,q:vec2f,grit:f32,dist:f32)->vec3f{
    c*=1.-.38*smoothstep(.42,.76,rock_detail)*rock;
    vis*=1.-.84*s.paint.w;
    c*=1.-.2*s.paint.w;
-   c=runway(c,p.xz-vec2f(1160.,6200.),noise(p.xz*.84),dist);
+   c=runway(c,p.xz-g.pavement[0].xy,noise(p.xz*.84),dist);
    if dist<380.{c*=.92+noise(p.xz*3.31)*.16;}
 
  }else if s.part<1.5&&n.y<.7{
@@ -122,12 +129,13 @@ fn runway(c:vec3f,q:vec2f,grit:f32,dist:f32)->vec3f{
    c=mix(c,paneColor,window)*(.8+.2*smoothstep(8.,62.,p.y))*(1.-.153*stripe);
    if k<.21{ c*=vec3f(1.38,.88,.71); }
  }else if s.part==4.{return tonemap(vec3f(2.,1.23,.31));}
- let diffuse=select(sat(dot(n,sun)),.51,s.part==2.||s.part>4.);
+ let diffuse=select(sat(dot(n,sun)),.51,s.part==2.);
  let lit=c*(sunColor()*diffuse*light*vis*1.34+vec3f(.189,.249,.30)*(.68+.32*sat(n.y)));
  return tonemap(fog(lit,s.p));
 }
 
 fn ocean(p:vec2f,dist:f32)->vec3f{
+ if dist>=1008.{return vec3f(0.);}
  return swell(p,g.eye.w)*(1.-smoothstep(690.,1008.,dist));
 }
 fn grid_axis(v:f32)->f32{return v*(65.+v*v*(850.+v*v*v*v*35000.));}
@@ -156,14 +164,17 @@ fn gradient(u:vec2f)->vec2f{
  let broad=fbm(xz*.023);
  let w=(xz+drift+vec2f(.31,.51)*broad);
  let u=rotate(xz,.78)-drift*.85;
- let rough=gradient(w/410.)*.19+gradient(u/173.)*.14;
- let shortwave=gradient(w/62.)*.091+gradient((u+drift*.71)/23.)*.054;
+ var rough=vec2f(0.);var shortwave=vec2f(0.);
+ if dist<760.{rough=gradient(w/410.)*.19+gradient(u/173.)*.14;}
+ if dist<154.{shortwave=gradient(w/62.)*.091+gradient((u+drift*.71)/23.)*.054;}
  let slope=rough*(1.-smoothstep(145.,760.,dist))+shortwave*(1.-smoothstep(16.,154.,dist));
- let distant=ocean(xz,dist);
+ var distant=vec3f(0.);
+ if dist>90.{distant=ocean(xz,dist);}
  let delta=mix(s.n.xz,-distant.yz,smoothstep(90.,190.,dist))*(1.-smoothstep(370.,2300.,dist))+
     gradient(xz/3300.+drift*.00023)*smoothstep(150.,1200.,dist)*.055;
  let wind=rotate(xz,.63)*vec2f(1.,3.1)+drift;
- let catspaw=gradient(wind/2360.)*.044+gradient(wind/7400.)*.029;
+ var catspaw=vec2f(0.);
+ if dist>160.&&dist<8400.{catspaw=gradient(wind/2360.)*.044+gradient(wind/7400.)*.029;}
  let glint=smoothstep(160.,563.,dist)*(1.-smoothstep(2100.,8400.,dist));
  let slopes=(delta+slope*(.61+.23*broad))*(1.-.83*smoothstep(55.,690.,dist));
  let chop=slopes+glint*catspaw*(.29+.88*broad);
@@ -192,6 +203,6 @@ fn gradient(u:vec2f)->vec2f{
       textureSampleLevel(reflected,repeat_samp,lookup-smudge,0.).rgb);
  let reflection=mix(mirror,blur,.61*glint);
  let value=tonemap(fog(c*vis,s.p)).rgb;
- let factor=sat((.163+.72*fres)*(1.-foam)*(1.-.75*smoothstep(.967,.999,shine)));
- return vec4f(mix(value,reflection*vec3f(.71,.84,.91)*vis,factor),1.);
+ let factor=(1.-smoothstep(1180.,1900.,g.origin.y))*sat((.163+.72*fres)*(1.-foam)*(1.-.75*smoothstep(.967,.999,shine)));
+ return vec4f(mix(value,reflection*vec3f(.71,.84,.91),factor),1.);
 }

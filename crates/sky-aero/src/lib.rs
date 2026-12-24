@@ -31,6 +31,13 @@ pub struct Command {
     pub sas: bool,
     pub smooth_trim: bool,
 }
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    Legacy,
+    Sim,
+    Arcade,
+}
 pub struct Aircraft {
     // The pointer is owned, never cloned or exposed. Mutation needs &mut self.
     handle: NonNull<sys::SkyAero>,
@@ -156,6 +163,10 @@ impl Aircraft {
         // SAFETY: exclusive live handle, initialized snapshot of checked length.
         unsafe { sys::sky_body(self.handle.as_ptr(), a.as_ptr()) }
         Ok(())
+    }
+    pub fn handling(&mut self, profile: Profile) {
+        // SAFETY: exclusive access to the owned instance and a bounded mode.
+        unsafe { sys::sky_profile(self.handle.as_ptr(), profile as u32) }
     }
     pub fn density(&self, altitude: f32) -> f32 {
         // SAFETY: read-only live model, scalar argument, no retained pointers.

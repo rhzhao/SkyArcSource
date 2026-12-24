@@ -168,3 +168,66 @@ pub fn spray(cap: &Capture, dir: &Path, width: u32) {
         "frame stability, lower wing response or spray decay failed"
     );
 }
+
+/// Render the actual geometry twice at one tick. Detect mono output, swapped
+/// eyes, wrong convergence and accidental double integration. No saved eye photos.
+pub fn stereo(cap: &Capture, dir: &Path, dim: [u32; 2]) {
+    use glam::{Mat4, Vec3};
+    let [w, h] = dim.map(|v| v as usize);
+    let mut s = Session::with_profile(2, false, sky_sim::Profile::Arcade);
+    s.seek(110);
+    let snapshot = s.cur().channels();
+    let optics = sky_view::Eye::desktop(w as f32 / h as f32);
+    let image = |side: f32| {
+        let lens = sky_view::Eye {
+            head_from_eye: Mat4::from_translation(Vec3::X * side * 0.032),
+            ..optics
+        };
+        cap.render(
+            &s,
+            Settings {
+                camera: 7,
+                day: true,
+                tracked: Some((lens, Mat4::from_rotation_x(-0.081))),
+                ..Default::default()
+            },
+        )
+    };
+    let left = image(-1.);
+    let right = image(1.);
+    assert_eq!(snapshot, s.cur().channels());
+    let focal = optics.projection.x_axis.x * w as f32 * 0.5;
+    let expected = 0.064 * focal / (0.612 * 0.081_f32.cos() + 0.297 * 0.081_f32.sin());
+    let radius = (expected * 1.5).ceil() as isize;
+    let mut log = "feature,tick,measured_px,predicted_px,eye_spacing_m\n".to_string();
+    // Isolate the distant terrain from the nearby combiner and its struts.
+    // The HUD reticle is an optical image, the instruments are physical.
+    for (feature, x0, x1, y0, y1, prediction) in [
+        ("screen", 43, 58, 69, 93, expected),
+        ("combiner", 38, 42, 34, 46, 0.064 * focal / 0.76),
+        ("reticle", 47, 53, 39, 46, 0.),
+        ("ridge", 19, 32, 26, 41, 0.),
+    ] {
+        let error = |offset: &isize| {
+            let mut e = 0u64;
+            for y in (y0 * h / 100..y1 * h / 100).step_by(3) {
+                for x in (x0 * w / 100..x1 * w / 100).step_by(3) {
+                    let i = 4 * (y * w + x);
+                    let j = 4 * (y * w + (x as isize - offset) as usize);
+                    for k in 0..3 {
+                        e += left[i + k].abs_diff(right[j + k]) as u64;
+                    }
+                }
+            }
+            e
+        };
+        let shift = (-radius..=radius).min_by_key(error).unwrap();
+        writeln!(log, "{feature},110,{shift},{prediction:.2},0.064").unwrap();
+        assert!(
+            (shift as f32 - prediction).abs() <= 2. + 0.09 * prediction,
+            "per-eye GPU alignment failed: {log}"
+        );
+    }
+    eprint!("{log}");
+    fs::write(dir.join("stereo.csv"), log).unwrap();
+}

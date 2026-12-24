@@ -1,0 +1,89 @@
+--- a/include/AeroPhysicsCore.h
++++ b/include/AeroPhysicsCore.h
+@@ -3,7 +3,7 @@
+ 
+ #include <stdbool.h>
+ #include <stdint.h>
+-#include <simd/simd.h>
++#include "arc_vectors.h"
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -253,6 +253,7 @@
+     bool        onGround;
+     float       compressionM;
+     simd_float3 lastContactForceWorld;
++    bool progressiveContact;
+ } AeroLandingGear;
+ 
+ // ----------------------------------------------------------------------------
+@@ -370,6 +371,7 @@
+     simd_float3           ambientWindWorld;
+     AeroFlightTelemetry   telemetry;
+     AeroVisualRigState    visualRig;
++    unsigned skyProfile; // 0 recorded, 1 SIM, 2 ARCADE+
+ } AeroAircraftModel;
+ 
+ // 64-byte cache-aligned allocation helpers
+--- a/src/AeroPropulsionGear.c
++++ b/src/AeroPropulsionGear.c
+@@ -331,7 +331,7 @@
+     }
+ 
+     float penetration = (groundHeightY - wheelPosWorld.y) * fmaxf(0.1f, groundNormal.y);
+-    if (penetration <= 0.0f) {
++    if (!(penetration > 0.0f) || !isfinite(penetration)) {
+         gear->onGround              = false;
+         gear->compressionM          = 0.0f;
+         gear->lastContactForceWorld = simd_make_float3(0.0f, 0.0f, 0.0f);
+@@ -351,7 +351,12 @@
+     float strokeFrac = comp / fmaxf(gear->strutLengthM, 0.2f);
+     float oleoGain   = 1.0f + 0.55f * strokeFrac * strokeFrac;
+     float vNormal    = simd_dot(vContactWorld, groundNormal);
+-    float fNormal    = (gear->springStiffnessNpm * oleoGain) * comp - gear->damperNsPm * vNormal;
++    // Engage damping progressively on compression. Retain rebound damping.
++    float ramp = gear->progressiveContact && vNormal < 0.0f ? fminf(1.0f, comp / 0.115f) : 1.f;
++    if (gear->progressiveContact && vNormal < 0.f)
++        vNormal = 3.2f * tanhf(vNormal / 3.2f);
++    float fNormal = (gear->springStiffnessNpm * oleoGain) * comp
++                  - gear->damperNsPm * (ramp * ramp * (3.f - 2.f * ramp)) * vNormal;
+     if (fNormal < 0.0f) {
+         fNormal = 0.0f;
+     }
+--- a/src/AeroAircraft.c
++++ b/src/AeroAircraft.c
+@@ -355,6 +355,16 @@
+         }
+     }
+ 
++    // Arc 07 game assistance. Evaluate a small damped moment on every
++    // trial body, never writing orientation or velocity after integration.
++    if (ac->skyProfile == 2 && !ac->telemetry.weightOnWheels) {
++        float authority = aero_ac_clampf((agl - 3.f) / 20.f, 0.f, 1.f);
++        float blend = authority * authority * (3.f - 2.f * authority);
++        simd_float3 aid = simd_make_float3(1.8f * ac->actuatedPitch,
++                                          -0.72f * ac->actuatedYaw, -1.1f * ac->actuatedRoll);
++        evalBody->accumulatedTorqueBody += (aid - evalBody->angularVelocityBody * .16f)
++                                          * evalBody->inertiaBody * blend;
++    }
+     // 3. Tricycle oleo-pneumatic landing gear ground contact
+     for (uint32_t i = 0; i < ac->gearCount; ++i) {
+         if (commitComponentTelemetry) {
+@@ -1064,7 +1074,7 @@
+             float qCmd   = 0.0f;
+             float ffTrim = 0.0f;
+             if (fabsf(pilotPitch) <= 0.02f && tas > 60.0f) {
+-                float climbRate = ac->body.velocityWorld.y;
++                float climbRate = ac->body.velocityWorld.y * (ac->skyProfile ? upBody.y : 1.f);
+                 qCmd = 0.10f * aero_ac_clampf(upBody.y - currentG, -0.8f, 0.8f)
+                      - 0.0025f * aero_ac_clampf(climbRate, -40.0f, 40.0f);
+                 ffTrim = 0.0f;
+@@ -1110,7 +1120,7 @@
+                 qCmd = aero_ac_clampf(qCmd, qLower, qUpper);
+             }
+ 
+-            float gainScale = aero_ac_clampf(24000.0f / fmaxf(qDyn, 3000.0f), 0.70f, 3.20f);
++            float gainScale = aero_ac_clampf(24000.0f / fmaxf(qDyn, 3000.0f), ac->skyProfile ? 0.25f : 0.70f, 3.20f);
+             cmdPitch = ffTrim + (3.6f * ac->sas.pitchRateGain) * gainScale * (qCmd - omega.x);
+         }
+     }

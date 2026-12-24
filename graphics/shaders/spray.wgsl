@@ -86,20 +86,22 @@ fn billboard(center:vec3f,uv:vec2f,sz:vec2f,angle:f32,tint:vec4f,brush:vec2f)->P
 }
 // One strip per flight tick. Adjacent edges share the same world-space phase.
 struct Crest{@builtin(position) pos:vec4f,@location(0) st:vec3f,@location(1) amp:vec2f}
-@vertex fn crest_vs(v:TrailIn,@builtin(vertex_index) vid:u32)->Crest{
+@vertex fn crest_vs(prev:TrailIn,@location(3) anchor:vec4f,@location(4) track:vec4f,@location(5) flow:vec4f,@builtin(vertex_index) vid:u32)->Crest{
+ let uv=corner(vid%6u)*.5+.5;
+ if anchor.w-prev.anchor.w!=1.{return Crest(vec4f(0.,0.,-1.,1.),vec3f(0.),vec2f(0.));}
+ let v=TrailIn(select(prev.anchor,anchor,uv.y>.5),select(prev.track,track,uv.y>.5),select(prev.flow,flow,uv.y>.5));
  let sign_x=select(-1.,1.,vid>=72u);
  let force=select(v.flow.x,v.flow.y,sign_x>0.);
- let uv=corner(vid%6u)*.5+.5;
  let t=(f32((vid/6u)%12u)+uv.x)/12.;
- let age=g.eye.w-v.track.w-(uv.y-.5)/120.;
- let ph=(v.anchor.w+uv.y-.5);
+ let age=g.eye.w-v.track.w;
+ let ph=v.anchor.w;
  let pulse=.88+.189*sin(ph*.62+sign_x*1.4)+.096*cos(ph*1.7+sign_x);
  let K=sqrt(sat(force*1.35))*pulse;
  let lift=smoothstep(.0,.106,age)*(1.-smoothstep(.21,.63,age))*K;
  let curve=t*2.47+age*1.5;
  let r=3.4+age*30.*K+sin(ph*.41)*.47+lift*(2.08*sin(curve*1.65)+1.62*t);
  let right=vec2f(-v.track.y,v.track.x);
- let xz=v.anchor.xz+right*(sign_x*r+v.flow.z*age*9.)+v.track.xy*((uv.y-.5)*v.track.z/120.);
+ let xz=v.anchor.xz+right*(sign_x*r+v.flow.z*age*9.);
  let level=ocean(xz+g.origin.xz,0.).x;
  let y=level-.3+lift*2.28*(1.-cos(curve))*v.flow.w;
  let pos=g.vp*vec4f(xz.x,v.anchor.y+y,xz.y,1.);

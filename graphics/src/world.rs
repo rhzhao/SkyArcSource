@@ -13,7 +13,7 @@ pub struct Vertex {
 pub struct Tile {
     pub center: Vec3,
     pub radius: f32,
-    pub near: Range<u32>,
+    pub id: usize,
     pub far: Range<u32>,
 }
 #[derive(Default)]
@@ -22,19 +22,18 @@ pub struct Mesh {
     pub indices: Vec<u32>,
     pub tiles: Vec<Tile>,
     pub gear: u32,
-    pub hull: u32,
+    pub casters: Range<u32>,
 }
 pub fn aircraft() -> Mesh {
-    let data = include_bytes!("../assets/arc09.mesh");
+    decode(include_bytes!("../assets/arc09.mesh"))
+}
+pub fn decode(data: &[u8]) -> Mesh {
     assert_eq!(&data[..8], b"ARC09M01");
     let u = |i| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
     let mut m = Mesh::default();
     let mut cursor = 12;
     for part in 0..u(8) {
         assert_eq!(u(cursor), part);
-        if part == 1 {
-            m.hull = m.indices.len() as u32;
-        }
         if part == 3 {
             m.gear = m.indices.len() as u32;
         }
@@ -347,23 +346,72 @@ fn littoral_indices(mask: usize) -> Vec<u32> {
     result
 }
 fn refine(h: &[f32], a: usize) -> bool {
-    let corners = [h[a], h[a + 1], h[a + 1025], h[a + 1026]];
+    let corners = [h[a], h[a + 1], h[a + 33], h[a + 34]];
     corners.iter().any(|&v| v < 5.) && corners.iter().any(|&v| v > -5.)
 }
 
-pub fn terrain() -> (Mesh, Vec<f32>) {
+pub fn detailed(id: usize) -> Mesh {
+    let (i, j) = (id % 32, id / 32);
     let mut m = Mesh::default();
-    for j in 0..=1024 {
-        for i in 0..=1024 {
-            m.vertices.push(terrain_vertex(
-                (i - 512) as f32 * 32.,
-                (j - 512) as f32 * 32.,
-            ));
+    let x = (i as f32 - 16.) * 1024.;
+    let z = (j as f32 - 16.) * 1024.;
+    for a in 0..=32 {
+        for b in 0..=32 {
+            m.vertices
+                .push(terrain_vertex(x + b as f32 * 32., z + a as f32 * 32.));
         }
     }
     let height: Vec<_> = m.vertices.iter().map(|p| p.p[1]).collect();
-    let patches: Vec<_> = (0..16).map(littoral_indices).collect();
-    let mut dice = Dice(132);
+    static PATCHES: std::sync::OnceLock<Vec<Vec<u32>>> = std::sync::OnceLock::new();
+    let patches = PATCHES.get_or_init(|| (0..16).map(littoral_indices).collect());
+    for n in 0..32 {
+        for k in 0..32 {
+            let a = n * 33 + k;
+            let h = [height[a], height[a + 1], height[a + 33], height[a + 34]];
+            let max = h.into_iter().fold(f32::MIN, f32::max);
+            let min = h.into_iter().fold(f32::MAX, f32::min);
+
+            if max < -9. {
+                continue;
+            }
+            if min < 5.0 && max > -5. && ((x + 512.).abs() < 6500. && (z + 512.).abs() < 11000.) {
+                let first = m.vertices.len() as u32;
+                for v in 0..=8 {
+                    for u in 0..=8 {
+                        m.vertices.push(terrain_vertex(
+                            x + k as f32 * 32. + u as f32 * 4.,
+                            z + n as f32 * 32. + v as f32 * 4.,
+                        ));
+                    }
+                }
+                let m0 = usize::from(n == 0 || !refine(&height, a - 33));
+                let m1 = usize::from(k == 31 || !refine(&height, a + 1));
+                let m2 = usize::from(n == 31 || !refine(&height, a + 33));
+                let m3 = usize::from(k == 0 || !refine(&height, a - 1));
+                let mask = m0 + 2 * m1 + 4 * m2 + 8 * m3;
+                m.indices.extend(patches[mask].iter().map(|i| first + i));
+            } else {
+                let q = a as u32;
+                m.indices.extend([q, q + 33, q + 1, q + 1, q + 33, q + 34]);
+            }
+        }
+    }
+
+    m.decorate(x, z, &mut Dice(132 ^ (id as u32).wrapping_mul(2654435761)));
+    m
+}
+// Keep only a simplified fallback per tile and the small height field. The
+// near mesh is built on demand. Deduplicate shared edges after indexing.
+pub fn terrain() -> (Mesh, Vec<f32>) {
+    let mut m = Mesh::default();
+    let height: Vec<_> = (0..1025 * 1025)
+        .map(|q| {
+            bed(
+                (q % 1025) as f32 * 32. - 16384.,
+                (q / 1025) as f32 * 32. - 16384.,
+            )
+        })
+        .collect();
     for j in 0..32 {
         for i in 0..32 {
             let x = (i as f32 - 16.) * 1024.;
@@ -371,48 +419,17 @@ pub fn terrain() -> (Mesh, Vec<f32>) {
             let mut high = -300.0_f32;
             let mut low = 5000.0_f32;
             let start = m.indices.len() as u32;
-            for n in 0..32 {
-                for k in 0..32 {
-                    let a = (j * 32 + n) * 1025 + i * 32 + k;
-                    let h = [height[a], height[a + 1], height[a + 1025], height[a + 1026]];
-                    let max = h.into_iter().fold(f32::MIN, f32::max);
-                    let min = h.into_iter().fold(f32::MAX, f32::min);
-                    high = high.max(max);
-                    low = low.min(min);
-                    if max < -9. {
-                        continue;
-                    }
-                    if min < 5.0
-                        && max > -5.
-                        && ((x + 512.).abs() < 6500. && (z + 512.).abs() < 11000.)
-                    {
-                        let first = m.vertices.len() as u32;
-                        for v in 0..=8 {
-                            for u in 0..=8 {
-                                m.vertices.push(terrain_vertex(
-                                    x + k as f32 * 32. + u as f32 * 4.,
-                                    z + n as f32 * 32. + v as f32 * 4.,
-                                ));
-                            }
-                        }
-                        let m0 = usize::from(n == 0 || !refine(&height, a - 1025));
-                        let m1 = usize::from(k == 31 || !refine(&height, a + 1));
-                        let m2 = usize::from(n == 31 || !refine(&height, a + 1025));
-                        let m3 = usize::from(k == 0 || !refine(&height, a - 1));
-                        let mask = m0 + 2 * m1 + 4 * m2 + 8 * m3;
-                        m.indices.extend(patches[mask].iter().map(|i| first + i));
-                    } else {
-                        let q = a as u32;
-                        m.indices
-                            .extend([q, q + 1025, q + 1, q + 1, q + 1025, q + 1026]);
-                    }
+
+            for row in 0..=32 {
+                let t = (j * 32 + row) * 1025 + i * 32;
+                for &h in &height[t..=t + 32] {
+                    low = low.min(h);
+                    high = high.max(h);
                 }
             }
             if high < -9. {
                 continue;
             }
-            m.decorate(x, z, &mut dice);
-            let split = m.indices.len() as u32;
             // Keep boundary midpoints in the exterior tiles to prevent 32/64 m T-junctions.
             for v in 0..16 {
                 for u in 0..16 {
@@ -442,10 +459,23 @@ pub fn terrain() -> (Mesh, Vec<f32>) {
             m.tiles.push(Tile {
                 center: Vec3::new(x + 512., mid, z + 512.),
                 radius: 790. + (high - low) * 0.5,
-                near: start..split,
-                far: split..m.indices.len() as u32,
+                id: j * 32 + i,
+                far: start..m.indices.len() as u32,
             });
         }
+    }
+
+    let mut compact = vec![u32::MAX; 1025 * 1025];
+    for index in &mut m.indices {
+        let q = *index as usize;
+        if compact[q] == u32::MAX {
+            compact[q] = m.vertices.len() as u32;
+            m.vertices.push(terrain_vertex(
+                (q % 1025) as f32 * 32. - 16384.,
+                (q / 1025) as f32 * 32. - 16384.,
+            ));
+        }
+        *index = compact[q];
     }
     m.gear = m.indices.len() as u32;
     for (cx, cz, y, rx, rz, angle) in [
@@ -469,7 +499,9 @@ pub fn terrain() -> (Mesh, Vec<f32>) {
             m.face([center, edge(k), edge(k + 1), center], [0.; 4], 7.);
         }
     }
+    let start = m.indices.len() as u32;
     m.landmarks();
+    m.casters = start..m.indices.len() as u32;
     crate::harbour::populate(&mut m);
     (m, height)
 }

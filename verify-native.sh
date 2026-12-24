@@ -34,34 +34,33 @@ PY
 else
     . ./tools/rust-env.sh
     ./verify.sh "$browser"
-    manifest=graphics/Cargo.toml
-    cargo fmt --manifest-path "$manifest" -- --check
-    cargo clippy --manifest-path "$manifest" --release --locked --all-targets -- -D warnings
-    cargo test --manifest-path "$manifest" --release --locked
-    cargo build --manifest-path "$manifest" --release --locked
+    cargo build --release --locked -p sky-arc
     solver="$CARGO_TARGET_DIR/release/sky-replay"
     app="$CARGO_TARGET_DIR/release/sky-arc"
 fi
 mkdir -p .local
 out=$(mktemp -d "$PWD/.local/gpu.XXXXXXXX")
 echo "本轮结果保存在 $out"
-python3 tools/handling.py "$solver" "$out/handling.csv"
+python3 tools/handling.py "$solver" "$out/legacy-handling.csv"
+if [ "$bundle" -ne 1 ]; then cargo run --example flight_audit --locked --release -- "$out/flight.csv"; fi
 if [ "$blender" -eq 1 ]; then
     mkdir -p "$out/graphics/tools"
-    cp graphics/tools/airframe.py "$out/graphics/tools/"
+    cp graphics/tools/airframe.py graphics/tools/levels.py graphics/tools/cabin.py "$out/graphics/tools/"
     blender --background graphics/Arc07.blend --python-exit-code 1 --python "$out/graphics/tools/airframe.py" -- --export
-    for asset in arc09.mesh arc09.json; do
+    blender --background graphics/Arc07.blend --python-exit-code 1 --python "$out/graphics/tools/levels.py"
+    blender --background graphics/Arc07-Cockpit.blend --python-exit-code 1 --python "$out/graphics/tools/cabin.py" -- --export
+    for asset in arc09.mesh arc09.json arc09-lod1.mesh arc09-lod1.json arc09-lod2.mesh arc09-lod2.json cabin.mesh; do
         cmp "graphics/assets/$asset" "$out/graphics/assets/$asset"
     done
     echo 'Blender 再导出与内置模型逐字节相同。'
 fi
 if [ "$window" -eq 1 ]; then
-    "$app" --smoke > "$out/window.txt"
+    "$app" --smoke > "$out/window.txt" 2>&1
     cat "$out/window.txt"
-    "$app" --soak "$out"
+    "$app" --soak "$out" >"$out/live.txt" 2>&1
+    cat "$out/live.txt"
     cmp out/00-skimming.bin "$out/00-skimming.bin"
     echo '30 秒窗口内的 3,600 步与离线物理逐字节相同。'
 fi
-"$app" --shots "$out" 1920 --check --bench
-"$app" --shots "$out" 1680 --web
+"$app" --shots "$out" 1920 --check --bench --tour
 echo "原生自测通过。详细记录在 $out"

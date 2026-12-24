@@ -39,20 +39,21 @@ impl Capture {
         self.readback(s, opt, false)
     }
     fn readback(&self, s: &Session, opt: Settings, hud: bool) -> Vec<u8> {
+        self.renderer.prime(&self.gpu, s);
         let d = &self.gpu.device;
         let mut enc = d.create_command_encoder(&Default::default());
         let color = self.target.create_view(&Default::default());
-        self.renderer.draw(&self.gpu, &mut enc, &color, s, opt);
-        if hud {
-            crate::hud::Hud::new(&self.gpu).draw(
-                &self.gpu,
-                &mut enc,
-                &color,
-                s,
-                opt,
-                (self.dim, 0),
-            );
-        }
+        let overlay = hud.then(|| crate::hud::Hud::new(&self.gpu));
+        self.renderer.draw(
+            &self.gpu,
+            &mut enc,
+            &color,
+            s,
+            opt,
+            overlay
+                .as_ref()
+                .map(|h| h.prepare(&self.gpu, s, opt, (self.dim, 0))),
+        );
         enc.copy_texture_to_buffer(
             self.target.as_image_copy(),
             w::TexelCopyBufferInfo {
@@ -82,6 +83,35 @@ impl Capture {
     }
     pub fn shot(&self, s: &Session, opt: Settings, p: &Path) {
         let bytes = self.readback(s, opt, p.ends_with("250-instruments.png"));
+        if p.ends_with("257-runway.png") {
+            // A mirrored open skin vanished with unconditional back-face culling.
+            let [w, h] = self.dim;
+            let mut white = [0usize; 2];
+            for (i, pixel) in bytes.chunks_exact(4).enumerate() {
+                let x = ((i as u32 % w) as f32 / w as f32) - 0.5;
+                let y = (i as u32 / w) as f32 / h as f32;
+                if (0.075..0.19).contains(&x.abs())
+                    && (0.493..0.583).contains(&y)
+                    && pixel[0] > 163
+                    && pixel[1] > 163
+                    && pixel[2] > 163
+                {
+                    white[usize::from(x > 0.)] += 1;
+                }
+            }
+            assert!(
+                white.iter().all(|&v| v > (w * h / 2800) as usize),
+                "wing coverage {white:?}"
+            );
+            std::fs::write(
+                p.with_file_name("wings.txt"),
+                format!(
+                    "left={},right={},width={w},height={h}\n",
+                    white[0], white[1]
+                ),
+            )
+            .unwrap();
+        }
         let mut enc = png::Encoder::new(
             BufWriter::new(File::create(p).unwrap()),
             self.dim[0],
@@ -133,6 +163,10 @@ pub fn run(a: &[String]) {
             // Fixed camera cuts only. Each image comes from its real fourth physics tick.
             let x = i as f32;
             let (camera, orbit) = match i {
+                0..=145 if a.iter().any(|q| q == "--deck") => (7, -0.086 + 0.001 * x),
+                569..=710 if a.iter().any(|q| q == "--deck") => {
+                    (7, 0.085 * ((x - 569.) * 0.041).sin())
+                }
                 0..=208 => (0, -0.11 + x * 0.0014),
                 209..=341 => (1, -0.42 + (x - 209.) * 0.005),
                 342..=470 => (3, -0.29 + (x - 342.) * 0.0039),
@@ -152,9 +186,41 @@ pub fn run(a: &[String]) {
     if a.iter().any(|q| q == "--check") {
         crate::probes::waves(&cap.gpu, root);
         crate::probes::spray(&cap, root, w);
+        crate::probes::stereo(&cap, root, dim);
     }
     if a.iter().any(|q| q == "--bench") {
         cap.bench(root);
+    }
+    if a.iter().any(|v| v == "--tour") {
+        for (name, index, tick, camera, day, orbit, look) in [
+            ("252-approach", 2, 110, 7, true, 0., 0.),
+            ("253-bay", 0, 510, 7, true, 0., 0.),
+            ("254-skimming", 0, 2546, 0, false, 0., 0.),
+            ("255-ridge", 5, 301, 1, true, 0., 0.),
+            ("256-cloud", 10, 450, 7, true, 0., 0.11),
+            ("257-runway", 1, 908, 0, true, 0., 0.),
+            ("258-coast", 4, 440, 2, true, 0., 0.),
+            ("259-panel", 4, 174, 7, true, -0.33, -0.29),
+        ] {
+            let mut s = if matches!(index, 1 | 2) {
+                Session::with_profile(index, false, sky_sim::Profile::Arcade)
+            } else {
+                Session::new(index, false)
+            };
+            s.seek(tick);
+            cap.shot(
+                &s,
+                Settings {
+                    camera,
+                    orbit,
+                    look,
+                    day,
+                    ..Default::default()
+                },
+                &root.join(format!("{name}.png")),
+            );
+        }
+        return;
     }
     let options = [
         ("245-skimming", 0, 2546, 0, false),
@@ -184,20 +250,20 @@ impl Capture {
         let mut s = Session::new(0, false);
         let hud = crate::hud::Hud::new(&self.gpu);
         let view = self.target.create_view(&Default::default());
+        self.renderer.prime(&self.gpu, &s);
         let mut csv = String::from("tick,submit_us,completed_us\n");
         for i in 0..=240 {
             s.seek((i * 15).max(1));
             let t = std::time::Instant::now();
             let mut enc = self.gpu.device.create_command_encoder(&Default::default());
-            self.renderer
-                .draw(&self.gpu, &mut enc, &view, &s, Settings::default());
-            hud.draw(
+            let opt = Settings::default();
+            self.renderer.draw(
                 &self.gpu,
                 &mut enc,
                 &view,
                 &s,
-                Settings::default(),
-                (self.dim, 0),
+                opt,
+                Some(hud.prepare(&self.gpu, &s, opt, (self.dim, 0))),
             );
             self.gpu.queue.submit(Some(enc.finish()));
             let cpu = t.elapsed().as_micros();
@@ -209,6 +275,7 @@ impl Capture {
             }
         }
         samples.sort_unstable();
+        std::fs::write(root.join("stream.txt"), self.renderer.stats()).unwrap();
         let summary = format!(
             "{} {:?} n={} P50={} P95={} max={} us",
             self.gpu.name,

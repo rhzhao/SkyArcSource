@@ -1,3 +1,4 @@
+mod stream;
 use crate::{
     session::{point, velocity, Session},
     world::{self, Mesh, Tile, Vertex},
@@ -12,7 +13,8 @@ const SCENE: &str = concat!(
     include_str!("../shaders/common.wgsl"),
     include_str!("../shaders/air.wgsl"),
     include_str!("../shaders/scene.wgsl"),
-    include_str!("../shaders/spray.wgsl")
+    include_str!("../shaders/spray.wgsl"),
+    include_str!("../shaders/deck.wgsl")
 );
 pub const OUTPUT: w::TextureFormat = w::TextureFormat::Rgba8UnormSrgb;
 const DEPTH: w::TextureFormat = w::TextureFormat::Depth32Float;
@@ -23,6 +25,7 @@ struct Uniforms {
     inv: [f32; 16],
     body: [f32; 16],
     light: [f32; 16],
+    district: [f32; 16],
     eye: [f32; 4],
     origin: [f32; 4],
     sun: [f32; 4],
@@ -31,12 +34,17 @@ struct Uniforms {
     gear: [f32; 4],
     size: [f32; 4],
     direction: [f32; 4],
+    pavement: [[f32; 4]; 3],
+    flight: [f32; 4],
+    panel: [f32; 4],
+    engine: [f32; 4],
+    seat: [f32; 4],
 }
 pub struct Gpu {
     pub device: w::Device,
     pub queue: w::Queue,
     pub format: w::TextureFormat,
-    pub surface: Option<w::Surface<'static>>,
+    pub surface: Option<Arc<w::Surface<'static>>>,
     pub config: Option<w::SurfaceConfiguration>,
     pub name: String,
 }
@@ -61,7 +69,7 @@ impl Gpu {
             .expect("No compatible native GPU found");
         let info = adapter.get_info();
         let name = format!("{} / {:?}", info.name, info.backend);
-        eprintln!("SkyArc 0.9    {name}");
+        eprintln!("SkyArc 0.9.1    {name}");
         let (device, queue) = adapter
             .request_device(&w::DeviceDescriptor::default(), None)
             .await
@@ -84,7 +92,7 @@ impl Gpu {
         Self {
             device,
             queue,
-            surface,
+            surface: surface.map(Arc::new),
             config,
             format,
             name,
@@ -135,7 +143,8 @@ struct Geometry {
     i: w::Buffer,
     len: u32,
     cut: u32,
-    hull: u32,
+    casters: Range<u32>,
+
     tiles: Vec<Tile>,
 }
 impl Geometry {
@@ -145,7 +154,8 @@ impl Geometry {
             i: array(d, "indices", &m.indices, w::BufferUsages::INDEX),
             len: m.indices.len() as u32,
             cut: m.gear,
-            hull: m.hull,
+            casters: m.casters,
+
             tiles: m.tiles,
         }
     }
@@ -162,10 +172,23 @@ pub struct Renderer {
     msaa: Option<w::TextureView>,
     depth: w::TextureView,
     shadow: w::TextureView,
+    district: w::TextureView,
+    district_pipe: w::RenderPipeline,
+    shadow_cell: std::cell::Cell<Option<(i32, i32, bool)>>,
+    weather: w::TextureView,
+    shadow_layout: w::BindGroupLayout,
+    compare: w::Sampler,
+    clouds: w::RenderPipeline,
     uniforms: w::Buffer,
     instances: w::Buffer,
     land: Geometry,
+    terrain: std::cell::RefCell<stream::Stream>,
     plane: Geometry,
+    medium: Geometry,
+    proxy: Geometry,
+    deck: Geometry,
+    deck_pipe: w::RenderPipeline,
+    glass_pipe: w::RenderPipeline,
     grid: w::Buffer,
     mirror: w::TextureView,
     mirror_depth: w::TextureView,
@@ -189,16 +212,20 @@ pub struct Renderer {
 pub struct Settings {
     pub camera: u8,
     pub orbit: f32,
+    pub look: f32,
     pub day: bool,
     pub fx: bool,
+    pub tracked: Option<(sky_view::Eye, Mat4)>,
 }
 impl Default for Settings {
     fn default() -> Self {
         Self {
             camera: 0,
             orbit: 0.,
+            look: 0.,
             day: false,
             fx: true,
+            tracked: None,
         }
     }
 }
@@ -279,7 +306,15 @@ fn mirrored(
     layout: &w::BindGroupLayout,
 ) -> (w::TextureView, w::TextureView, w::BindGroup) {
     let d = &gpu.device;
-    let dim = [(size[0] / 2).max(1), (size[1] / 2).max(1)];
+    // Keep reflections under ~0.5 Mpx in the desktop view. The deck,
+    // HUD, main image and history remain at the drawable's native resolution.
+    let dim = size.map(|v| {
+        if size[0] > 2000 {
+            v.div_ceil(3)
+        } else {
+            v.div_ceil(2)
+        }
+    });
     let mirror = view(&attachment(
         d,
         dim,
@@ -290,6 +325,40 @@ fn mirrored(
     let depth = view(&attachment(d, dim, DEPTH, 1, w::TextureUsages::empty()));
     let group = bind(d, layout, &[w::BindingResource::TextureView(&mirror)]);
     (mirror, depth, group)
+}
+fn weather_target(
+    d: &w::Device,
+    size: [u32; 2],
+    layout: &w::BindGroupLayout,
+    shadow: &w::TextureView,
+    compare: &w::Sampler,
+    district: &w::TextureView,
+) -> (w::TextureView, w::BindGroup) {
+    let weather = view(&attachment(
+        d,
+        size.map(|x| {
+            if size[0] > 2000 {
+                (x * 2).div_ceil(5)
+            } else {
+                x.div_ceil(2)
+            }
+        }),
+        w::TextureFormat::Rgba16Float,
+        1,
+        w::TextureUsages::TEXTURE_BINDING,
+    ));
+    use w::BindingResource::{Sampler, TextureView};
+    let group = bind(
+        d,
+        layout,
+        &[
+            TextureView(shadow),
+            Sampler(compare),
+            TextureView(&weather),
+            TextureView(district),
+        ],
+    );
+    (weather, group)
 }
 impl Renderer {
     pub fn new(gpu: &Gpu, size: [u32; 2], samples: u32) -> Self {
@@ -400,14 +469,23 @@ impl Renderer {
         let mirror_layout =
             group_layout(d, &[tex(w::TextureSampleType::Float { filterable: true })]);
         let (mirror, mirror_depth, mirror_group) = mirrored(gpu, size, &mirror_layout);
+        let district = view(&attachment(
+            d,
+            [2048; 2],
+            DEPTH,
+            1,
+            w::TextureUsages::TEXTURE_BINDING,
+        ));
         let sh = group_layout(
             d,
             &[
                 tex(w::TextureSampleType::Depth),
                 w::BindingType::Sampler(w::SamplerBindingType::Comparison),
+                tex(w::TextureSampleType::Float { filterable: true }),
+                tex(w::TextureSampleType::Depth),
             ],
         );
-        let shadow_group = bind(d, &sh, &[TextureView(&shadow), Sampler(&compare)]);
+        let (weather, shadow_group) = weather_target(d, size, &sh, &shadow, &compare, &district);
         let general = d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[&base, &sh],
@@ -433,11 +511,24 @@ impl Renderer {
             step_mode: w::VertexStepMode::Instance,
             attributes: &w::vertex_attr_array![0=>Float32x4,1=>Float32x4,2=>Float32x4],
         }];
+        let strips = [
+            trail[0].clone(),
+            w::VertexBufferLayout {
+                array_stride: 48,
+                step_mode: w::VertexStepMode::Instance,
+                attributes: &w::vertex_attr_array![3=>Float32x4,4=>Float32x4,5=>Float32x4],
+            },
+        ];
         let make =
             |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool, samples: u32| {
                 let shade = fs.is_empty();
+                let sky_volume = fs == "cloud_fs";
                 let targets = [Some(w::ColorTargetState {
-                    format: gpu.format,
+                    format: if sky_volume {
+                        w::TextureFormat::Rgba16Float
+                    } else {
+                        gpu.format
+                    },
                     blend: if alpha {
                         Some(w::BlendState::ALPHA_BLENDING)
                     } else {
@@ -447,7 +538,7 @@ impl Renderer {
                 })];
                 d.create_render_pipeline(&w::RenderPipelineDescriptor {
                     label: Some(vs),
-                    layout: Some(if shade {
+                    layout: Some(if shade || sky_volume {
                         &light
                     } else if vs == "sea_vs" {
                         &water
@@ -466,8 +557,16 @@ impl Renderer {
                         targets: &targets,
                         compilation_options: Default::default(),
                     }),
-                    primitive: w::PrimitiveState::default(),
-                    depth_stencil: Some(w::DepthStencilState {
+                    primitive: w::PrimitiveState {
+                        // The airframe has open, mirrored skins. Cull closed cockpit solids only.
+                        cull_mode: if vs == "deck_vs" {
+                            Some(w::Face::Back)
+                        } else {
+                            None
+                        },
+                        ..Default::default()
+                    },
+                    depth_stencil: (!sky_volume).then_some(w::DepthStencilState {
                         format: DEPTH,
                         depth_write_enabled: !alpha && vs != "sky_vs",
                         depth_compare: if shade {
@@ -486,6 +585,7 @@ impl Renderer {
                     cache: None,
                 })
             };
+        let clouds = make("sky_vs", "cloud_fs", &[], false, 1);
         let reflected = [
             make("air_vs", "air_fs", &packed, false, 1),
             make("land_vs", "land_fs", &packed, false, 1),
@@ -494,13 +594,15 @@ impl Renderer {
         let pipe = |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool| {
             make(vs, fs, buffers, alpha, samples)
         };
+        let deck_pipe = pipe("deck_vs", "deck_fs", &packed, false);
+        let glass_pipe = pipe("glass_vs", "glass_fs", &[], true);
         let sky_pipe = pipe("sky_vs", "sky_fs", &[], false);
         let land_pipe = pipe("land_vs", "land_fs", &packed, false);
         let air_pipe = pipe("air_vs", "air_fs", &packed, false);
         let sea_pipe = pipe("sea_vs", "sea_fs", &[], false);
         let shade_pipe = pipe("shadow_vs", "", &packed, false);
         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
-        let crest_pipe = pipe("crest_vs", "crest_fs", &trail, true);
+        let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
         let plume_pipe = pipe("plume_vs", "spray_fs", &[], true);
         Self {
             post: crate::post::Post::new(gpu, size),
@@ -516,10 +618,26 @@ impl Renderer {
             msaa,
             depth,
             shadow,
+            weather,
+            compare,
+            shadow_layout: sh,
+            clouds,
             uniforms,
             instances,
             land,
+            terrain: std::cell::RefCell::new(stream::Stream::new()),
             plane,
+            medium: Geometry::upload(
+                d,
+                world::decode(include_bytes!("../assets/arc09-lod1.mesh")),
+            ),
+            proxy: Geometry::upload(
+                d,
+                world::decode(include_bytes!("../assets/arc09-lod2.mesh")),
+            ),
+            deck: Geometry::upload(d, world::decode(include_bytes!("../assets/cabin.mesh"))),
+            deck_pipe,
+            glass_pipe,
             grid,
             group,
             shadow_group,
@@ -528,6 +646,9 @@ impl Renderer {
             land_pipe,
             sea_pipe,
             shade_pipe,
+            district,
+            shadow_cell: std::cell::Cell::new(None),
+            district_pipe: pipe("district_vs", "", &packed, false),
             plume_pipe,
             crest_pipe,
             spray_pipe,
@@ -535,10 +656,27 @@ impl Renderer {
     }
     pub fn resize(&mut self, gpu: &Gpu, size: [u32; 2]) {
         self.post.resize(gpu, size);
+        (self.weather, self.shadow_group) = weather_target(
+            &gpu.device,
+            size,
+            &self.shadow_layout,
+            &self.shadow,
+            &self.compare,
+            &self.district,
+        );
         self.dim = size;
         (self.mirror, self.mirror_depth, self.mirror_group) =
             mirrored(gpu, size, &self.mirror_layout);
         (self.msaa, self.depth) = targets(gpu, size, self.samples);
+    }
+    pub fn prime(&self, gpu: &Gpu, session: &Session) {
+        let s = session.sample();
+        self.terrain
+            .borrow_mut()
+            .advance(&gpu.device, &self.land.tiles, s.p, s.v, true);
+    }
+    pub fn stats(&self) -> String {
+        self.terrain.borrow().stats()
     }
     pub fn draw(
         &self,
@@ -547,28 +685,102 @@ impl Renderer {
         output: &w::TextureView,
         session: &Session,
         settings: Settings,
+        overlay: Option<(&crate::hud::Hud, u32)>,
     ) {
         let target = &self.post.target;
         let s = session.sample();
-        let (eye, vp) = s.camera(
-            settings.camera,
-            settings.orbit,
-            self.dim[0] as f32 / self.dim[1] as f32,
-        );
+        self.terrain
+            .borrow_mut()
+            .advance(&gpu.device, &self.land.tiles, s.p, s.v, false);
+        let terrain = self.terrain.borrow();
+        let aspect = self.dim[0] as f32 / self.dim[1] as f32;
+        let cabin = settings.camera == 7;
+        let (eye, vp) = if cabin {
+            let base = sky_view::Eye::desktop(aspect);
+            let manual = Mat4::from_rotation_y(-settings.orbit)
+                * Mat4::from_rotation_x(settings.look - 0.081);
+            // A runtime pose replaces mouse rotation. Never add camera sway
+            // or advance flight for the second eye.
+            settings
+                .tracked
+                .and_then(|(lens, pose)| lens.compose(s.q, pose))
+                .unwrap_or_else(|| base.compose(s.q, manual).unwrap())
+        } else {
+            s.camera(settings.camera, settings.orbit, aspect)
+        };
+        // Frustum side planes in local coordinates. Off-axis lenses and
+        // mirrored cameras have different planes, even with a shared pose.
+        let planes = |m: Mat4| {
+            let r = m.transpose();
+            [
+                r.w_axis + r.x_axis,
+                r.w_axis - r.x_axis,
+                r.w_axis + r.y_axis,
+                r.w_axis - r.y_axis,
+            ]
+            .map(|a| a / a.truncate().length().max(1e-5))
+        };
+        let in_view = |sides: &[glam::Vec4; 4], tile: &Tile| {
+            let center = (tile.center - s.p).extend(1.);
+            sides.iter().all(|plane| plane.dot(center) >= -tile.radius)
+        };
+        let main_planes = planes(vp);
+        let f = session.cur();
         let sun = if settings.day {
             Vec3::new(0.63, 0.92, 0.42)
         } else {
             Vec3::new(-0.46, 0.162, -1.)
         }
         .normalize();
-        let light = Mat4::orthographic_rh(-12.5, 12.5, -12.5, 12.5, 0.01, 175.)
+        let light = Mat4::orthographic_rh(-18., 18., -18., 18., 0.01, 175.)
             * Mat4::look_at_rh(sun * 32., Vec3::ZERO, Vec3::Y);
+        // Quantise the light-space centre to one texel (2 m). Motion
+        // between grid crossings must not resample stationary hangars.
+        let light_basis = Mat4::look_to_rh(Vec3::ZERO, -sun, Vec3::Y);
+        let cell = (
+            (s.p.x / 192.).round() as i32,
+            (s.p.z / 192.).round() as i32,
+            settings.day,
+        );
+        let changed = self.shadow_cell.replace(Some(cell)) != Some(cell);
+        let aim = light_basis.transform_vector3(Vec3::new(
+            cell.0 as f32 * 192.,
+            35.,
+            cell.1 as f32 * 192.,
+        ));
+        let shift = light_basis.transform_vector3(s.p) - (aim * 0.5).round() * 2. - Vec3::Z * 3000.;
+        let district = Mat4::orthographic_rh(-2048., 2048., -2048., 2048., 0.01, 6000.)
+            * Mat4::from_translation(shift)
+            * light_basis;
         let direction = s.v.normalize_or_zero();
         let u = Uniforms {
+            pavement: sky_world::FIELD,
+            flight: [
+                s.p.y,
+                f.extra[7] as f32,
+                f.extra[8] as f32,
+                f.extra[9] as f32,
+            ],
+            panel: [
+                s.v.length(),
+                f.extra[10].to_degrees().rem_euclid(360.) as f32,
+                f.extra[10] as f32,
+                f.extra[0] as f32,
+            ],
+            engine: [
+                f.state[48],
+                f.state[49],
+                f.state[54] / f.state[55].max(1.),
+                f.state[17],
+            ],
+            seat: sky_view::SEAT
+                .extend(if cabin { 1. } else { 0. })
+                .to_array(),
             vp: vp.to_cols_array(),
             inv: vp.inverse().to_cols_array(),
             body: Mat4::from_quat(s.q).to_cols_array(),
             light: light.to_cols_array(),
+            district: district.to_cols_array(),
             eye: eye.extend(s.time).to_array(),
             origin: s.p.extend(0.).to_array(),
             sun: sun.extend(if settings.day { 1. } else { 0.24 }).to_array(),
@@ -609,36 +821,70 @@ impl Renderer {
             gpu.queue
                 .write_buffer(&self.instances, 0, bytemuck::cast_slice(&history[..count]));
         }
-        let end = if s.act[3] > 0.01 {
-            self.plane.len
+        let plane = if eye.length() > 37. && self.samples == 1 {
+            &self.medium
         } else {
-            self.plane.cut
+            &self.plane
+        };
+        let end = if s.act[3] > 0.01 {
+            plane.len
+        } else {
+            plane.cut
+        };
+        let proxy_end = if s.act[3] > 0.01 {
+            self.proxy.len
+        } else {
+            self.proxy.cut
         };
         let depth_ops = w::Operations {
             load: w::LoadOp::Clear(0.),
             store: w::StoreOp::Discard,
         };
+        {
+            let mut r = encoder.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("wind and extinction"),
+                color_attachments: &[Some(w::RenderPassColorAttachment {
+                    view: &self.weather,
+                    resolve_target: None,
+                    ops: w::Operations {
+                        load: w::LoadOp::Clear(w::Color::BLACK),
+                        store: w::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            r.set_bind_group(0, &self.group, &[]);
+            r.set_pipeline(&self.clouds);
+            r.draw(0..3, 0..1);
+        }
         let shadow_depth = w::Operations {
             load: w::LoadOp::Clear(1.),
             store: w::StoreOp::Store,
         };
-        {
+        for (is_scene, target, pipe) in [
+            (false, &self.shadow, &self.shade_pipe),
+            (true, &self.district, &self.district_pipe),
+        ] {
+            if is_scene && !changed {
+                continue;
+            }
             let mut p = encoder.begin_render_pass(&w::RenderPassDescriptor {
                 label: Some("sun depth"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
-                    view: &self.shadow,
+                    view: target,
                     depth_ops: Some(shadow_depth),
                     stencil_ops: None,
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            p.set_pipeline(&self.shade_pipe);
+            p.set_pipeline(pipe);
             p.set_bind_group(0, &self.group, &[]);
-            self.plane.draw(&mut p, 0..self.plane.hull);
-            if end > self.plane.cut {
-                p.draw_indexed(self.plane.cut..end, 0, 0..1);
+            if is_scene {
+                self.land.draw(&mut p, self.land.casters.clone());
+            } else {
+                self.proxy.draw(&mut p, 0..proxy_end);
             }
         }
         let reflect = Mat4::from_translation(Vec3::Y * (-2. * s.p.y))
@@ -650,7 +896,7 @@ impl Renderer {
         rev.origin[3] = 1.;
         gpu.queue
             .write_buffer(&self.mirror_buf, 0, bytemuck::bytes_of(&rev));
-        {
+        if s.p.y < 1900. {
             let mut r = encoder.begin_render_pass(&w::RenderPassDescriptor {
                 label: Some("planar reflection"),
                 color_attachments: &[Some(w::RenderPassColorAttachment {
@@ -672,12 +918,12 @@ impl Renderer {
             r.set_bind_group(0, &self.mirror_frame, &[]);
             r.set_bind_group(1, &self.shadow_group, &[]);
             r.set_pipeline(&self.reflected[0]);
-            self.plane.draw(&mut r, 0..self.plane.hull);
+            self.proxy.draw(&mut r, 0..proxy_end);
             r.set_pipeline(&self.reflected[1]);
             self.land.draw(&mut r, self.land.cut..self.land.len);
+            let reflection_planes = planes(vp * reflect);
             for t in &self.land.tiles {
-                let d = t.center - s.p - eye;
-                if d.dot(-eye.normalize_or_zero()) + t.radius * 1.6 > d.length() * 0.46 {
+                if in_view(&reflection_planes, t) {
                     r.draw_indexed(t.far.clone(), 0, 0..1);
                 }
             }
@@ -709,25 +955,29 @@ impl Renderer {
         p.set_bind_group(0, &self.group, &[]);
         p.set_bind_group(1, &self.shadow_group, &[]);
         p.set_pipeline(&self.air_pipe);
-        self.plane.draw(&mut p, 0..end);
+        if cabin {
+            p.set_pipeline(&self.deck_pipe);
+            self.deck.draw(&mut p, 0..self.deck.len)
+        } else {
+            plane.draw(&mut p, 0..end);
+        }
         p.set_pipeline(&self.land_pipe);
         self.land.draw(&mut p, self.land.cut..self.land.len);
-        let forward = -eye.normalize_or_zero();
+
+        let visible = |tile: &Tile| in_view(&main_planes, tile);
+        let fine = |tile: &Tile| {
+            (tile.center - s.p).length() < stream::DETAIL && terrain.active.contains_key(&tile.id)
+        };
         for tile in &self.land.tiles {
-            let delta = tile.center - s.p - eye;
-            let len = delta.length();
-            if delta.dot(forward) + tile.radius * 1.6 < len * 0.46 {
-                continue;
+            if visible(tile) && !fine(tile) {
+                p.draw_indexed(tile.far.clone(), 0, 0..1);
             }
-            p.draw_indexed(
-                if len < 5700. {
-                    tile.near.clone()
-                } else {
-                    tile.far.clone()
-                },
-                0,
-                0..1,
-            );
+        }
+        for tile in &self.land.tiles {
+            if visible(tile) && fine(tile) {
+                let m = &terrain.active[&tile.id];
+                m.draw(&mut p, 0..m.len);
+            }
         }
         p.set_pipeline(&self.sea_pipe);
         p.set_bind_group(2, &self.mirror_group, &[]);
@@ -738,14 +988,19 @@ impl Renderer {
         if settings.fx && count > 0 {
             p.set_pipeline(&self.crest_pipe);
             p.set_vertex_buffer(0, self.instances.slice(..));
-            p.draw(0..144, 0..count as u32);
+            p.set_vertex_buffer(1, self.instances.slice(48..));
+            p.draw(0..144, 0..count as u32 - 1);
             p.set_pipeline(&self.spray_pipe);
             p.draw(0..6 * 2 * 37, 0..count as u32);
         }
         p.set_pipeline(&self.plume_pipe);
         p.draw(0..6 * 80, 0..1);
+        if cabin {
+            p.set_pipeline(&self.glass_pipe);
+            p.draw(0..6, 0..1);
+        }
         drop(p);
-        self.post.finish(encoder, output);
+        self.post.finish(encoder, output, overlay);
     }
 }
 

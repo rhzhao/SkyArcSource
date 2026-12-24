@@ -6,5 +6,5 @@ app=./SkyArc.app/Contents/MacOS/sky-arc
 mkdir -p .local
 dir=$(mktemp -d "$PWD/.local/movie.XXXXXXXX")
 xcrun swiftc -O -module-cache-path "$PWD/.local/swift-cache" graphics/tools/Movie.swift -o "$dir/movie"
-"$app" --video - 1920 | "$dir/movie" "$dir/251-Arc07.mp4" 1920
-echo "$dir/251-Arc07.mp4"
+"$app" --video - 1920 --deck | "$dir/movie" "$dir/260-Arc07.mp4" 1920
+echo "$dir/260-Arc07.mp4"

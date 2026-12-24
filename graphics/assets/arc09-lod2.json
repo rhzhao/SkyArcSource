@@ -1,0 +1,56 @@
+[
+  {
+    "name": "Airframe",
+    "id": 0,
+    "vertices": 4483,
+    "triangles": 5300
+  },
+  {
+    "name": "Trim",
+    "id": 1,
+    "vertices": 3568,
+    "triangles": 3916
+  },
+  {
+    "name": "Canopy",
+    "id": 2,
+    "vertices": 451,
+    "triangles": 750
+  },
+  {
+    "name": "Gear_0_0",
+    "id": 3,
+    "vertices": 72,
+    "triangles": 80
+  },
+  {
+    "name": "Gear_0_1",
+    "id": 4,
+    "vertices": 601,
+    "triangles": 994
+  },
+  {
+    "name": "Gear_1_0",
+    "id": 5,
+    "vertices": 99,
+    "triangles": 90
+  },
+  {
+    "name": "Gear_1_1",
+    "id": 6,
+    "vertices": 556,
+    "triangles": 904
+  },
+  {
+    "name": "Gear_2_0",
+    "id": 7,
+    "vertices": 103,
+    "triangles": 90
+  },
+  {
+    "name": "Gear_2_1",
+    "id": 8,
+    "vertices": 534,
+    "triangles": 860
+  }
+]

@@ -57,6 +57,7 @@ pub struct Correction {
     pub q: Quat,
     pub velocity: Vec3,
     pub extra_g: f64,
+    pub side_g: f64,
 }
 impl Turn {
     /// Apply the same small rotation to attitude and solved velocity. Leave
@@ -119,6 +120,7 @@ impl Turn {
             q,
             velocity: rotate(q, body),
             extra_g,
+            side_g: 2. * b * (a * body[1] - b * body[0] + c * body[2]) / (9.80665 * DT),
         })
     }
 }

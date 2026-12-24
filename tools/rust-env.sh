@@ -1,4 +1,7 @@
 #!/bin/sh
+if [ "$(uname -s)" = Darwin ]; then
+    export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+fi
 # Sourced from the project root. A normal Rust installation is preferred.
 if ! command -v cargo >/dev/null 2>&1 && [ -r .local/rust-home ]; then
     home=$(cat .local/rust-home)

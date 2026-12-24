@@ -2,7 +2,9 @@
 set -eu
 cd "$(dirname "$0")"
 . ./tools/rust-env.sh
-cargo build --release --locked --manifest-path graphics/Cargo.toml
+cargo build --release --locked -p sky-arc -p sky-replay
+mkdir -p bin
+cp "$CARGO_TARGET_DIR/release/sky-replay" bin/sky-replay-macos-arm64
 plutil -lint graphics/Info.plist
 # A file provider can immediately add a FinderInfo attribute to .app folders.
 # Construct and strictly validate in the platform's build scratch directory.

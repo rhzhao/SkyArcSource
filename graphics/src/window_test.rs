@@ -8,7 +8,7 @@ use std::{fmt::Write, fs, path::PathBuf, time::Instant};
 pub struct WindowTest {
     root: PathBuf,
     raw: Vec<Frame>,
-    rows: Vec<(u32, u64)>,
+    rows: Vec<(u32, u64, [u64; 5])>,
     prev: Option<Instant>,
 }
 impl WindowTest {
@@ -22,16 +22,38 @@ impl WindowTest {
             prev: None,
         }
     }
-    pub fn submitted(&mut self, s: &Session, dim: [u32; 2], adapter: &str) -> bool {
+    pub fn streaming(&self, stats: &str) {
+        println!("{stats}");
+        fs::write(self.root.join("live-stream.txt"), format!("{stats}\n")).unwrap();
+    }
+    pub fn submitted(
+        &mut self,
+        s: &Session,
+        dim: [u32; 2],
+        adapter: &str,
+        times: [Instant; 4],
+    ) -> bool {
+        if self.rows.last().is_some_and(|r| r.0 == 3600) {
+            return true;
+        }
         let now = Instant::now();
         let interval = self.prev.map_or(0, |t| (now - t).as_nanos() as u64);
+        let [request, acquired, received, submitted] = times;
+        let phases = [
+            request - self.prev.unwrap_or(request),
+            acquired - request,
+            received - acquired,
+            submitted - received,
+            now - submitted,
+        ]
+        .map(|t| t.as_nanos() as u64);
         self.prev = Some(now);
         let tick = s.cur().tick;
         let steps = tick as usize - self.raw.len();
         assert!(steps <= s.frames.len());
         self.raw
             .extend(s.frames.range(s.frames.len() - steps..).copied());
-        self.rows.push((tick, interval));
+        self.rows.push((tick, interval, phases));
         if !s.finished() {
             return false;
         }
@@ -49,9 +71,16 @@ impl WindowTest {
             max_ns: 0,
         };
         fs::write(self.root.join("00-skimming.bin"), trace.encode()).unwrap();
-        let mut csv = String::from("present,tick,interval_ns\n");
-        for (i, (tick, ns)) in self.rows.iter().enumerate() {
-            writeln!(csv, "{},{tick},{ns}", i + 1).unwrap();
+        let mut csv = String::from(
+            "present,tick,interval_ns,event_ns,drawable_ns,wake_ns,encode_submit_ns,present_ns\n",
+        );
+        for (i, (tick, ns, [event, drawable, wake, cpu, present])) in self.rows.iter().enumerate() {
+            writeln!(
+                csv,
+                "{},{tick},{ns},{event},{drawable},{wake},{cpu},{present}",
+                i + 1
+            )
+            .unwrap();
         }
         fs::write(self.root.join("present.csv"), csv).unwrap();
         let mut intervals: Vec<_> = self.rows[1..].iter().map(|v| v.1).collect();

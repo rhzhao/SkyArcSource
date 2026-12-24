@@ -22,6 +22,12 @@ static void contact(float x, float z, void *ctx, float *height, simd_float3 *nor
     const SkyAero *p=ctx;
     *height=p->query?p->query(x,z):p->ground_y;
     *normal=simd_make_float3(0,1,0);
+    if (!isfinite(*height)) { *height = p->ground_y; return; }
+    if(p->query && p->model.skyProfile && p->model.body.positionWorld.y-*height<12.f){
+        float dx=p->query(x-.6f,z)-p->query(x+.6f,z);
+        float dz=p->query(x,z-.6f)-p->query(x,z+.6f);
+        if(isfinite(dx)&&isfinite(dz))*normal=simd_normalize(simd_make_float3(dx,1.2f,dz));
+    }
 }
 SkyAero *sky_create(const SkyLaunch *s, SkyHeight query) {
     SkyAero *p=calloc(1,sizeof(*p));
@@ -97,6 +103,12 @@ void sky_snapshot(const SkyAero *p, float state[SKY_CHANNELS]) {
         state[70+i]=b->centerOfMassBody[i];
         state[73+i]=b->inertiaBody[i];
     }
+}
+void sky_profile(SkyAero *p,uint32_t profile) {
+    if(profile>2 || profile==p->model.skyProfile)return;
+    p->model.skyProfile=profile;
+    for(unsigned i=0;i<3;++i)p->model.gears[i].progressiveContact=profile!=0;
+    p->model.gears[0].localMountPos.y=profile ? -.47f : -.65f;
 }
 void sky_step(SkyAero *p,const SkyControls *in) {
     const AeroControlInputs controls={in->pitch,in->roll,in->yaw,in->throttle,in->air_brake,in->wheel_brake,in->gear!=0};
