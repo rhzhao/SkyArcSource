@@ -4,7 +4,6 @@ mod benchmark;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
 mod crowns;
-mod ceilings;
 mod flight_rays;
 mod stream;
 mod surf;
@@ -428,6 +427,8 @@ struct Geometry {
     len: u32,
     cut: u32,
     glass_start: u32,
+    /// What a streamed tile was charged on admission, returned on eviction.
+    charge: u64,
     casters: Range<u32>,
 
     tiles: Vec<Tile>,
@@ -452,7 +453,8 @@ impl Geometry {
             array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX)
         };
         let stems = crowns::stems(&m);
-        let small = m.vertices.len() <= 65536;
+        // Index 65535 is Metal's 16-bit restart marker.
+        let small = m.vertices.len() < 65536;
         drop(m.vertices);
         let (i, index_format) = if small {
             (
@@ -475,6 +477,7 @@ impl Geometry {
             len: m.indices.len() as u32,
             cut: m.cut,
             glass_start: m.glass_start,
+            charge: 0,
             casters: m.casters,
 
             tiles: m.tiles,
@@ -904,7 +907,12 @@ impl Renderer {
         places.insert(0, base);
         let (indices, patches) = world::water::grid();
         let grid = array(d, "water rings", &indices, w::BufferUsages::INDEX);
-        let height = ceilings::height_map(gpu, heights);
+        let height = bytes_map(
+            gpu,
+            world::NODES as u32,
+            w::TextureFormat::R32Float,
+            bytemuck::cast_slice(heights),
+        );
         let seed = crate::vapour::seed();
         let letters = crate::hud::instrument_font(gpu);
         let grove = bytes_map(
@@ -1566,7 +1574,7 @@ impl Renderer {
         let main_planes = planes(vp);
         // The normal non-RT fallback draws a second scene out to 1.9 km.
         // Economy uses the analytic water shading without a mirror pass.
-        let mirror_mix = if real239::CHOICE.get() & 4 !=0 {0.}else{quality.mirror(settings.time_of_day, s.p.y + eye.y)};
+        let mirror_mix = quality.mirror(settings.time_of_day, s.p.y + eye.y);
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
         let mirror_mix = if std::env::args().any(|a| a == "--profile-simulator")
             && std::env::args().any(|a| a == "--skip-mirror")
@@ -1673,7 +1681,7 @@ impl Renderer {
             district: district.to_cols_array(),
             eye: eye.extend(s.time).to_array(),
             origin: s.p.extend(0.).to_array(),
-            canopy_origin: [crown_origin.x, crown_origin.y, u8::from(map) as f32, look.bits() as f32+(real239::CHOICE.get()*1024) as f32],
+            canopy_origin: [crown_origin.x, crown_origin.y, u8::from(map) as f32, look.bits() as f32],
             sun: sun.extend(look.intensity).to_array(),
             controls: s.act,
             flap: [s.flap[0], s.flap[1], s.wheel[0], u8::from(quad) as f32],
@@ -1885,7 +1893,6 @@ impl Renderer {
                 if proxy_end > 0 { proxy.draw(&mut r, 0..proxy_end); }
             }
             for page in &self.places {
-                if real239::CHOICE.get() & 1 !=0{continue}
                 page.bind(&mut r);
                 self.city[page.facade as usize].mirror.draw(
                     &mut r, &page.scenery, &page.above_water.scenery,
@@ -1961,7 +1968,6 @@ impl Renderer {
         // distant glazing and trim on the first settled frame (also for picking).
         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
         for page in &self.places {
-            if real239::CHOICE.get() & 2 !=0{continue}
             p.set_pipeline(&self.city[page.facade as usize].main);
             page.bind(&mut p);
             runs(
