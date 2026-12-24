@@ -34,7 +34,7 @@ impl City {
             for (i, value) in [sun, bits, u8::from(reflected) as f32].iter().enumerate() {
                 values.set_constant_value_at_index((value as *const f32).cast(),MTLDataType::Float,i as _);
             }
-            specialized(d,&libs.base,&libs.fragment,vs,fs,values)
+            specialized(d,&libs.base,if reflected{&libs.fragment}else{&libs.main},vs,fs,values)
         };
         Ok(Self {
             sun,bits,
@@ -55,12 +55,15 @@ impl City {
 pub(super) struct Libraries {
     base: Library,
     fragment: Library,
+    main: Library,
 }
 impl Libraries {
     pub fn new(d:&DeviceRef)->Result<Self,String>{
         let options=CompileOptions::new();
         let base=d.new_library_with_source(include_str!(concat!(env!("OUT_DIR"),"/hardware.metal")),&options)?;
         let fragment=d.new_library_with_source(include_str!(concat!(env!("OUT_DIR"),"/city.metal")),&options)?;
-        Ok(Self{base,fragment})
+        let source=include_str!(concat!(env!("OUT_DIR"),"/city.metal")).replace(" = skyReflected;", " = g.origin.w;");
+        let main=d.new_library_with_source(&source,&options)?;
+        Ok(Self{base,fragment,main})
     }
 }

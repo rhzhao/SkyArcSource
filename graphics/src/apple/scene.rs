@@ -355,7 +355,7 @@ impl Scene {
         let flags=std::env::args().collect::<Vec<_>>();
         let option=|name:&str| flags.windows(2).find(|w| w[0]==name).map_or("",|w|w[1].as_str());
         let mut cache:[Option<super::urban::City>;4]=Default::default();
-        if option("--isolate").bytes().chain(option("--flight-arm").bytes()).any(|x|b"FGSM".contains(&x)){
+        if option("--isolate").bytes().chain(option("--flight-arm").bytes()).any(|x|b"FGSML".contains(&x)){
             let lib=super::urban::Libraries::new(d)?;
             for period in 0..4{
                 if !option("--shots").is_empty() && !option("--shots").split(',').filter_map(|n| n.parse::<usize>().ok()).any(|n|n>0&&(n-1)/14==period){continue}
@@ -561,10 +561,10 @@ impl Scene {
         let mut u = frame::make(v.vp, eye, &s, session, t.size, time, quality, v.camera);
         u.page = [7.3, 0., 0., 1.];
         let city=self.specialized[v.period as usize].as_ref().filter(|p|hardware.is_some() && !map && p.matches(&u));
-        if b"FGSM".contains(&self.urban_arm) {assert!(city.is_some())}
+        if b"FGSML".contains(&self.urban_arm) {assert!(city.is_some())}
         let main=city.filter(|_|b"FGS".contains(&self.urban_arm));
-        let mirror=city.filter(|_|b"FGM".contains(&self.urban_arm));
-        let restrict=b"BG".contains(&self.urban_arm) && !map;
+        let mirror=city.filter(|_|b"FGML".contains(&self.urban_arm));
+        let restrict=false;
         if self.mist_test == MistTest::Clear {
             u.aero[0] = 0.;
             u.pulse = [0.; 4];
@@ -681,7 +681,16 @@ impl Scene {
                     key.mark(tile.id);
                 }
             }
-            if self.urban_arm==b'L' || self.leaves.as_ref() != Some(&key) {
+            if b"BGL".contains(&self.urban_arm) && !map {
+                if let Some(old)=&self.leaves {
+                    if key.time==old.time && key.tiles==old.tiles && key.center[2..]==old.center[2..]
+                      && (0..2).all(|i|(key.center[i]-old.center[i]).abs()<=48.) {
+                        key.center=old.center;
+                        u.leaf_center=old.center;
+                    }
+                }
+            }
+            if self.leaves.as_ref() != Some(&key) {
                 let e = pass(cmd, "Foliage sunlight", None, Some(&self.foliage));
                 e.set_depth_stencil_state(&self.shade);
                 send(e, &u);
