@@ -102,6 +102,8 @@ impl TraceBuilder {
 }
 
 pub(super) struct Trace {
+    // 07/M2: DIR/POOL pair built from this AS input, same generation.
+    s07: super::solar219::Slot,
     pub(super) gp219_stamp: Option<Box<serde_json::Value>>,
     rays: Rays,
     terrain: Rays,
@@ -222,6 +224,42 @@ impl Trace {
             "relief5":self.terrain.triangles(),"vehicle6":plane.rays.triangles(),
             "paint7":plane.paint.length(),"vehicle_input":plane.gp219_input
         }))
+    }
+    /// 07/M2: freeze this command buffer's selection once, before any pass.
+    pub(super) fn s07_begin(&self, sun: &[f32; 4], optics: f32, period: u32, cmd: &metal::CommandBufferRef) {
+        self.s07.begin(sun, optics, period, cmd);
+    }
+    /// 07/M2 slots 8/9/10: the frozen selection, bound with the AS by every pass.
+    pub(super) fn bind_s07(&self, enc: &RenderCommandEncoderRef) {
+        self.s07.bind(enc);
+    }
+    /// 07/M2: the command buffer will never be committed (no drawable).
+    pub(super) fn s07_abandon(&self, cmd: &metal::CommandBufferRef) {
+        self.s07.abandon(cmd);
+    }
+    /// 07/M2 R11: false = C02 NoCommit for this command buffer.
+    pub(super) fn s07_committable(&self, cmd: &metal::CommandBufferRef) -> bool {
+        self.s07.committable(cmd)
+    }
+    /// 07/M2: retire finished frames (every Renderer::poll, also while idle).
+    pub(super) fn s07_poll(&self) {
+        self.s07.poll();
+    }
+    /// 07/M2: background, map switch, device / resource / GPU error (S6 cancel).
+    pub(super) fn s07_cancel(&self, why: &str) {
+        self.s07.cancel(why);
+    }
+    /// 07/M2: inter-frame edit, new scene number confirmed (S6 invalidate_before).
+    #[allow(dead_code)]
+    pub(super) fn s07_invalidate_before(&self, snapshot: u32) {
+        self.s07.invalidate_before(snapshot);
+    }
+    /// 07/M2: foreground again; optional host re-activation (default off).
+    pub(super) fn s07_resume(&self) {
+        self.s07.resume();
+    }
+    pub(super) fn s07_mask(&self) -> u32 {
+        self.s07.mask()
     }
     pub fn triangles(&self) -> usize {
         self.rays.triangles() + self.terrain.triangles()
@@ -539,7 +577,6 @@ impl TraceBuilder {
             ));
         }
         let levels = self.classes.each_ref().map(Store::len);
-        super::dyn219::blas(&self.classes.each_ref().map(|c| (&c.points[..], &c.surfaces[..])), &self.terrain, &self.indices); // DYN219 (C03 R4dynB, diagnostic only)
         if total == 0 {
             return Err("trace: no static triangles".into());
         }
@@ -566,6 +603,9 @@ impl TraceBuilder {
                 .each_mut()
                 .map(|v| std::mem::take(&mut v.points)),
         )?;
+        // 07/M2: same immutable points and primitive order as the city AS, read
+        // before any GPU user. Any failure leaves no pair and the original RT.
+        let s07 = super::solar219::Slot::build(d, &points, total);
         let rays = Rays::build_buffer(d, q, gate, points, total)?;
         let surfaces = concatenate(d, total, self.classes.map(|v| v.surfaces))?;
         let terrain = if self.cap >= 7_500_000 {
@@ -596,6 +636,7 @@ impl TraceBuilder {
             Box::new(stamp)
         });
         Ok(Trace {
+            s07,
             gp219_stamp,
             rays,
             terrain,

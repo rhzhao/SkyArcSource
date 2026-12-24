@@ -106,39 +106,6 @@ fn flush(batch: &mut Mesh, emit: &mut dyn FnMut(Mesh)) {
     emit(page);
 }
 
-// DYN219 (C05 R4dyn, diagnostic only): the same vertex code as append_city, for a
-// revised record. Kept byte-for-byte equivalent to the loop body below.
-fn push_dyn219(m: &mut Mesh, f: &super::dyn219::Face) {
-    let n = f.n as usize;
-    let points = &f.q[..n];
-    let ribbon = (24..=27).contains(&f.k);
-    let [s, t, w] = f.ribbon;
-    let [r, g, b] = f.rgb.map(|c| (c as f32 / 255.).powi(2));
-    let part = [3.5, 3.51, 3.52, 3.53][f.detail as usize];
-    let i = m.vertices.len() as u32;
-    let mut normal = [0.6, -0.8, 0.];
-    if (54..=60).contains(&f.k) {
-        let a = Vec3::from(points[0]);
-        let ab = Vec3::from(points[1]) - a;
-        let ac = Vec3::from(points[2]) - a;
-        if let Some(unit) = ab.cross(ac).try_normalize() {
-            normal = unit.to_array();
-        }
-    }
-    for (j, &p) in points.iter().enumerate() {
-        let paint = if ribbon {
-            [[s, s, t, t][j], [-0.5, 0.5, 0.5, -0.5][j] * w, w, f.k as f32]
-        } else {
-            [r, g, b, f.k as f32]
-        };
-        m.vertices.push(Vertex { p, n: normal, paint, part });
-    }
-    m.indices.extend([i, i + 1, i + 2]);
-    if n == 4 {
-        m.indices.extend([i, i + 2, i + 3]);
-    }
-}
-
 fn append_city(
     scene: &mut Mesh,
     instance: bool,
@@ -152,9 +119,7 @@ fn append_city(
     let mut counts = (0, 0);
     #[cfg(test)]
     let clay = std::env::var_os("ATLAS_CLAY").is_some();
-    // DYN219 (C05 R4dyn, diagnostic only): checked once per packet.
-    let dyn219 = super::dyn219::active();
-    for record in 0..faces {
+    for _ in 0..faces {
         let m = if let Some(push) = emit.as_deref_mut() {
             if batch.vertices.len() >= 1_000_000 {
                 flush(&mut batch, push);
@@ -182,19 +147,6 @@ fn append_city(
         } else {
             [0.; 3]
         };
-        if dyn219 {
-            let mut fq = [[0f32; 3]; 4];
-            fq[..n as usize].copy_from_slice(points);
-            let face = super::dyn219::Face { n, detail, k, rgb: [r, g, b], q: fq, ribbon: [s, t, w] };
-            let mut out = Vec::new();
-            if super::dyn219::with(|d| d.face(record, face, &mut out)).is_none() {
-                out.push(face);
-            }
-            for f in &out {
-                push_dyn219(m, f);
-            }
-            continue;
-        }
         let [r, g, b] = [r, g, b].map(|c| (c as f32 / 255.).powi(2));
         let part = [3.5, 3.51, 3.52, 3.53][detail as usize];
         let i = m.vertices.len() as u32;
@@ -228,30 +180,14 @@ fn append_city(
         }
     }
     assert_eq!(counts, (nv, ni));
-    if dyn219 {
-        let mut out = Vec::new();
-        super::dyn219::with(|d| d.end_packet(&mut out));
-        let m = if emit.is_some() { &mut batch } else { &mut *scene };
-        for f in &out {
-            push_dyn219(m, f);
-        }
-    }
     if let Some(push) = emit {
         flush(&mut batch, push);
     }
     let m = scene;
-    let mut shells: Vec<[f32; 12]> = city.slab();
-    let lamps: Vec<[f32; 4]> = city.slab();
-    if dyn219 {
-        super::dyn219::with(|d| {
-            if let Some(p) = d.packet() {
-                d.shells(p, &mut shells);
-                d.lamps(p, &lamps);
-            }
-        });
-    }
-    m.shells.extend(shells.into_iter().map(reflection::import));
-    m.lamps.extend(lamps.into_iter().map(glam::Vec4::from_array));
+    m.shells
+        .extend(city.slab().into_iter().map(reflection::import));
+    m.lamps
+        .extend(city.slab().into_iter().map(glam::Vec4::from_array));
     for [x, y, z, h, r, tone, kind, angle, variant] in city.slab::<[f32; 9]>() {
         tree(
             m,
@@ -589,19 +525,7 @@ pub(crate) fn districts(m: &mut Mesh, mut emit: impl FnMut(Mesh)) {
         district!("atlas150", "07"),
         district!("atlas154", "08"),
     ];
-    // DYN219 (C05 R4dyn, diagnostic only): decide before any packet is decoded.
-    if super::dyn219::active() {
-        let existing: Vec<[f32; 12]> = m
-            .shells
-            .iter()
-            .map(|s| [s.center.x, s.center.y, s.center.z, s.extent.x, s.extent.y, s.extent.z, s.axis.x, s.axis.y, 0., 0., 0., 0.])
-            .collect();
-        let six: Vec<[f32; 4]> = layers[5].1.chunks_exact(16).map(bytemuck::pod_read_unaligned::<[f32; 4]>).collect();
-        let terrain = super::dyn219::Terrain { ground: sky_world::ground, water: sky_world::water };
-        super::dyn219::with(|d| d.prescan(&mut ZlibDecoder::new(layers[5].0), &six, &existing, terrain));
-    }
-    for (index, (bytes, lights)) in layers.into_iter().enumerate() {
-        super::dyn219::with(|d| d.begin_packet(index as u8));
+    for (bytes, lights) in layers {
         append_city(m, true, bytes, Some(&mut emit));
         for light in lights.chunks_exact(16) {
             m.lights.push(bytemuck::pod_read_unaligned(light));

@@ -389,6 +389,13 @@ impl Renderer {
         self.gate.set_active(active);
         if !active {
             self.drain();
+            if let Some(scene) = &self.scene {
+                scene.s07_cancel("background");
+                scene.s07_poll();
+            }
+        } else if let Some(scene) = &self.scene {
+            // 07/M2 R5: optional host re-activation (no-op unless enabled).
+            scene.s07_resume();
         }
     }
     pub fn drain(&mut self) {
@@ -398,6 +405,9 @@ impl Renderer {
     }
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+        if let Some(scene) = &self.scene {
+            scene.s07_poll();
+        }
         while let Some(c) = self.submitted.front() {
             match c.status() {
                 MTLCommandBufferStatus::Error => {
@@ -415,6 +425,7 @@ impl Renderer {
                         self.disable_rt = true;
                     }
                     if let Some(scene) = &mut self.scene {
+                        scene.s07_cancel("gpu error");
                         scene.invalidate_shadows();
                     }
                     self.surface = None;
@@ -592,7 +603,15 @@ impl Renderer {
         // Hold a scarce drawable only for scaling and presentation. If
         // acquisition fails, the encoded shadow update was never submitted.
         let acquire = std::time::Instant::now();
-        let Some(drawable) = self.layer.next_drawable() else {
+        // 07/M2 R13: C02 NoCommit or no drawable -> never committed.
+        let s07_commit = self.scene.as_ref().map_or(true, |scene| scene.s07_committable(cmd));
+        let drawable = if s07_commit { self.layer.next_drawable() } else { None };
+        if drawable.is_none() {
+            if let Some(scene) = &self.scene {
+                scene.s07_abandon(cmd);
+            }
+        }
+        let Some(drawable) = drawable else {
             if map_start.is_some() { map_cut219::event(map_cut219::Event::Skip{reason:"drawable"}); }
             if let Some(scene) = &mut self.scene {
                 scene.cancel_uploads(cmd);

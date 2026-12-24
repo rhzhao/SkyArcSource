@@ -168,7 +168,8 @@ impl Programs {
     pub fn new(d: &DeviceRef, rt: bool) -> Result<Self, String> {
         use super::lab218::Lib;
         if rt {
-            Self::library(d, true, Lib::Hardware, include_str!(concat!(env!("OUT_DIR"), "/hardware.metal")))
+            Self::library_s07(d, true, Lib::Hardware, super::solar219::Lib::Hardware,
+                include_str!(concat!(env!("OUT_DIR"), "/hardware.metal")), include_str!("solar219/S07/hardware.metal"), include_str!("solar219/S07S/hardware.metal"))
         } else {
             Self::library(d, false, Lib::Raster, include_str!(concat!(env!("OUT_DIR"), "/apple.metal")))
         }
@@ -210,6 +211,37 @@ impl Programs {
         Self::picked(lib, a, |src| Self::compile(d, rt, src))
     }
 
+    /// 07/M2 bridge (C03 R3): dev-only overlay on arm A. solar219 returns the
+    /// A source unless a 07 pair is resident; then the 07 variant compiles
+    /// directly and any failure falls back to C03's normal path.
+    fn library_s07(d: &DeviceRef, rt: bool, lib: super::lab218::Lib, s07: super::solar219::Lib,
+                   a: &'static str, variant: &'static str, split: &'static str) -> Result<Self, String> {
+        let src = super::solar219::pick(s07, variant, split, a);
+        if src == a || super::lab218::arm() != super::lab218::Arm::A {
+            return Self::library(d, rt, lib, a);
+        }
+        use super::solar219::{m2::proof_mode,pin223::identify};
+        let kind = if proof_mode().0 {"S07P"} else if src==split {"S07S"} else {"S07"};
+        let (sha,code) = identify(lib as u8,kind);
+        if sha.is_empty() || (kind!="S07P" && code!=src) || (kind=="S07P" && identify(lib as u8,"S07").1!=src) {
+            return Err("unregistered solar library".into());
+        }
+        match Self::compile(d, rt, code) {
+            Ok(p) => {
+                if !super::lab218::freeze(lib,super::lab218::Pick{src:code,origin:kind,sha,note:""}) {
+                    super::solar219::compile_failed(s07,"conflicting generation");
+                    return Self::library(d, rt, lib, a);
+                }
+                eprintln!("S07Library lib={lib:?} origin={kind} sha={sha} negative={}",proof_mode().1);
+                Ok(p)
+            },
+            Err(e) => {
+                super::solar219::compile_failed(s07, &e);
+                Self::library(d, rt, lib, a)
+            }
+        }
+    }
+
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn experiment(d: &DeviceRef, src: &str) -> Result<Self, String> {
         assert_eq!(src.matches("tracer.intersect(").count(), 5);
@@ -217,11 +249,13 @@ impl Programs {
     }
 
     pub(super) fn clear_dusk(d: &DeviceRef) -> Result<Self, String> {
-        Self::library(d, true, super::lab218::Lib::ClearDusk, include_str!(concat!(env!("OUT_DIR"), "/clear_dusk.metal")))
+        Self::library_s07(d, true, super::lab218::Lib::ClearDusk, super::solar219::Lib::ClearDusk,
+            include_str!(concat!(env!("OUT_DIR"), "/clear_dusk.metal")), include_str!("solar219/S07/clear_dusk.metal"), include_str!("solar219/S07S/clear_dusk.metal"))
     }
 
     pub(super) fn daylight(d: &DeviceRef) -> Result<Self, String> {
-        Self::library(d, true, super::lab218::Lib::Daylight, include_str!(concat!(env!("OUT_DIR"), "/daylight.metal")))
+        Self::library_s07(d, true, super::lab218::Lib::Daylight, super::solar219::Lib::Daylight,
+            include_str!(concat!(env!("OUT_DIR"), "/daylight.metal")), include_str!("solar219/S07/daylight.metal"), include_str!("solar219/S07S/daylight.metal"))
     }
 
     #[cfg(any(target_os = "ios", test))]

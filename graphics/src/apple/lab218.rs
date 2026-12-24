@@ -277,6 +277,9 @@ fn a_pick(lib: Lib, a: &'static str, note: &'static str) -> Pick {
 /// `Programs`) stays on the first snapshot.
 pub(super) fn pick(lib: Lib, a: &'static str) -> Pick {
     if let Some(p) = FROZEN[lib as usize].get() {
+        // A different scene did not earn a binding. Do not reuse a solar
+        // library through the ordinary A loader. The stale run is invalid.
+        if p.origin.starts_with("S07") {return a_pick(lib,a,"missing");}
         return *p;
     }
     let Some(dir) = arm().library_dir() else { return a_pick(lib, a, "") };
@@ -328,7 +331,9 @@ pub(super) fn actual_for(id: u8) -> &'static str {
 pub(super) fn partial() -> &'static str {
     let want = arm().library_dir().unwrap_or("A");
     let off: Vec<&Pick> = FROZEN[1..].iter().filter_map(OnceLock::get).filter(|p| p.origin != want).collect();
-    if off.iter().any(|p| p.note == "compile") {
+    if !off.is_empty() && off.iter().all(|p|p.origin.starts_with("S07")) {
+        "solar"
+    } else if off.iter().any(|p| p.note == "compile") {
         "compile"
     } else if off.is_empty() {
         ""
@@ -374,6 +379,9 @@ pub(super) fn actual() -> String {
     let a = arm();
     let want = a.library_dir().unwrap_or("A");
     let loaded: Vec<&Pick> = FROZEN[1..].iter().filter_map(OnceLock::get).collect();
+    if let Some(p)=loaded.iter().find(|p|p.origin.starts_with("S07")) {
+        return p.origin.into();
+    }
     if want != "A" && loaded.iter().all(|p| p.origin == "A") {
         return "A".into();
     }

@@ -23,8 +23,6 @@ pub(crate) use district::beacon_data;
 pub(crate) use district::downtown;
 #[cfg(not(feature = "survey143"))]
 pub(crate) mod kovik;
-// DYN219 (C05 R4dyn, diagnostic only): --dynamic219 source revision of K06-340.
-pub(crate) mod dyn219;
 #[cfg(not(feature = "survey143"))]
 pub(crate) use kovik::beacon_data;
 
