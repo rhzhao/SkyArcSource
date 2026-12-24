@@ -8,7 +8,7 @@
   @_silgen_name("atlas_open")
   private func openMap(
     _ layer: UnsafeMutableRawPointer, _ w: UInt32, _ h: UInt32, _ report: UnsafePointer<CChar>
-  ) -> OpaquePointer
+  ) -> OpaquePointer?
   @_silgen_name("atlas_close")
   private func closeMap(_ ptr: OpaquePointer)
   @_silgen_name("atlas_floor")
@@ -23,7 +23,9 @@
     _ x: Float, _ y: Float, _ z: Float, _ yaw: Float, _ pitch: Float,
     _ fov: Float, _ time: Float, _ economy: UInt8, _ samples: UnsafeMutablePointer<Float>?,
     _ count: UInt32,
-    _ fx: UnsafeMutablePointer<ArcFXFrame>?
+    _ fx: UnsafeMutablePointer<ArcFXFrame>?,
+    _ isActive: @convention(c) (UnsafeMutableRawPointer?) -> Bool,
+    _ context: UnsafeMutableRawPointer?
   ) -> Int32
 
   private let periodsOfDay = ["白天", "黄昏", "落日", "夜间"]
@@ -118,24 +120,58 @@
   private struct Selection: Equatable {
     var period: Int
   }
+  // A new lease for each foreground visit. Rust borrows it only during renderMap.
+  // A job that began before backgrounding cannot become valid again on resume.
+  private final class MapLease {
+    private let lock = NSLock()
+    private var valid = true
+    var active: Bool { lock.lock(); defer { lock.unlock() }; return valid }
+    func revoke() { lock.lock(); valid = false; lock.unlock() }
+  }
+
   private final class Engine {
     var ptr: OpaquePointer?
     let layer = CAMetalLayer()
     let queue = DispatchQueue(label: "skyarc.atlas", qos: .userInitiated)
     private var fx: FlightFX?
     private var attempted: [CGSize] = []
+    private var retryAfter = 0.0
+    private var retryCount = 0
     init() { layer.device = MTLCreateSystemDefaultDevice() }
 
-    func pendingTerrain(_ eye: Camera, pump: Bool) -> Bool {
-      guard let ptr else { return false }
-      return mapPending(ptr, pump ? 1 : 0, Float(eye.x), Float(eye.y), Float(eye.z)) != 0
+    // Serial render queue only. A failed world is never used for picking or drawing again.
+    func reset() {
+      fx = nil
+      attempted = []
+      retryAfter = 0
+      retryCount = 0
+      if let ptr { closeMap(ptr); self.ptr = nil }
+    }
+    private func deferFX() {
+      fx = nil
+      retryCount = min(5, retryCount + 1)
+      retryAfter = CACurrentMediaTime() + 0.15 * Double(1 << (retryCount - 1))
+    }
+    func resumeFX() {
+      if retryAfter > 0 || fx?.failed == true {
+        attempted = []
+        fx = nil
+        retryAfter = 0
+        retryCount = 0
+      }
+    }
+
+    func pendingTerrain(_ eye: Camera, pump: Bool) -> UInt8 {
+      guard let ptr else { return 255 }
+      return mapPending(ptr, pump ? 1 : 0, Float(eye.x), Float(eye.y), Float(eye.z))
     }
     // Only accessed from the serial render queue. Retry unsupported plans only
     // after a quality or size change. Both paths use identical depth coordinates.
     func render(
       _ choice: Selection, _ economy: Bool, _ eye: Camera, _ time: Float, _ preview: Bool,
-      _ input: CGSize, _ output: CGSize, _ samples: inout [Float]
+      _ input: CGSize, _ output: CGSize, _ samples: inout [Float], _ lease: MapLease
     ) -> Int32 {
+      guard lease.active else { return -5 }
       let w = UInt32(input.width)
       let h = UInt32(input.height)
       if ptr == nil {
@@ -147,7 +183,10 @@
       let plan =
         !economy && output.width > input.width && output.height > input.height
         ? [input, output] : []
-      if attempted != plan {
+      if fx?.failed == true { deferFX() }
+      if attempted != plan || (retryAfter > 0 && CACurrentMediaTime() >= retryAfter) {
+        if attempted != plan { retryCount = 0 }
+        retryAfter = 0
         attempted = plan
         fx = nil
         if !plan.isEmpty, let device = layer.device {
@@ -155,23 +194,30 @@
           MapTrace.shared.event(fx == nil ? "fxUnsupported" : "fxReady")
         }
       }
-      if fx?.failed == true { fx = nil }
       var handles = ArcFXFrame()
       let code = samples.withUnsafeMutableBufferPointer { buffer in
         withUnsafeMutablePointer(to: &handles) { result in
-          renderMap(
+          withExtendedLifetime(lease) {
+            renderMap(
             ptr, w, h, UInt8(choice.period), Float(eye.x), Float(eye.y), Float(eye.z),
             Float(eye.heading), Float(eye.tilt), Float(eye.fov), time, (economy ? 1 : 0) | (preview ? 2 : 0),
-            buffer.baseAddress, UInt32(buffer.count / 3), fx == nil ? nil : result)
+            buffer.baseAddress, UInt32(buffer.count / 3), fx == nil ? nil : result,
+            { raw in
+              guard let raw else { return false }
+              return Unmanaged<MapLease>.fromOpaque(raw).takeUnretainedValue().active
+            }, Unmanaged.passUnretained(lease).toOpaque())
+          }
         }
       }
+      guard lease.active else { return -5 }
       if let fx, code == 1 {
         if layer.drawableSize != output { layer.drawableSize = output }
         if !fx.submit(handles, layer) {
           MapTrace.shared.event("fxSubmitFailed")
-          self.fx = nil
+          deferFX()
           return -3
         }
+        retryCount = 0
       }
       return code
     }
@@ -181,6 +227,24 @@
   private final class MapHost: ObservableObject {
     let engine = Engine()
     @Published var displayed: Selection?
+    @Published private(set) var failure: String?
+    private var lease = MapLease()
+    private var transientFailures = 0
+    deinit { lease.revoke(); clock?.invalidate() }
+    private func fail() {
+      stop()
+      presented = nil
+      remaining = false
+      failure = "地图渲染已中断，已保存的标注仍在。"
+      MapTrace.shared.event("mapFailed")
+      engine.queue.async { [engine] in engine.reset() }
+    }
+    func retry() {
+      failure = nil
+      displayed = nil
+      transientFailures = 0
+      invalidate()
+    }
     @Published var metrics = "正在采样…"
     @Published var fxState = ""
     init() {
@@ -210,11 +274,10 @@
     private var active = false
     private var choice = Selection(period: 0)
     private var economy = false
-    private var animate = false
     private var time: Float = 0
     private var submittedAt: Double?
     private func wake() {
-      guard active else { return }
+      guard active, failure == nil else { return }
       if let clock {
         if clock.fireDate.timeIntervalSinceNow > 1 / 60.0 { clock.fireDate = Date() }
         return
@@ -234,13 +297,27 @@
       submittedAt = nil
       MapTrace.shared.paused(true)
     }
-    func configure(_ selection: Selection, _ power: Bool, _ water: Bool, _ enabled: Bool) {
+    func configure(_ selection: Selection, _ power: Bool, _ enabled: Bool) {
       choice = selection
       economy = power
-      animate = water
-      if enabled && !active { epoch += 1 }
+      if enabled != active {
+        lease.revoke()
+        epoch += 1
+        if enabled {
+          lease = MapLease()
+          engine.queue.async { [engine] in engine.resumeFX() }
+        }
+      }
       active = enabled
-      if active { wake() } else { keys.removeAll(); stop() }
+      if active {
+        wake()
+      } else {
+        keys.removeAll()
+        stop()
+        let request = pending
+        pending = nil
+        if request != nil { locating = false; request?.completion(nil) }
+      }
     }
     func invalidate() { epoch += 1; wake() }
     struct Request {
@@ -252,7 +329,7 @@
     private var pending: Request?
     @Published private(set) var locating = false
     func pick(_ points: [CGPoint], in size: CGSize, completion: @escaping ([MapPoint]?) -> Void) {
-      guard !locating, size.width > 1, size.height > 1,
+      guard active, failure == nil, !locating, size.width > 1, size.height > 1,
         points.allSatisfy({ CGRect(origin: .zero, size: size).contains($0) })
       else {
         completion(nil)
@@ -289,6 +366,7 @@
       }
       guard !busy else { return }
       guard surface.width > 1, surface.height > 1 else { stop(); return }
+      let lease = self.lease
       let eye = pending?.eye ?? camera
       let preview = pending == nil && !drawing && now - lastMotion < 0.16 && displayed == choice
       let frame = Frame(camera: eye, choice: choice, economy: economy, input: surface,
@@ -299,22 +377,21 @@
           // Advance the worker queue without redrawing all architecture for each pair of tiles.
           busy = true
           engine.queue.async { [weak self, engine] in
-            let more = engine.pendingTerrain(eye, pump: true)
+            let status = lease.active ? engine.pendingTerrain(eye, pump: true) : 0
+            if status == 255 { engine.reset() }
             DispatchQueue.main.async { [weak self] in
-              self?.busy = false
-              self?.remaining = more
-              if !more { self?.presented = nil }
+              guard let self else { return }
+              self.busy = false
+              guard lease.active else { return }
+              if status == 255 { self.fail(); return }
+              self.remaining = status != 0
+              if status == 0 { self.presented = nil }
             }
           }
           return
         }
-        if !remaining {
-          if !animate { stop(); return }
-          if now - lastRefresh < 0.25 {
-            clock?.fireDate = Date(timeIntervalSinceNow: 0.25 - (now - lastRefresh))
-            return
-          }
-        }
+        // Keep the last full-quality frame, including the completed terrain.
+        if !remaining { stop(); return }
       }
       busy = true
       let input = surface
@@ -338,25 +415,36 @@
           return "\(mode) · \(economy ? "直出" : engine.fxState) · \(periodsOfDay[choice.period])\n\(pixels)\(target)"
         }
         MapTrace.shared.start(stage, now, eye, quality())
-        let ok = autoreleasepool {
-          engine.render(choice, economy, eye, t, preview, input, output, &samples)
+        var result = autoreleasepool {
+          engine.render(choice, economy, eye, t, preview, input, output, &samples, lease)
         }
-        let more = ok == 1 && engine.pendingTerrain(eye, pump: false)
+        let terrain = result == 1 && lease.active ? engine.pendingTerrain(eye, pump: false) : 0
+        if terrain == 255 { result = -4 }
+        let ok = result
         let state = engine.fxState
-        MapTrace.shared.finish(ok, quality: quality(), gpuUs: engine.ptr.map { gpuMicros($0) } ?? 0)
+        let gpuTime = ok == 1 ? engine.ptr.map { gpuMicros($0) } ?? 0 : 0
+        MapTrace.shared.finish(ok, quality: quality(), gpuUs: gpuTime)
+        if ok == -4 || ok == -5 { engine.reset() }
         let hits = ok == 1 ? request?.eye.unproject(samples, aspect: aspect) : nil
         DispatchQueue.main.async { [weak self] in
           guard let self else { return }
+          self.busy = false
+          guard lease.active else {
+            if let request { self.locating = false; request.completion(nil) }
+            return
+          }
           if self.fxState != state { self.fxState = state }
           if ok == 1 {
+            self.transientFailures = 0
             self.presented = frame
-            self.remaining = more
+            self.remaining = terrain != 0
             self.lastRefresh = now
             if self.displayed != choice { self.displayed = choice }
           } else {
             self.presented = nil
+            self.transientFailures += 1
+            if ok == -4 || ok == -2 || self.transientFailures >= 8 { self.fail() }
           }
-          self.busy = false
           if let request {
             self.locating = false
             request.completion(request.viewport == self.viewport ? hits : nil)
@@ -521,13 +609,13 @@
     @State private var editing: Int?
     @State private var confirmRemoval = false
     @State private var confirmClear = false
-    @AppStorage("atlas.animateIdle") private var animate = false
     @State private var showingExport = false
     @State private var diagnostics = false
     @State private var exportingTrace = false
     @State private var preparing = false
     @State private var exportFile: ExportNotes?
     private let times = periodsOfDay
+    private let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "SkyArc"
     @AppStorage("atlas145.bookmark") private var bookmark = Data()
     @State private var period = 0
     @State private var panel = false
@@ -539,15 +627,15 @@
     @Environment(\.scenePhase) private var phase
     private struct Presentation: Equatable {
       let selection: Selection
-      let economy, animate, drawing: Bool
+      let economy, drawing: Bool
       let phase: ScenePhase
     }
     private var presentation: Presentation {
-      Presentation(selection: choice, economy: economy, animate: animate, drawing: draft != nil, phase: phase)
+      Presentation(selection: choice, economy: economy, drawing: draft != nil, phase: phase)
     }
     private func updateRenderer(_ state: Presentation) {
       host.drawing = state.drawing
-      host.configure(state.selection, state.economy, state.animate, state.phase == .active)
+      host.configure(state.selection, state.economy, state.phase == .active)
     }
     private var choice: Selection { Selection(period: period) }
     private var waiting: Bool { host.displayed != choice }
@@ -684,8 +772,6 @@
             Button("全部清空（\(notes.book.annotations.count)）", role: .destructive) { clear(nil) }
             Button("取消", role: .cancel) {}
           }
-        Toggle("静止时保留水波 · 4 帧/秒", isOn: $animate).tint(mint)
-          .font(.system(size: 14, weight: .medium))
         HStack {
           Button {
             diagnostics.toggle()
@@ -996,10 +1082,20 @@
         ink.ignoresSafeArea()
         GeometryReader { full in layer(full.size) }.ignoresSafeArea(.all)
         GeometryReader { geo in chrome(geo.size) }
+        if let reason = host.failure {
+          Color.black.opacity(0.56).ignoresSafeArea()
+          VStack(spacing: 14) {
+            Text(reason)
+            HStack(spacing: 24) {
+              Button("返回主界面", action: home)
+              Button("重试") { host.retry() }.foregroundStyle(mint)
+            }
+          }.padding(20).glassPlate()
+        }
       }.buttonStyle(.plain).preferredColorScheme(.dark)
         .fileExporter(
           isPresented: $showingExport, document: exportFile, contentType: .json,
-          defaultFilename: exportingTrace ? "SkyArc-运行诊断-155" : "SkyArc-地图标注-155"
+          defaultFilename: (exportingTrace ? "SkyArc-运行诊断-" : "SkyArc-地图标注-") + build
         ) {
           result in
           switch result {
@@ -1008,7 +1104,7 @@
           }
         }
 
-        .onDisappear { host.configure(choice, economy, animate, false) }
+        .onDisappear { host.configure(choice, economy, false) }
         #if os(iOS)
           .onChange(of: presentation, initial: true) { old, state in
             if state.phase != old.phase {

@@ -65,6 +65,13 @@ fn tonemap(c:vec3f)->vec4f{
 // g.sun.w is the time channel. Keep the basis finite for projection math.
 // The last light uses the existing low-sun buffers and cloud march.
 fn sunset()->bool{return g.atmosphere.y>.5;}
+// Build157 period switches, packed by world/lighting/period.rs (Look::bits)
+// into canopy_origin.w. sunset() above stays the live gate for now.
+const PERIOD_PURPLE_SKY=1u;
+const PERIOD_LIT_WATER=2u;
+const PERIOD_COAST_SPRAY=4u;
+const PERIOD_SUNSET_RIDGES=8u;
+fn period_has(bit:u32)->bool{return (u32(g.canopy_origin.w)&bit)!=0u;}
 fn late_fill()->vec3f{
  return mix(vec3f(1.),vec3f(.81,.66,1.08),g.atmosphere.y*(1.-.40*sat(g.climate.x)));
 }

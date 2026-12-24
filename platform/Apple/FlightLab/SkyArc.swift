@@ -640,7 +640,7 @@ struct FlightScreen: View {
   var body: some View {
     ZStack {
       // Camera gestures use the exact Metal bounds, not the inset input frame.
-      Viewport(deck: deck, active: phase == .active)
+      Viewport(deck: deck, active: phase == .active, attempt: deck.attempt)
         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { viewport = $0 }
         .overlay(
           FingerArea(identifier: "Look", label: "") { event in
@@ -655,7 +655,19 @@ struct FlightScreen: View {
           }.id(resetToken)
         )
         .ignoresSafeArea()
-      if deck.info.status != 0 {
+      if !deck.error.isEmpty {
+        // A failure after takeoff must not hide behind live-looking controls.
+        ZStack {
+          Color.black.opacity(0.54).ignoresSafeArea()
+          VStack(spacing: 14) {
+            Text(deck.error).font(.headline).multilineTextAlignment(.center)
+            HStack(spacing: 12) {
+              Button("重试", action: deck.retry).tint(sea).accessibilityIdentifier("RetryFlight")
+              Button("返回", action: back).tint(sea).accessibilityIdentifier("FailureReturn")
+            }.buttonStyle(.bordered)
+          }.padding(20).instrument()
+        }
+      } else if deck.info.status != 0 {
       if #available(iOS 27.1, *) {
         GeometryReader { safe in
           GeometryReader { proxy in
@@ -667,23 +679,26 @@ struct FlightScreen: View {
       }
       } else {
         HStack(spacing: 14) {
-          if deck.error.isEmpty { ProgressView().tint(sea) }
-          Text(deck.error.isEmpty ? "正在加载  \(choice.name) · \(choice.period)" : deck.error)
+          ProgressView().tint(sea)
+          Text("正在加载  \(choice.name) · \(choice.period)")
           Button("返回", action: back).tint(sea)
         }.padding(18).instrument()
       }
     }
     .overlay {
-      if let target = deck.loadingPeriod {
+      if let target = deck.loadingPeriod, deck.error.isEmpty {
         ZStack {
           Color.black.opacity(0.54).ignoresSafeArea()
           HStack(spacing: 12) {
             ProgressView().tint(sea)
             Text("正在加载 · " + target).font(.headline)
+            // The veil blocks the menu, so it carries its own way out.
+            Button("返回", action: back).tint(sea).accessibilityIdentifier("LoadingReturn")
           }.padding(20).instrument()
         }
       }
     }
+    .onChange(of: deck.error) { _, error in if !error.isEmpty { releaseControls() } }
     .background(Color.black.ignoresSafeArea())
     .onChange(of: phase) { _, p in if p != .active { releaseControls() } }
     .onChange(of: data.preset) { old, new in if old != 0 && new != old { releaseControls() } }

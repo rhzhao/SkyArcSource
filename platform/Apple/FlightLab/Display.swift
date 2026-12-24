@@ -68,6 +68,42 @@ import Darwin
   }
 #endif
 
+#if targetEnvironment(simulator)
+  // Simulator-only fault injection for the recovery paths. Each fault fires
+  // once per process (the retry then succeeds) unless stated otherwise.
+  //   --fault-draw F        frame F reports a failed draw (status 0)
+  //   --fault-stall F       from frame F, draws report "drawable timeout" (status 2)
+  //   --fault-ready         the next time-of-day reload reports a failed prepare
+  //   --fault-hang          the next load or reload never becomes ready
+  //   --load-timeout S      give up on a load after S seconds (default 90)
+  //   --fault-fx-drawable N N consecutive MetalFX frames without a drawable, from frame 60
+  //   --fault-fx-error N    the first N MetalFX scalers fail after 30 frames each
+  //   --auto-retry          press 重试 automatically one second after a failure
+  struct SimulatorFault {
+    var draw: Int?
+    var stall: Int?
+    var ready: Bool
+    var hang: Bool
+    var loadTimeout: Double?
+    var fxDrawable: Int
+    var fxError: Int
+    let autoRetry: Bool
+    init(_ args: [String]) {
+      func value(_ name: String) -> String? {
+        args.firstIndex(of: name).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
+      }
+      draw = value("--fault-draw").flatMap { Int($0) }
+      stall = value("--fault-stall").flatMap { Int($0) }
+      ready = args.contains("--fault-ready")
+      hang = args.contains("--fault-hang")
+      loadTimeout = value("--load-timeout").flatMap { Double($0) }
+      fxDrawable = value("--fault-fx-drawable").flatMap { Int($0) } ?? 0
+      fxError = value("--fault-fx-error").flatMap { Int($0) } ?? 0
+      autoRetry = args.contains("--auto-retry")
+    }
+  }
+#endif
+
 struct FlightMeter {
   private var started: CFTimeInterval = 0
   private var cpuStart: Double = 0
@@ -447,6 +483,7 @@ final class RenderSurface: UIView {
   private var prepared = false
   private var refresh = true
   private var waiting = false
+  var attempt = 0
   var active = true {
     didSet {
       if active != oldValue { refresh = true }
@@ -454,20 +491,85 @@ final class RenderSurface: UIView {
         deck?.neutral()
         timestamp = 0
       }
+      // Time spent in the background never counts toward a load or stall.
+      loadingSince = nil
+      stalledSince = nil
       link?.isPaused = !active
     }
   }
   private var timestamp: TimeInterval = 0
   private var afterLoad = false
+  private var loadingSince: CFTimeInterval?
+  private var stalledSince: CFTimeInterval?
+  // Consecutive "no drawable" results while the scene is prepared. wgpu
+  // already waits up to a second for each, so a few seconds means stuck.
+  private let stallLimit: CFTimeInterval = 8
+  private var loadLimit: CFTimeInterval {
+    #if targetEnvironment(simulator)
+      return deck?.fault.loadTimeout ?? 90
+    #else
+      return 90
+    #endif
+  }
   #if canImport(MetalFX)
     private struct Plan: Equatable {
       let input, output: CGSize
     }
     private var fx: FlightFX?
     private var attempted: Plan?
+    // Retry state for the current plan. A plan whose scaler could never be
+    // created is unsupported and is not retried until the plan changes.
+    private var fxUnsupported = false
+    private var fxEverBuilt = false
+    private var fxFailures = 0
+    private var fxRetryAt: CFTimeInterval = 0
+    private var fxMisses = 0
+    private var fxPresented = 0
+    private var fxRecovering = false
+    private let fxMaxFailures = 5
     private func discardFX() {
       fx = nil
       attempted = nil
+      fxUnsupported = false
+      fxEverBuilt = false
+      fxFailures = 0
+      fxRetryAt = 0
+      fxMisses = 0
+      fxPresented = 0
+      fxRecovering = false
+    }
+    private func buildFX(_ metal: CAMetalLayer, _ plan: Plan, _ now: CFTimeInterval) {
+      fxMisses = 0
+      fxPresented = 0
+      if let device = metal.device ?? MTLCreateSystemDefaultDevice() {
+        fx = FlightFX(device: device, input: plan.input, output: plan.output,
+                      format: game == nil ? .bgra8Unorm_srgb : metal.pixelFormat)
+      }
+      if fx != nil {
+        fxEverBuilt = true
+      } else if !fxEverBuilt {
+        fxUnsupported = true
+        NSLog("SkyArc FX unsupported %.0fx%.0f", plan.output.width, plan.output.height)
+      } else {
+        dropFX("rebuild", now)
+      }
+    }
+    // Back off 1, 2, 4, 8, 16 s. After that stay on the direct path until
+    // the plan or quality changes. 600 good frames forgive earlier failures.
+    private func dropFX(_ reason: String, _ now: CFTimeInterval) {
+      fx = nil
+      fxFailures += 1
+      fxRecovering = true
+      refresh = true
+      if fxFailures > fxMaxFailures {
+        fxRetryAt = .infinity
+        NSLog("SkyArc FX drop %@ #%d, giving up for this plan", reason, fxFailures)
+      } else {
+        let delay = min(30, pow(2, Double(fxFailures - 1)))
+        fxRetryAt = now + delay
+        NSLog("SkyArc FX drop %@ #%d, retry in %.0fs", reason, fxFailures, delay)
+      }
+      deck?.fxStatus = "FX 回退"
     }
 
     // A full-screen Duo reports different native bounds on the two panels.
@@ -489,6 +591,14 @@ final class RenderSurface: UIView {
       stop()
       return
     }
+    startLink()
+  }
+  // Close the failed game and start over on the same layer.
+  func restart() {
+    stop()
+    if window != nil { startLink() }
+  }
+  private func startLink() {
     guard link == nil else { return }
     let link = CADisplayLink(target: self, selector: #selector(drawFrame(_:)))
     #if targetEnvironment(simulator)
@@ -514,6 +624,8 @@ final class RenderSurface: UIView {
     timestamp = 0
     refresh = true
     waiting = false
+    loadingSince = nil
+    stalledSince = nil
   }
   @objc func drawFrame(_ link: CADisplayLink) {
     guard active, window != nil, let deck, bounds.width > 8, bounds.height > 8,
@@ -558,16 +670,17 @@ final class RenderSurface: UIView {
         let target = targetSize()
         if target.width > input.width && target.height > input.height {
           let plan = Plan(input: input, output: target)
+          let now = CACurrentMediaTime()
           if attempted != plan {
             discardFX()
             attempted = plan
-            if let device = metal.device ?? MTLCreateSystemDefaultDevice() {
-              fx = FlightFX(device: device, input: input, output: target,
-                            format: game == nil ? .bgra8Unorm_srgb : metal.pixelFormat)
-            }
+            buildFX(metal, plan, now)
+            refresh = true
+          } else if fx == nil && !fxUnsupported && now >= fxRetryAt {
+            buildFX(metal, plan, now)
             refresh = true
           }
-          if fx?.failed == true { fx = nil; refresh = true }
+          if fx?.failed == true { dropFX("commandBuffer", now) }
           if fx == nil && deck.fxStatus != "FX 回退" { deck.fxStatus = "FX 回退" }
         } else if attempted != nil {
           discardFX()
@@ -588,14 +701,30 @@ final class RenderSurface: UIView {
       return
     }
     if !prepared {
-      switch arcgame_ready(game) {
-      case 2: return
+      var ready = arcgame_ready(game)
+      #if targetEnvironment(simulator)
+        if deck.fault.hang { ready = 2 }
+        if ready == 1 && deck.fault.ready && deck.loadingPeriod != nil {
+          deck.fault.ready = false
+          ready = 0
+        }
+      #endif
+      switch ready {
+      case 2:
+        let now = CACurrentMediaTime()
+        if let since = loadingSince {
+          if now - since > loadLimit { fail("加载超时，可重试") }
+        } else {
+          loadingSince = now
+        }
+        return
       case 1:
         prepared = true
+        loadingSince = nil
         timestamp = 0
         if deck.idleTest { deck.testFrame += 1 }
       default:
-        fail("无法准备飞行场景")
+        fail(deck.loadingPeriod != nil ? "无法切换时段，可重试" : "无法准备飞行场景")
         return
       }
     }
@@ -632,24 +761,52 @@ final class RenderSurface: UIView {
       }
       let start = deck.profile == nil ? 0 : CACurrentMediaTime()
     #endif
-    let out: ArcInfo
+    var out: ArcInfo
     #if canImport(MetalFX)
       if let fx {
         if metal.drawableSize != fx.output { metal.drawableSize = fx.output }
         var frame = ArcFXFrame()
         out = arcgame_draw_fx(game, req, &frame)
         if out.status == 1 {
-          if fx.submit(frame, metal) {
+          var outcome = fx.present(frame, metal)
+          #if targetEnvironment(simulator)
+            if outcome == .presented && deck.fault.fxDrawable > 0 && deck.frame >= 60 {
+              deck.fault.fxDrawable -= 1
+              outcome = .noDrawable
+            } else if outcome == .presented && deck.fault.fxError > 0 && fxPresented >= 30 {
+              deck.fault.fxError -= 1
+              outcome = .failed
+            }
+          #endif
+          switch outcome {
+          case .presented:
+            fxMisses = 0
+            fxPresented += 1
+            if fxPresented == 600 { fxFailures = 0 }
+            if fxRecovering {
+              fxRecovering = false
+              NSLog("SkyArc FX restored after %d failures", fxFailures)
+            }
             let status = "空间超分 → \(Int(fx.output.width))×\(Int(fx.output.height))"
             if deck.fxStatus != status { deck.fxStatus = status }
-          } else {
-            self.fx = nil
-            deck.fxStatus = "FX 回退"
+          case .noDrawable:
+            // Drop this frame only. The scene keeps its last presentation.
+            fxMisses += 1
+            if fxMisses >= 30 { dropFX("noDrawable", CACurrentMediaTime()) }
+          case .failed:
+            dropFX("submit", CACurrentMediaTime())
           }
         }
       } else { out = arcgame_draw(game, req) }
     #else
       out = arcgame_draw(game, req)
+    #endif
+    #if targetEnvironment(simulator)
+      if out.status == 1, let at = deck.fault.draw, deck.frame >= at {
+        deck.fault.draw = nil
+        out = ArcInfo()
+      }
+      if out.status == 1, let at = deck.fault.stall, deck.frame >= at { out.status = 2 }
     #endif
     #if targetEnvironment(simulator)
       if let profile = deck.profile {
@@ -660,6 +817,18 @@ final class RenderSurface: UIView {
       if req.period != 0 && prepared {
         deck.loadingPeriod = FlightChoice.names[Int(req.period) - 1]
         prepared = false
+        stalledSince = nil
+      } else {
+        // Surface lost, outdated or timed out. Recover rather than freeze.
+        let now = CACurrentMediaTime()
+        if let since = stalledSince {
+          if now - since > stallLimit {
+            fail("画面无法刷新，可重试")
+            return
+          }
+        } else {
+          stalledSince = now
+        }
       }
       deck.input = req
       deck.input.flags &= ~UInt32(3072)
@@ -669,6 +838,7 @@ final class RenderSurface: UIView {
     }
     lastSize = (w, h)
     waiting = false
+    stalledSince = nil
     refresh = false
     deck.pausedStill = out.pressed & 2 != 0
     if out.status == 0 {
@@ -683,22 +853,46 @@ final class RenderSurface: UIView {
       deck.received(out, timestamp, req)
     }
   }
+  // Always leaves a visible error with 重试 and 返回; never a stale loading veil.
   func fail(_ error: String) {
     stop()
-    deck?.error = error
+    guard let deck else { return }
+    #if targetEnvironment(simulator)
+      deck.fault.hang = false
+      deck.fault.stall = nil
+    #endif
+    deck.neutral()
+    deck.loadingPeriod = nil
+    deck.error = error
     NSLog("SkyArc %@", error)
+    #if targetEnvironment(simulator)
+      if deck.fault.autoRetry {
+        Task { @MainActor [weak deck] in
+          try? await Task.sleep(nanoseconds: 1_000_000_000)
+          if let deck, !deck.error.isEmpty { deck.retry() }
+        }
+      }
+    #endif
   }
 }
 struct Viewport: UIViewRepresentable {
   var deck: Deck
   var active: Bool
+  var attempt = 0
   func makeUIView(context: Context) -> RenderSurface {
     let v = RenderSurface()
     v.deck = deck
     v.active = active
+    v.attempt = attempt
     return v
   }
-  func updateUIView(_ view: RenderSurface, context: Context) { view.active = active }
+  func updateUIView(_ view: RenderSurface, context: Context) {
+    view.active = active
+    if view.attempt != attempt {
+      view.attempt = attempt
+      view.restart()
+    }
+  }
   static func dismantleUIView(_ view: RenderSurface, coordinator: ()) { view.stop() }
 }
 #endif

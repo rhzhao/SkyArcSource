@@ -1,0 +1,114 @@
+--- a/graphics/shaders/scene.wgsl
++++ b/graphics/shaders/scene.wgsl
+@@ -966,6 +966,11 @@
+ @fragment fn sea_fs(s:Surface)->@location(0) vec4f{
+  let xz=s.local.xy;let v=normalize(g.eye.xyz-s.p);
+  let ray=g.eye.xyz-s.p;let dist=length(ray);
++ // Build157: seen from above, the metre-high 35-90 m swell reads as broad
++ // deep-blue and bright-cyan bands (crest scatter plus coherent sky tilt).
++ // Keep its averaged tone there. Skimming views (low v.y) are unchanged,
++ // and the short ripples, catspaws and shore foam are not attenuated.
++ let aerial=smoothstep(.14,.42,v.y)*smoothstep(150.,430.,dist);
+  let drift=vec2f(-.737,.166)*g.eye.w;
+  let broad=fbm(xz*.023);
+  let w=(xz+drift+vec2f(.31,.51)*broad);
+@@ -976,7 +981,7 @@
+  let slope=rough*(1.-smoothstep(145.,760.,dist))+shortwave*(1.-smoothstep(16.,154.,dist));
+  var distant=vec3f(0.);
+  if dist>90.{distant=ocean(xz,dist);}
+- let delta=mix(s.n.xz,-distant.yz,smoothstep(90.,190.,dist))*(1.-smoothstep(370.,2300.,dist))+
++ let delta=mix(s.n.xz,-distant.yz,smoothstep(90.,190.,dist))*(1.-smoothstep(370.,2300.,dist))*(1.-.85*aerial)+
+     gradient(xz/3300.+drift*.00023)*smoothstep(150.,1200.,dist)*.055;
+  let wind=rotate(xz,.63)*vec2f(1.,3.1)+drift;
+  var catspaw=vec2f(0.);
+@@ -1029,7 +1034,8 @@
+  let basin=mix(vec3f(.004,.035,.048),vec3f(.011,.062,.066),shelf);
+  let absorb=mix(basin,bottom*vec3f(.87,.77,.63),shallows);
+  let fres=.022+.955*pow(1.-nv,4.35);
+- let scattering=vec3f(.005,.087,.066)*smoothstep(-.22,.92,s.local.z)*(.38+sat(dot(v,-light)));
++ let crest=mix(smoothstep(-.22,.92,s.local.z),.34,aerial);
++ let scattering=vec3f(.005,.087,.066)*crest*(.38+sat(dot(v,-light)));
+  // The setting sun also shades the reflected environment and foam.
+  var vis=flight_sun(s.p)*(1.-.97*s.occlusion.x);
+  if g.optics.x>.5 {vis*=town_sun(g.origin.xyz+s.p,dist);}
+@@ -1038,7 +1044,8 @@
+  if depth<24. {vis*=detail_sun(water_world,dist)*crown_sun(water_world,dist);}
+  let direct=vis*s.occlusion.y;
+  let exposure=select(1.,water_light(direct),sunset());
+- var body=(absorb*(.54+.48*broad)+scattering*.74)*mix(vec3f(.135,.176,.24),vec3f(1.),direct);
++ let swellTone=mix(broad,.5,.55*aerial);
++ var body=(absorb*(.54+.48*swellTone)+scattering*.74)*mix(vec3f(.135,.176,.24),vec3f(1.),direct);
+  var whitecap=vec3f(.784,.895,.859)*mix(.23,1.,direct);
+  var specular=fres;
+  var mirrorTint=vec3f(.71,.84,.91);
+@@ -1047,16 +1054,39 @@
+     // same body on scene-ray hits, even when no planar mirror is present.
+     let deep=mix(vec3f(.016,.011,.031),vec3f(.037,.021,.045),shelf);
+     let sandGlow=mix(vec3f(.041,.023,.049),vec3f(.113,.064,.078),kelp*.72+sand*.28);
+-    let through=vec3f(.047,.016,.025)*smoothstep(.26,1.95,s.local.z);
+-    body=(mix(deep,sandGlow,shallows)*(.76+.43*broad)+through)*mix(.34,1.,direct);
++    let through=vec3f(.047,.016,.025)*mix(smoothstep(.26,1.95,s.local.z),.08,aerial);
++    body=(mix(deep,sandGlow,shallows)*(.76+.43*swellTone)+through)*mix(.34,1.,direct);
+     whitecap=mix(vec3f(.050,.034,.076),vec3f(.63,.43,.50),direct);
+     specular=.104+.855*pow(1.-nv,3.6);
+     mirrorTint=vec3f(.92,.83,.89);
+  }
+  var c=mix(body,sky*(.36+.177*broad)*exposure,specular);
++ // In RT mode the planar pass has no player aircraft. Keep its sky,
++ // small boats and distant scenery only as fallback for missed rays.
++ let uv=s.clip.xy/g.size.xy;
++ let warp=vec2f(dot(chop,vec2f(g.vp[0].x,g.vp[2].x)),dot(chop,vec2f(g.vp[0].y,g.vp[2].y)));
++ // Far islands and ridges cover only a few rows in the mirror. Keep their
++ // silhouettes coherent; the near water keeps the full distortion.
++ let steady=1.-.55*smoothstep(1200.,5200.,dist);
++ let lookup=clamp(uv+warp*vec2f(.079,.134)*steady+vec2f(0.,s.local.z*.009*(1.-aerial)),vec2f(.002),vec2f(.998));
++ var reflection=vec3f(0.);
+  let shine=sat(dot(r,light));
++ // Fraction of the sun path hidden behind a mirrored island or ridge.
++ var blocked=0.;
++ if g.atmosphere.w>0. {
++ let mirror=textureSampleLevel(reflected,repeat_samp,lookup,0.).rgb;
++ let smudge=vec2f(.0005,.0018+.0017*broad);
++ let blur=.5*(textureSampleLevel(reflected,repeat_samp,lookup+smudge,0.).rgb+
++      textureSampleLevel(reflected,repeat_samp,lookup-smudge,0.).rgb);
++ reflection=mix(mirror,blur,.61*glint);
++ if shine>.9 {
++    let weights=vec3f(.2126,.7152,.0722);
++    let open=dot(tonemap(sky).rgb,weights);
++    blocked=g.atmosphere.w*(1.-smoothstep(.28,.62,dot(reflection,weights)/max(.02,open)));
++ }
++ }
+  let sunpath=glint*(.12+.88*fetch)*(.38+.62*broad);
+- c+=sunColor()*direct*select(1.,smoothstep(.04,.46,vis),sunset())*(pow(shine,41.)*.22*sunpath+pow(shine,210.)*.63+pow(shine,950.)*4.78+pow(shine,5500.)*14.);
++ c+=sunColor()*direct*(1.-blocked)*select(1.,smoothstep(.04,.46,vis),sunset())*(pow(shine,41.)*.22*sunpath+pow(shine,210.)*.63+pow(shine,950.)*4.78+pow(shine,5500.)*14.);
+  // Irregular breakers slide up the beach and leave separate islands of
+  // fading foam in the trough. World-space coordinates keep the wash fixed.
+  let phase=depth*.57+g.eye.w*.315+kelp*.44+.74*broad;
+@@ -1074,19 +1104,6 @@
+     if depth<7.6 && dist<1960. {foam=max(foam,shore_wash(xz,depth,dist,0.,foamNoise));}
+  }
+  c=mix(c,whitecap,foam);
+- // In RT mode the planar pass has no player aircraft. Keep its sky,
+- // small boats and distant scenery only as fallback for missed rays.
+- let uv=s.clip.xy/g.size.xy;
+- let warp=vec2f(dot(chop,vec2f(g.vp[0].x,g.vp[2].x)),dot(chop,vec2f(g.vp[0].y,g.vp[2].y)));
+- let lookup=clamp(uv+warp*vec2f(.079,.134)+vec2f(0.,s.local.z*.009),vec2f(.002),vec2f(.998));
+- var reflection=vec3f(0.);
+- if g.atmosphere.w>0. {
+- let mirror=textureSampleLevel(reflected,repeat_samp,lookup,0.).rgb;
+- let smudge=vec2f(.0005,.0018+.0017*broad);
+- let blur=.5*(textureSampleLevel(reflected,repeat_samp,lookup+smudge,0.).rgb+
+-      textureSampleLevel(reflected,repeat_samp,lookup-smudge,0.).rgb);
+- reflection=mix(mirror,blur,.61*glint);
+- }
+  var coverage=0.;
+  if g.optics.x>.5 && dist<3900. {
+     // Short waves broaden the lobe. Keep the long-wave surface slope
+@@ -1103,6 +1120,6 @@
+  }
+  let value=tonemap(fog(c,s.p)).rgb;
+  let baseReflect=select(.163,mix(.062,.19,smoothstep(.18,.84,1.-nv)),g.optics.x>.5);
+- let factor=(1.-coverage)*water_reflection_visibility(s.p)*g.atmosphere.w*sat((baseReflect+.72*fres)*(1.-foam)*(1.-.75*smoothstep(.967,.999,shine)));
++ let factor=(1.-coverage)*water_reflection_visibility(s.p)*g.atmosphere.w*sat((baseReflect+.72*fres)*(1.-foam)*(1.-.75*smoothstep(.967,.999,shine)*(1.-blocked)));
+  return vec4f(mix(value,reflection*mirrorTint*sqrt(exposure),factor),1.);
+ }
