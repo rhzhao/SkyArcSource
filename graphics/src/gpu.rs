@@ -1,16 +1,14 @@
 #[cfg(all(test, not(any(target_os = "ios", target_os = "visionos")), not(feature = "survey143")))]
 mod benchmark;
-#[cfg(test)] mod real239;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
 mod crowns;
 mod flight_rays;
-mod mixsets;
-mod pages;
 mod stream;
 mod surf;
 mod traffic;
-use crate::world::survey::{FacadeVertex, MirrorFlags, SurveyVertex, SURVEY_STRIDE, FACADE_STRIDE};
+use crate::world::mirror_gate;
+use crate::world::survey::{self, FacadeVertex, MirrorFlags, SurveyVertex, SURVEY_STRIDE, FACADE_STRIDE};
 use crate::{
     session::{point, velocity, Sample, Session},
     world::{self, Mesh, Tile, Vertex},
@@ -359,30 +357,19 @@ impl MirrorPipelines {
         pass: &mut w::RenderPass,
         tiles: &[Tile],
         flags: &[bool],
-        visible: impl FnMut(&Tile) -> bool,
-    ) {
-        self.draw_with(None, pass, tiles, flags, &[], visible);
-    }
-    fn draw_with(
-        &self,
-        pure35_pipe: Option<&Self>,
-        pass: &mut w::RenderPass,
-        tiles: &[Tile],
-        flags: &[bool],
-        pure35: &[bool],
-        visible: impl FnMut(&Tile) -> bool,
-    ) {
+        visible: impl FnMut(usize, &Tile) -> bool,
+    ) -> [u32; 2] {
         let mut mode = None;
-        mixsets::mirror_runs(tiles, flags, pure35, visible, |dry, pure, ix| {
-            let key = (dry, pure && pure35_pipe.is_some());
-            if mode != Some(key) {
-                let pipes = if key.1 { pure35_pipe.unwrap() } else { self };
-                pass.set_pipeline(if dry { &pipes.opaque } else { &pipes.clipped });
-                mode = Some(key);
+        let mut sent = [0; 2];
+        survey::mirror_runs_at(tiles, flags, visible, |dry, ix| {
+            sent = [sent[0] + ix.len() as u32 / 3, sent[1] + 1];
+            if mode != Some(dry) {
+                pass.set_pipeline(if dry { &self.opaque } else { &self.clipped });
+                mode = Some(dry);
             }
-            if real239::IN_MIRROR.get(){real239::MIRROR.set(real239::MIRROR.get()+ix.len() as u64);}
             pass.draw_indexed(ix, 0, 0..1);
         });
+        sent
     }
 }
 
@@ -390,11 +377,6 @@ struct CityPipelines {
     main: w::RenderPipeline,
     mirror: MirrorPipelines,
     depth: w::RenderPipeline,
-}
-
-struct MixedPure35Pipelines {
-    main: w::RenderPipeline,
-    mirror: MirrorPipelines,
 }
 
 // A positive-w convex box is conservatively bounded by its projected
@@ -439,21 +421,20 @@ fn mist_crop(clip: Mat4, dim: [u32; 2], wing_only: bool) -> Option<[u32; 4]> {
 
 struct Geometry {
     facade: bool,
-    pure35: Box<[bool]>,
     above_water: MirrorFlags,
-    stems: crowns::Stems,
+    stems: Vec<[f32; 4]>,
     v: w::Buffer,
     i: w::Buffer,
     index_format: w::IndexFormat,
     len: u32,
     cut: u32,
     glass_start: u32,
-    /// What a streamed tile was charged on admission, returned on eviction.
-    charge: u64,
     casters: Range<u32>,
 
     tiles: Vec<Tile>,
     scenery: Vec<Tile>,
+    /// Source bounds of `scenery` and `tiles`, for the mirror only.
+    extents: [Box<[Option<[Vec3; 2]>]>; 2],
 }
 impl Geometry {
     fn upload(d: &w::Device, m: Mesh) -> Self {
@@ -466,11 +447,7 @@ impl Geometry {
     }
     fn page(d: &w::Device, m: Mesh, facade: bool) -> Self {
         let above_water = MirrorFlags::new(&m, facade);
-        let pure35 = if !facade && !m.scenery.is_empty() {
-            mixsets::classify_scenery(&m)
-        } else {
-            Box::new([])
-        };
+        let extents = [&m.scenery, &m.tiles].map(|t| mirror_gate::extents(&m, t));
         let v = if facade {
             packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode)
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
@@ -479,7 +456,7 @@ impl Geometry {
             array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX)
         };
         let stems = crowns::stems(&m);
-        let small = Self::small_indices(&m);
+        let small = m.vertices.len() <= 65536;
         drop(m.vertices);
         let (i, index_format) = if small {
             (
@@ -498,22 +475,16 @@ impl Geometry {
             index_format,
             above_water,
             facade,
-            pure35,
             stems,
             len: m.indices.len() as u32,
             cut: m.cut,
             glass_start: m.glass_start,
-            charge: 0,
             casters: m.casters,
 
             tiles: m.tiles,
             scenery: m.scenery,
+            extents,
         }
-    }
-    /// Matches Dev235 `<= 65536` except when index 65535 (Metal's u16 restart marker) is used.
-    fn small_indices(m: &Mesh) -> bool {
-        m.vertices.len() < 65536
-            || (m.vertices.len() == 65536 && m.indices.iter().all(|&i| i < 65535))
     }
     fn bind(&self, p: &mut w::RenderPass) {
         p.set_vertex_buffer(0, self.v.slice(..));
@@ -629,7 +600,6 @@ impl SceneBindings {
     }
 }
 pub struct Renderer {
-    review_view:std::cell::Cell<Option<(Vec3,Mat4)>>,
     pub(crate) post: crate::post::Post,
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     pub(crate) world_triangles: std::cell::Cell<u64>,
@@ -650,8 +620,6 @@ pub struct Renderer {
     vessels: Vec<world::vessels::Vessel>,
     solar_pipe: w::RenderPipeline,
     shadow_cell: std::cell::Cell<Option<(i32, i32, TimeOfDay)>>,
-    #[cfg(debug_assertions)]
-    omit_twilight: bool,
     weather: w::TextureView,
     shadow_layout: w::BindGroupLayout,
     compare: w::Sampler,
@@ -664,6 +632,7 @@ pub struct Renderer {
     mist_pipe: w::RenderPipeline,
     land: Geometry,
     places: Vec<Geometry>,
+    shore: mirror_gate::Shore,
     terrain: std::cell::RefCell<stream::Stream>,
     vehicles: Vec<Vehicle>,
     canopy: w::RenderPipeline,
@@ -684,7 +653,6 @@ pub struct Renderer {
     air_pipe: w::RenderPipeline,
     land_pipe: w::RenderPipeline,
     city: [CityPipelines; 2],
-    city_pure35: Option<MixedPure35Pipelines>,
     ridge_pipe: w::RenderPipeline,
     mirror_ridge: MirrorPipelines,
     trees: w::RenderPipeline,
@@ -811,21 +779,24 @@ pub fn tex(sample_type: w::TextureSampleType) -> w::BindingType {
         multisampled: false,
     }
 }
+fn mirror_size(size: [u32; 2]) -> [u32; 2] {
+    // Keep reflections under ~0.5 Mpx in the desktop view. The deck,
+    // HUD, main image and history remain at the drawable's native resolution.
+    size.map(|v| {
+        if size[0] > 2000 {
+            v.div_ceil(3)
+        } else {
+            v.div_ceil(2)
+        }
+    })
+}
 fn mirrored(
     gpu: &Gpu,
     size: [u32; 2],
     layout: &w::BindGroupLayout,
 ) -> (w::TextureView, w::TextureView, w::BindGroup) {
     let d = &gpu.device;
-    // Keep reflections under ~0.5 Mpx in the desktop view. The deck,
-    // HUD, main image and history remain at the drawable's native resolution.
-    let dim = size.map(|v| {
-        if size[0] > 2000 {
-            v.div_ceil(3)
-        } else {
-            v.div_ceil(2)
-        }
-    });
+    let dim = mirror_size(size);
     let mirror = view(&attachment(
         d,
         dim,
@@ -873,62 +844,6 @@ fn weather_target(
     );
     (weather, group)
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TwilightPolicy {
-    PublicApi,
-    DevFlight(TimeOfDay),
-}
-impl TwilightPolicy {
-    fn omit_twilight(self) -> bool {
-        matches!(self, Self::DevFlight(TimeOfDay::Day | TimeOfDay::Dusk))
-    }
-}
-/// Dedicated single-period Dev flight wrapper: omits the 18 MiB `twilight_map` on
-/// Day/Dusk and pins every `draw` to its construction period (zero per-frame check).
-#[doc(hidden)]
-pub struct FlightRenderer {
-    renderer: Renderer,
-    period: TimeOfDay,
-}
-impl FlightRenderer {
-    pub fn new(gpu: &Gpu, size: [u32; 2], samples: u32, period: TimeOfDay, drone: bool) -> Self {
-        Self {
-            renderer: Renderer::for_single_period_flight(gpu, size, samples, period, drone),
-            period,
-        }
-    }
-    fn pin_settings(period: TimeOfDay, mut settings: Settings) -> Settings {
-        settings.time_of_day = period;
-        settings
-    }
-    pub fn resize(&mut self, gpu: &Gpu, size: [u32; 2]) {
-        self.renderer.resize(gpu, size);
-    }
-    pub fn prime_view(&self, gpu: &Gpu, session: &Session, camera: u8) {
-        self.renderer.prime_view(gpu, session, camera);
-    }
-    pub fn stats(&self) -> String {
-        self.renderer.stats()
-    }
-    pub fn draw(
-        &self,
-        gpu: &Gpu,
-        encoder: &mut w::CommandEncoder,
-        output: &w::TextureView,
-        session: &Session,
-        settings: Settings,
-        overlay: Option<(&crate::hud::Hud, u32)>,
-    ) {
-        self.renderer.draw(
-            gpu,
-            encoder,
-            output,
-            session,
-            Self::pin_settings(self.period, settings),
-            overlay,
-        );
-    }
-}
 impl Renderer {
     pub fn new(gpu: &Gpu, size: [u32; 2], samples: u32) -> Self {
         Self::build(gpu, size, samples, world::lighting::Bake::Survey, false,None)
@@ -941,34 +856,15 @@ impl Renderer {
     pub fn for_vehicle(gpu: &Gpu, size: [u32; 2], samples: u32, period: TimeOfDay, drone: bool) -> Self {
         Self::build(gpu, size, samples, period.bake(), drone,None)
     }
-    pub(crate) fn for_single_period_flight(
-        gpu: &Gpu,
-        size: [u32; 2],
-        samples: u32,
-        period: TimeOfDay,
-        drone: bool,
-    ) -> Self {
-        Self::build_with(gpu, size, samples, period.bake(), drone, None, TwilightPolicy::DevFlight(period))
-    }
     pub(crate) fn atlas(gpu:&Gpu,size:[u32;2],period:TimeOfDay)->Self{
         Self::build(gpu,size,1,period.bake(),false,Some(127))
     }
-    fn build(gpu: &Gpu, size: [u32; 2], samples: u32, bake: world::lighting::Bake, drone: bool, atlas:Option<u8>) -> Self {
-        Self::build_with(gpu, size, samples, bake, drone, atlas, TwilightPolicy::PublicApi)
-    }
-    fn build_with(gpu: &Gpu, size: [u32; 2], samples: u32, bake: world::lighting::Bake, _drone: bool, atlas:Option<u8>, twilight_policy: TwilightPolicy) -> Self {
+    fn build(gpu: &Gpu, size: [u32; 2], samples: u32, bake: world::lighting::Bake, _drone: bool, atlas:Option<u8>) -> Self {
         let night_only = bake == world::lighting::Bake::Night;
         let d = &gpu.device;
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Arc daylight"),
             source: w::ShaderSource::Wgsl(scene_source()),
-        });
-        // The night renderer, shared with twilight, keeps the scene module.
-        let city_pages = (!night_only).then(|| {
-            d.create_shader_module(w::ShaderModuleDescriptor {
-                label: Some("City pages"),
-                source: w::ShaderSource::Wgsl(pages::source(&scene_source()).into()),
-            })
         });
         let (msaa, depth) = targets(gpu, size, samples);
         let shadow = view(&attachment(
@@ -1004,6 +900,7 @@ impl Renderer {
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
         let (terrain, heights) = world::terrain_for(bake);
+        let shore = mirror_gate::Shore::survey(heights);
         // Freeze both visibility data and height texture from these same posts.
         let ridge_mask = {
             let data = world::lighting::horizon::build(heights, bake);
@@ -1090,17 +987,12 @@ impl Renderer {
                 tex(w::TextureSampleType::Float { filterable: true }),
             ],
         );
-        let omit_twilight = twilight_policy.omit_twilight();
-        let twilight = if omit_twilight {
-            bytes_map(gpu, 1, w::TextureFormat::Rg8Unorm, &[0; 2])
-        } else {
-            bytes_map(
-                gpu,
-                world::lighting::CLOUD_SIDE,
-                w::TextureFormat::Rg8Unorm,
-                world::lighting::CLOUDS,
-            )
-        };
+        let twilight = bytes_map(
+            gpu,
+            world::lighting::CLOUD_SIDE,
+            w::TextureFormat::Rg8Unorm,
+            world::lighting::CLOUDS,
+        );
         let shared = SceneBindings {
             base,
             map,
@@ -1273,10 +1165,7 @@ impl Renderer {
                         compilation_options: Default::default(),
                     },
                     fragment: (!fs.is_empty()).then_some(w::FragmentState {
-                        module: match &city_pages {
-                            Some(module) if pages::ENTRIES.contains(&fs) => module,
-                            _ => &shader,
-                        },
+                        module: &shader,
                         entry_point: Some(fs),
                         targets: if shade { &[] } else { &targets },
                         compilation_options: Default::default(),
@@ -1320,39 +1209,20 @@ impl Renderer {
             }
         };
         let city_pipes = |vs: &str, depth_vs: &str, layout: &[w::VertexBufferLayout]| {
-            let [plain, clipped] = if vs == "facade_vs" && !night_only {
-                pages::ENTRIES
-            } else {
-                ["land_fs", "mirror_land_fs"]
-            };
-            let main = pipe(vs, plain, layout, false);
+            let main = pipe(vs, "land_fs", layout, false);
             CityPipelines {
-                mirror: mirrors(vs, plain, clipped, layout, &main),
+                mirror: mirrors(vs, "land_fs", "mirror_land_fs", layout, &main),
                 depth: pipe(depth_vs, "", layout, false),
                 main,
             }
         };
-        let has_mixed_pure35 = !night_only
-            && places
-                .iter()
-                .any(|p| !p.facade && p.pure35.iter().any(|&v| v));
         // Construct the independent, expensive terrain and water pipelines
         // concurrently on first open. Leave the frame loop single-threaded.
-        let (clouds, reflected, land_pipe, city_pipelines, city_pure35, deck_pipe, sea_pipe) =
+        let (clouds, reflected, land_pipe, city_pipelines, deck_pipe, sea_pipe) =
             std::thread::scope(|scope| {
                 let land = scope.spawn(|| pipe("land_vs", "land_fs", &packed, false));
                 let town = scope.spawn(|| city_pipes("settlement_vs", "district_vs", &survey));
                 let facades = scope.spawn(|| city_pipes("facade_vs", "facade_depth_vs", &facade));
-                let mixed_pure35 = scope.spawn(|| {
-                    has_mixed_pure35.then(|| {
-                        let [plain, clipped] = pages::ENTRIES;
-                        let main = pipe("settlement_vs", plain, &survey, false);
-                        MixedPure35Pipelines {
-                            mirror: mirrors("settlement_vs", plain, clipped, &survey, &main),
-                            main,
-                        }
-                    })
-                });
                 let water = scope.spawn(|| {
                     (
                         pipe("deck_vs", "deck_fs", &packed, false),
@@ -1370,7 +1240,6 @@ impl Renderer {
                     reflected,
                     land.join().unwrap(),
                     [town.join().unwrap(), facades.join().unwrap()],
-                    mixed_pure35.join().unwrap(),
                     deck,
                     sea,
                 )
@@ -1396,7 +1265,6 @@ impl Renderer {
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
         let plume_pipe = pipe("plume_vs", "plume_fs", &[], true);
         Self {
-            review_view:std::cell::Cell::new(None),
             post: crate::post::Post::new(gpu, size),
                     #[cfg(all(target_os = "ios", target_abi = "sim"))]
             world_triangles: std::cell::Cell::new(0),
@@ -1434,6 +1302,7 @@ impl Renderer {
             mist_pipe: pipe("sky_vs", "mist_fs", &[], true),
             land,
             places,
+            shore,
             terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
             vehicles,
             canopy,
@@ -1448,7 +1317,6 @@ impl Renderer {
             air_pipe,
             land_pipe,
             city: city_pipelines,
-            city_pure35,
             ridge_pipe,
             mirror_ridge,
             trees: pipe("grove_vs", "tree_fs", &stems, false),
@@ -1459,8 +1327,6 @@ impl Renderer {
             vessel_pipe: pipe("vessel_vs", "", &survey, false),
             vessels,
             shadow_cell: std::cell::Cell::new(None),
-            #[cfg(debug_assertions)]
-            omit_twilight,
             solar_pipe: pipe("sky_vs", "solar_depth", &[], false),
             plume_pipe,
             crest_pipe,
@@ -1651,7 +1517,6 @@ impl Renderer {
             let rotation=glam::Quat::from_rotation_y(-settings.orbit)*glam::Quat::from_rotation_x(settings.look);
             (Vec3::ZERO,Mat4::perspective_infinite_reverse_rh(settings.map_fov,aspect,0.15)*Mat4::from_quat(rotation.conjugate()))
         };
-        let (eye,vp)=self.review_view.get().unwrap_or((eye,vp));
         let preview = map && !settings.fx;
         let rays_requested = session.is_none_or(|v| v.rays);
         #[cfg(test)]
@@ -1664,20 +1529,12 @@ impl Renderer {
         let district_shadows = !rays;
         // Freeze tile residency across a stereo pair and any companion display.
         let (focus, drift) = s.streaming_focus(settings.camera, eye);
-        let stream239=std::time::Instant::now();
         if advance_terrain {
             self.terrain.borrow_mut().advance(&gpu.device, &self.land.tiles, focus, drift, false);
         }
         let terrain = self.terrain.borrow();
-        #[cfg(debug_assertions)]
-        assert!(
-            !self.omit_twilight || settings.time_of_day != TimeOfDay::Sunset,
-            "single-period Day/Dusk flight renderer omits twilight_map and cannot draw Sunset"
-        );
         let night = settings.time_of_day == TimeOfDay::Night;
         let direct = settings.time_of_day.direct_sun();
-        real239::STREAM.set(stream239.elapsed().as_secs_f64()*1e3);
-        let crown239=std::time::Instant::now();
         let crown_origin = if !direct || quality == SceneQuality::Economy {
             glam::Vec2::ZERO
         } else {
@@ -1689,7 +1546,6 @@ impl Renderer {
                 &self.crowns,
             )
         };
-        real239::CROWN.set(crown239.elapsed().as_secs_f64()*1e3);
         // Frustum side planes in local coordinates. Off-axis lenses and
         // mirrored cameras have different planes, even with a shared pose.
         let planes = |m: Mat4| {
@@ -2032,37 +1888,56 @@ impl Renderer {
             r.set_bind_group(0, &vehicle.mirror_frame, &[]);
             r.set_bind_group(1, &self.shadow_group, &[]);
             r.set_pipeline(&self.reflected[0]);
-            real239::IN_MIRROR.set(true);
             let reflection_planes = planes(vp * reflect);
             if !rays && reflection_planes.iter().all(|a| a.w >= -15.) {
                 if proxy_end > 0 { proxy.draw(&mut r, 0..proxy_end); }
             }
+            // Flight with scene rays only. The map, RT-off flight and night
+            // keep their original submission.
+            let started = std::time::Instant::now();
+            let gate = (rays && !night && session.is_some() && mirror_gate::enabled()).then(|| {
+                mirror_gate::Gate::new(&self.shore, &mirror_gate::View {
+                    vp, eye, origin: s.p, cutoff,
+                    strong_waves: look.strong_waves,
+                    screen: self.dim,
+                    mirror: mirror_size(self.dim),
+                })
+            }).flatten();
+            let mask_us = started.elapsed().as_micros();
+            let mut original = 0;
+            let mut sees = |bounds: &[Option<[Vec3; 2]>], i: usize, t: &Tile| {
+                original += t.far.len() as u32 / 3;
+                gate.as_ref().is_none_or(|g| g.sees(bounds[i].as_ref()))
+            };
+            let mut sent = [0; 2];
             for page in &self.places {
                 page.bind(&mut r);
-                let pure = if !page.facade {
-                    self.city_pure35.as_ref().map(|c| &c.mirror)
-                } else {
-                    None
-                };
-                self.city[page.facade as usize].mirror.draw_with(
-                    pure,
-                    &mut r,
-                    &page.scenery,
-                    &page.above_water.scenery,
-                    &page.pure35,
-                    |t| in_view(&reflection_planes, t) && near_enough(t, 0.18),
+                let n = self.city[page.facade as usize].mirror.draw(
+                    &mut r, &page.scenery, &page.above_water.scenery,
+                    |i, t| in_view(&reflection_planes, t) && near_enough(t, 0.18)
+                        && sees(&page.extents[0], i, t),
                 );
+                sent = [sent[0] + n[0], sent[1] + n[1]];
             }
-            real239::IN_MIRROR.set(false);
             self.land.bind(&mut r);
-            for (tiles, flags) in [
-                (&self.land.scenery, &self.land.above_water.scenery),
-                (&self.land.tiles, &self.land.above_water.tiles),
+            for (tiles, flags, bounds) in [
+                (&self.land.scenery, &self.land.above_water.scenery, &self.land.extents[0]),
+                (&self.land.tiles, &self.land.above_water.tiles, &self.land.extents[1]),
             ] {
-                self.mirror_ridge.draw(&mut r, tiles, flags, |t| in_view(&reflection_planes, t));
+                let n = self.mirror_ridge.draw(&mut r, tiles, flags,
+                    |i, t| in_view(&reflection_planes, t) && sees(bounds, i, t));
+                sent = [sent[0] + n[0], sent[1] + n[1]];
             }
+            mirror_gate::log(sent[0], original, sent[1], mask_us);
             r.set_pipeline(&self.reflected[1]);
-            r.draw(0..3, 0..1);
+            if let Some(gate) = &gate {
+                for [x, y, w, h] in gate.bands() {
+                    r.set_scissor_rect(x, y, w, h);
+                    r.draw(0..3, 0..1);
+                }
+            } else {
+                r.draw(0..3, 0..1);
+            }
         }
         let mut p = encoder.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("coast"),
@@ -2124,42 +1999,16 @@ impl Renderer {
         for page in &self.places {
             p.set_pipeline(&self.city[page.facade as usize].main);
             page.bind(&mut p);
-            if let Some(pure) = if !page.facade {
-                self.city_pure35.as_ref()
-            } else {
-                None
-            } {
-                let mut bound_pure = false;
-                mixsets::runs(
-                    &page.scenery,
-                    &page.pure35,
-                    |t| in_view(&main_planes, t) && near_enough(t, detail_range),
-                    |is_pure, ix| {
-                        if is_pure != bound_pure {
-                            p.set_pipeline(if is_pure {
-                                &pure.main
-                            } else {
-                                &self.city[0].main
-                            });
-                            bound_pure = is_pure;
-                        }
-                        submitted += ix.len() as u64;
-                        p.draw_indexed(ix, 0, 0..1)
-                    },
-                );
-            } else {
-                runs(
-                    &page.scenery,
-                    |t| in_view(&main_planes, t) && near_enough(t, detail_range),
-                    |ix| {
-                        submitted += ix.len() as u64;
-                        p.draw_indexed(ix, 0, 0..1)
-                    },
-                );
-            }
+            runs(
+                &page.scenery,
+                |t| in_view(&main_planes, t) && near_enough(t, detail_range),
+                |ix| {
+                    submitted += ix.len() as u64;
+                    p.draw_indexed(ix, 0, 0..1)
+                },
+            );
         }
 
-        real239::MAIN.set(submitted);
         if let Some(traffic) = &self.traffic {
             submitted += traffic.draw(&mut p, &gpu.queue, s.p + eye, s.time, &main_planes, cutoff);
         }
@@ -2306,7 +2155,6 @@ impl Renderer {
 fn shaders_are_valid_even_without_a_gpu() {
     for src in [
         scene_source().as_ref(),
-        pages::source(&scene_source()).as_str(),
         include_str!("../shaders/post.wgsl"),
         include_str!("../shaders/hud.wgsl"),
     ] {
@@ -2398,61 +2246,6 @@ mod static_upload_tests {
             let v = ((1. - q.y) * 480.) as u32;
             assert!((x..x + w).contains(&u) && (y..y + h).contains(&v));
         }
-    }
-    #[test]
-    fn residence4_public_api_counterexample_always_keeps_full_twilight_map() {
-        // Counter-example: Capture::for_period(Day) / Renderer::for_period(Day) /
-        // Renderer::for_vehicle(Day) / Renderer::new / Renderer::atlas / Renderer::build
-        // all route through TwilightPolicy::PublicApi and MUST keep the full 3072^2 map
-        // so drawing Sunset settings afterwards never panics or drops twilight clouds.
-        assert!(!TwilightPolicy::PublicApi.omit_twilight());
-        assert_eq!(
-            world::lighting::CLOUDS.len(),
-            (world::lighting::CLOUD_SIDE as usize) * (world::lighting::CLOUD_SIDE as usize) * 2
-        );
-    }
-    #[test]
-    fn residence4_dev_flight_policy_omits_only_day_and_dusk_and_pins_period() {
-        assert!(TwilightPolicy::DevFlight(TimeOfDay::Day).omit_twilight());
-        assert!(TwilightPolicy::DevFlight(TimeOfDay::Dusk).omit_twilight());
-        assert!(!TwilightPolicy::DevFlight(TimeOfDay::Sunset).omit_twilight());
-        assert!(!TwilightPolicy::DevFlight(TimeOfDay::Night).omit_twilight());
-
-        for period in [
-            TimeOfDay::Day,
-            TimeOfDay::Dusk,
-            TimeOfDay::Sunset,
-            TimeOfDay::Night,
-        ] {
-            let look = period.look();
-            let afterglow = look.purple_sky > 0.5 && look.intensity <= 0.;
-            assert_eq!(afterglow, period == TimeOfDay::Sunset);
-            if TwilightPolicy::DevFlight(period).omit_twilight() {
-                assert!(!afterglow);
-                assert!(period.direct_sun());
-                assert_eq!(look.purple_sky, 0.);
-                assert_ne!(period.bake(), world::lighting::Bake::Night);
-            }
-        }
-
-        // Even if Sunset settings are passed to a Day/Dusk FlightRenderer, draw pins
-        // settings.time_of_day to the construction period so afterglow() cannot fire.
-        let rogue = Settings {
-            time_of_day: TimeOfDay::Sunset,
-            ..Default::default()
-        };
-        assert_eq!(
-            FlightRenderer::pin_settings(TimeOfDay::Day, rogue).time_of_day,
-            TimeOfDay::Day
-        );
-        assert_eq!(
-            FlightRenderer::pin_settings(TimeOfDay::Dusk, rogue).time_of_day,
-            TimeOfDay::Dusk
-        );
-        assert_eq!(
-            FlightRenderer::pin_settings(TimeOfDay::Sunset, Settings::default()).time_of_day,
-            TimeOfDay::Sunset
-        );
     }
     #[test]
     fn merged_draws_preserve_an_invisible_gap() {
