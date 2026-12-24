@@ -5,11 +5,17 @@ use super::{stream::Stream, world, Mesh, Vec3};
 use glam::Vec2;
 use std::cell::{Cell, RefCell};
 
-const SIDE: usize = 128;
+const SIDE: usize = 256;
 const STEP: f32 = 12.;
 const HEADERS: usize = SIDE * SIDE;
-pub(super) const WORDS: usize = HEADERS + 480_000;
+pub(super) const WORDS: usize = HEADERS * (1 + SHARE);
 type Stem = [f32; 4];
+// The eye is at most half a diagonal from the centre of its 128 m cell.
+const SNAP: f32 = 111.;
+// Receivers lie within CROWN_END (grove.wgsl) of the eye, hence of the centre.
+const RECEIVERS: f32 = 1240. + SNAP;
+// canopy_visibility fades a crown to nothing this far along the sun ray.
+const CAST: f32 = 700.;
 
 pub(super) fn stems(m: &Mesh) -> Vec<Stem> {
     if m.cut as usize != m.indices.len()
@@ -26,19 +32,47 @@ pub(super) fn pack(points: &[world::Vertex]) -> Vec<Stem> {
         .iter()
         .filter(|v| v.part == 2.)
         .map(|v| {
-            // 9 bits each for height and radius, 6 for species. Encode
-            // species separately in the sign/exponent-free integer range.
-            let h = (v.n[0] * 14.).round().clamp(1., 511.) as u32;
-            let r = (v.n[1] * 16.).round().clamp(1., 511.) as u32;
-            debug_assert!(h < 512 && r < 512);
-            [
-                v.p[0],
-                v.p[1],
-                v.p[2],
-                (h + (r << 9) + ((v.paint[0] as u32) << 18)) as f32,
-            ]
+            // All 24 integer bits of the float are in use. The top 6 hold the
+            // species. Trees use 9 bits each for height and radius. Plants
+            // below 4 m set the sign and need only 6 and 7, which leaves 5 for
+            // the thinning variant. Round that down: a shadow may end up to
+            // 10 m before its plant, never after it.
+            let species = (v.paint[0] as u32) << 18;
+            let data = if v.n[0] < 4. {
+                let h = (v.n[0] * 14.).round().clamp(1., 55.) as u32;
+                let r = (v.n[1] * 16.).round().clamp(1., 127.) as u32;
+                let variant = (v.paint[2] * 32.).clamp(0., 31.) as u32;
+                -((h + (r << 6) + (variant << 13) + species) as f32)
+            } else {
+                let h = (v.n[0] * 14.).round().clamp(56., 511.) as u32;
+                let r = (v.n[1] * 16.).round().clamp(1., 511.) as u32;
+                (h + (r << 9) + species) as f32
+            };
+            [v.p[0], v.p[1], v.p[2], data]
         })
         .collect()
+}
+
+// Height, radius and the distance at which grove_reach drops the plant. Trees
+// outlast the shadow range, so theirs is not stored.
+fn unpack(data: f32) -> (f32, f32, f32) {
+    let bits = data.abs() as u32;
+    if data < 0. {
+        let variant = ((bits >> 13) & 31) as f32 / 32.;
+        let r = ((bits >> 6) & 127) as f32 / 16.;
+        ((bits & 63) as f32 / 14., r, 940. * (0.68 + 0.32 * variant))
+    } else {
+        ((bits & 511) as f32 / 14., ((bits >> 9) & 511) as f32 / 16., f32::INFINITY)
+    }
+}
+
+// Can a tile hold a caster? Measure in plan from the tile's centre to the
+// receivers swept towards the sun, plus half a tile diagonal and the largest
+// crown. scatter() makes the same test for each stem in three dimensions.
+fn feeds(tile: Vec2, sun: Vec3) -> bool {
+    let sweep = Vec2::new(sun.x, sun.z) * CAST;
+    let t = (tile.dot(sweep) / sweep.length_squared()).clamp(0., 1.);
+    (tile - sweep * t).length() < RECEIVERS + 725. + 40.
 }
 
 #[derive(Default)]
@@ -66,7 +100,7 @@ impl Cache {
         for (&id, m) in &terrain.active {
             let x = (id % world::SIDE) as f32 * 1024. + 512. - world::SPAN;
             let z = (id / world::SIDE) as f32 * 1024. + 512. - world::SPAN;
-            if !m.stems.is_empty() && (x - center.x).abs().max((z - center.z).abs()) < 1750. {
+            if !m.stems.is_empty() && feeds(Vec2::new(x - center.x, z - center.z), sun) {
                 resident[id / 64] |= 1u64 << (id % 64);
             }
         }
@@ -77,8 +111,8 @@ impl Cache {
             // Rebuild from empty cells even after a caught device panic.
             reset(&mut bins);
             let mut insert = |stem| scatter(&mut bins, stem, center, axis, up, sun, origin);
-            // Street trees live in the city buffer, which has no 29-stem
-            // per-cell cap. Never include them a second time here.
+            // Street trees live in the city buffer. Never include them a
+            // second time here.
             for (word, mut bits) in resident.into_iter().enumerate() {
                 while bits != 0 {
                     let id = word * 64 + bits.trailing_zeros() as usize;
@@ -88,7 +122,7 @@ impl Cache {
                     }
                 }
             }
-            let bytes = truncate(&mut bins);
+            let bytes = fit(&mut bins, HEADERS * SHARE, center);
             if let Some(mut staging) =
                 queue.write_buffer_with(buffer, 0, wgpu::BufferSize::new(bytes as u64).unwrap())
             {
@@ -126,45 +160,65 @@ fn scatter(
     origin: Vec2,
 ) {
     let [x, y, z, data] = stem;
-    let h = (data as u32 & 511) as f32 / 14.;
-    let r = ((data as u32 >> 9) & 511) as f32 / 16.;
+    let (h, r, reach) = unpack(data);
     let p = Vec3::new(x, y + h * 0.5, z);
-    if (p - center).length_squared() > 1200. * 1200. {
+    let v = p - center;
+    // Sweep the receivers towards the sun. A crown outside that capsule casts
+    // away from all of them, or from further than the shader's CAST.
+    let gap = v - sun * v.dot(sun).clamp(0., CAST);
+    if gap.length() > RECEIVERS + h * 0.5 + r {
         return;
     }
-    let uv = (Vec2::new(p.dot(axis), p.dot(up)) - origin) / STEP + 64.;
+    // Low plants vanish within the shadow range. Drop those out of reach of
+    // every eye in this cell. The shader fades the rest from the actual eye.
+    if v.length() > reach + SNAP + h * 0.5 {
+        return;
+    }
+    let uv = (Vec2::new(p.dot(axis), p.dot(up)) - origin) / STEP + SIDE as f32 * 0.5;
     let e = Vec2::new(r, up.y * h * 0.5 + sun.y * r) / STEP;
     let lo = (uv - e).floor().as_ivec2();
     let hi = (uv + e).floor().as_ivec2();
-    for j in lo.y.max(0)..=hi.y.min(127) {
-        for i in lo.x.max(0)..=hi.x.min(127) {
+    for j in lo.y.max(0)..=hi.y.min(SIDE as i32 - 1) {
+        for i in lo.x.max(0)..=hi.x.min(SIDE as i32 - 1) {
             bins[j as usize * SIDE + i as usize].push(stem);
         }
     }
 }
 
 const STRIDE: usize = std::mem::size_of::<Stem>();
-const PER_CELL: usize = 29;
-const _: () = assert!(HEADERS * (1 + PER_CELL) <= WORDS);
+// Buffer size only: 30 MiB in total. A cell may hold more than its share.
+const SHARE: usize = 29;
+// Headers store offsets as f32.
+const _: () = assert!(WORDS < 1 << 24);
 
-// Keep the prior insertion order, tie-breaks and 29-tree cap, even on
-// dense slopes. Only allocate staging for the entries we will actually use.
-fn truncate(bins: &mut [Vec<Stem>]) -> usize {
-    let mut total = HEADERS;
-    for bin in bins {
-        if bin.len() > PER_CELL {
-            bin.select_nth_unstable_by(PER_CELL, |a, b| {
-                ((b[3] as u32) & 511).cmp(&((a[3] as u32) & 511))
-            });
-            bin.truncate(PER_CELL);
+// Keep every stem while the total fits in `room`, however crowded one cell is.
+// Beyond that, find the largest common limit that fits, never below SHARE for
+// the real buffer, and keep the stems nearest the camera cell.
+fn fit(bins: &mut [Vec<Stem>], room: usize, center: Vec3) -> usize {
+    let total = |cap: usize| bins.iter().map(|b| b.len().min(cap)).sum::<usize>();
+    let mut used = total(usize::MAX);
+    if used > room {
+        let (mut cap, mut over) = (0, bins.iter().map(Vec::len).max().unwrap_or(0));
+        while over - cap > 1 {
+            let mid = (cap + over) / 2;
+            if total(mid) <= room {
+                cap = mid;
+            } else {
+                over = mid;
+            }
         }
-        total += bin.len();
+        used = total(cap);
+        let range = |s: &Stem| (Vec3::new(s[0], s[1], s[2]) - center).length_squared();
+        for bin in bins.iter_mut().filter(|b| b.len() > cap) {
+            bin.select_nth_unstable_by(cap, |a, b| range(a).total_cmp(&range(b)));
+            bin.truncate(cap);
+        }
     }
-    total * STRIDE
+    (HEADERS + used) * STRIDE
 }
 
 // Write both sections without reading staging memory or assuming alignment.
-// Retain only small buckets. Scratch payload stays at or below 4 MiB even after
+// Retain only small buckets. Idle scratch stays at or below 16 MiB even after
 // visiting every patch of dense forest, plus the fixed Vec headers.
 fn write_bins(bins: &mut [Vec<Stem>], dest: &mut [u8]) {
     let (headers, body) = dest.split_at_mut(HEADERS * STRIDE);
@@ -184,17 +238,215 @@ fn write_bins(bins: &mut [Vec<Stem>], dest: &mut [u8]) {
 
 #[test]
 fn all_tree_species_survive_the_float_index() {
-    for species in 0..36 {
+    let plant = |species: u32, h: f32, r: f32, variant: f32| {
         let tree = world::Vertex {
             p: [0.; 3],
-            n: [31.9, 17.2, 0.],
-            paint: [species as f32, 0., 0., 0.],
+            n: [h, r, 0.],
+            paint: [species as f32, 0., variant, 0.],
             part: 2.,
         };
-        let bits = pack(&[tree])[0][3] as u32;
-        assert_eq!(bits >> 18, species);
-        assert_eq!(bits & 511, 447);
-        assert_eq!((bits >> 9) & 511, 275);
+        pack(&[tree])[0][3]
+    };
+    for species in 0..36 {
+        let data = plant(species, 31.9, 17.2, 1.);
+        let bits = data as u32;
+        assert!(data > 0. && bits >> 18 == species);
+        assert_eq!((bits & 511, (bits >> 9) & 511), (447, 275));
+        assert_eq!(unpack(data).2, f32::INFINITY);
+        // The largest and smallest low plants of grove.rs, all variants.
+        for (h, r) in [(3.35, 5.63), (0.75, 0.13), (3.999, 7.9)] {
+            for k in 0..=100 {
+                let variant = k as f32 / 100.;
+                let data = plant(species, h, r, variant);
+                let (height, radius, reach) = unpack(data);
+                assert!(data < 0. && (-data) as u32 >> 18 == species);
+                assert!(height < 4. && (height - h).abs() < 0.08);
+                assert!((radius - r).abs() < 0.04);
+                let early = 940. * (0.68 + 0.32 * variant) - reach;
+                assert!((-0.001..9.5).contains(&early), "{variant} {early}");
+            }
+        }
+    }
+    // The shader picks its card centre by h < 4. Rounding must not cross it.
+    assert!(unpack(plant(12, 4., 1., 0.)).0 >= 4.);
+}
+
+// The CPU culls with these. Shorter values would drop visible shadows and
+// longer ones only waste entries, so a change on either side must show up.
+#[test]
+fn shader_ranges_match_the_index() {
+    let grove = include_str!("../../shaders/grove.wgsl");
+    let sun = include_str!("../../shaders/sun.wgsl");
+    assert!(grove.contains("const CROWN_END:f32=1240.;"));
+    assert!(grove.contains(
+        "return select(select(2300.,940.,h<4.),5400.,h>=12.)*(.68+.32*variant);"
+    ));
+    assert!(sun.contains("smoothstep(560.,700.,t)"));
+    assert!(sun.contains("/12.+128.)") && sun.contains("crowns[bin.x+256*bin.y]"));
+    assert_eq!((RECEIVERS, CAST, STEP, SIDE), (1351., 700., 12., 256));
+    assert!(SNAP > 64. * 3f32.sqrt());
+}
+
+#[cfg(test)]
+mod bounds {
+    use super::*;
+    use crate::period::TimeOfDay;
+
+    const CENTER: Vec3 = Vec3::new(-1536., 128., -1024.);
+
+    fn stem(p: Vec3, h: f32, r: f32, variant: f32) -> Stem {
+        pack(&[world::Vertex {
+            p: p.to_array(),
+            n: [h, r, 0.],
+            paint: [if h < 4. { 24. } else { 0. }, 0., variant, 0.],
+            part: 2.,
+        }])[0]
+    }
+    fn corners() -> impl Iterator<Item = Vec3> {
+        (0..8).map(|k| {
+            CENTER + Vec3::new([-64., 64.][k & 1], [-64., 64.][k >> 1 & 1], [-64., 64.][k >> 2])
+        })
+    }
+    struct Index {
+        bins: Vec<Vec<Stem>>,
+        sun: Vec3,
+        axis: Vec3,
+        up: Vec3,
+        origin: Vec2,
+    }
+    impl Index {
+        fn new(time: TimeOfDay) -> Self {
+            let sun = time.sun();
+            let axis = sun.cross(Vec3::Y).normalize();
+            let up = axis.cross(sun);
+            let origin = Vec2::new(CENTER.dot(axis), CENTER.dot(up));
+            Self { bins: vec![Vec::new(); HEADERS], sun, axis, up, origin }
+        }
+        fn add(&mut self, stem: Stem) {
+            scatter(&mut self.bins, stem, CENTER, self.axis, self.up, self.sun, self.origin);
+        }
+        // The lookup of canopy_visibility.
+        fn at(&self, p: Vec3) -> &[Stem] {
+            let uv = (Vec2::new(p.dot(self.axis), p.dot(self.up)) - self.origin) / 12. + 128.;
+            let bin = uv.floor().as_ivec2();
+            assert!(bin.min_element() >= 0 && bin.max_element() < 256, "{bin}");
+            &self.bins[bin.x as usize + 256 * bin.y as usize]
+        }
+        fn holds(&self) -> bool {
+            self.bins.iter().any(|b| !b.is_empty())
+        }
+    }
+
+    // Walk from receivers at the edge of the range to crowns up to CAST away.
+    // Each must be in the receiver's own cell, and its tile must be resident.
+    #[test]
+    fn every_reachable_crown_is_in_the_receivers_cell() {
+        for time in [TimeOfDay::Day, TimeOfDay::Dusk] {
+            let mut index = Index::new(time);
+            let (sun, axis) = (index.sun, index.axis);
+            let mut want = vec![];
+            for (e, eye) in corners().enumerate() {
+                for k in 0..48 {
+                    let turn = k as f32 * std::f32::consts::TAU / 48.;
+                    for slope in [-0.6f32, 0., 0.6] {
+                        let (c, s) = (slope.cos(), slope.sin());
+                        let dir = Vec3::new(turn.cos() * c, s, turn.sin() * c);
+                        let p = eye + dir * [1239.5, 700.][(k + e) % 2];
+                        for (j, t) in [1., 90., 350., 699.].into_iter().enumerate() {
+                            let (h, r) = [(4.6, 1.2), (20., 6.), (32., 19.)][(j + k) % 3];
+                            let side = [-0.95, 0., 0.95][(k + e + j) % 3] * r;
+                            let y = [0.03, 0.5, 0.97][(k / 3 + j) % 3] * h;
+                            let root = p + sun * t - axis * side - Vec3::Y * y;
+                            let tile = (root / 1024.).floor() * 1024. + 512. - CENTER;
+                            assert!(feeds(Vec2::new(tile.x, tile.z), sun));
+                            let stem = stem(root, h, r, 0.);
+                            index.add(stem);
+                            want.push((p, stem));
+                        }
+                    }
+                }
+            }
+            for (p, stem) in want {
+                assert!(index.at(p).contains(&stem), "{time:?} {p} {stem:?}");
+            }
+        }
+    }
+
+    // A low plant that is still drawn casts from any eye in the cell, even the
+    // corner facing away from it. Cull it once no eye in the cell can see it.
+    #[test]
+    fn low_plants_last_as_long_as_they_are_drawn() {
+        for time in [TimeOfDay::Day, TimeOfDay::Dusk] {
+            for variant in [0., 0.5, 31. / 32.] {
+                let reach = 940. * (0.68 + 0.32 * variant);
+                for eye in corners() {
+                    let away = (CENTER - eye).normalize();
+                    let mut index = Index::new(time);
+                    let near = stem(eye - away * (reach - 0.5), 3., 2., variant);
+                    index.add(near);
+                    let root = Vec3::new(near[0], near[1], near[2]);
+                    let foot = root + Vec3::Y * 1.5 - index.sun * 3.;
+                    assert!(index.at(foot).contains(&near), "{time:?} {variant} {eye}");
+                }
+                let mut index = Index::new(time);
+                index.add(stem(CENTER + Vec3::X * (reach + SNAP + 4.), 3., 2., variant));
+                assert!(!index.holds());
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_sunward_side_extends_past_the_receivers() {
+        for time in [TimeOfDay::Day, TimeOfDay::Dusk] {
+            let sun = time.sun();
+            for (along, kept) in [(-1380., false), (-1350., true), (1900., true), (2080., false)] {
+                let mut index = Index::new(time);
+                // Bounding sphere of 14 m, centred on the line to the sun.
+                index.add(stem(CENTER + sun * along - Vec3::Y * 10., 20., 4., 0.));
+                assert_eq!(index.holds(), kept, "{time:?} {along}");
+            }
+        }
+    }
+
+    #[test]
+    fn crowded_cells_keep_all_until_the_total_overflows() {
+        let fill = || {
+            let mut bins = vec![Vec::new(); HEADERS];
+            for (cell, n) in [(0, 2), (7, 40), (HEADERS - 1, 100)] {
+                // Farthest first, so that the insertion order does not help.
+                for k in (0..n).rev() {
+                    bins[cell].push(stem(CENTER + Vec3::X * k as f32, 20., 4., 0.));
+                }
+            }
+            bins
+        };
+        let full = fill();
+        for (room, want) in [
+            (HEADERS * SHARE, [2, 40, 100]),
+            (142, [2, 40, 100]),
+            (141, [2, 40, 99]),
+            (102, [2, 40, 60]),
+            (101, [2, 40, 59]),
+            (62, [2, 30, 30]),
+            (61, [2, 29, 29]),
+            (0, [0, 0, 0]),
+        ] {
+            let mut bins = fill();
+            let bytes = fit(&mut bins, room, CENTER);
+            let kept = [0, 7, HEADERS - 1].map(|i| bins[i].len());
+            assert_eq!(kept, want, "{room}");
+            let sum: usize = kept.iter().sum();
+            assert!(sum <= room && bytes == (HEADERS + sum) * STRIDE);
+            for bin in &bins {
+                let far = bin.iter().map(|s| s[0] - CENTER.x).fold(0., f32::max);
+                assert!(far < bin.len().max(1) as f32);
+            }
+            if sum == 142 {
+                assert!(bins == full);
+            }
+        }
+        // The equal share always fits, so the common limit never drops below it.
+        assert!((HEADERS + HEADERS * SHARE) * STRIDE == 30 << 20);
     }
 }
 
@@ -203,25 +455,20 @@ mod parity {
     use super::*;
     use crate::period::TimeOfDay;
 
-    // Frozen Build 164 encoder including the CPU copy into staging.
-    fn legacy(bins: &mut [Vec<Stem>], out: &mut Vec<u8>) {
+    // Plain encoder without staging or a limit per cell.
+    fn plain(bins: &[Vec<Stem>], out: &mut Vec<u8>) {
         let mut words = vec![[0.; 4]; HEADERS];
-        for (i, bin) in bins.iter_mut().enumerate() {
-            if bin.len() > 29 {
-                bin.select_nth_unstable_by(29, |a, b| {
-                    ((b[3] as u32) & 511).cmp(&((a[3] as u32) & 511))
-                });
-                bin.truncate(29);
-            }
+        for (i, bin) in bins.iter().enumerate() {
             words[i] = [words.len() as f32, bin.len() as f32, 0., 0.];
             words.extend_from_slice(bin);
         }
+        assert!(words.len() <= WORDS);
         out.clear();
         out.extend_from_slice(bytemuck::cast_slice(&words));
     }
 
     #[test]
-    fn exact_offsets_selection_ties_and_empty_rebuild() {
+    fn exact_offsets_order_and_empty_rebuild() {
         let mut bins = vec![Vec::new(); HEADERS];
         bins[1].push([5.; 4]);
         bins[3].resize(500, [9.; 4]);
@@ -234,8 +481,8 @@ mod parity {
                 }
             }
             let mut expected = vec![];
-            legacy(&mut bins.clone(), &mut expected);
-            let bytes = truncate(&mut bins);
+            plain(&bins, &mut expected);
+            let bytes = fit(&mut bins, HEADERS * SHARE, Vec3::ZERO);
             let mut out = vec![255; bytes + 1];
             write_bins(&mut bins, &mut out[1..]);
             assert_eq!(out[0], 255);
@@ -281,11 +528,11 @@ mod parity {
                 if which == 0 {
                     let mut bins = vec![Vec::new(); HEADERS];
                     fill(&mut bins);
-                    legacy(&mut bins, &mut old);
+                    plain(&bins, &mut old);
                 } else {
                     reset(&mut reuse);
                     fill(&mut reuse);
-                    new.resize(truncate(&mut reuse), 0);
+                    new.resize(fit(&mut reuse, HEADERS * SHARE, eye), 0);
                     write_bins(&mut reuse, &mut new);
                 }
                 if k >= 4 {
@@ -300,7 +547,7 @@ mod parity {
             row.sort_unstable();
             eprintln!(
                 "{} n={} lower_median_us={} p95_us={} sorted_us={row:?}",
-                ["before", "after"][n],
+                ["plain", "staged"][n],
                 row.len(),
                 row[19],
                 row[37]

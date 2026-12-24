@@ -61,8 +61,9 @@ python3 - "$contents" "$platform" "$work" <<'PY'
 import plistlib,sys,re
 contents,platform,work=sys.argv[1:]
 version=re.search(r'^version = "(.*)"',open('graphics/Cargo.toml').read(),re.M)[1]
+build=re.search(r'^apple_build = ([0-9]+)$',open('graphics/Cargo.toml').read(),re.M)[1]
 p=dict(CFBundleExecutable="SkyArcApple",CFBundleIdentifier="org.skyarc.flightlab.apple",CFBundlePackageType="APPL",
- CFBundleDisplayName="SkyArc Apple",CFBundleName="SkyArc Apple",CFBundleVersion="234",CFBundleShortVersionString=version,CFBundleInfoDictionaryVersion="6.0", CFBundleSupportedPlatforms=[platform])
+ CFBundleDisplayName="SkyArc Apple",CFBundleName="SkyArc Apple",CFBundleVersion=build,CFBundleShortVersionString=version,CFBundleInfoDictionaryVersion="6.0", CFBundleSupportedPlatforms=[platform])
 if platform=="MacOSX":
  p.update(NSHighResolutionCapable=True,NSPrincipalClass="NSApplication",LSMinimumSystemVersion="13.0",CFBundleIconFile="SkyArc.icns")
 else:

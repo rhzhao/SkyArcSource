@@ -607,6 +607,9 @@ pub struct Renderer {
     crowns: w::Buffer,
     shadow: w::TextureView,
     district: w::TextureView,
+    vessel_depth: w::TextureView,
+    vessel_pipe: w::RenderPipeline,
+    vessels: Vec<world::vessels::Vessel>,
     solar_pipe: w::RenderPipeline,
     shadow_cell: std::cell::Cell<Option<(i32, i32, TimeOfDay)>>,
     weather: w::TextureView,
@@ -800,6 +803,7 @@ fn weather_target(
     shadow: &w::TextureView,
     compare: &w::Sampler,
     district: &w::TextureView,
+    vessel_depth: &w::TextureView,
 ) -> (w::TextureView, w::BindGroup) {
     let weather = view(&attachment(
         d,
@@ -823,6 +827,7 @@ fn weather_target(
             Sampler(compare),
             TextureView(&weather),
             TextureView(district),
+            TextureView(vessel_depth),
         ],
     );
     (weather, group)
@@ -883,15 +888,14 @@ impl Renderer {
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
         let (terrain, heights) = world::terrain_for(bake);
-        // Reuse the survey's fixed-sun channel at the reflected point, not
-        // at the water pixel. Other periods bind a single unshadowed texel.
-        let ridge_mask = if bake == world::lighting::Bake::Sunset {
-            let data = world::lighting::reflected_ridges(&terrain.vertices);
-            bytes_map(gpu, world::lighting::RIDGE_SIDE as u32, w::TextureFormat::R8Unorm, &data)
-        } else {
-            bytes_map(gpu, 1, w::TextureFormat::R8Unorm, &[0])
+        // Freeze both visibility data and height texture from these same posts.
+        let ridge_mask = {
+            let data = world::lighting::horizon::build(heights, bake);
+            let side = if data.len() == 1 {1} else {world::NODES as u32};
+            bytes_map(gpu, side, w::TextureFormat::Rgba8Unorm, bytemuck::cast_slice(&data))
         };
         let land = Geometry::upload(d, terrain);
+        let vessels = city.vessels.clone();
         let (blocks,street,avenues,base)=Self::upload_city(d,city);
         places.insert(0, base);
         let (indices, patches) = world::water::grid();
@@ -1034,7 +1038,14 @@ impl Renderer {
         let (mirror, mirror_depth, mirror_group) = mirrored(gpu, size, &mirror_layout);
         let district = view(&attachment(
             d,
-            [if night_only { 1 } else { 2048 }; 2],
+            [if night_only { 1 } else { 4096 }; 2],
+            DEPTH,
+            1,
+            w::TextureUsages::TEXTURE_BINDING,
+        ));
+        let vessel_depth = view(&attachment(
+            d,
+            [if night_only {1} else {world::vessels::side(vessels.len())};2],
             DEPTH,
             1,
             w::TextureUsages::TEXTURE_BINDING,
@@ -1046,9 +1057,10 @@ impl Renderer {
                 w::BindingType::Sampler(w::SamplerBindingType::Comparison),
                 tex(w::TextureSampleType::Float { filterable: true }),
                 tex(w::TextureSampleType::Depth),
+                tex(w::TextureSampleType::Depth),
             ],
         );
-        let (weather, shadow_group) = weather_target(d, size, &sh, &shadow, &compare, &district);
+        let (weather, shadow_group) = weather_target(d, size, &sh, &shadow, &compare, &district, &vessel_depth);
         let general = d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[base, &sh],
@@ -1297,6 +1309,9 @@ impl Renderer {
             sea_pipe,
             shade_pipe,
             district,
+            vessel_depth,
+            vessel_pipe: pipe("vessel_vs", "", &survey, false),
+            vessels,
             shadow_cell: std::cell::Cell::new(None),
             solar_pipe: pipe("sky_vs", "solar_depth", &[], false),
             plume_pipe,
@@ -1377,6 +1392,7 @@ impl Renderer {
             &self.shadow,
             &self.compare,
             &self.district,
+            &self.vessel_depth,
         );
         self.dim = size;
         (self.mirror, self.mirror_depth, self.mirror_group) =
@@ -1510,7 +1526,7 @@ impl Renderer {
         } else {
             self.crown_cache.update(
                 &terrain,
-                focus,
+                s.p + eye,
                 settings.time_of_day,
                 &gpu.queue,
                 &self.crowns,
@@ -1564,8 +1580,8 @@ impl Renderer {
         // between grid crossings must not resample stationary hangars.
         let light_basis = Mat4::look_to_rh(Vec3::ZERO, -sun, Vec3::Y);
         let cell = (
-            (focus.x / 192.).round() as i32,
-            (focus.z / 192.).round() as i32,
+            ((s.p.x + eye.x) / 192.).round() as i32,
+            ((s.p.z + eye.z) / 192.).round() as i32,
             settings.time_of_day,
         );
         // Economy and map drag share the detailed raster shadow cache.
@@ -1578,8 +1594,8 @@ impl Renderer {
             35.,
             cell.1 as f32 * 192.,
         ));
-        let shift = light_basis.transform_vector3(s.p) - (aim * 0.5).round() * 2. - Vec3::Z * 3000.;
-        let district = Mat4::orthographic_rh(-2048., 2048., -2048., 2048., 0.01, 6000.)
+        let shift = light_basis.transform_vector3(s.p) - (aim * 0.5).round() * 2. - Vec3::Z * 6000.;
+        let district = Mat4::orthographic_rh(-4096., 4096., -4096., 4096., 0.01, 12000.)
             * Mat4::from_translation(shift)
             * light_basis;
         let direction = s.v.normalize_or_zero();
@@ -1760,6 +1776,28 @@ impl Renderer {
             load: w::LoadOp::Clear(1.),
             store: w::StoreOp::Store,
         };
+        if direct && !self.vessels.is_empty() {
+            let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+                label: Some("Moored hulls in sunlight"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+                    view: &self.vessel_depth,
+                    depth_ops: Some(shadow_depth),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.vessel_pipe);
+            pass.set_bind_group(0, &vehicle.group, &[]);
+            self.places[0].bind(&mut pass);
+            for (i, boat) in self.vessels.iter().enumerate() {
+                let [x, y, w] = world::vessels::tile(i, self.vessels.len());
+                pass.set_scissor_rect(x, y, w, w);
+                let slot = i as u32;
+                pass.draw_indexed(boat.indices.clone(), 0, slot..slot+1);
+            }
+        }
         for (is_scene, target, pipe) in [
             (false, &self.shadow, &self.shade_pipe),
             (true, &self.district, &self.city[0].depth),
@@ -1793,7 +1831,8 @@ impl Renderer {
                     page.bind(&mut p);
                     runs(
                         &page.scenery,
-                        |t| page.casters.contains(&t.far.start) && in_view(&light_planes, t),
+                        |t| page.casters.contains(&t.far.start) && light_planes.iter().all(|plane|
+                            plane.dot((t.center - s.p).extend(1.)) >= -t.radius),
                         |ix| p.draw_indexed(ix, 0, 0..1),
                     );
                 }

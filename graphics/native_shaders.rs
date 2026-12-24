@@ -37,7 +37,6 @@ fn scene(rt: bool) -> String {
  @group(0) @binding(12) var<uniform> nativeRelief:vec4f;
  @group(0) @binding(13) var<uniform> nativeVehicle:vec4f;
  @group(0) @binding(14) var<storage,read> vehicleColors:array<vec4f>;
- fn reliefAny(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return nativeRelief.xy;}
  fn nativeAny(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return nativeScene.xy;}
  fn reliefHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return nativeRelief.xy;}
  fn airHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return nativeVehicle.xy;}
@@ -54,7 +53,6 @@ fn scene(rt: bool) -> String {
  fn nativeHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
  fn reflectedHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
  fn material(index:f32)->vec4f{return vec4f(0.);}
- fn reliefAny(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
  fn nativeAny(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
  fn reliefHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
  fn airHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
@@ -137,13 +135,6 @@ fn scene(rt: bool) -> String {
  }
  @fragment fn covered_fs()->@location(0) vec4f{return vec4f(0.,0.,0.,0.);}
  "#);
-    // All three fixed sun positions are available to water vertices.
-    let water = section(&source, "fn water_shadow(", "// Short crests").to_owned();
-    source = source.replace(
-        &water,
-        "fn water_shadow(p:vec3f)->f32{return ridge_eclipse(p);}
-",
-    );
     // Naga flattens the trail struct and the following sample into one
     // stage_in struct. Give the second set unique Metal member names.
     for word in ["anchor", "track", "flow"] {
@@ -168,10 +159,6 @@ fn scene(rt: bool) -> String {
         "if next_anchor.w-prev.anchor.w",
     );
     for (from,to) in [
- // A shadow weakens the lake's direct and bottom lighting. A reflection
- // comes from the far side of the lake and can still show a bright facade.
- ("let shade_lake=mix(select(.26,.115,period_has(PERIOD_LIT_WATER)),1.,light*vis);","let shade_lake=mix(select(.46,.24,period_has(PERIOD_LIT_WATER)),1.,sat(light*vis));"),
- ("let shore=water_radiance(p,mirror_ray,dist)*exposure;", "let shore=water_radiance(p,mirror_ray,dist)*mix(1.,exposure,.14+.6*rapid);"),
  ("let packed=u32(blocks[cell.x+768u*cell.y].w);", "let limits=u32(blocks[cell.x+768u*cell.y].z);let packed=select(limits>>12u,limits&4095u,g.sun.w>.5);"),
  ("let reflectedSky=city_reflection(p,n,paneRay,footprint,window_sky(p,paneRay,light*vis*sat(dot(n,g.sun.xyz))));", "var reflectedSky=vec3f(0.); if window>0. {reflectedSky=city_reflection(p,n,paneRay,footprint,window_sky(p,paneRay,light*vis*sat(dot(n,g.sun.xyz))));}"),
  ("parallel_field:vec4f,", "parallel_field:vec4f, leaf_center:vec4f,"),
@@ -179,8 +166,6 @@ fn scene(rt: bool) -> String {
  ("let layers=select(c.yw,c.xz,g.sun.w>.5);","let layers=vec2f(periodShade(p,select(c.y,c.x,g.sun.w>.5)),select(c.w,c.z,g.sun.w>.5));"),
  ("let shade=select(fract(v.c.w)*2.,floor(v.c.w)/255.,g.sun.w>.5);","let shade=periodShade(v.p,select(fract(v.c.w)*2.,floor(v.c.w)/255.,g.sun.w>.5));"),
  ("select(v.c.y,v.c.x,g.sun.w>.5)","periodShade(v.p,select(v.c.y,v.c.x,g.sun.w>.5))"),
- ("vis*=1.-.97*ridge_eclipse(p);","vis*=1.-.97*building_eclipse(p);"),
- ("if v.c.w<=-1.", "if v.c.w<=-1. && sunset()"),
  ("flight_hit(6u,g.origin.xyz+s.p,rayIn,g.sun.xyz,Bounce(depth/max(.42,-rayIn.y)+.24,vec3f(0.),0.),false)", "reefHit(g.origin.xyz+s.p,rayIn,depth/max(.42,-rayIn.y)+.24)")
  ]{assert!(source.contains(from),"shader interface drift: {from}");source=source.replace(from,to);}
     // These two vertex streams already guarantee a constant material
@@ -252,6 +237,7 @@ fn compile(source: &str, rt: bool) -> String {
                         "shock_layer",
                         "twilight_map",
                         "reserved_texture12",
+                        "vessel_depth",
                     ]
                     .iter()
                     .position(|&s| s == name)
@@ -286,7 +272,6 @@ fn compile(source: &str, rt: bool) -> String {
             ("nativeRelief", "reliefHit"),
             ("nativeVehicle", "airHit"),
             ("nativeScene", "nativeAny"),
-            ("nativeRelief", "reliefAny"),
         ] {
             let ty = format!("constant metal::float4& {symbol}");
             if !query.ends_with("Any") && query != "reflectedHit" {
@@ -393,7 +378,7 @@ pub(super) fn generate() {
             // Do not fold cloud movement, eclipse, sun direction or visibility of surfaces.
             let mut clear = day.clone();
             for (field, value, count) in [
-                ("g.sun.w", "0.24f", 35),
+                ("g.sun.w", "0.24f", 33),
                 ("g.climate.x", "0.0f", 40),
                 ("g.atmosphere.x", "0.0f", 7),
             ] {

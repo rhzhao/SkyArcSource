@@ -49,6 +49,7 @@ mod landmark_detail;
 mod lodge;
 mod mainland;
 mod reflection;
+pub(crate) mod vessels;
 mod street_shadows;
 mod skerries;
 #[cfg_attr(not(feature = "survey143"), allow(dead_code))]
@@ -82,6 +83,7 @@ pub struct Tile {
 }
 #[derive(Default)]
 pub struct Mesh {
+    pub(crate) vessels: Vec<vessels::Vessel>,
     pub(crate) atlas: Option<u8>,
     pub(crate) lights:Vec<[f32;4]>,
     bake: lighting::Bake,
@@ -407,7 +409,6 @@ impl Mesh {
         self.airfield(&mut rand);
         self.fleet();
         self.lodge();
-        self.canoes();
         self.skerries();
         coral::shoal(self);
         #[cfg(feature = "survey143")]
@@ -689,6 +690,12 @@ pub(crate) fn map_settlements(instanced_trees:bool,bake:lighting::Bake,atlas:Opt
     m.daylight_sites.clear();
     m.cluster(start as usize);
     m.casters = start..m.indices.len() as u32;
+    // Keep wave-driven ranges out of both the static index permutation
+    // and the buildings' stationary sun map. Colour and shadow now use
+    // the same final indices, including on the non-RT path.
+    let first = m.indices.len();
+    m.canoes();
+    m.sector(first, None, 0.25);
     crate::harbour::populate(&mut m);
     m
 }

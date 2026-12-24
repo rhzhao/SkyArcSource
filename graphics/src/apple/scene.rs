@@ -205,6 +205,8 @@ pub(super) struct Scene {
     landing_depth: Option<Texture>,
     foliage: Texture,
     district: Texture,
+    vessels: Vec<world::vessels::Vessel>,
+    vessel_depth: Texture,
     cell: Option<([f32; 2], TimeOfDay)>,
 }
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -415,7 +417,7 @@ impl Scene {
         data: &Uniforms,
     ) {
         let pipes = &self.raster;
-        for depth in [&self.shadow, &self.district, &self.foliage].into_iter().chain(self.landing_depth.iter()) {
+        for depth in [&self.shadow, &self.district, &self.foliage, &self.vessel_depth].into_iter().chain(self.landing_depth.iter()) {
             begin_pass(cmd, "Discarded depth", None, Some(depth), false).end_encoding();
         }
         for rgb in [&t.mirror, &t.cloud] {
@@ -517,6 +519,8 @@ impl Scene {
         let avenues = buffer(d, bytemuck::cast_slice(&city.street_trees));
         let mut blocks = city.reflection_grid();
         let block_count = blocks.len();
+        let vessels = std::mem::take(&mut city.vessels);
+        let vessel_side = world::vessels::side(vessels.len());
         pages.insert(0, Geometry::upload(d, city)?);
         let (terrain, heights) = world::terrain_for(bake);
         if let Some(b) = builder.as_mut() {
@@ -544,37 +548,7 @@ impl Scene {
         })()
         .map_err(|reason| eprintln!("SkyArc A1 RT OFF • {reason}"))
         .ok();
-        // Each channel uses the same horizon integral as the Dev survey. At
-        // sea bake at the waterline, never at the height of the submerged bed.
-        let side = world::lighting::RIDGE_SIDE;
-        let suns = [
-            TimeOfDay::Sunset.sun(),
-            TimeOfDay::Day.sun(),
-            TimeOfDay::Dusk.sun(),
-        ];
-        let mut ridge = vec![[0u8; 4]; side * side];
-        let threads = std::thread::available_parallelism()
-            .map_or(2, usize::from)
-            .clamp(1, 6);
-        let chunk = ridge.len().div_ceil(threads);
-        std::thread::scope(|scope| {
-            for (idx, slab) in ridge.chunks_mut(chunk).enumerate() {
-                scope.spawn(move || {
-                    for (local, out) in slab.iter_mut().enumerate() {
-                        let i = idx * chunk + local;
-                        let x = (i % side) as f32 * 32. - world::SPAN;
-                        let z = (i / side) as f32 * 32. - world::SPAN;
-                        let height = heights[(i / side * world::NODES + i % side) * 2]
-                            .max(0.)
-                            .max(sky_world::water(x as f64, z as f64) as f32);
-                        let p = Vec3::new(x, height, z);
-                        for (channel, sun) in suns.iter().enumerate().skip(1) {
-                            out[channel] = (world::lighting::eclipse(p, *sun) * 255.).round() as u8;
-                        }
-                    }
-                });
-            }
-        });
+        let ridge = world::lighting::horizon::build(heights, bake);
         let inputs = Inputs::new(d, heights, &ridge, &blocks)?;
         drop(blocks);
         drop(ridge);
@@ -705,12 +679,14 @@ impl Scene {
             alpha: depth(d, false, true),
             shade: depth(d, true, false),
             linear: d.new_sampler(&sampler),
-            foliage: texture(d, [1536; 2], DEPTH, false).ok_or("foliage depth")?,
+            foliage: texture(d, [3072; 2], DEPTH, false).ok_or("foliage depth")?,
             shadow: texture(d, [512; 2], DEPTH, false).ok_or("jet depth")?,
             // Low sun stretches only the vertical texel axis on the runway.
             // Allocation failure retains the normal flight target.
             landing_depth: texture(d, [512, 1536], DEPTH, false),
-            district: texture(d, [2048; 2], DEPTH, false).ok_or("district depth")?,
+            district: texture(d, [4096; 2], DEPTH, false).ok_or("district depth")?,
+            vessels,
+            vessel_depth: texture(d, [vessel_side; 2], DEPTH, false).ok_or("vessel depth")?,
             cell: None,
             leaves: None,
             first_city: Some(q.to_owned()),
@@ -764,6 +740,7 @@ impl Scene {
             (6, &targets.cloud),
             (7, &self.district),
             (9, &self.foliage),
+            (13, &self.vessel_depth),
             (10, targets.shock.as_ref().unwrap_or(&targets.cloud)),
         ] {
             e.set_fragment_texture(slot, Some(t));
@@ -861,7 +838,7 @@ impl Scene {
             // Use exactly the upcoming frame's pipelines, including D/N.
             #[cfg(target_os = "ios")]
             {
-                for depth in [&self.shadow, &self.district, &self.foliage]
+                for depth in [&self.shadow, &self.district, &self.foliage, &self.vessel_depth]
                     .into_iter().chain(self.landing_depth.iter())
                 {
                     begin_pass(before, "Initialize depth", None, Some(depth), false).end_encoding();
@@ -959,7 +936,7 @@ impl Scene {
         let pipes = self.clear_dusk.as_ref().filter(|_| clear).unwrap_or(pipes);
         if clear {
             // Still 1 m per texel. Even on the snap boundary all receivers
-            // plus a filter margin fit in the light plane (60+620+2 < 768).
+            // plus a filter margin fit in the light plane (60+1240+2 < 1536).
             u.leaf_center = frame::leaf_center(time.sun(), absolute, 120.);
         }
         // Select once for every encoder. A night frame never creates a
@@ -1045,7 +1022,28 @@ impl Scene {
             }
             e.end_encoding();
         }
-        let cell = ([(focus.x / 192.).round(), (focus.z / 192.).round()], time);
+        // Use the same wave phase and camera as the settlement pass.
+        // The mapping and geometry belong to this scene, not a global cache.
+        if direct && !self.vessels.is_empty() {
+            let e = pass("Vessel depth", None, Some(&self.vessel_depth));
+            e.set_depth_stencil_state(&self.shade);
+            send(e, &u);
+            self.inputs.bind(e);
+            // The generated vertex entry reads the runtime-sized blocks array.
+            // A depth-only pass has no fragment table and no RT buffers.
+            let sizes = [self.block_count as u32 * 16, 0, 0];
+            e.set_vertex_bytes(20, 12, sizes.as_ptr().cast());
+            e.set_render_pipeline_state(self.raster.vessel.as_ref().expect("raster vessel pipeline"));
+            for (slot, ship) in self.vessels.iter().enumerate() {
+                let [x, y, w] = world::vessels::tile(slot, self.vessels.len());
+                e.set_scissor_rect(MTLScissorRect {
+                    x: x.into(), y: y.into(), width: w.into(), height: w.into(),
+                });
+                self.city[0].draw_vessel(e, ship.indices.clone(), slot as u64);
+            }
+            e.end_encoding();
+        }
+        let cell = ([(absolute.x / 192.).round(), (absolute.z / 192.).round()], time);
         if hardware.is_none() && direct && self.cell != Some(cell) {
             let e = pass("District depth", None, Some(&self.district));
             e.set_depth_stencil_state(&self.shade);
@@ -1059,7 +1057,10 @@ impl Scene {
                     &pipes.district
                 });
                 subset(m, e, &m.scenery, |t| {
-                    m.casters.contains(&t.far.start) && visible(&sides, t)
+                    // Offscreen and fog-hidden buildings still cast into view.
+                    // Cache membership depends on the light cell and time only.
+                    m.casters.contains(&t.far.start) && sides.iter().all(|side|
+                        side.dot((t.center - s.p).extend(1.)) >= -t.radius)
                 });
             }
             e.end_encoding();
@@ -1074,7 +1075,7 @@ impl Scene {
                 tiles: [0; world::TILE_COUNT.div_ceil(64)],
             };
             for tile in &self.land.tiles {
-                if tile.center.distance_squared(absolute) <= (tile.radius + 1250.).powi(2)
+                if tile.center.distance_squared(absolute) <= (tile.radius + 2060.).powi(2)
                     && self.stream.active.get(&tile.id).is_some_and(|g| !clear || g.has_trees())
                 {
                     key.mark(tile.id);

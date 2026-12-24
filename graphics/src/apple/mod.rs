@@ -201,6 +201,8 @@ struct Ui {
     quad: [[f32; 2]; 2],
     lever: Option<f32>,
     yaw: f32,
+    /// A finger is on the yaw bar, also inside its dead zone.
+    rudder: bool,
     braking: bool,
     /// 158 `data.preset`: current scene, `DEMOS` index + 1; 0 before flight.
     route: u8,
@@ -261,6 +263,8 @@ struct Client {
     painter: instruments::Painter,
     hits: Vec<Hit>,
     cam: Camera,
+    /// Logical size of the painted layout. Zero from a resize until the next
+    /// frame lays out again.
     size: Vec2,
     scale: f32,
     notes: notes::Notes,
@@ -547,11 +551,8 @@ impl Client {
             Export => self.notes.export(),
             ThrottleUp | ThrottleDown => {
                 if let Some(s) = self.session.as_mut() {
-                    if !s.is_quad() {
-                        let t = s.throttle_target.unwrap_or(s.cur().extra[0]);
-                        s.throttle_target =
-                            Some((t + if a == ThrottleUp { 0.1 } else { -0.1 }).clamp(0., 1.2));
-                    }
+                    let t = s.throttle_target.unwrap_or(s.cur().extra[0]);
+                    set_throttle(s, t + if a == ThrottleUp { 0.1 } else { -0.1 });
                 }
             }
             _ => {}
@@ -583,6 +584,19 @@ impl Client {
         self.last = Instant::now();
         self.preview = None;
         self.ui.message.clear();
+    }
+    /// The window has a new logical size. Held rectangles, grips and buttons
+    /// belong to the old layout: let go at once, as for a fold or hand change,
+    /// and take no press until `tick` has laid out again. A finger still down
+    /// has to press again. The throttle keeps its last setting. UIKit also
+    /// reports layout passes that change nothing; those leave the controls be.
+    fn resized(&mut self, w: f32, h: f32) {
+        if self.size == Vec2::new(w, h) {
+            return;
+        }
+        self.release_controls();
+        self.hits.clear();
+        self.size = Vec2::ZERO;
     }
     /// A held flight control takes over the replay, as 158 `deck.stick`,
     /// the rudder, brake and lever did with `action(8)`.
@@ -633,6 +647,10 @@ impl Client {
         if !self.keys.insert(k.into()) {
             return;
         }
+        if self.ui.mode == 2 && self.session.as_mut().is_some_and(|s| key_takes_over(s, k)) {
+            self.ui.live = true;
+            self.dirty = true;
+        }
         use Action::*;
         let a = match k {
             "Escape" if self.ui.flyout != 0 => Flyout(0),
@@ -669,6 +687,9 @@ impl Client {
             return;
         }
         if phase == 0 {
+            if self.size == Vec2::ZERO {
+                return;
+            }
             let hit = self
                 .hits
                 .iter()
@@ -832,10 +853,10 @@ impl Client {
         match action {
             Some(Action::Stick(d)) => {
                 let d = f32::from(d);
-                let (x, y) = ui::stick_response(p.x - start.x, p.y - start.y, d);
-                self.ui.stick = Some([start.x, start.y, x * d * 0.31, y * d * 0.31]);
+                let (out, tip) = ui::stick_input(start, p, d, t.rect, self.size);
+                self.ui.stick = Some([start.x, start.y, tip.x, tip.y]);
                 // A tap inside the dead zone stays a tap (cockpit screens).
-                if (x, y) != (0., 0.) {
+                if out != Vec2::ZERO {
                     self.take_control();
                 }
             }
@@ -844,25 +865,27 @@ impl Client {
                 self.ui.quad[usize::from(!left)] = [x * rw * 0.31, y * rw * 0.31];
             }
             Some(Action::Lever) => {
-                let v = ui::power_response(p.y - ry, rh);
+                let v = ui::lever_response(p.y - ry, rh);
+                self.take_control();
+                // Released lever holds its setting. A crashed flight takes
+                // none, so the handle neither moves nor clicks.
+                let held = self.session.as_mut().is_some_and(|s| set_throttle(s, v.into()));
                 #[cfg(target_os = "ios")]
-                if enters_detent(self.ui.lever, v) {
+                if held && enters_detent(self.ui.lever, v) {
                     host::throttle_click();
                 }
-                self.ui.lever = Some(v);
-                self.take_control();
-                if let Some(s) = self.session.as_mut().filter(|s| !s.is_quad()) {
-                    // Released lever holds its setting.
-                    s.throttle_target = Some(f64::from(v));
-                }
+                self.ui.lever = held.then_some(v);
             }
             Some(Action::Rudder) => {
+                self.ui.rudder = true;
                 self.ui.yaw = ui::yaw_response(p.x - rx, rw);
                 if self.ui.yaw != 0. {
                     self.take_control();
                 }
             }
             Some(Action::Brake) => {
+                // `action` marked the HUD dirty on touch-down, so the lit
+                // button is painted on the next frame.
                 self.ui.braking = true;
                 self.take_control();
             }
@@ -876,6 +899,7 @@ impl Client {
         self.ui.quad = [[0.; 2]; 2];
         self.ui.lever = None;
         self.ui.yaw = 0.;
+        self.ui.rudder = false;
         self.ui.braking = false;
         let ids: Vec<u64> = self.touch.keys().copied().collect();
         for id in ids {
@@ -892,7 +916,7 @@ impl Client {
     fn controls_live(&self) -> bool {
         self.ui.stick.is_some()
             || self.ui.lever.is_some()
-            || self.ui.yaw != 0.
+            || self.ui.rudder
             || self.ui.quad != [[0.; 2]; 2]
     }
     fn mark(&mut self, p: Vec2) {
@@ -934,10 +958,9 @@ impl Client {
                 Some(Action::Down | Action::ThrottleDown) if self.ui.drone => i.throttle_rate = -1.,
                 // Positive y pulls back, as on the 158 stick.
                 Some(Action::Stick(d)) => {
-                    let (x, y) =
-                        ui::stick_response(t.p.x - t.start.x, t.p.y - t.start.y, f32::from(d));
-                    i.axes[0] = y.into();
-                    i.axes[1] = x.into()
+                    let (out, _) = ui::stick_input(t.start, t.p, f32::from(d), t.rect, self.size);
+                    i.axes[0] = out.y.into();
+                    i.axes[1] = out.x.into()
                 }
                 Some(Action::Rudder) => i.axes[2] = ui::yaw_response(t.p.x - rx, rw).into(),
                 Some(Action::Quad(left)) => {
@@ -988,6 +1011,7 @@ impl Client {
         if let Some(m) = self.notes.poll() {
             self.message(m)
         }
+        self.resized(w, h);
         if self.size != Vec2::new(w, h) || scale != self.scale {
             self.size = Vec2::new(w, h);
             self.scale = scale;
@@ -1236,9 +1260,11 @@ impl Client {
     }
 }
 
+/// Dry thrust and closed throttle click; the latter lets a stopped aircraft
+/// be parked without looking at the lever.
 #[cfg(any(target_os = "ios", test))]
 fn enters_detent(previous: Option<f32>, next: f32) -> bool {
-    previous.is_some_and(|p| p != 1.0 && next == 1.0)
+    previous.is_some_and(|p| p != next && (next == 1.0 || next == 0.0))
 }
 
 #[test]
@@ -1250,6 +1276,11 @@ fn lever_feedback_requires_a_held_crossing() {
     assert!(!enters_detent(Some(detent), 0.9));
     assert!(enters_detent(Some(0.9), detent));
     assert!(enters_detent(Some(1.2), detent));
+    let idle = ui::power_response(116., 120.);
+    assert_eq!(idle, 0.);
+    assert!(enters_detent(Some(0.1), idle));
+    assert!(!enters_detent(Some(idle), idle) && !enters_detent(None, idle));
+    assert!(!enters_detent(Some(idle), 0.1));
 }
 
 /// Replay, restart and scene changes keep weather and visibility, as
@@ -1295,11 +1326,35 @@ fn route_view(n: usize, drone: bool, view: u8) -> (u8, Vec2) {
 }
 
 /// Replay → hand flying in ARCADE+ (`Session::control(Event::None)`).
+/// False when nothing changed hands, also for a crashed recording.
 fn take_over(s: &mut Session) -> bool {
     if s.live || s.is_quad() {
         return false;
     }
     s.control(sky_sim::Event::None);
+    s.live
+}
+
+/// A flight key pressed on a paused replay takes it over at once, as a touch
+/// does. The flight stays paused. While it runs, `Client::tick` takes over from
+/// the keys held in that frame. The names are those `Client::controls` reads.
+fn key_takes_over(s: &mut Session, key: &str) -> bool {
+    s.paused
+        && matches!(
+            key,
+            "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight"
+                | "KeyW" | "KeyS" | "KeyQ" | "KeyE" | "KeyB"
+        )
+        && take_over(s)
+}
+
+/// Lever setting for a jet the player is flying. A recording and a crashed
+/// flight refuse it, so nothing is left behind for a later takeover.
+fn set_throttle(s: &mut Session, value: f64) -> bool {
+    if s.is_quad() || !s.live || s.crashed() {
+        return false;
+    }
+    s.throttle_target = Some(value.clamp(0., 1.2));
     true
 }
 
@@ -1323,7 +1378,9 @@ fn cockpit_tap(s: &mut Session, orbit: Vec2, uv: Vec2, aspect: f32) -> bool {
         return false;
     };
     match crate::panel::cockpit_hit(Vec3::ZERO, ray) {
-        Some(4) if !s.finished() => s.toggle_gear(),
+        // Like the GEAR button: a recording at rest or at its last frame can
+        // be taken over, a crashed one cannot.
+        Some(4) if !s.crashed() => s.toggle_gear(),
         Some(id @ 0..=3) => s.panel.select(id),
         _ => return false,
     }
@@ -1423,6 +1480,189 @@ fn cockpit_screens_respond_to_taps() {
     // Drones have no cockpit.
     let mut q = scene_session(0, true, true);
     assert!(!cockpit_tap(&mut q, orbit, at(Vec3::new(0., -0.297, -0.6125)), aspect));
+}
+
+/// Every Apple path into the flight at the three ways a recording can end.
+#[cfg(test)]
+#[test]
+fn ended_recordings_resume_but_a_crash_refuses_every_control() {
+    use sky_sim::{End, Profile};
+    let aspect = 667. / 375.;
+    let orbit = Vec2::new(0., -0.37);
+    let knob = camera::cockpit_uv(orbit, Vec3::new(0., -0.409, -0.521), aspect);
+    let ended = |demo: usize, tick: u32, end: End| {
+        let mut s = scene_session(demo, false, true);
+        s.seek(tick);
+        s.paused = true;
+        assert!(s.finished() && !s.live && s.cur().end == end);
+        s
+    };
+    // A recording that still plays never stores a lever setting.
+    let mut s = scene_session(2, false, true);
+    assert!(!set_throttle(&mut s, 0.5) && s.throttle_target.is_none());
+    // Crashed: takeover, lever and gear knob all leave it untouched.
+    let mut s = ended(6, 1157, End::Water);
+    let before = s.cur().channels();
+    assert!(!take_over(&mut s));
+    assert!(!set_throttle(&mut s, 1.2));
+    assert!(!cockpit_tap(&mut s, orbit, knob, aspect));
+    assert!(!s.live && s.crashed() && s.events.is_empty() && s.throttle_target.is_none());
+    assert_eq!(s.profile(), Profile::Legacy);
+    assert_eq!(s.cur().channels(), before);
+    // The loop starts a clean recording, which can be taken over again.
+    s.paused = false;
+    s.update(Duration::from_nanos(8_333_334), PilotInput::default());
+    assert!(!s.live && s.cur().tick == 1 && s.throttle_target.is_none());
+    assert!(take_over(&mut s) && s.live);
+    assert!(set_throttle(&mut s, 2.) && s.throttle_target == Some(1.2));
+    // On the runway and at the last recorded frame, both paths resume.
+    for (demo, tick, end) in [(2, 3500, End::Landed), (0, 3600, End::Flying)] {
+        let mut s = ended(demo, tick, end);
+        assert!(cockpit_tap(&mut s, orbit, knob, aspect), "{end:?}");
+        assert!(s.live && !s.finished() && s.events.len() == 1, "{end:?}");
+        let mut s = ended(demo, tick, end);
+        assert!(take_over(&mut s) && !take_over(&mut s), "{end:?}");
+        assert!(set_throttle(&mut s, 0.) && !s.finished(), "{end:?}");
+    }
+    // A drone has no lever.
+    assert!(!set_throttle(&mut scene_session(0, true, true), 0.5));
+}
+
+/// Hardware flight keys on a paused replay: the same hand-over as a touch,
+/// without starting the clock.
+#[cfg(test)]
+#[test]
+fn flight_keys_take_over_a_paused_replay_but_not_a_crash() {
+    use sky_sim::{End, Profile};
+    const FLIGHT: [&str; 9] = [
+        "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "KeyW", "KeyS", "KeyQ", "KeyE", "KeyB",
+    ];
+    let paused = |demo: usize, tick: u32, end: End| {
+        let mut s = scene_session(demo, false, true);
+        s.seek(tick);
+        s.paused = true;
+        assert!(!s.live && s.cur().end == end);
+        s
+    };
+    // Stopped on the runway, at the last recorded frame, and in mid flight.
+    for (demo, tick, end, keys) in [
+        (2, 3500, End::Landed, &FLIGHT[4..6]),
+        (0, 3600, End::Flying, &FLIGHT[4..6]),
+        (0, 600, End::Flying, &FLIGHT[..]),
+    ] {
+        let ready = paused(demo, tick, end);
+        let (state, at) = (ready.cur().state, ready.cur().tick);
+        for &key in keys {
+            let mut s = paused(demo, tick, end);
+            assert!(key_takes_over(&mut s, key), "{key} {end:?}");
+            assert!(s.live && !s.finished() && s.profile() == Profile::Arcade, "{key}");
+            // Still paused, on the same frame, with no command queued.
+            assert!(s.paused && s.events.is_empty() && s.throttle_target.is_none(), "{key}");
+            s.update(Duration::from_millis(100), PilotInput::default());
+            assert!(s.cur().tick == at && s.cur().state == state, "{key}");
+            // The pilot's own paused flight is left alone.
+            assert!(set_throttle(&mut s, 0.6));
+            assert!(!key_takes_over(&mut s, key), "{key}");
+            assert!(s.paused && s.throttle_target == Some(0.6), "{key}");
+        }
+        // Other bindings do not fly.
+        let mut s = paused(demo, tick, end);
+        for key in ["Space", "KeyR", "KeyV", "KeyT", "KeyM", "KeyA", "Escape", "ShiftLeft"] {
+            assert!(!key_takes_over(&mut s, key) && !s.live && s.paused, "{key}");
+        }
+        // A running replay is left to the frame loop.
+        s.paused = false;
+        assert!(FLIGHT.iter().all(|key| !key_takes_over(&mut s, key)) && !s.live);
+    }
+    // In the water every key leaves the recording as it is.
+    let mut s = paused(6, 1157, End::Water);
+    let before = s.cur().channels();
+    for key in FLIGHT {
+        assert!(!key_takes_over(&mut s, key), "{key}");
+    }
+    assert!(!s.live && s.paused && s.crashed() && s.events.is_empty());
+    assert!(s.throttle_target.is_none() && s.profile() == Profile::Legacy);
+    assert_eq!(s.cur().channels(), before);
+    // Drones are always flown by hand.
+    let mut q = scene_session(0, true, true);
+    q.paused = true;
+    assert!(FLIGHT.iter().all(|key| !key_takes_over(&mut q, key)) && q.paused);
+}
+
+/// Resize, then more input before the next frame. `Client` reads the map notes
+/// below HOME, so run this with HOME set to an empty folder.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "requires a Metal device and a scratch HOME"]
+fn a_resize_drops_touches_and_old_buttons_at_once() {
+    objc::rc::autoreleasepool(|| {
+        let mut c = Client::new(metal::MetalLayer::new(), 1.);
+        c.action(Action::Start);
+        let layout = |c: &mut Client| {
+            c.size = Vec2::new(800., 400.);
+            c.hits = [(0., Action::Pause), (100., Action::Gear), (200., Action::Brake)]
+                .map(|(x, action)| Hit { x, y: 0., w: 80., h: 80., action })
+                .into();
+        };
+        layout(&mut c);
+        assert!(set_throttle(c.session.as_mut().unwrap(), 0.7));
+        c.pointer(1, 0, 240., 40.);
+        assert!(c.ui.braking && c.controls().wheel_brake);
+        // A layout pass at the same size keeps the held brake.
+        c.resized(800., 400.);
+        assert!(c.ui.braking && c.touch.len() == 1 && c.hits.len() == 3);
+        // A new size lets go before any frame, and keeps the thrust. Going
+        // straight back to the old size does not revive the old buttons.
+        for (w, h) in [(400., 800.), (800., 400.)] {
+            c.resized(w, h);
+            assert!(!c.ui.braking && !c.controls().wheel_brake);
+            for x in [40., 140., 240., 600.] {
+                c.pointer(2, 0, x, 40.);
+                assert!(c.touch.is_empty());
+                c.pointer(2, 2, x, 40.);
+            }
+            let s = c.session.as_ref().unwrap();
+            assert!(!s.paused && s.events.is_empty() && s.throttle_target == Some(0.7));
+        }
+        // The next frame lays out again and takes presses.
+        c.tick(800., 400., 1.);
+        assert_eq!(c.size, Vec2::new(800., 400.));
+        layout(&mut c);
+        c.pointer(3, 0, 40., 40.);
+        assert!(c.session.as_ref().unwrap().paused);
+        c.gpu.drain();
+    })
+}
+
+/// Stop, wait, roll and stop again on the lever alone, from a recording that
+/// has landed. Brakes hold the aircraft at closed throttle.
+#[cfg(test)]
+#[test]
+fn a_landed_recording_parks_and_rolls_on_the_lever() {
+    let mut s = scene_session(2, false, true);
+    s.seek(3500);
+    assert!(take_over(&mut s));
+    let run = |s: &mut Session, ticks: u32, brake: bool, done: fn(&Session) -> bool| {
+        for _ in 0..ticks {
+            s.tick(PilotInput { wheel_brake: brake, air_brake: brake, ..Default::default() });
+            assert!(!s.finished(), "{:?}", s.cur().end);
+            if done(s) {
+                return true;
+            }
+        }
+        false
+    };
+    for _ in 0..2 {
+        assert!(set_throttle(&mut s, 0.));
+        let stopped = |s: &Session| s.parked() && s.cur().extra[0] < 0.01;
+        assert!(run(&mut s, 120 * 30, true, stopped), "never stopped");
+        let at = (s.cur().state[0], s.cur().state[2]);
+        assert!(!run(&mut s, 120 * 10, false, |s| !s.parked()), "let go by itself");
+        assert_eq!((s.cur().state[0], s.cur().state[2]), at);
+        assert!(set_throttle(&mut s, 0.6));
+        assert!(run(&mut s, 120 * 20, false, |s| s.cur().extra[6] > 12.), "did not roll");
+        assert!(!s.parked());
+    }
 }
 
 /// H11/H12 CPU check: menu weather and visibility reach the simulation and

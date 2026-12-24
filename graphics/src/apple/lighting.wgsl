@@ -1,39 +1,11 @@
-// Day and dusk are baked together. The third solar elevation has its own
-// survey texture so switching the clock never invalidates resident tiles.
+// Both direct-light channels share the Dev survey. At twilight the sun
+// is below the horizon. Keep ambient light but no directional occlusion.
 fn periodShade(p:vec3f,standard:f32)->f32{
- if sunset(){return 0.;}
- if !period_has(PERIOD_SUNSET_RIDGES) {return standard;}
- let dim=vec2f(textureDimensions(ridge_mask));
- let uv=(clamp(p.xz/49152.+.5,vec2f(0.),vec2f(1.))*(dim-1.)+.5)/dim;
- return textureSampleLevel(ridge_mask,repeat_samp,uv,0.).r;
+ return select(standard,0.,no_direct_sun());
 }
-fn ridge_eclipse(p:vec3f)->f32{
- if no_direct_sun() || (g.optics.x<0. && !sunset()){return 0.;}
- if !sunset(){
-    let cell=vec2i(floor((p.xz+vec2f(2048.,7168.))/64.));
-    if all(cell>=vec2i(0)) && all(cell<vec2i(128)){
-       let h=blocks[arrayLength(&blocks)-16384u+u32(cell.x+128*cell.y)];
-       if p.y>=select(h.y,h.x,g.sun.w>.5){return 0.;}
-    }
- }
- let dim=vec2f(textureDimensions(ridge_mask));
- let uv=(clamp(p.xz/49152.+.5,vec2f(0.),vec2f(1.))*(dim-1.)+.5)/dim;
- let occlusion=textureSampleLevel(ridge_mask,repeat_samp,uv,0.).rgb;
- return select(select(occlusion.b,occlusion.g,g.sun.w>.5),occlusion.r,sunset());
-}
-// Water and steep terrain vertices use the fixed, water-level mask.
-// A roof can clear a ridge even if the street below it is in shadow.
-// Query that receiver at its true altitude with the terrain-only BLAS.
-// Fade from the ground mask to avoid hits against an adjacent coarse cell.
-fn building_eclipse(p:vec3f)->f32{
- let ground=ridge_eclipse(p);
- if ground<=0. || g.optics.x<.5{return ground;}
- let rise=p.y-max(0.,bed(p.xz));
- if rise<=1.5{return ground;}
- let hit=reliefAny(p+vec3f(0.,1.55,0.),g.sun.xyz,12741.,16.);
- let shadow=select(0.,1.,hit.y>=0.);
- return mix(ground,shadow,smoothstep(1.5,7.5,rise));
-}
+fn ridge_eclipse(p:vec3f)->f32{return horizon_shadow(p);}
+// The new survey encodes height, including on roofs and elevated
+// receivers. A shorter, lower-detail BLAS ray must not clear its result.
 // Reverse the octahedral encoding in trace::encode_face. Orient a two-sided
 // surface toward the incoming ray without changing the plane of the facade.
 fn surface_hit(d:f32,ray:vec3f,tint:vec4f)->CityHit{
@@ -81,10 +53,21 @@ fn leaf_space(p:vec3f)->vec4f{
  let up=cross(right,sun);
  let q=vec3f(dot(right,p),dot(up,p),dot(sun,p));
  let delta=q-g.leaf_center.xyz;
- return vec4f(delta.xy/768.,.5-delta.z/4096.,1.);
+ return vec4f(delta.xy/1536.,.5-delta.z/4096.,1.);
 }
 struct LeafDepth { @builtin(position) position: vec4f, @location(0) uv:vec2f }
 @vertex fn leaf_vs(v:MeshIn,@builtin(vertex_index) i:u32)->LeafDepth{
+ // Plants below 4 m vanish 639..940 m from the camera. Thin them from the
+ // snapped centre that keys this cached map, never from the moving eye: a
+ // cached frame must equal a rebuilt one. No margin either way. The centre is
+ // within 11 m of the camera, or 104 m in clear dusk, and a bias of that size
+ // would double the early loss or the shadows without a plant. Taller tiers
+ // stay visible beyond CROWN_END.
+ let axis=normalize(cross(g.sun.xyz,vec3f(0.,1.,0.)));
+ let hub=axis*g.leaf_center.x+cross(axis,g.sun.xyz)*g.leaf_center.y+g.sun.xyz*g.leaf_center.z;
+ if v.n.x<4. && distance(v.p,hub)>grove_reach(v.n.x,v.c.z) {
+    return LeafDepth(vec4f(0.,0.,-1.,1.),vec2f(0.));
+ }
  let overhead=i>=6u;
  let corners=array<vec2f,6>(vec2f(-1.,0.),vec2f(1.,0.),vec2f(1.,1.),
                              vec2f(-1.,0.),vec2f(1.,1.),vec2f(-1.,1.));
@@ -106,18 +89,18 @@ struct LeafDepth { @builtin(position) position: vec4f, @location(0) uv:vec2f }
 }
 fn street_in_leaf_pass()->bool{return true;}
 fn canopy_visibility(p:vec3f,dist:f32,owner:vec3f)->f32{
- if g.optics.x<0. || dist>=620. || p.y>1450. || g.origin.w>.5 || no_direct_sun(){return 1.;}
+ if g.optics.x<0. || dist>=CROWN_END || p.y>1450. || g.origin.w>.5 || no_direct_sun(){return 1.;}
  let c=leaf_space(p);
  let uv=c.xy*vec2f(.5,-.5)+.5;
  let tree=owner.x<1e5;
  let bias=select(.35,clamp(abs(p.y-owner.y)*.64,1.25,9.),tree);
  let light=textureSampleCompareLevel(leafDepth,shadow_sampler,uv,c.z-bias/4096.);
- return 1.-select(.82,.53,tree)*(1.-light)*(1.-smoothstep(360.,620.,dist));
+ return 1.-select(.82,.53,tree)*(1.-light)*(1.-smoothstep(CROWN_FADE,CROWN_END,dist));
 }
 fn crown_sun(p:vec3f,dist:f32)->f32{return grove_visibility(p,dist,vec3f(1e6));}
 fn detail_sun(p:vec3f,dist:f32)->f32{
  if no_direct_sun(){return 1.;}
- if g.optics.x<.5 || dist>1650. || g.origin.w>.5 {return 1.;}
+ if g.optics.x<.5 || dist>DETAIL_END || g.origin.w>.5 {return 1.;}
  let field=all(abs(p.xz-g.pavement[0].xy)<vec2f(850.,2580.));
  let inland=p.x>3500. && p.x<10200. && p.z< -500. && p.z> -8600.;
  if !field && !inland {
@@ -133,7 +116,7 @@ fn detail_sun(p:vec3f,dist:f32)->f32{
  }
  let sun=g.sun.xyz;
  let t=nativeAny(p+sun*.017,sun,select(190.,495.,field),select(.07,.58,field));
- return 1.-.97*select(0.,1.,t.y>=0.)*(1.-smoothstep(1180.,1650.,dist));
+ return 1.-.97*select(0.,1.,t.y>=0.)*(1.-smoothstep(DETAIL_FADE,DETAIL_END,dist));
 }
 // Bound each transformed aircraft ray to the local model before entering
 // its submesh in the packed Metal structure. Roll and gear transforms

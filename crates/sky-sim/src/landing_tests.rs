@@ -61,7 +61,7 @@ struct Outcome {
     last: [f32; 3],
     speed: f64,
 }
-fn run(c: Case, ticks: u32, mut steer: impl FnMut(u32, &[f32; 76]) -> PilotInput) -> Outcome {
+fn spawn(c: Case) -> Flight {
     let gy = floor(c.x.into(), c.z.into()) as f32;
     let mut flight = Flight::new(Start {
         launch: Launch {
@@ -89,6 +89,17 @@ fn run(c: Case, ticks: u32, mut steer: impl FnMut(u32, &[f32; 76]) -> PilotInput
             attitude(c.heading, c.pitch, c.bank),
         )
         .unwrap();
+    flight
+}
+fn run(c: Case, ticks: u32, steer: impl FnMut(u32, &[f32; 76]) -> PilotInput) -> Outcome {
+    drive(&mut spawn(c), c, ticks, steer)
+}
+fn drive(
+    flight: &mut Flight,
+    c: Case,
+    ticks: u32,
+    mut steer: impl FnMut(u32, &[f32; 76]) -> PilotInput,
+) -> Outcome {
     let mut out = Outcome {
         end: End::Flying,
         ticks: 0,
@@ -522,4 +533,255 @@ fn pedal_held_before_contact_through_braking_and_bounces() {
     }
     eprintln!("full pedal: clear={} obstacle={}", counts[0], counts[1]);
     assert_eq!(counts.iter().sum::<usize>(), 144);
+}
+
+fn player(c: Case) -> Flight {
+    let mut flight = spawn(c);
+    flight.set_interactive(true);
+    flight
+}
+/// Roll out at closed throttle until the hold engages. The wheel brakes are
+/// pressed after touchdown for as long as the speed exceeds `release`.
+fn stop(flight: &mut Flight, release: f64, name: &str) -> crate::Frame {
+    let mut brake = false;
+    for _ in 0..120 * 90 {
+        let f = flight
+            .step(PilotInput {
+                wheel_brake: brake,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(f.end, End::Flying, "{name} t{}", f.tick);
+        brake = f.state[27] != 0. && f.extra[6] > release;
+        if flight.parked() {
+            return f;
+        }
+    }
+    panic!("{name}: never came to rest");
+}
+
+#[test]
+fn a_player_can_stop_wait_and_take_off_again() {
+    // Brake to a stop, or brake to taxi speed and let the aircraft coast.
+    for (mode, weather, release, heading) in [
+        (Profile::Arcade, 0, 0., 0.),
+        (Profile::Arcade, 2, 28., 0.),
+        (Profile::Sim, 0, 28., 0.),
+        (Profile::Sim, 2, 0., 0.),
+        (Profile::Legacy, 0, 0., 0.),
+        (Profile::Legacy, 0, 12., 0.),
+        (Profile::Arcade, 2, 0., 180.),
+    ] {
+        let name = format!("{mode:?} weather {weather} release {release} heading {heading}");
+        let c = Case {
+            mode,
+            weather,
+            heading,
+            z: if heading == 0. { 7400. } else { 5000. },
+            ..BASE
+        };
+        let mut flight = player(c);
+        let at = stop(&mut flight, release, &name);
+        println!("STOP {name}: t{} at {:?}", at.tick, &at.state[..3]);
+        // Two minutes at closed throttle without a single control input.
+        for i in 0..120 * 120 {
+            let f = flight.step(PilotInput::default()).unwrap();
+            assert_eq!(f.end, End::Flying, "{name}");
+            assert!(flight.parked() && f.state[27] != 0., "{name} {i}");
+            assert_eq!((f.state[0], f.state[2]), (at.state[0], at.state[2]));
+            assert_eq!((f.state[3], f.state[5]), (0., 0.));
+            assert!(
+                (f.extra[10] - at.extra[10]).sin().abs() < 1e-5,
+                "{name} {i}"
+            );
+            // The suspension settles within a few seconds of the stop.
+            assert!(i < 600 || f.extra[6] < 0.05, "{name} {i}: {}", f.extra[6]);
+        }
+        // Low power against the wheel brakes stays put.
+        for _ in 0..50 {
+            flight
+                .step(PilotInput {
+                    throttle_rate: 0.45,
+                    wheel_brake: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(flight.parked(), "{name}");
+        }
+        let (fx, fz) = (at.extra[10].sin(), -at.extra[10].cos());
+        let mut airborne = None;
+        let mut before = [0f64; 2]; // speed, pitch
+        for i in 0..120 * 40 {
+            let f = flight
+                .step(PilotInput {
+                    keys: [i8::from(before[0] > 85. && before[1] < 0.14), 0, 0],
+                    throttle_rate: 0.45,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(f.end, End::Flying, "{name} takeoff {i}");
+            let along = f64::from(f.state[3]) * fx + f64::from(f.state[5]) * fz;
+            assert!(along > -1e-4, "{name} rolled back {along}");
+            before = [f.extra[6], f.extra[9]];
+            if f.extra[7] > 30. {
+                airborne = Some(i);
+                break;
+            }
+        }
+        println!("AGAIN {name}: airborne after {airborne:?} ticks");
+        assert!(airborne.is_some(), "{name}: did not take off");
+        assert!(!flight.parked());
+    }
+}
+
+/// The ground hold must not shorten a landing. An interactive rollout matches
+/// the plain sky-aero one bit for bit, wheel brakes down to walking pace and
+/// a fast unbraked roll at closed throttle alike.
+#[test]
+fn interactive_rollout_keeps_the_original_stopping_distance() {
+    for mode in [Profile::Arcade, Profile::Sim, Profile::Legacy] {
+        for speed in [49., 70.] {
+            for weather in [0, 2] {
+                // Legacy accepts only the runway: keep it to the calm case.
+                if mode == Profile::Legacy && (speed > 49. || weather != 0) {
+                    continue;
+                }
+                for brake in [true, false] {
+                    let name = format!("{mode:?} {speed} weather {weather} brake {brake}");
+                    let c = Case {
+                        mode,
+                        speed,
+                        weather,
+                        ..BASE
+                    };
+                    let (mut plain, mut live) = (spawn(c), player(c));
+                    let (mut touched, mut landed) = (false, None);
+                    for _ in 0..if brake { 120 * 40 } else { 120 * 5 } {
+                        let input = PilotInput {
+                            wheel_brake: brake && touched,
+                            ..Default::default()
+                        };
+                        let a = plain.step(input).unwrap();
+                        let b = live.step(input).unwrap();
+                        assert_eq!(a.state, b.state, "{name} t{}", a.tick);
+                        assert_eq!(b.end, End::Flying, "{name} t{}", a.tick);
+                        touched |= a.state[27] != 0.;
+                        if a.end != End::Flying {
+                            landed = Some(a);
+                            break;
+                        }
+                        assert!(brake || a.extra[6] > 35., "{name}: too slow to compare");
+                    }
+                    assert!(touched, "{name}");
+                    if let Some(a) = landed {
+                        assert_eq!(a.end, End::Landed, "{name}");
+                        let z = a.state[2];
+                        // Only the last 1.5 m/s remain once a recording ends.
+                        let mut stopped = false;
+                        for _ in 0..240 {
+                            let f = live
+                                .step(PilotInput {
+                                    wheel_brake: true,
+                                    ..Default::default()
+                                })
+                                .unwrap();
+                            stopped = live.parked();
+                            if stopped {
+                                println!("MATCH {name}: t{} z {z} + {:.3}", a.tick, z - f.state[2]);
+                                assert!((z - f.state[2]).abs() < 1., "{name}");
+                                break;
+                            }
+                        }
+                        assert!(stopped, "{name}: never parked");
+                    }
+                    assert_eq!(landed.is_some(), brake, "{name}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn recordings_still_finish_and_can_be_resumed() {
+    let mut flight = spawn(BASE);
+    let mut last = None;
+    for _ in 0..120 * 40 {
+        let f = flight
+            .step(PilotInput {
+                wheel_brake: true,
+                ..Default::default()
+            })
+            .unwrap();
+        last = Some(f);
+        if f.end != End::Flying {
+            break;
+        }
+    }
+    let last = last.unwrap();
+    assert_eq!(last.end, End::Landed);
+    assert!(!flight.parked());
+    assert!(flight.step(PilotInput::default()).is_err());
+    flight.set_interactive(true);
+    let f = flight.step(PilotInput::default()).unwrap();
+    assert_eq!((f.end, f.tick), (End::Flying, last.tick + 1));
+    let at = stop(&mut flight, f64::INFINITY, "resumed");
+    assert!((at.state[2] - last.state[2]).abs() < 2.);
+}
+
+#[test]
+fn crashes_still_end_an_interactive_flight() {
+    for (name, c, end) in [
+        ("sink 9 m/s", Case { sink: 9., ..BASE }, None),
+        (
+            "gear up",
+            Case {
+                gear: false,
+                ..BASE
+            },
+            None,
+        ),
+        ("bank 20", Case { bank: 20., ..BASE }, None),
+        (
+            "far level ground",
+            Case {
+                x: -8692.,
+                z: 5330.,
+                ..BASE
+            },
+            None,
+        ),
+        (
+            "parked liner",
+            Case {
+                x: 1330.,
+                z: 7300.,
+                ..BASE
+            },
+            Some(End::Ground),
+        ),
+        (
+            "open sea",
+            Case {
+                x: 137.,
+                z: 9380.,
+                ..BASE
+            },
+            Some(End::Water),
+        ),
+    ] {
+        let mut flight = player(c);
+        let o = drive(&mut flight, c, 720, idle);
+        println!("PLAYER {name}: {:?}", o.end);
+        match end {
+            Some(end) => assert_eq!(o.end, end, "{name}"),
+            None => assert!(
+                matches!(o.end, End::Ground | End::HardLanding),
+                "{name}: {:?}",
+                o.end
+            ),
+        }
+        // Declaring the flight interactive never revives a crash.
+        flight.set_interactive(true);
+        assert!(flight.step(PilotInput::default()).is_err(), "{name}");
+    }
 }

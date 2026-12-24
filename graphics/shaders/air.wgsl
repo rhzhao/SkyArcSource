@@ -146,7 +146,7 @@ fn night_air_reflection(p:vec3f,n:vec3f,r:vec3f,rough:f32)->vec3f {
  var vis=0.;
  if !nosun {
     sunMask=fuselage_sun(s.p,n,nl);
-    vis=sunMask*(1.-.96*g.atmosphere.z)*sun_visibility(g.origin.xyz+s.p);
+    vis=sunMask*(1.-.96*max(g.atmosphere.z,horizon_shadow(g.origin.xyz+s.p)))*sun_visibility(g.origin.xyz+s.p);
     if g.optics.x>.5 {vis*=town_sun(s.p+g.origin.xyz,0.);}
     else {vis*=district_shadow(s.p);}
  }

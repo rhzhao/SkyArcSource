@@ -138,6 +138,25 @@ impl Geometry {
             u64::from(ix.start) * width,
         );
     }
+    /// Select the vessel's depth tile with Metal's base instance.
+    /// Vertex and index buffers are the colour pass survey itself.
+    pub(super) fn draw_vessel(&self, enc: &RenderCommandEncoderRef, ix: Range<u32>, slot: u64) {
+        let width = match self.index_type {
+            MTLIndexType::UInt16 => 2,
+            MTLIndexType::UInt32 => 4,
+        };
+        enc.set_vertex_buffer(0, Some(&self.v), 0);
+        enc.draw_indexed_primitives_instanced_base_instance(
+            MTLPrimitiveType::Triangle,
+            ix.len() as u64,
+            self.index_type,
+            &self.i,
+            u64::from(ix.start) * width,
+            1,
+            0,
+            slot,
+        );
+    }
     pub(super) fn has_trees(&self) -> bool {
         self.tail != 0
     }

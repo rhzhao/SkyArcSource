@@ -123,7 +123,9 @@ pub(super) fn place(target: &mut Mesh) {
     for group in anchorages.values() {
         let first = target.indices.len();
         for &boat in group {
+            let start = target.indices.len();
             kit.add(target, boat);
+            crate::world::vessels::register(target, start);
         }
         target.sector(first, None, 4.);
     }

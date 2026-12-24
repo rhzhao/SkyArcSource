@@ -11,8 +11,10 @@ fn grove_occlusion(c:vec4f,p:vec3f)->f32{
 }
 // The near paths already fade their occlusion to zero. Complement the same
 // weight on planar reflections and the low-power path that have no near pass.
+const CROWN_FADE:f32=720.;
+const CROWN_END:f32=1240.;
 fn grove_far_weight(dist:f32)->f32 {
-    return select(smoothstep(360.,620.,dist),1.,g.origin.w>.5 || g.optics.x<0.);
+    return select(smoothstep(CROWN_FADE,CROWN_END,dist),1.,g.origin.w>.5 || g.optics.x<0.);
 }
 
 // All passes, including the mirror, use the same thinning rule as the
@@ -95,8 +97,8 @@ fn grove_visibility(p:vec3f,dist:f32,owner:vec3f)->f32 {
     if no_direct_sun() {return 1.;}
     let near=canopy_visibility(p,dist,owner);
     let weight=grove_far_weight(dist);
-    // Dev uses the full city index even up close, without the forest's
-    // 29-stem limit. Only wild plants are in its local canopy pass.
+    // Dev uses the full city index even up close. Its local canopy pass
+    // contains only wild plants, with variable-length cell lists.
     if !street_in_leaf_pass() {
         return near*(1.-avenue_opacity(p,owner,1.-weight));
     }
@@ -214,7 +216,7 @@ fn grove_visibility(p:vec3f,dist:f32,owner:vec3f)->f32 {
     let key=sq(sat((incidence+.28)/1.28))*.52+.69*sat(incidence);
     let height=sat(.54+.46*point.y);
     let sky=vec3f(.174,.225,.272)*(.76+.24*sat(n.y))+.051;
-    var mask=(1.-.96*s.paint.w)*sun_visibility(pos)*flight_sun(pos-g.origin.xyz);
+    var mask=(1.-.96*max(s.paint.w,horizon_shadow(pos)))*sun_visibility(pos)*flight_sun(pos-g.origin.xyz);
     if g.optics.x>.5 {mask*=town_sun(pos,d);}
     else {mask*=district_shadow(pos-g.origin.xyz);}
     mask*=grove_visibility(pos,d,s.local);

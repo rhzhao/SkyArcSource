@@ -6,6 +6,24 @@ pub mod capture;
 #[cfg(feature="dev")]
 pub mod gpu;
 mod harbour;
+
+/// Keep the ASCII flight atlas independent of any co-compiled native UI.
+#[cfg(feature = "dev")]
+pub(crate) fn dev_build_label() -> &'static str {
+    concat!("DEV ", env!("CARGO_PKG_VERSION"), " / BUILD ", env!("SKYARC_DEV_BUILD"))
+}
+#[cfg(feature = "apple-native")]
+pub(crate) fn build_label() -> &'static str {
+    concat!("A1 ", env!("CARGO_PKG_VERSION"), " · Build ", env!("SKYARC_APPLE_BUILD"))
+}
+#[cfg(all(test, feature = "dev"))]
+#[test]
+fn dev_hud_has_its_own_ascii_build() {
+    assert!(dev_build_label().bytes().all(|b| (32..127).contains(&b)));
+    assert!(dev_build_label().ends_with(env!("SKYARC_DEV_BUILD")));
+    #[cfg(feature = "apple-native")]
+    assert_ne!(dev_build_label(), build_label());
+}
 #[cfg(feature="dev")]
 pub mod hud;
 #[cfg(any(target_os = "ios", target_os = "visionos"))]

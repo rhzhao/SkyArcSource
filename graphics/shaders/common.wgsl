@@ -15,6 +15,7 @@ struct Globals {
 @group(1) @binding(1) var shadow_sampler:sampler_comparison;
 @group(1) @binding(2) var sky_volume:texture_2d<f32>;
 @group(1) @binding(3) var district_depth:texture_depth_2d;
+@group(1) @binding(4) var vessel_depth:texture_depth_2d;
 struct MeshIn{@location(0) p:vec3f,@location(1) n:vec3f,@location(2) c:vec4f,@location(3) part:f32}
 struct Surface{
  @builtin(position) clip:vec4f,@location(0) p:vec3f,@location(1) n:vec3f,
@@ -59,6 +60,46 @@ fn bed(xz:vec2f)->f32{
  let c=textureLoad(height_tex,m+vec2i(0,1),0).r;let e=textureLoad(height_tex,m+vec2i(1),0).r;
  return select(a+(b-a)*d.x+(c-a)*d.y,e+(c-e)*(1.-d.x)+(b-e)*(1.-d.y),d.x+d.y>1.);
 }
+// Keep the two solar channels independent. Integer loads and rounding
+// before reconstruction avoid high-byte filtering error at steep coasts.
+fn horizon_height(q:vec2i)->f32{
+ let bytes=textureLoad(ridge_mask,q,0);
+ let packed=select(bytes.ba,bytes.rg,g.sun.y>.5);
+ return dot(round(packed*255.),vec2f(256.,1.))/12.-512.;
+}
+fn horizon_coverage(p:vec3f,water:bool)->f32{
+ if no_direct_sun() || any(abs(p.xz)>vec2f(24576.)){return 0.;}
+ let edge=f32(textureDimensions(ridge_mask,0).x-1u);
+ if edge<1.{return 0.;}
+ let uv=clamp(p.xz*(edge/49152.)+.5*edge,vec2f(0.),vec2f(edge-.001));
+ let q=vec2i(uv);
+ let f=fract(uv);
+ let h=vec4f(horizon_height(q),horizon_height(q+vec2i(1,0)),
+             horizon_height(q+vec2i(0,1)),horizon_height(q+vec2i(1)));
+ // Always compare the four samples independently on water, its banks
+ // and at a discontinuity. Never blend an empty ray (-512 m) into a
+ // valid caster. On continuous slopes interpolate the incoming plane
+ // to avoid shading a receiver with a higher neighbour on the same face.
+ let o=smoothstep(vec4f(.25),vec4f(2.25),h-vec4f(p.y));
+ let coverage=mix(mix(o.x,o.y,f.x),mix(o.z,o.w,f.x),f.y);
+ let low=min(min(h.x,h.y),min(h.z,h.w));
+ if water || p.y<=1.5 || low<= -511.9 || low<=p.y-16. {return coverage;}
+ // Use the same edge profile on either side of each surveyed lake.
+ // Match lake footprints as well as heights so an unrelated hillside
+ // crossing the same contour keeps its continuous slope filter.
+ var bank=p.y;
+ if abs(p.y-738.)<5. && all(abs(p.xz-vec2f(-6800.,4340.))<vec2f(3150.,2110.)){
+    bank=abs(p.y-738.);
+ }else if abs(p.y-1264.)<5. && all(abs(p.xz-vec2f(8920.,-7930.))<vec2f(2230.,2940.)){
+    bank=abs(p.y-1264.);
+ }else if abs(p.y-20.2)<5.7 && all(abs(p.xz-vec2f(2392.,-2968.))<vec2f(2360.,2600.)){
+    bank=min(abs(p.y-19.6),abs(p.y-20.8));
+ }
+ let y=mix(mix(h.x,h.y,f.x),mix(h.z,h.w,f.x),f.y);
+ let plane_weight=smoothstep(1.5,5.,bank)*(1.-smoothstep(8.,16.,p.y-low));
+ return mix(coverage,smoothstep(.25,2.25,y-p.y),plane_weight);
+}
+fn horizon_shadow(p:vec3f)->f32{return horizon_coverage(p,false);}
 fn district_shadow(p:vec3f)->f32{
  // No direct sun (night or twilight): never sample the solar depth map.
  if no_direct_sun(){return 1.;}
@@ -67,7 +108,7 @@ fn district_shadow(p:vec3f)->f32{
  let uv=v.xy*vec2f(.5,-.5)+.5;
  let edge=max(abs(uv.x-.5),abs(uv.y-.5));
  if edge>.498||v.z<=0.||v.z>=1.{return 1.;}
- let visibility=textureSampleCompareLevel(district_depth,shadow_sampler,uv,v.z-.00049);
+ let visibility=textureSampleCompareLevel(district_depth,shadow_sampler,uv,v.z-.000245);
  return mix(.26+.74*visibility,1.,smoothstep(.424,.495,edge));
 }
 fn tonemap(c:vec3f)->vec4f{

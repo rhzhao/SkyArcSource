@@ -82,6 +82,7 @@ pub extern "C" fn arc_tick(c: Controls) -> Snapshot {
         } else {
             // A live takeover cannot later splice an old recorded step back in.
             state.inputs = Vec::new().into_iter();
+            state.flight.set_interactive(true);
             PilotInput {
                 axes: c.axes.map(f64::from),
                 throttle_rate: c.throttle_rate.into(),

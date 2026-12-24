@@ -12,6 +12,7 @@ const COLORS: [[f32; 3]; 6] = [
 impl Mesh {
     pub(super) fn canoes(&mut self) {
         for (id, rgb) in COLORS.into_iter().enumerate() {
+            let first = self.indices.len();
             let mark = |c: [f32; 3]| [c[0], c[1], c[2], id as f32];
             let shade = mark([0.035, 0.048, 0.059]);
             let rim = mark([0.722, 0.626, 0.427]);
@@ -133,6 +134,7 @@ impl Mesh {
                     );
                 }
             }
+            super::vessels::register(self, first);
         }
     }
 }
@@ -140,6 +142,12 @@ impl Mesh {
 fn rentals_fit_the_open_water() {
     let mut m = Mesh::default();
     m.canoes();
+    assert_eq!(m.vessels.len(), COLORS.len());
+    assert_eq!(m.vessels.first().unwrap().indices.start, 0);
+    assert_eq!(m.vessels.last().unwrap().indices.end as usize, m.indices.len());
+    for pair in m.vessels.windows(2) {
+        assert_eq!(pair[0].indices.end, pair[1].indices.start);
+    }
     assert!(m.vertices.iter().all(|v| v.p[2] < 4907.7
         && super::bed(v.p[0], v.p[2]) < 737.7
         && Vec3::from(v.n).is_normalized()));

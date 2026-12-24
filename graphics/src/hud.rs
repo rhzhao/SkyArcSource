@@ -56,6 +56,10 @@ impl Draw {
             items: Vec::with_capacity(400),
         };
         let f = s.cur();
+        if s.is_quad() || settings.camera == 7 {
+            d.glyph([w - 217., 22., 198., 27.], PANEL, -1.);
+            d.text(w - 207., 30., 12., WHITE, crate::dev_build_label());
+        }
         if s.is_quad() {
             let mode = if s.paused {
                 "PAUSED"
@@ -203,6 +207,7 @@ impl Draw {
                 }
             ),
         );
+        d.text(w - 207., 77., 12., WHITE, crate::dev_build_label());
         let heading = state[86].to_degrees().rem_euclid(360.) as f32;
         for delta in -17..=17 {
             let v = heading.round() as i32 + delta;

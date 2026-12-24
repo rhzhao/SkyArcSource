@@ -85,8 +85,8 @@ fn district(sun: Vec3, focus: Vec3, p: Vec3) -> Mat4 {
     let basis = Mat4::look_to_rh(Vec3::ZERO, -sun, Vec3::Y);
     let cell = ((focus.x / 192.).round(), (focus.z / 192.).round());
     let aim = basis.transform_vector3(Vec3::new(cell.0 * 192., 35., cell.1 * 192.));
-    let shift = basis.transform_vector3(p) - (aim * 0.5).round() * 2. - Vec3::Z * 3000.;
-    Mat4::orthographic_rh(-2048., 2048., -2048., 2048., 0.01, 6000.)
+    let shift = basis.transform_vector3(p) - (aim * 0.5).round() * 2. - Vec3::Z * 6000.;
+    Mat4::orthographic_rh(-4096., 4096., -4096., 4096., 0.01, 12000.)
         * Mat4::from_translation(shift)
         * basis
 }
@@ -110,7 +110,7 @@ pub(super) fn make(
     let look = time.look();
     let sun = time.sun();
     let visibility = session.map_or(0., Session::visibility_m);
-    let (focus, _) = s.streaming_focus(camera, eye);
+    let focus = s.p + eye;
     let empty = sky_sim::Frame {
         tick: 0,
         side_g: 0.,
@@ -232,7 +232,7 @@ fn clear_dusk_keeps_the_entire_canopy_filter_in_bounds() {
         for (axis, snapped) in axes.into_iter().zip(center) {
             assert_eq!(snapped % 12., 0.);
             let error = (axis.dot(eye) - snapped).abs();
-            assert!(error <= 60.01 && error + 620. + 2. < 768.);
+            assert!(error <= 60.01 && error + 1240. + 2. < 1536.);
         }
     }
 }

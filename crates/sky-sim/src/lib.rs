@@ -6,6 +6,7 @@ mod field;
 #[cfg(test)]
 mod landing_tests;
 mod input;
+mod parking;
 pub mod sea;
 mod weather;
 use assist::{length, smooth, unit, Quat, Turn, Vec3};
@@ -84,6 +85,8 @@ pub struct Flight {
     rollout: f64,
     air_time: f64,
     took_off: bool,
+    interactive: bool,
+    parking: parking::Parking,
     weather: weather::Weather,
     aero: Aerodynamics,
 }
@@ -135,6 +138,8 @@ impl Flight {
             rollout: 0.,
             air_time: 0.,
             took_off: !l.grounded,
+            interactive: false,
+            parking: Default::default(),
             weather: Default::default(),
             aero: Aerodynamics::default(),
         })
@@ -157,6 +162,29 @@ impl Flight {
         }
         self.plane.cold_start();
         true
+    }
+    /// A player is at the controls. A completed landing then no longer ends
+    /// the flight: the aircraft stops, holds its position at closed throttle
+    /// and can take off again. Crash, water and boundary rules are unchanged.
+    /// Default false: recordings and measurements still finish with
+    /// `End::Landed`, including a recording played through the C host, which
+    /// enables this only once live controls take over. Enabling it after
+    /// `Landed` resumes that flight. A crash is never revived.
+    pub fn set_interactive(&mut self, on: bool) {
+        self.interactive = on;
+        if on && self.end == End::Landed {
+            self.end = End::Flying;
+        }
+        if !on {
+            self.parking.release();
+        }
+    }
+    pub fn interactive(&self) -> bool {
+        self.interactive
+    }
+    /// Stationary on its wheels with position and heading held.
+    pub fn parked(&self) -> bool {
+        self.parking.parked()
     }
     pub fn profile(&self) -> Profile {
         self.mode
@@ -363,6 +391,15 @@ impl Flight {
                 state = self.plane.snapshot()?
             }
         }
+        if self.interactive && self.grounded {
+            // A flamed-out engine cannot move the aircraft at any lever.
+            let idle = self.lever.lever <= parking::IDLE || state[59] != 0.;
+            if self.parking.settle(&mut state, idle, input.wheel_brake) {
+                self.plane.apply_motion(&state)?;
+            }
+        } else {
+            self.parking.release();
+        }
         let q = orientation(&state);
         let [x, y, z, w] = q;
         let fx = -2. * (x * z + y * w);
@@ -465,7 +502,7 @@ impl Flight {
             self.air_time = 0.;
             if self.touchdown {
                 self.rollout += DT;
-                if speed < 1.5 && self.rollout > 1. {
+                if speed < 1.5 && self.rollout > 1. && !self.interactive {
                     self.end = End::Landed;
                 }
             }

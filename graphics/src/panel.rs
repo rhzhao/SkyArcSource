@@ -81,7 +81,9 @@ impl Settings {
             -1.,
         ));
         match cockpit_hit(Vec3::ZERO, v) {
-            Some(4) if !session.finished() => session.toggle_gear(),
+            // Like the gear key: a recording at rest or at its last frame can
+            // be taken over, a crashed one cannot.
+            Some(4) if !session.crashed() => session.toggle_gear(),
             Some(id @ 0..=3) => self.panel.select(id),
             _ => return false,
         }
@@ -165,6 +167,46 @@ mod tests {
             assert_eq!(action(p + Vec3::Z), 2);
         }
     }
+    /// Tap the drawn gear knob, wherever the pilot is looking.
+    fn tap_gear(s: &mut Settings, session: &mut Session) -> bool {
+        let p = sky_view::Eye::desktop(1.72).projection
+            * s.head().inverse()
+            * Vec3::new(0., -0.409, -0.521).extend(1.);
+        let (x, y) = (0.5 + 0.5 * p.x / p.w, 0.5 - 0.5 * p.y / p.w);
+        s.tap(session, x, y, 1.72)
+    }
+    #[test]
+    fn gear_knob_resumes_an_ended_recording_unless_it_crashed() {
+        use sky_sim::{End, Profile};
+        for (demo, mode, tick, end) in [
+            (2, Profile::Arcade, 3500, End::Landed),
+            (0, Profile::Legacy, 3600, End::Flying), // last recorded frame
+            (6, Profile::Legacy, 1157, End::Water),
+        ] {
+            let mut session = Session::with_profile(demo, false, mode);
+            session.seek(tick);
+            assert!(session.finished() && session.cur().end == end);
+            let before = session.cur().state;
+            let mut s = Settings {
+                camera: 7,
+                look: -0.37,
+                ..Default::default()
+            };
+            let accepted = end != End::Water;
+            assert_eq!(tap_gear(&mut s, &mut session), accepted, "{end:?}");
+            assert_eq!(session.live, accepted, "{end:?}");
+            assert_eq!(session.events.len(), usize::from(accepted), "{end:?}");
+            assert_eq!(session.cur().state, before);
+            if accepted {
+                session.tick(Default::default());
+                // Lowers in the air. A parked aircraft keeps its gear down.
+                assert!(session.cur().extra[12] > 0.5, "{end:?}");
+                assert!(!session.finished(), "{end:?}");
+            } else {
+                assert!(session.finished() && session.profile() == mode);
+            }
+        }
+    }
     #[test]
     fn gear_hit_takes_control_once_even_with_tilt() {
         let mut session = Session::new(0, false);
@@ -174,15 +216,7 @@ mod tests {
             orbit: 0.14,
             ..Default::default()
         };
-        let p = sky_view::Eye::desktop(1.72).projection
-            * s.head().inverse()
-            * Vec3::new(0., -0.409, -0.521).extend(1.);
-        assert!(s.tap(
-            &mut session,
-            0.5 + 0.5 * p.x / p.w,
-            0.5 - 0.5 * p.y / p.w,
-            1.72
-        ));
+        assert!(tap_gear(&mut s, &mut session));
         assert!(session.live);
         session.tick(Default::default());
         assert!(session.cur().extra[12] > 0.5);

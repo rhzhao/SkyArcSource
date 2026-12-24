@@ -8,23 +8,22 @@ use std::sync::OnceLock;
 pub(super) enum Arm {
     #[default]
     A,
-    M03,
     SEA,
-    B,
     C,
-    BC,
 }
 impl Arm {
-    pub(super) fn terrain(self) -> bool { matches!(self, Self::M03 | Self::B | Self::BC) }
-    pub(super) fn sea(self) -> bool { matches!(self, Self::SEA | Self::B | Self::BC) }
-    pub(super) fn city(self) -> bool { matches!(self, Self::C | Self::BC) }
+    // Build 218's baked terrain libraries read a different atlas format.
+    // Keep the recorded trials in the archive, never select them in 236.
+    pub(super) fn terrain(self) -> bool { false }
+    pub(super) fn sea(self) -> bool { matches!(self, Self::SEA) }
+    pub(super) fn city(self) -> bool { matches!(self, Self::C) }
     fn from_args(args: &[String], trial: bool) -> Self {
         let mut a=args.iter().enumerate().filter(|(_,v)| v.as_str()=="--experiment218");
         let Some((i,_))=a.next() else{return Self::A};
         if !trial || a.next().is_some(){return Self::A}
         match args.get(i+1).map(String::as_str) {
-            Some("M03") => Self::M03, Some("SEA") => Self::SEA,
-            Some("B") => Self::B, Some("C") => Self::C, Some("BC") => Self::BC,
+            Some("SEA") => Self::SEA,
+            Some("C") => Self::C,
             _ => Self::A
         }
     }
@@ -60,9 +59,9 @@ mod tests {
     #[test]
     fn normal_launch_cannot_override() {
         let args = |name:&str| vec!["--experiment218".into(),name.into()];
-        for (name,t,s,c) in [("A",false,false,false),("M03",true,false,false),
-            ("SEA",false,true,false),("B",true,true,false),("C",false,false,true),
-            ("BC",true,true,true),("??",false,false,false)] {
+        for (name,t,s,c) in [("A",false,false,false),("M03",false,false,false),
+            ("SEA",false,true,false),("B",false,false,false),("C",false,false,true),
+            ("BC",false,false,false),("??",false,false,false)] {
             let a=args(name);
             assert_eq!(Arm::from_args(&a,false),Arm::A);
             let x=Arm::from_args(&a,true);

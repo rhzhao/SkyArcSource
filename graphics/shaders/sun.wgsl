@@ -97,38 +97,28 @@ fn flight_sun(local:vec3f)->f32{
 
 // Stable, bounded visibility queries for architecture. Cell headers contain
 // a conservative upper bound over the sunward corridor, including empty cells.
+// Camera ranges only. The 1150 m ray below is caster-to-receiver distance and
+// must match the 18-cell corridors in reflection.rs and trace.rs.
+const TOWN_FADE:f32=4500.;
+const TOWN_END:f32=6500.;
+const DETAIL_FADE:f32=2360.;
+const DETAIL_END:f32=3300.;
 fn town_sun(p:vec3f,dist:f32)->f32{
  if no_direct_sun(){return 1.;}
  // All callers use scene rays. Economy and preview use district_shadow directly.
- if dist>3250. || any(abs(p.xz)>=vec2f(24576.)){return 1.;}
+ if dist>TOWN_END || any(abs(p.xz)>=vec2f(24576.)){return 1.;}
  let cell=vec2u((p.xz+24576.)/64.);
  let packed=u32(blocks[cell.x+768u*cell.y].w);
  if p.y>=f32(packed)-8. {return 1.;}
  let limit=1150.;
  let blocker=city_query(p+vec3f(0.,.12,0.),g.sun.xyz,limit,true);
- return 1.-.94*(1.-smoothstep(.84*limit,limit,blocker.d))*(1.-smoothstep(2250.,3250.,dist));
+ return 1.-.94*(1.-smoothstep(.84*limit,limit,blocker.d))*(1.-smoothstep(TOWN_FADE,TOWN_END,dist));
 }
 
-// Sky-facing visibility for water, where the terrain vertex mask is not
-// available. The longer dusk ray reaches across the valley to the next ridge.
+// Sample the actual receiver height. The old coarse city ceiling
+// skipped narrow ridges between consecutive exponential probes.
 fn ridge_eclipse(p:vec3f)->f32{
- if g.optics.x<0. || no_direct_sun(){return 0.;}
- let cell=vec2i(floor((p.xz+vec2f(2048.,7168.))/64.));
- if all(cell>=vec2i(0)) && all(cell<vec2i(128)){
-    let h=blocks[arrayLength(&blocks)-16384u+u32(cell.x+128*cell.y)];
-    if p.y>=select(h.y,h.x,g.sun.w>.5){return 0.;}
- }
- var t=16.; var eclipse=0.;
- for(var k=0;k<20;k++){
-    let q=p+g.sun.xyz*t;
-    if q.y>4150. || any(abs(q.xz)>vec2f(24574.)){break;}
-    let d=bed(q.xz)-q.y;
-    let width=1.6+.013*t;
-    eclipse=max(eclipse,smoothstep(-width,width,d-1.55));
-    if eclipse>=1. {break;}
-    t=t*1.37+6.;
- }
- return eclipse;
+ return horizon_shadow(p);
 }
 
 @group(0) @binding(8) var<storage,read> crowns:array<vec4f>;
@@ -142,25 +132,41 @@ fn crown_sun(p:vec3f,dist:f32)->f32{
 fn street_in_leaf_pass()->bool{return false;}
 fn canopy_visibility(p:vec3f,dist:f32,owner:vec3f)->f32{
  if no_direct_sun() || g.optics.x<0. {return 1.;}
- if dist>=620. || p.y>1450. || g.origin.w>.5 {return 1.;}
+ if dist>=CROWN_END || p.y>1450. || g.origin.w>.5 {return 1.;}
  let sun=g.sun.xyz;
  let right=normalize(cross(sun,vec3f(0.,1.,0.)));
  let up=cross(right,sun);
- let bin=vec2i(floor((vec2f(dot(right,p),dot(up,p))-g.canopy_origin.xy)/12.+64.));
- if any(bin<vec2i(0)) || any(bin>=vec2i(128)){return 1.;}
- let header=crowns[bin.x+128*bin.y];
+ let bin=vec2i(floor((vec2f(dot(right,p),dot(up,p))-g.canopy_origin.xy)/12.+128.));
+ if any(bin<vec2i(0)) || any(bin>=vec2i(256)){return 1.;}
+ let header=crowns[bin.x+256*bin.y];
  var trans=1.;
+ // The index keeps all stems of a crowded cell. Reject most on arithmetic
+ // alone. gpu/crowns.rs holds the matching layout and ranges.
  for(var i=0u;i<u32(header.y);i++){
     let stem=crowns[u32(header.x)+i];
     // A crown receives shadows from neighbours, never from its own card.
     if all(abs(stem.xyz-owner)<vec3f(.01)){continue;}
-    let data=u32(stem.w);
-    let h=f32(data&511u)/14.;
-    let r=f32((data>>9u)&511u)/16.;
+    // The sign marks plants below 4 m, which also carry their variant.
+    let low=stem.w<0.;
+    let data=u32(abs(stem.w));
+    let h=f32(data&select(511u,63u,low))/14.;
+    let r=f32(select((data>>9u)&511u,(data>>6u)&127u,low))/16.;
     let d=p-stem.xyz;
     let x=dot(d,right);
     if abs(x)>r {continue;}
     let t=-dot(d.xz,sun.xz)/dot(sun.xz,sun.xz);
+    // The sun's penumbra is 5 to 6 m across by now, much of a crown. A fixed
+    // end also keeps shadows from switching as the camera cell changes.
+    var fade=1.-smoothstep(560.,700.,t);
+    if fade<=0. {continue;}
+    if low {
+       // Same limit as grove_vs, from the actual eye. The shadow goes over
+       // the last 24 metres before its plant does.
+       let eye=g.eye.xyz-(stem.xyz-g.origin.xyz);
+       let reach=grove_reach(h,f32((data>>13u)&31u)/32.);
+       fade*=1.-smoothstep((reach-24.)*(reach-24.),reach*reach,dot(eye,eye));
+       if fade<=0. {continue;}
+    }
     let y=d.y+t*sun.y;
     var opacity=0.;
     if t>.04 && y>0. && y<h {
@@ -177,17 +183,17 @@ fn canopy_visibility(p:vec3f,dist:f32,owner:vec3f)->f32{
        let coord=(vec2f(tile%8.,floor(tile/8.))*vec2f(128.,112.)+uv*vec2f(127.,111.)+.5)/1024.;
        opacity=max(opacity,.91*textureSampleLevel(grove_atlas,repeat_samp,coord,0.).a);
     }
-    trans*=1.-.86*opacity;
+    trans*=1.-.86*opacity*fade;
     if trans<.09 {break;}
  }
- return mix(trans,1.,smoothstep(360.,620.,dist));
+ return mix(trans,1.,smoothstep(CROWN_FADE,CROWN_END,dist));
 }
 
 // Groups 6 and 7 hold static world triangles. Each triangle keeps its
 // actual silhouette, including thin reef branches and open hangar doors.
 fn detail_sun(p:vec3f,dist:f32)->f32{
  if no_direct_sun(){return 1.;}
- if g.optics.x<.5 || dist>1650. || g.origin.w>.5 {return 1.;}
+ if g.optics.x<.5 || dist>DETAIL_END || g.origin.w>.5 {return 1.;}
  let field=all(abs(p.xz-g.pavement[0].xy)<vec2f(850.,2580.));
  let inland=p.x>3500. && p.x<10200. && p.z< -500. && p.z> -8600.;
  if !field && !inland {
@@ -204,5 +210,5 @@ fn detail_sun(p:vec3f,dist:f32)->f32{
  let id=select(6u,7u,field);
  let sun=g.sun.xyz;
  let hit=flight_hit(id,p+sun*.017,sun,sun,Bounce(select(190.,495.,field),vec3f(0.),0.),true);
- return 1.-.97*hit.weight*(1.-smoothstep(1180.,1650.,dist));
+ return 1.-.97*hit.weight*(1.-smoothstep(DETAIL_FADE,DETAIL_END,dist));
 }

@@ -7,6 +7,7 @@ use super::SPAN;
 use glam::Vec3;
 /// Build157 per-period look table (sun vectors, late-light switches, mirror fades).
 pub(crate) mod period;
+pub(crate) mod horizon;
 const RADIUS: f32 = (NODES / 2) as f32;
 
 pub fn light(day: bool) -> Vec3 {
@@ -35,19 +36,19 @@ pub fn eclipse(p: Vec3, sun: Vec3) -> f32 {
     // the sky only and must never be marched into the ground.
     if sun.y <= 0. { return 0.; }
     let h = heights();
-    let mut t = 16.;
+    let mut t = 5.;
     let mut occ = 0f32;
-    for _ in 0..20 {
+    for _ in 0..36 {
         let v = p + sun * t;
         if v.y > 4150. || v.x.abs().max(v.z.abs()) > super::SPAN {
             break;
         }
-        let slope = (sample(h, v.x, v.z) - v.y - 1.55) / (1.6 + 0.013 * t);
+        let slope = (sample(h, v.x, v.z) - v.y - 0.85) / (0.74 + 0.0075 * t);
         occ = occ.max(0.5 + 0.5 * slope);
         if occ >= 1. {
             return 1.;
         }
-        t = 1.37 * t + 6.;
+        t = 1.24 * t + 4.;
     }
     occ * occ * (3. - 2. * occ)
 }
@@ -79,48 +80,6 @@ impl Bake {
         [channel(true), channel(false), 0., 0.]
     }
 }
-// Every second 16 m post belongs to the coarse 32 m survey. Reject
-// intermediate seam vertices and the visual continuation outside the map.
-pub(crate) const RIDGE_SIDE: usize = (NODES - 1) / 2 + 1;
-pub(crate) fn reflected_ridges(vertices: &[super::Vertex]) -> Vec<u8> {
-    let mut data = vec![0; RIDGE_SIDE * RIDGE_SIDE];
-    for v in vertices {
-        let [x, _, z] = v.p;
-        let col = x as i32 + super::SPAN as i32;
-        let row = z as i32 + super::SPAN as i32;
-        if col < 0 || row < 0 || (col | row) & 31 != 0 {
-            continue;
-        }
-        let (u, w) = (col as usize / 32, row as usize / 32);
-        if u < RIDGE_SIDE && w < RIDGE_SIDE {
-            data[w * RIDGE_SIDE + u] = (v.paint[1] * 255.).round() as u8;
-        }
-    }
-    data
-}
-
-#[test]
-fn reflection_mask_matches_survey_and_rejects_seam_vertices() {
-    let vertex = |x, z, shadow| super::Vertex {
-        p: [x, 800., z],
-        paint: [0., shadow, 0., 0.],
-        n: [0., 1., 0.],
-        part: 0.,
-    };
-    let mask = reflected_ridges(&[
-        vertex(-super::SPAN, -super::SPAN, 1.),
-        vertex(-super::SPAN + 16., -super::SPAN, 0.),
-        vertex(-super::SPAN - 32., -super::SPAN, 0.),
-        vertex(super::SPAN, super::SPAN, 0.5),
-        vertex(-32., 64., 0.75),
-    ]);
-    assert_eq!(mask[0], 255);
-    assert_eq!(mask[mask.len() - 1], 128);
-    let center = RIDGE_SIDE / 2;
-    assert_eq!(mask[(center + 2) * RIDGE_SIDE + center - 1], 191);
-    assert_eq!(mask.iter().filter(|&&v| v != 0).count(), 3);
-}
-
 #[test]
 fn single_period_has_no_other_horizon() {
     let p = Vec3::new(200., -500., 100.);

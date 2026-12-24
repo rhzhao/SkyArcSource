@@ -146,9 +146,20 @@ fn city_floor(base:vec3f,p:vec3f,fp:f32)->vec3f{
  if (u32(select(flags.x,flags.y,bit>=18u)) & (1u<<(bit%18u)))==0u{return base;}
  return vec3f(.29,.28,.26)*slab_finish(p.xz,fp);
 }
+// The base survey and the outer part of near tiles take the same building
+// shadow as landscape(). Otherwise it ends with the 3290..5180 m material blend.
+fn city_shade(p:vec3f,local:vec3f,dist:f32)->f32{
+ if no_direct_sun(){return 1.;}
+ if g.optics.x<.5{return district_shadow(local);}
+ if g.origin.w>.5{return 1.;}
+ return town_sun(p,dist);
+}
 // Both the permanent survey and the streaming tiles use the same paving.
 // No dependency on residency of a nearby tile, including in the mirror.
 fn hills(s:Surface)->vec4f{
+ return hills_lit(s,city_shade(s.local,s.p,length(s.p-g.eye.xyz)));
+}
+fn hills_lit(s:Surface,city:f32)->vec4f{
  let n=normalize(s.n);let p=s.local;
  let q=p.xz-g.pavement[0].xy;
  let airport=abs(q.x+150.)<710. && abs(q.y)<2210. && p.y>20.;
@@ -164,12 +175,15 @@ fn hills(s:Surface)->vec4f{
  let nosun=no_direct_sun();
  var direct=0.;
  var cloud=1.;
+ let ridge_shadow=max(s.paint.w,horizon_shadow(p));
+ var hull=1.;
+ if !nosun && p.y>= -4. && (p.y<60. || abs(p.y-738.)<5.) {hull=vessel_sun(p,0.);}
  if !nosun {
-    direct=sat(dot(n,g.sun.xyz))*(1.-.97*s.paint.w)*(1.-avenue_opacity(p,vec3f(1e6),0.));
+    direct=sat(dot(n,g.sun.xyz))*(1.-.97*ridge_shadow)*(1.-avenue_opacity(p,vec3f(1e6),0.))*city*hull;
     cloud=1.-.52*smoothstep(.42,.72,noise((p.xz+g.sun.xz*(2600.-p.y)/max(.02,g.sun.y))*.0005));
  }
  let dusk=twilight();
- let lit=rock*(1.-s.paint.w*.2)*(sunColor()*(direct*(1.19+.64*dusk)*cloud)+late_fill()*vec3f(.184,.225,.266)*(.67+.33*n.y)*(1.-dusk*select(.51-.31*direct,.24,nosun)));
+ let lit=rock*(1.-ridge_shadow*.2)*(sunColor()*(direct*(1.19+.64*dusk)*cloud)+late_fill()*vec3f(.184,.225,.266)*(.67+.33*n.y)*(1.-dusk*select(.51-.31*direct,.24,nosun)));
  return tonemap(fog(lit,s.p));
 }
 @fragment fn ridge_fs(s:Surface)->@location(0) vec4f{return hills(s);}
@@ -179,20 +193,18 @@ fn hills(s:Surface)->vec4f{
 fn water_light(exposure:f32)->f32{
  return mix(.18,1.,smoothstep(.045,.83,exposure));
 }
+// Resolve short, steep lee faces near the waterline before the
+// first full survey interval. Long shadows come from the sun sweep.
 fn water_shadow(p:vec3f)->f32{
- // A below-horizon sun would march every ray into the terrain.
- if no_direct_sun() {return 0.;}
- if !period_has(PERIOD_SUNSET_RIDGES) || g.optics.x>=0. {return ridge_eclipse(p);}
- // Economy has no scene rays. A few height samples at water vertices
- // approximate the silhouette of the mountains.
- var shade=0.;
- var t=36.;
- for(var i=0;i<8;i++){
-    let q=p+g.sun.xyz*t;
-    if any(abs(q.xz)>vec2f(24574.)){break;}
-    let width=2.+.022*t;
-    shade=max(shade,smoothstep(-width,width,bed(q.xz)-q.y-1.55));
-    t*=2.12;
+ if no_direct_sun(){return 0.;}
+ var shade=horizon_coverage(p,true);
+ // Wave-grid depth is interpolated over long edges in the distance.
+ // Use the actual survey at this receiver for the short shoreline test.
+ if shade<1. && all(abs(p.xz)<vec2f(24544.)) && p.y-bed(p.xz)<60. {
+    for(var i=0;i<5;i++){
+       let q=p+g.sun.xyz*(3.+5.*f32(i));
+       shade=max(shade,smoothstep(.25,1.6,bed(q.xz)-q.y));
+    }
  }
  return shade;
 }
@@ -220,6 +232,66 @@ fn shore_wash(xz:vec2f,depth:f32,dist:f32,lake:f32,grain:f32)->f32{
 fn surface_swell(xz:vec2f)->vec3f{
  return swell(xz,g.eye.w)*select(1.,1.38,period_has(PERIOD_STRONG_WAVES));
 }
+// Both passes use the same decoded waterline pivot, time and wave phase.
+fn vessel_position(v:MeshIn)->vec3f{
+ var world=v.p;
+ if v.part==87.{
+   let q=-7936.+(v.c.w-2.5)*4.8;
+   let roll=.046*sin(g.eye.w*1.86+v.c.w*1.73);
+   let a=rotate(world.xy-vec2f(q,738.),roll);
+   let bob=.076*sin(g.eye.w*1.25+1.51*v.c.w);
+   world=vec3f(a+vec2f(q,738.+bob),world.z);
+ }else if v.part>=70.&&v.part<84.{
+   let bits=u32(v.c.w);
+   let delta=(vec2f(f32(bits&4095u),f32(bits>>12u))-2048.)/16.;
+   let centre=round(v.p.xz*16.)/16.-delta;
+   let reach=length(centre-g.origin.xz-g.eye.xz);
+   if reach<1008.{
+     let wave=surface_swell(centre)*(1.-smoothstep(690.,1008.,reach));
+     let strength=select(.76,.39,v.part>=79.);
+     world.y+=strength*(wave.x+dot(wave.yz,delta)*.22);
+   }
+ }
+ return world;
+}
+// The 768 x 768 city directory is followed by the mooring directory.
+// Each tile is a sphere in light space and has its own clear PCF border.
+const FLEET:u32=589824u;
+fn vessel_light(p:vec3f,slot:u32)->vec3f{
+ let bound=blocks[FLEET+1u+slot];
+ let d=(p-bound.xyz)/bound.w;
+ let right=normalize(cross(g.sun.xyz,vec3f(0.,1.,0.)));
+ let up=cross(right,g.sun.xyz);
+ return vec3f(dot(d,right),dot(d,up),dot(d,g.sun.xyz));
+}
+fn vessel_uv(l:vec3f,slot:u32,side:u32)->vec2f{
+ let corner=vec2f(f32(slot%side),f32(slot/side));
+ return (corner+.5+l.xy*vec2f(.5,-.5))/f32(side);
+}
+@vertex fn vessel_vs(input:Survey,@builtin(instance_index) slot:u32)->@builtin(position) vec4f{
+ let l=vessel_light(vessel_position(unpack_survey(input)),slot);
+ let uv=vessel_uv(l,slot,u32(blocks[FLEET].y));
+ return vec4f(uv*vec2f(2.,-2.)+vec2f(-1.,1.),.5-.5*l.z,1.);
+}
+fn vessel_sun(p:vec3f,bias:f32)->f32{
+ if any(abs(p.xz)>=vec2f(24576.)){return 1.;}
+ let header=blocks[FLEET];
+ if header.x==0. || p.y< -4. || (p.y>header.w && abs(p.y-738.)>5.){return 1.;}
+ let cell=vec2u((p.xz+24576.)/256.);
+ let span=blocks[u32(header.z)+cell.x+192u*cell.y];
+ var clear=1.;
+ for(var i=u32(span.x);i<u32(span.y);i++){
+    let slot=u32(blocks[i].x);
+    let l=vessel_light(p,slot);
+    if l.z>=1. || any(abs(l.xy)>=vec2f(.98)){continue;}
+    let uv=vessel_uv(l,slot,u32(header.y));
+    // Receivers past the tile far plane are still behind the hull. Clamp
+    // below the depth clear value so empty texels never become casters.
+    let z=min(.99999,.5-.5*l.z-min(.001,.018/blocks[FLEET+1u+slot].w)-bias/256.);
+    clear=min(clear,textureSampleCompareLevel(vessel_depth,shadow_sampler,uv,z));
+ }
+ return mix(.025,1.,clear);
+}
 @vertex fn settlement_vs(input:Survey)->Surface{return place(unpack_survey(input));}
 @vertex fn land_vs(v:MeshIn)->Surface{
  let p=v.p-g.origin.xyz;
@@ -244,22 +316,11 @@ fn place(v:MeshIn)->Surface{
     let sway=sin(g.eye.w*1.62+phase)*(.026+.012*g.climate.x);
     world+=vec3f(.9329523,0.,.36)*sway;
  }else if v.part==87.{
-    let q=vec2f(-7936.+(v.c.w-2.5)*4.8,4905.2);
     let roll=.046*sin(g.eye.w*1.86+v.c.w*1.73);
-    let a=rotate(world.xy-vec2f(q.x,738.),roll);
-    let bob=.076*sin(g.eye.w*1.25+1.51*v.c.w);
-    world=vec3f(a+vec2f(q.x,738.+bob),world.z);
+    world=vessel_position(v);
     normal=vec3f(rotate(v.n.xy,roll),v.n.z);
  }else if v.part>=70.&&v.part<84.{
-   let bits=u32(v.c.w);
-   let delta=(vec2f(f32(bits&4095u),f32(bits>>12u))-2048.)/16.;
-   let centre=round(v.p.xz*16.)/16.-delta;
-   let reach=length(centre-g.origin.xz-g.eye.xz);
-   if reach<1008.{
-     let wave=surface_swell(centre)*(1.-smoothstep(690.,1008.,reach));
-     let strength=select(.76,.39,v.part>=79.);
-     world.y+=strength*(wave.x+dot(wave.yz,delta)*.22);
-   }
+   world=vessel_position(v);
  }else if v.part>9.5&&v.part<58.{
    let k=i32(v.part)-10;
    let park=k/16;let i=f32((k%16)/4);let j=f32(k%4);
@@ -284,11 +345,7 @@ fn place(v:MeshIn)->Surface{
  // Twilight and night: no baked or traced solar occlusion on water and rock.
  var ridge=0.;
  if !no_direct_sun() {
-    if v.part==7. {
-       if v.c.w<=-1. {ridge=-1.-v.c.w;}
-       else {ridge=water_shadow(world);}
-    }
-    else if v.part==86. || v.part==89. {ridge=ridge_eclipse(world);}
+    if v.part==86. || v.part==89. {ridge=ridge_eclipse(world);}
  }
  return Surface(g.vp*vec4f(p,1.),p,normal,payload,local,v.part,vec2f(ridge,0.));
 }
@@ -619,6 +676,7 @@ fn landscape(s:Surface)->vec4f{
  // reflections remain while the direct and cast-shadow terms vanish.
  let nosun=no_direct_sun();
  var vis=0.;
+ var city=1.;
  var jet=1.;
  let landing=airport && (base || (s.part==1. && n.y>.9)) && g.flap.w<.5 && g.controls.w>.90 && g.power.w<12.;
  if !nosun {
@@ -626,12 +684,22 @@ fn landscape(s:Surface)->vec4f{
     if landing {jet=plane;}
     vis=select(plane,1.,landing)*crown_sun(p,dist);
     if base || s.part==1. || s.part==7. || s.part==86. || s.part==89. || s.part==90. || s.part==3. {vis*=detail_sun(p,dist);}
-    if g.optics.x<.5 {
-       vis*=district_shadow(s.p);
-    }else if g.origin.w<.5 {
-       vis*=town_sun(p,dist);
+    // Keep the value for the blend into hills. Never trace it twice.
+    city=city_shade(p,s.p,dist);
+    vis*=city;
+    if s.part==7. {vis*=1.-.97*water_shadow(p);}
+    let afloat=s.part==5. || (s.part>=70. && s.part<84.) || s.part==6. || s.part==87.;
+    if (afloat || s.part==88. || s.part==90. || (s.part>9.5 && s.part<58.)) && vis>.0 {vis*=1.-.97*horizon_shadow(p);}
+    if (base || afloat || architectural_surface(s.part) || s.part==7.) && vis>.0 {
+       // Bound the farthest bilinear PCF tap on a nearly grazing deck.
+       // Ignore face orientation for the two-sided hull. A receiver on
+       // the water or bank never inherits the bias of the casting vessel.
+       let nl=min(1.,abs(dot(n,g.sun.xyz)));
+       let slope=sqrt(max(0.,1.-nl*nl))/max(nl,.14);
+       let bias=select(0.,clamp(1.42*slope+.12,.6,10.25),afloat);
+       vis*=vessel_sun(p,bias);
     }
-    if s.part==7. || s.part==86. || s.part==89. {vis*=1.-.97*s.occlusion.x;}
+    if s.part==86. || s.part==89. {vis*=1.-.97*s.occlusion.x;}
     if architectural_surface(s.part) && vis>.04 && dot(n,g.sun.xyz)>.0 {
       vis*=1.-.97*ridge_eclipse(p);
     }
@@ -731,7 +799,7 @@ fn landscape(s:Surface)->vec4f{
    if (all(abs(runway_q)<g.pavement[0].zw)) {
       c=runway(vec3f(0.),runway_q,noise(p.xz*.84),dist,footprint);
       if dist<380.{c*=.92+noise(p.xz*3.31)*.16;}
-      vis*=1.-.97*s.paint.w;
+      vis*=1.-.97*max(s.paint.w,horizon_shadow(p));
       return tonemap(fog(ground_radiance(c,p,n,dist,light*vis,s.part,s.paint.rgb,jet,gear_contact(s.p)),s.p));
    }
    var exposed=1.;
@@ -764,8 +832,9 @@ fn landscape(s:Surface)->vec4f{
    if rock*exposed>.001 {
       n=normalize(mix(n,rock_face(p,n,footprint),rock*exposed));
    }
-   vis*=1.-.97*s.paint.w;
-   c*=1.-.2*s.paint.w;
+   let relief_shadow=max(s.paint.w,horizon_shadow(p));
+   vis*=1.-.97*relief_shadow;
+   c*=1.-.2*relief_shadow;
    // Shore dunes, crushed rock, dark wet sand and cultivated meadows.
    let salt=noise(p.xz*.72);
    let ridgelet=noise(p.xz*.121);
@@ -824,7 +893,7 @@ fn landscape(s:Surface)->vec4f{
    // Do not erase the distant engineered runway during the approach.
 
    if dist>2170.&&!airport{
-     return mix(tonemap(fog(land_radiance(c,p,n,dist,light*vis,s.part,s.paint.rgb),s.p)),hills(s),smoothstep(3290.,5180.,dist));
+     return mix(tonemap(fog(land_radiance(c,p,n,dist,light*vis,s.part,s.paint.rgb),s.p)),hills_lit(s,city),smoothstep(3290.,5180.,dist));
    }
 
  }else if s.part>=90.{
@@ -1010,10 +1079,7 @@ fn grid_axis(v:f32)->f32{return v*(65.+v*v*(850.+v*v*v*v*35000.));}
  let depth=-bed(xy);
  let p=vec3f(xz.x,water.x*swell_depth(depth)-g.origin.y,xz.y);
  let norm=vec3f(-water.y,1.,-water.z);
- // Twilight and night: no solar occlusion query (Apple maps it to ridge_eclipse).
- var eclipse=0.;
- if !no_direct_sun() {eclipse=water_shadow(vec3f(xy.x,0.,xy.y));}
- return Surface(g.vp*vec4f(p,1.),p,norm,vec4f(depth,0.,0.,0.),vec3f(xy,water.x),0.,vec2f(eclipse,sun_visibility(vec3f(xy.x,0.,xy.y))));
+ return Surface(g.vp*vec4f(p,1.),p,norm,vec4f(depth,0.,0.,0.),vec3f(xy,water.x),0.,vec2f(0.,sun_visibility(vec3f(xy.x,0.,xy.y))));
 }
 fn gradient(u:vec2f)->vec2f{
  let v=u*256.;
@@ -1111,14 +1177,18 @@ fn gradient(u:vec2f)->vec2f{
  // The setting sun also shades the reflected environment and foam.
  var vis=0.;
  if !nosun {
-    vis=flight_sun(s.p)*(1.-.97*s.occlusion.x);
+    vis=flight_sun(s.p)*(1.-.97*water_shadow(g.origin.xyz+s.p));
     if g.optics.x>.5 {vis*=town_sun(g.origin.xyz+s.p,dist);}
     else {vis*=district_shadow(s.p);}
     let water_world=g.origin.xyz+s.p;
-    if depth<24. {vis*=detail_sun(water_world,dist)*crown_sun(water_world,dist);}
+    vis*=vessel_sun(water_world,0.);
+    vis*=detail_sun(water_world,dist)*crown_sun(water_world,dist);
  }
  let direct=vis*s.occlusion.y;
  let exposure=select(select(1.,water_light(direct),period_has(PERIOD_LIT_WATER)),1.,nosun);
+ // Dim the broad sunlit lobe at the shaded receiver. Never attenuate an
+ // actual reflected hull or mountain a second time, nor a night reflection.
+ let sky_light=select(mix(.55,1.,smoothstep(.02,.96,vis)),1.,nosun);
  let swellTone=mix(broad,.5,.55*aerial);
  var body=(absorb*(.54+.48*swellTone)+scattering*.74)*mix(vec3f(.135,.176,.24),vec3f(1.),direct);
  var whitecap=vec3f(.784,.895,.859)*mix(.23,1.,direct);
@@ -1136,7 +1206,7 @@ fn gradient(u:vec2f)->vec2f{
     specular=.104+.855*pow(1.-nv,3.6);
     mirrorTint=vec3f(.92,.83,.89);
  }
- var c=mix(body,sky*(.36+.177*swellTone)*exposure,specular);
+ var c=mix(body,sky*(.36+.177*swellTone)*exposure*sky_light,specular);
  // In RT mode the planar pass has no player aircraft. Keep its sky,
  // small boats and distant scenery only as fallback for missed rays.
  let uv=s.clip.xy/g.size.xy;
@@ -1204,5 +1274,5 @@ fn gradient(u:vec2f)->vec2f{
  }
  let baseReflect=select(.163,mix(.062,.19,smoothstep(.18,.84,1.-nv)),g.optics.x>.5);
  let factor=(1.-coverage)*water_reflection_visibility(s.p)*g.atmosphere.w*sat((baseReflect+.72*fres)*(1.-foam)*(1.-.75*smoothstep(.967,.999,shine)*(1.-blocked)));
- return vec4f(mix(value,reflection*mirrorTint*sqrt(exposure),factor),1.);
+ return vec4f(mix(value,reflection*mirrorTint*sqrt(exposure)*mix(sqrt(sky_light),1.,blocked),factor),1.);
 }

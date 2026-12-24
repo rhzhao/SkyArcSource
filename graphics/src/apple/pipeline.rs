@@ -41,7 +41,7 @@ fn descriptors(vs: &str) -> Option<&VertexDescriptorRef> {
             super::geometry::FACADE_STRIDE,
             &[(Float3, 0), (Char4, 12), (Float, 16), (Short2, 20)],
         ),
-        "settlement_vs" | "ridge_vs" | "district_vs" => stream(
+        "settlement_vs" | "ridge_vs" | "district_vs" | "vessel_vs" => stream(
             0,
             false,
             28,
@@ -131,6 +131,7 @@ pub(super) struct Programs {
     pub shadow: Pipe,
     pub solar: Option<Pipe>,
     pub district: Pipe,
+    pub vessel: Option<Pipe>,
     pub land: Pipe,
     pub town: Pipe,
     pub facade: Pipe,
@@ -158,7 +159,7 @@ pub(super) struct Programs {
 impl Programs {
     pub fn new(d: &DeviceRef, rt: bool) -> Result<Self, String> {
         let src = if rt {
-            if super::lab218::arm().terrain() { include_str!("bench218/hardware.metal") } else { include_str!(concat!(env!("OUT_DIR"), "/hardware.metal")) }
+            include_str!(concat!(env!("OUT_DIR"), "/hardware.metal"))
         } else {
             include_str!(concat!(env!("OUT_DIR"), "/apple.metal"))
         };
@@ -167,27 +168,27 @@ impl Programs {
 
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn experiment(d: &DeviceRef, src: &str) -> Result<Self, String> {
-        assert_eq!(src.matches("tracer.intersect(").count(), 5);
+        assert_eq!(src.matches("tracer.intersect(").count(), 4);
         Self::compile(d, true, src)
     }
 
     pub(super) fn clear_dusk(d: &DeviceRef) -> Result<Self, String> {
-        Self::compile(d, true, if super::lab218::arm().terrain() { include_str!("bench218/clear_dusk.metal") } else { include_str!(concat!(env!("OUT_DIR"), "/clear_dusk.metal")) })
+        Self::compile(d, true, include_str!(concat!(env!("OUT_DIR"), "/clear_dusk.metal")))
     }
 
     pub(super) fn daylight(d: &DeviceRef) -> Result<Self, String> {
-        Self::compile(d, true, if super::lab218::arm().terrain() { include_str!("bench218/daylight.metal") } else { include_str!(concat!(env!("OUT_DIR"), "/daylight.metal")) })
+        Self::compile(d, true, include_str!(concat!(env!("OUT_DIR"), "/daylight.metal")))
     }
 
     #[cfg(any(target_os = "ios", test))]
     pub(super) fn nocturnal(d: &DeviceRef) -> Result<Self, String> {
-        Self::compile(d, true, if super::lab218::arm().terrain() { include_str!("bench218/nocturnal.metal") } else { include_str!(concat!(env!("OUT_DIR"), "/nocturnal.metal")) })
+        Self::compile(d, true, include_str!(concat!(env!("OUT_DIR"), "/nocturnal.metal")))
     }
 
     // Fall back to the former mixed town PSO if the full night library fails.
     #[cfg(any(target_os = "ios", test))]
     pub(super) fn night_town(d: &DeviceRef) -> Result<Pipe, String> {
-        let source = if super::lab218::arm().terrain() { include_str!("bench218/night.metal") } else { include_str!(concat!(env!("OUT_DIR"), "/night.metal")) };
+        let source = include_str!(concat!(env!("OUT_DIR"), "/night.metal"));
         let shader = d.new_library_with_source(source, &CompileOptions::new())?;
         make(d, &shader, "settlement_vs", "land_fs", false)
     }
@@ -211,6 +212,7 @@ impl Programs {
             shadow: pipe("shadow_vs", "")?,
             solar: rt.then(|| pipe("sky_vs", "solar_depth")).transpose()?,
             district: pipe("district_vs", "")?,
+            vessel: (!rt).then(|| pipe("vessel_vs", "")).transpose()?,
             land: pipe("land_vs", "terrain_fs")?,
             facade: pipe("facade_vs", "facade_fs")?,
             facade_depth: pipe("facade_depth_vs", "")?,
@@ -278,14 +280,14 @@ fn native_programs_never_trace_in_software() {
         let direct = source.split_once("\nbool no_direct_sun(\n").unwrap().1;
         let body = direct.split_once(") {\n").unwrap().1.split_once("\n}").unwrap().0;
         assert_eq!(body.trim() == "return false;", source == daylight || source == clear);
-        assert_eq!(source.matches("tracer.intersect(").count(), 5);
+        assert_eq!(source.matches("tracer.intersect(").count(), 4);
         // The extra opaque lookup and its narrow query are reflection-only.
         assert_eq!(source.matches("opaque.intersect(").count(), 1);
         assert_eq!(source.matches("intersection_query<triangle_data>").count(), 1);
         assert!(source.contains("forced_opacity::non_opaque"));
         assert!(source.contains("distance == closest && candidate < index"));
         assert!(!source.contains("commit_triangle_intersection("));
-        assert_eq!(source.matches("accept_any_intersection(true)").count(), 2);
+        assert_eq!(source.matches("accept_any_intersection(true)").count(), 1);
         for name in ["nativeScene", "nativeRelief", "nativeVehicle"] {
             assert!(source.contains(&format!("primitive_acceleration_structure {name}")));
             assert!(!raster.contains(name));
@@ -295,5 +297,12 @@ fn native_programs_never_trace_in_software() {
     assert!(!raster.contains("intersection_query<"));
     for source in [hardware, daylight, clear, nocturnal, night, raster] {
         assert!(!source.contains("flight_hit(") && !source.contains("relief_hit("));
+        assert!(!source.contains("reliefAny("));
+        let signature = source.split_once("vertex vessel_vsOutput vessel_vs(").unwrap().1
+            .split_once(") {").unwrap().0;
+        assert!(signature.contains("slot [[instance_id]]"));
+        assert!(signature.contains("blocks [[buffer(4)]]"));
+        assert!(signature.contains("_buffer_sizes [[buffer(20)]]"));
+        assert!(source.contains("vessel_depth [[texture(13)]]"));
     }
 }

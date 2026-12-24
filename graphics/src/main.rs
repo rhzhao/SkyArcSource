@@ -268,7 +268,7 @@ impl Game {
                         }
                         self.opt.center();
                     }
-                    KeyM if !self.s.finished() => self.s.switch_handling(),
+                    KeyM if !self.s.crashed() => self.s.switch_handling(),
                     KeyR => {
                         self.reload(Session::for_jet(
                             self.s.demo,
@@ -324,7 +324,9 @@ impl Game {
                 return;
             }
         };
-        if !self.s.finished() {
+        // Flight keys also resume a recording that has stopped on the runway
+        // or reached its last frame, as Enter does. A crash needs a reset.
+        if !self.s.crashed() {
             self.s.control(event);
         }
     }
@@ -657,7 +659,8 @@ impl ApplicationHandler<Notice> for Host {
             .with_title(concat!(
                 "SkyArc   /   Dev   ",
                 env!("CARGO_PKG_VERSION"),
-                "   /   Build 217"
+                "   /   Build ",
+                env!("SKYARC_DEV_BUILD")
             ))
             .with_inner_size(LogicalSize::new(1120, 660))
             .with_min_inner_size(LogicalSize::new(720, 420));
@@ -950,6 +953,86 @@ mod tests {
         assert_eq!(app.opt.camera, 0);
         app.key(Key::Digit0);
         assert_eq!(app.opt.camera, 7);
+    }
+    #[test]
+    fn keyboard_landing_stops_and_rolls_again_without_a_reset() {
+        let mut app = Game::new(&["--preset", "3", "--live"].map(String::from));
+        assert!(app.s.live && app.s.demo == 2);
+        for i in 0..120 * 60 {
+            if i == 470 {
+                app.keys.extend([Key::ControlLeft, Key::KeyB, Key::KeyX]);
+            }
+            let input = app.input();
+            app.s.tick(input);
+            assert_eq!(app.s.cur().end, sky_sim::End::Flying);
+            if app.s.parked() {
+                break;
+            }
+        }
+        assert!(app.s.parked());
+        app.keys.clear();
+        for _ in 0..1200 {
+            app.s.tick(app.input());
+        }
+        assert!(app.s.parked() && !app.s.finished());
+        // Pause and single step still work on the ground.
+        let tick = app.s.cur().tick;
+        app.key(Key::Space);
+        app.key(Key::Period);
+        app.key(Key::Space);
+        assert!(!app.s.paused && app.s.cur().tick == tick + 1);
+        app.key(Key::ShiftLeft);
+        app.keys.insert(Key::ShiftLeft);
+        for _ in 0..120 * 8 {
+            app.s.tick(app.input());
+        }
+        assert!(!app.s.parked() && !app.s.finished());
+        assert!(app.s.cur().extra[6] > 30.);
+    }
+    #[test]
+    fn flight_keys_resume_an_ended_recording_but_not_a_crash() {
+        use sky_sim::{End, Profile};
+        for key in [
+            Key::KeyW,
+            Key::KeyB,
+            Key::KeyG,
+            Key::KeyJ,
+            Key::KeyM,
+            Key::Enter,
+        ] {
+            for (preset, tick, end) in [
+                (Key::Digit3, 3500, End::Landed),
+                (Key::Digit1, 3600, End::Flying), // last recorded frame
+                (Key::Digit7, 1157, End::Water),
+            ] {
+                let mut app = Game::new(&[]);
+                app.key(preset);
+                app.s.seek(tick);
+                app.s.paused = true;
+                assert!(app.s.finished() && app.s.cur().end == end);
+                let (before, mode) = (app.s.cur().state, app.s.profile());
+                app.key(key);
+                let name = format!("{key:?} {end:?}");
+                assert_eq!(app.s.cur().state, before, "{name}");
+                assert!(app.s.paused, "{name}");
+                if end == End::Water {
+                    assert!(!app.s.live && app.s.finished(), "{name}");
+                    assert!(app.s.events.is_empty(), "{name}");
+                    assert_eq!(app.s.profile(), mode, "{name}");
+                    continue;
+                }
+                assert!(app.s.live && !app.s.finished(), "{name}");
+                let expected = if key == Key::KeyM {
+                    Profile::Sim
+                } else {
+                    Profile::Arcade
+                };
+                assert_eq!(app.s.profile(), expected, "{name}");
+                let last = app.s.cur().tick;
+                app.s.tick(Default::default());
+                assert_eq!((app.s.cur().tick, app.s.cur().end), (last + 1, End::Flying));
+            }
+        }
     }
     #[test]
     fn waterfront_flyover_can_be_replayed_and_taken_over() {

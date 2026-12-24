@@ -52,6 +52,7 @@ pub fn populate(m: &mut Mesh) {
             (id == 1).then_some(offset + Vec3::Y * 128.),
             if id == 1 { 9. } else { 4. },
         );
+        if id >= 4 { crate::world::vessels::register(m, start); }
     };
     for (park, (x, z, n, k, dx, dz)) in [
         (-855, 8490, 3, 4, -448, -475),

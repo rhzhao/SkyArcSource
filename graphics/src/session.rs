@@ -170,6 +170,8 @@ impl Session {
         let mut flight = scenario.spawn().unwrap();
         flight.set_arc49(arc49);
         flight.set_profile(mode);
+        // Recordings still end when the landing is complete.
+        flight.set_interactive(live);
         let drone = quad.is_some();
         let mut s = Self {
             quad,
@@ -247,6 +249,9 @@ impl Session {
         self.flight.profile()
     }
     pub fn switch_handling(&mut self) {
+        if self.crashed() {
+            return;
+        }
         self.control(Event::None);
         self.flight.set_profile(match self.profile() {
             Profile::Arcade => Profile::Sim,
@@ -264,6 +269,14 @@ impl Session {
         self.cur().end != End::Flying
             || (!self.live && self.cur().tick as usize >= self.scenario.inputs.len())
     }
+    /// Ended by an accident or by leaving the map. Only a reset continues.
+    pub fn crashed(&self) -> bool {
+        !matches!(self.cur().end, End::Flying | End::Landed)
+    }
+    /// Stopped on the wheels and holding position, still under control.
+    pub fn parked(&self) -> bool {
+        !self.is_quad() && self.flight.parked()
+    }
     pub fn toggle_gear(&mut self) {
         self.control(if self.cur().extra[12] > 0.5 {
             Event::GearUp
@@ -272,10 +285,20 @@ impl Session {
         });
     }
     pub fn control(&mut self, event: Event) {
+        // A crashed recording stays a recording, so it still loops or resets.
+        if self.crashed() {
+            return;
+        }
         if !self.live {
             self.flight.set_profile(Profile::Arcade);
+            self.live = true;
+            self.flight.set_interactive(true);
+            // Taking over a recording that has just stopped on the runway.
+            if let Some(f) = self.frames.back_mut().filter(|f| f.end == End::Landed) {
+                f.end = End::Flying;
+                f.extra[19] = f64::from(End::Flying as u8);
+            }
         }
-        self.live = true;
         if event != Event::None {
             self.events.push_back(event)
         }
@@ -321,7 +344,7 @@ impl Session {
         }
         let mut f = self.flight.step(input).expect("flight integration");
         render_pose(&mut f);
-        if f.state[27] > 0.5 {
+        if f.state[27] > 0.5 && !self.flight.parked() {
             self.wheel += f.extra[6] as f32 / 120.;
         }
         if self.frames.len() == 301 {
@@ -382,6 +405,16 @@ impl Session {
         }
         self.blend = 1.;
     }
+    // The chase camera follows the direction of travel. Near standstill that
+    // direction is only suspension motion, so ease to the nose instead.
+    fn travel(&self, v: Vec3, q: Quat) -> Vec3 {
+        let speed = v.length();
+        if !self.flight.interactive() || self.cur().state[27] < 0.5 || speed >= 6. {
+            return v;
+        }
+        let k = ((speed - 0.5) / 5.5).clamp(0., 1.);
+        (q * Vec3::NEG_Z * speed).lerp(v, k * k * (3. - 2. * k))
+    }
     pub fn sample(&self) -> Sample {
         let b = self.cur();
         let a = &self.frames[self.frames.len().saturating_sub(2)];
@@ -392,7 +425,15 @@ impl Session {
         let q = qa
             .slerp(if qa.dot(qb) < 0. { -qb } else { qb }, t)
             .normalize();
-        let p = point(a).lerp(point(b), t);
+        let mut p = point(a).lerp(point(b), t);
+        if self.parked() {
+            // A weighted sum of two equal map coordinates can still move
+            // one float ULP as the frame fraction changes. Keep suspension
+            // travel continuous, but take both fixed axes from the stop.
+            let stop = point(b);
+            p.x = stop.x;
+            p.z = stop.z;
+        }
         let [previous, current] = self.visual_stick;
         let stick = std::array::from_fn(|i| previous[i] + t * (current[i]-previous[i]));
         Sample {
@@ -402,7 +443,7 @@ impl Session {
             track: self.tracking[0].slerp(self.tracking[1], t).normalize(),
             p,
             q,
-            v: velocity(a).lerp(velocity(b), t),
+            v: self.travel(velocity(a).lerp(velocity(b), t), q),
             time: (a.tick as f32 + (b.tick - a.tick) as f32 * t) / 120.,
             tail: surface_angles(stick, [mix(39), mix(40)]),
             flap: surface_angles(stick, [0.;2]),
@@ -861,6 +902,104 @@ mod tests {
             assert_eq!(s.cur().tick, 1);
             assert_eq!(s.cur().channels(), reference.frames[0].channels());
         }
+    }
+    fn land(s: &mut Session) {
+        for i in 0..120 * 60 {
+            s.tick(PilotInput {
+                throttle_rate: if i >= 470 { -0.45 } else { 0. },
+                wheel_brake: i >= 470,
+                air_brake: i >= 470,
+                ..Default::default()
+            });
+            assert!(!s.finished(), "tick {} {:?}", s.cur().tick, s.cur().end);
+            if s.parked() {
+                return;
+            }
+        }
+        panic!("the aircraft never stopped");
+    }
+    #[test]
+    fn a_live_landing_stays_under_control_and_departs_again() {
+        for mode in [Profile::Arcade, Profile::Sim] {
+            let mut s = Session::with_profile(2, true, mode);
+            land(&mut s);
+            let (at, wheel, tick) = (s.sample().p, s.wheel, s.cur().tick);
+            let mut eye = None;
+            for i in 0..60 * 30 {
+                s.update(Duration::from_nanos(16_666_667), Default::default());
+                assert!(!s.paused && !s.finished() && s.parked());
+                let sample = s.sample();
+                assert_eq!((sample.p.x, sample.p.z, s.wheel), (at.x, at.z, wheel));
+                // The chase view must not hunt after the suspension settles.
+                let view = sample.camera(0, 0., 1.6).0;
+                if i > 300 {
+                    if let Some(last) = eye {
+                        assert!(view.distance(last) < 0.01, "{mode:?} {i}");
+                    }
+                }
+                eye = Some(view);
+            }
+            assert!(s.cur().tick >= tick + 3598);
+            // The same slider path as the touch client.
+            s.throttle_target = Some(1.2);
+            let mut airborne = false;
+            for _ in 0..120 * 40 {
+                let f = s.cur();
+                let pull = f.extra[6] > 85. && f.extra[9] < 0.14;
+                s.tick(PilotInput {
+                    keys: [i8::from(pull), 0, 0],
+                    ..Default::default()
+                });
+                assert!(!s.finished(), "{mode:?} {:?}", s.cur().end);
+                if s.cur().extra[7] > 30. {
+                    airborne = true;
+                    break;
+                }
+            }
+            assert!(airborne && !s.parked(), "{mode:?}");
+        }
+    }
+    #[test]
+    fn recorded_landing_ends_loops_and_can_be_taken_over() {
+        let mut s = Session::with_profile(2, false, Profile::Arcade);
+        s.seek(3500);
+        assert!(s.finished() && !s.live && s.cur().end == End::Landed);
+        s.update(Duration::from_nanos(8_333_334), Default::default());
+        assert_eq!(s.cur().tick, 1);
+        s.stop_at_end = true;
+        s.seek(3500);
+        s.update(Duration::from_nanos(8_333_334), Default::default());
+        assert!(s.paused && s.finished());
+        let tick = s.cur().tick;
+        s.stop_at_end = false;
+        s.paused = false;
+        s.control(Event::None);
+        assert!(s.live && !s.finished());
+        for _ in 0..600 {
+            s.tick(Default::default());
+        }
+        assert!(s.parked() && !s.finished() && s.cur().tick == tick + 600);
+    }
+    #[test]
+    fn a_crashed_recording_cannot_be_taken_over() {
+        let mut s = Session::new(6, false);
+        s.stop_at_end = true;
+        s.seek(1157);
+        assert!(s.crashed() && s.cur().end == End::Water);
+        let before = s.cur().channels();
+        s.control(Event::None);
+        s.control(Event::ToggleBoost);
+        s.toggle_gear();
+        s.switch_handling();
+        assert!(!s.live && s.finished() && s.events.is_empty());
+        assert_eq!(s.profile(), Profile::Legacy);
+        assert_eq!(s.cur().channels(), before);
+        // The recording still loops afterwards.
+        s.stop_at_end = false;
+        s.update(Duration::from_nanos(8_333_334), Default::default());
+        assert!(!s.live && s.cur().tick == 1);
+        s.control(Event::None);
+        assert!(s.live && !s.crashed());
     }
     #[test]
     fn suspend_does_not_advance_or_consume_an_input() {

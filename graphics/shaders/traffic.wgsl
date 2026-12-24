@@ -15,6 +15,7 @@ fn car_rot(q:vec4f,v:vec3f)->vec3f{
  var direct=0.;
  if !no_direct_sun() {
     direct=flight_sun(s.p)*crown_sun(g.origin.xyz+s.p,length(s.p-g.eye.xyz));
+    direct*=1.-.97*horizon_shadow(g.origin.xyz+s.p);
     if g.optics.x>.5 {direct*=town_sun(g.origin.xyz+s.p,length(s.p-g.eye.xyz));}
     else {direct*=district_shadow(s.p);}
  }

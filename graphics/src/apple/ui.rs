@@ -7,6 +7,7 @@
 #![allow(non_upper_case_globals, clippy::too_many_arguments)]
 
 use super::{Action, Hit, Ui};
+use glam::Vec2;
 use std::ffi::c_void;
 
 // ---------------------------------------------------------------- FFI ----
@@ -149,7 +150,7 @@ const LINE: Rgba = [1.0, 1.0, 1.0, 0.14];
 const ACCENT: Rgba = [0.43, 0.82, 1.0, 1.0];
 const GO: Rgba = [0.52, 0.92, 0.62, 1.0];
 
-fn with_a(c: Rgba, a: f32) -> Rgba {
+const fn with_a(c: Rgba, a: f32) -> Rgba {
     [c[0], c[1], c[2], a]
 }
 
@@ -1182,7 +1183,6 @@ fn map(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
 
 const SEA: Rgba = [0.39, 0.99, 0.84, 1.0];
 const DARK: Rgba = [0.012, 0.057, 0.095, 1.0];
-const ORANGE: Rgba = [1.0, 0.62, 0.04, 1.0];
 const WHITE: Rgba = [1.0, 1.0, 1.0, 1.0];
 const SECONDARY: Rgba = [0.92, 0.92, 0.96, 0.6];
 const RULE: Rgba = [1.0, 1.0, 1.0, 0.2];
@@ -1199,6 +1199,41 @@ fn instrument(c: &Canvas, r: R, rad: f32) {
     );
 }
 
+/// Left and right flight controls: white on one translucent dark, no hue.
+/// State shows as brightness, so it survives bright sky and water.
+const CONTROL: Rgba = with_a(DARK, 0.58);
+const RIM: Rgba = [1.0, 1.0, 1.0, 0.49];
+const RIM_ON: Rgba = [1.0, 1.0, 1.0, 0.90];
+const MARK: Rgba = [1.0, 1.0, 1.0, 0.92];
+const TRACK: Rgba = [1.0, 1.0, 1.0, 0.24];
+/// Pressed or lit fill; still translucent.
+const LIT: Rgba = [1.0, 1.0, 1.0, 0.72];
+
+fn control(c: &Canvas, r: R, rad: f32, held: bool) {
+    let rim = if held { (RIM_ON, 1.6) } else { (RIM, 1.0) };
+    c.round(r, rad, Some(CONTROL), Some(rim));
+}
+
+/// Stick ring and travel against the 158 pad size.
+const STICK_SCALE: f32 = 1.3;
+/// Throttle panel around its track: value above, caption below.
+const LEVER_CHROME: f32 = 57.0;
+/// The same without the caption, where height is short: track over label.
+const LEVER_TIGHT: f32 = 40.0;
+/// Panel top to the track.
+const LEVER_HEAD: f32 = 29.0;
+/// The handle hangs over both ends of the track; so does its touch surface.
+/// At idle its lower half would otherwise miss.
+const LEVER_SLACK: f32 = 8.0;
+/// The shortest track worth keeping before the ring gives way.
+const LEVER_MIN: f32 = 80.0;
+/// Between the throttle panel, the yaw bar and the button row.
+const GAP: f32 = 8.0;
+/// Yaw centre to the bottom edge: half the bar, a gap and the button row.
+const YAW_DROP: f32 = TOOL * 1.5 + GAP;
+/// Yaw centre up to the bottom of the throttle panel.
+const LEVER_RISE: f32 = TOOL * 0.5 + GAP;
+
 /// Same logical obstructions as TouchLayout in the 158 client.
 struct Layout {
     leading: f32,
@@ -1207,10 +1242,19 @@ struct Layout {
     bottom: f32,
     compact: bool,
     slim: bool,
-    gear_beside: bool,
-    stack_power: bool,
+    /// 158 pad size: drone sticks, and the knob of the flight stick.
     pads: f32,
+    /// Flight stick ring; the finger's travel scales with it.
+    stick: f32,
+    /// Throttle track length, and whether its caption made room for it.
     throttle: f32,
+    tight: bool,
+    /// Width of the yaw bar.
+    yaw: f32,
+    /// Resting centres left and right, mirrored about the screen centre
+    /// wherever both sides have room, and their common height.
+    rest: [f32; 2],
+    rest_y: f32,
     pad_left: f32,
     pad_right: f32,
     vertical: Option<(f32,f32)>,
@@ -1271,30 +1315,58 @@ fn layout(s: &Ui, w: f32, h: f32) -> Layout {
     let top_of_pads = (top+52.).max(horizontal.map_or(0.,|(_,y)| y+7.));
     let room = h - bottom - top_of_pads;
     let large = s.large;
-    // Rudder lives under the throttle. Reserve its row before stacking buttons.
     let desired = (if large { 178.0f32 } else { 148.0 })
         .min(w * if large { 0.215 } else { 0.164 })
         .min((usable_h * if large { 0.39 } else { 0.329 }).max(100.0));
     let pads = (half - 2.0).min(desired).min(room).max(82.0);
-    let gear_beside = room < 273.0 || usable_h < 382.0;
-    let stack_power = room >= 382.0;
-    let overhead = 54.0
-        + if gear_beside {
-            56.0
-        } else if stack_power {
-            160.0
-        } else {
-            108.0
-        };
-    let throttle = (pads * 0.93).max(94.0).min(room - overhead).max(64.0);
+    let floor = h - bottom;
+    let zone_top = (top + 56.).max(third).max(horizontal.map_or(0., |(_, end)| end + 7.));
+    // The throttle column starts under the toolbar. Beside a vertical fold
+    // the telemetry strip sits on the left, so start under that instead.
+    let column = if vertical.is_some() { top_of_pads.max(top + 93.) } else { top_of_pads };
+    // 30 % more ring and travel, unless the stick surface, the half of the
+    // screen or a usable throttle above the yaw bar needs the space.
+    let mut stick = (pads * STICK_SCALE)
+        .min(half - 2.)
+        .min(floor - zone_top)
+        .min(2. * (floor - column - LEVER_RISE - LEVER_TIGHT - LEVER_MIN))
+        .max(82.);
+    let travel = (pads * 0.93).max(94.0);
+    // Rest 40 pt above the edge like 158. Sink only as far as the throttle
+    // needs, never into the button row or the edge. Drop the throttle's
+    // caption when even the lowest rest leaves the track short.
+    let rest = |d: f32| {
+        let low = floor - (d * 0.5).max(YAW_DROP);
+        let high = low.min(floor - 40. - d * 0.5);
+        let tight = low - LEVER_RISE - LEVER_CHROME - column + 0.01 < travel;
+        let above = LEVER_RISE + if tight { LEVER_TIGHT } else { LEVER_CHROME };
+        let y = (column + travel + above)
+            .max(zone_top + d * 0.5)
+            .clamp(high, low);
+        (y, (y - above - column).min(travel).max(40.), tight)
+    };
     if let Some(z)=s.regions.as_ref() {
-        let start=third.min(h-bottom-throttle-overhead);
+        let (y, track, _) = rest(stick);
+        let start = third.min(y - LEVER_RISE - LEVER_CHROME - track);
         for &[x,y,dx,dy] in &z.occlusions {
             if y+dy+7.<=start || y>=h || x+dx<=0. || x>=w {continue;}
             if x<w*0.21 {pad_left=pad_left.max(x+dx+6.);}
             if x+dx>w*0.79 {pad_right=pad_right.max(w-x+6.);}
         }
     }
+    // Both thumbs rest at the same distance from the screen centre. A lone
+    // camera inset moves both; a fold may leave no room for that.
+    let left_end = vertical.map_or(w * 0.5, |(x, _)| (w * 0.5).min(x - 6.));
+    let right_start = vertical.map_or(w * 0.5, |(_, x)| (w * 0.5).max(x + 6.));
+    let lane = (left_end - pad_left).min(w - pad_right - right_start);
+    stick = stick.min(lane).max(82.);
+    let yaw = stick.max(130f32.min(lane));
+    let margin = pad_left.max(pad_right);
+    let rest_x = [
+        margin.min(left_end - yaw).max(pad_left) + yaw * 0.5,
+        w - margin.min(w - right_start - yaw).max(pad_right) - yaw * 0.5,
+    ];
+    let (rest_y, throttle, tight) = rest(stick);
     Layout {
         leading,
         trailing,
@@ -1302,10 +1374,13 @@ fn layout(s: &Ui, w: f32, h: f32) -> Layout {
         bottom,
         compact: available < 606.0 || half < 282.0,
         slim: available < 463.0 || half < 208.0,
-        gear_beside,
-        stack_power,
         pads,
+        stick,
         throttle,
+        tight,
+        yaw,
+        rest: rest_x,
+        rest_y,
         pad_left,
         pad_right,
         vertical,
@@ -1339,6 +1414,41 @@ pub(super) fn stick_response(x: f32, y: f32, diameter: f32) -> (f32, f32) {
     (x * gain, y * gain)
 }
 
+/// Deflection and knob offset for a floating grip at `start`. Away from the
+/// edges this is `stick_response`. A grip closer to the outer or bottom edge
+/// than the travel gets that direction compressed into the room there is, so
+/// full deflection stays reachable and the knob stays on the glass. The
+/// other directions keep the fine travel, and the grip itself is neutral.
+pub(super) fn stick_input(start: Vec2, p: Vec2, d: f32, zone: [f32; 4], size: Vec2) -> (Vec2, Vec2) {
+    let range = (d * 0.355).max(1.0);
+    let left = zone[0] + zone[2] * 0.5 < size.x * 0.5;
+    // Side margins are at least 18 pt outside the surface.
+    let side = 14.0 + if left { start.x - zone[0] } else { zone[0] + zone[2] - start.x };
+    let down = size.y - 2.0 - start.y;
+    let delta = p - start;
+    let fit = |room: f32| room.max(8.0).min(range);
+    let reach = Vec2::new(
+        if (delta.x < 0.0) == left { fit(side) } else { range },
+        if delta.y > 0.0 { fit(down) } else { range },
+    );
+    let out = if reach == Vec2::splat(range) {
+        Vec2::from(stick_response(delta.x, delta.y, d))
+    } else {
+        let (r, unit) = (delta.length(), delta / reach);
+        let m = unit.length().max(1e-6);
+        // Travel along this direction; the dead zone stays physical.
+        let full = r / m;
+        let dead = (full * 0.082).max(3.0);
+        if r <= dead {
+            Vec2::ZERO
+        } else {
+            let u = ((r - dead) / (full - dead).max(1.0)).min(1.0);
+            unit * (u * (0.72 + 0.28 * u * u) / m)
+        }
+    };
+    (out, out * reach * (0.31 / 0.355))
+}
+
 pub(super) fn yaw_response(x: f32, width: f32) -> f32 {
     let v = (x - width / 2.0) / (width * 0.36).max(1.0);
     let m = ((v.abs() - 0.08) / 0.92).clamp(0.0, 1.0);
@@ -1349,14 +1459,24 @@ pub(super) fn yaw_response(x: f32, width: f32) -> f32 {
     }
 }
 
-/// Lever position in 0–1.2 with a detent at dry thrust.
+/// Lever position in 0–1.2 with detents at dry thrust and at idle. Idle takes
+/// the last 6 pt of the track whatever its length: `sky-sim` holds a stopped
+/// aircraft only up to 2 %, about 1 pt on a short track, and a finger rolls
+/// further than that as it lifts.
 pub(super) fn power_response(y: f32, height: f32) -> f32 {
     let value = ((1.0 - y / height.max(1.0)) * 1.2).clamp(0.0, 1.2);
-    if (value - 1.0).abs() < 0.058f32.min(6.0 / height.max(1.0)) {
+    if value < 0.1f32.min(7.2 / height.max(1.0)) {
+        0.0
+    } else if (value - 1.0).abs() < 0.058f32.min(6.0 / height.max(1.0)) {
         1.0
     } else {
         value
     }
+}
+
+/// `power_response` for a touch on the lever's surface, slack included.
+pub(super) fn lever_response(y: f32, height: f32) -> f32 {
+    power_response(y - LEVER_SLACK, height - 2.0 * LEVER_SLACK)
 }
 
 // ---- vector glyphs (stand-ins for the SF Symbols of the original) ----
@@ -1713,14 +1833,16 @@ fn glyph(c: &Canvas, g: Glyph, x: f32, y: f32, s: f32, col: Rgba) {
 }
 
 /// `FlightScreen.stick`: outer disc, dashed ring, four ticks and the knob.
-fn draw_stick(c: &Canvas, x: f32, y: f32, d: f32, tip: (f32, f32), alpha: f32) {
+/// `d` is the ring, `grip` the pad size the knob is drawn for.
+fn draw_stick(c: &Canvas, x: f32, y: f32, d: f32, grip: f32, tip: (f32, f32), alpha: f32) {
     let a = |col: Rgba| with_a(col, col[3] * alpha);
+    let live = tip != (0.0, 0.0);
     c.circle(
         x,
         y,
         d * 0.5,
         Some(a(with_a(DARK, 0.42))),
-        Some((a([1.0, 1.0, 1.0, 0.49]), 1.0)),
+        Some((a(if live { RIM_ON } else { RIM }), 1.0)),
     );
     let ring = d * 0.5 - 10.0;
     let dashes = ((std::f32::consts::TAU * ring) / 7.0).floor().max(4.0);
@@ -1748,17 +1870,16 @@ fn draw_stick(c: &Canvas, x: f32, y: f32, d: f32, tip: (f32, f32), alpha: f32) {
         );
     }
     c.circle(x, y, 5.0, None, Some((a([1.0, 1.0, 1.0, 0.36]), 1.0)));
-    let knob = (d * 0.38).max(44.0) * 0.5;
-    let live = tip != (0.0, 0.0);
+    let knob = (grip * 0.38).max(44.0) * 0.5;
     let (kx, ky) = (x + tip.0, y + tip.1);
     c.circle(
         kx,
         ky,
         knob,
-        Some(a(with_a(SEA, if live { 0.44 } else { 0.23 }))),
-        Some((a(SEA), 1.3)),
+        Some(a(with_a(WHITE, if live { 0.44 } else { 0.20 }))),
+        Some((a(MARK), 1.3)),
     );
-    c.circle(kx, ky, 3.5, Some(a(SEA)), None);
+    c.circle(kx, ky, 3.5, Some(a(MARK)), None);
 }
 
 fn icon(c: &mut Canvas, x: f32, y: f32, g: Glyph, col: Rgba, action: Action) -> R {
@@ -2001,9 +2122,66 @@ fn strip(c: &Canvas, s: &Ui, lay: &Layout) {
     }
 }
 
-fn monitor(c: &mut Canvas, s: &Ui, lay: &Layout) {
-    let lines = [
-        (format!("v{}", env!("CARGO_PKG_VERSION")), SEA),
+/// Where the Bug button (slim windows) and the debug panel go. With the
+/// stick on the left the throttle column can reach up under the toolbar;
+/// both then move inward, and the panel drops below the telemetry strip.
+/// Whether the panel is open does not matter, so the button never jumps.
+fn monitor_frame(s: &Ui, lay: &Layout, w: f32, h: f32, size: (f32, f32)) -> (Option<R>, R) {
+    let (pw, ph) = size;
+    let y = lay.top + TOOL + 5.0;
+    let mut right = w - lay.trailing;
+    let mut py = y;
+    if s.left && !s.drone {
+        let lever = hand_frames(lay, w, h, true).power;
+        let bottom = y + if lay.slim { ph.max(TOOL) } else { ph };
+        if lever.y < bottom + 6.0 && lever.x - GAP < right {
+            right = lever.x - GAP;
+            if !lay.compact {
+                py = lay.top + 93.0;
+            }
+        }
+    }
+    let bug = lay.slim.then(|| R::new(right - TOOL, y, TOOL, TOOL));
+    if let Some(b) = bug {
+        right = b.x - 5.0;
+    }
+    if let Some((a, b)) = lay.vertical {
+        // Never across the fold.
+        if right > a && right - pw < b + 6.0 {
+            right = a - 6.0;
+        }
+    }
+    (bug, R::new(right - pw, py, pw, ph))
+}
+
+const MONITOR: f32 = 133.0;
+const MONITOR_LINE: f32 = 14.0;
+
+fn monitor_height(lines: usize) -> f32 {
+    12.0 + MONITOR_LINE * lines as f32 + 2.0 * (lines - 1) as f32
+}
+
+/// Version and build in one line, or split at the dot where that would
+/// leave the safe area or cross the fold. Never truncated.
+fn version_lines(s: &Ui, lay: &Layout, w: f32, h: f32, label: &str, width: f32) -> Vec<String> {
+    let (_, r) = monitor_frame(s, lay, w, h, (width.max(MONITOR), monitor_height(4)));
+    let crossed = lay.vertical.is_some_and(|(_, b)| r.x < b);
+    if r.x < lay.leading || crossed {
+        label.split(" · ").map(str::to_string).collect()
+    } else {
+        vec![label.to_string()]
+    }
+}
+
+/// Returns the panel while it is open.
+fn monitor(c: &mut Canvas, s: &Ui, lay: &Layout) -> Option<R> {
+    let label = crate::build_label();
+    let width = c.measure(label, Wt::Mono, 10.0) + 16.0;
+    let mut lines: Vec<_> = version_lines(s, lay, c.w, c.h, label, width)
+        .into_iter()
+        .map(|t| (t, SEA))
+        .collect();
+    lines.extend([
         (
             if s.fps > 0 {
                 format!("{} FPS", s.fps)
@@ -2020,100 +2198,166 @@ fn monitor(c: &mut Canvas, s: &Ui, lay: &Layout) {
             format!("RT  {}", if s.rt { "SCENE" } else { "OFF" }),
             if s.rt { SEA } else { SECONDARY },
         ),
-    ];
-    let lh = 14.0;
-    let ph = 12.0 + lh * lines.len() as f32 + 2.0 * (lines.len() - 1) as f32;
-    let mut right = c.w - lay.trailing;
-    let y = lay.top + TOOL + 5.0;
-    if lay.slim {
-        let br = R::new(right - TOOL, y, TOOL, TOOL);
-        instrument(c, br, TOOL * 0.5);
+    ]);
+    let pw = lines
+        .iter()
+        .map(|(t, _)| c.measure(t, Wt::Mono, 10.0) + 16.0)
+        .fold(MONITOR, f32::max);
+    let (bug, r) = monitor_frame(s, lay, c.w, c.h, (pw, monitor_height(lines.len())));
+    if let Some(b) = bug {
+        instrument(c, b, TOOL * 0.5);
         let col = if s.debug { SEA } else { WHITE };
-        icon(c, br.x, br.y, Glyph::Bug, col, Action::Debug);
-        right = br.x - 5.0;
+        icon(c, b.x, b.y, Glyph::Bug, col, Action::Debug);
     }
     if s.debug {
-        let r = R::new(right - 133.0, y, 133.0, ph);
         instrument(c, r, 10.0);
         for (i, (t, col)) in lines.iter().enumerate() {
-            let ly = r.y + 6.0 + lh * 0.5 + (lh + 2.0) * i as f32;
+            let ly = r.y + 6.0 + MONITOR_LINE * 0.5 + (MONITOR_LINE + 2.0) * i as f32;
             c.text(t, Wt::Mono, 10.0, r.x + 8.0, ly, Al::L, *col);
         }
+    }
+    s.debug.then_some(r)
+}
+
+/// 「重新开始」: centred, or on the left and higher beside a fold. Clear of
+/// the throttle there, and below the debug panel wherever they would meet.
+fn reset_frame(s: &Ui, lay: &Layout, w: f32, h: f32, rw: f32, panel: Option<R>) -> R {
+    let mut x = w * 0.5 - rw * 0.5;
+    let mut y = h * 0.5 - TOOL * 0.5;
+    if lay.vertical.is_some() || lay.horizontal.is_some() {
+        y = lay.top + TOOL + 52.0;
+    }
+    if lay.vertical.is_some() {
+        x = lay.leading + 6.0;
+        if !s.drone && !s.left {
+            x = x.max(hand_frames(lay, w, h, false).power.right() + 10.0);
+        }
+    }
+    if let Some(p) = panel {
+        let across = x < p.right() + 6.0 && p.x < x + rw + 6.0;
+        if across && y < p.bottom() + 6.0 && p.y < y + TOOL + 6.0 {
+            y = p.bottom() + 6.0;
+        }
+    }
+    R::new(x, y, rw, TOOL)
+}
+
+/// Opposite the stick: yaw bar at the mirrored resting centre, throttle
+/// above it, brake and gear along the bottom from the outer safe edge.
+struct Hands {
+    yaw: R,
+    power: R,
+    brake: R,
+    gear: R,
+}
+
+fn hand_frames(lay: &Layout, w: f32, h: f32, mirror: bool) -> Hands {
+    let cx = lay.rest[usize::from(mirror)];
+    let yaw = R::new(cx - lay.yaw * 0.5, lay.rest_y - TOOL * 0.5, lay.yaw, TOOL);
+    let ph = lay.throttle + if lay.tight { LEVER_TIGHT } else { LEVER_CHROME };
+    let power = R::new(cx - 29.0, yaw.y - GAP - ph, 58.0, ph);
+    let row = h - lay.bottom - TOOL;
+    let (bw, gw) = (64.0, 58.0);
+    let (bx, gx) = if mirror {
+        let edge = w - lay.pad_right;
+        (edge - bw, edge - bw - GAP - gw)
+    } else {
+        (lay.pad_left, lay.pad_left + bw + GAP)
+    };
+    Hands {
+        yaw,
+        power,
+        brake: R::new(bx, row, bw, TOOL),
+        gear: R::new(gx, row, gw, TOOL),
     }
 }
 
 fn pedals(c: &mut Canvas, s: &Ui, r: R) {
-    instrument(c, r, 22.0);
-    glyph(c, Glyph::Left, r.x + 16.0, r.cy(), 11.0, WHITE);
-    glyph(c, Glyph::Right, r.right() - 16.0, r.cy(), 11.0, WHITE);
+    control(c, r, r.h * 0.5, s.rudder);
+    glyph(c, Glyph::Left, r.x + 16.0, r.cy(), 11.0, MARK);
+    glyph(c, Glyph::Right, r.right() - 16.0, r.cy(), 11.0, MARK);
     let tw = r.w * 0.56;
     c.round(
         R::new(r.cx() - tw * 0.5, r.cy() - 1.5, tw, 3.0),
         1.5,
-        Some([1.0, 1.0, 1.0, 0.24]),
+        Some(TRACK),
         None,
     );
+    // Neutral notch, then the deflection from it.
+    c.rect(R::new(r.cx() - 0.75, r.cy() - 7.0, 1.5, 14.0), RIM);
     let kx = r.cx() + s.yaw * r.w * 0.28;
-    c.round(R::new(kx - 10.5, r.cy() - 4.0, 21.0, 8.0), 4.0, Some(SEA), None);
+    if s.yaw != 0.0 {
+        let x = kx.min(r.cx());
+        c.rect(R::new(x, r.cy() - 1.5, (kx - r.cx()).abs(), 3.0), LIT);
+    }
+    let kh = if s.rudder { 14.0 } else { 8.0 };
+    c.round(R::new(kx - 10.5, r.cy() - kh * 0.5, 21.0, kh), kh * 0.5, Some(MARK), None);
     c.zone(r, Action::Rudder);
 }
 
-fn power(c: &mut Canvas, s: &Ui, r: R, th: f32) {
-    instrument(c, r, 18.0);
+fn power(c: &mut Canvas, s: &Ui, r: R, lay: &Layout) {
+    let th = lay.throttle;
+    let held = s.lever.is_some();
+    control(c, r, 18.0, held);
     let value = s.lever.unwrap_or(s.throttle as f32 / 100.0);
     let level = (value / 1.2).clamp(0.0, 1.0);
+    // Afterburner without a hue: caption, wider and brighter column.
     let hot = value > 1.001;
-    let col = if hot { ORANGE } else { SEA };
     let pct = format!("{}%", (value * 100.0).round() as i32);
-    c.text(&pct, Wt::Mono, 14.0, r.cx(), r.y + 7.0 + 9.0, Al::C, col);
-    let bar = R::new(r.cx() - 29.0, r.y + 7.0 + 18.0 + 4.0, 58.0, th);
+    c.text(&pct, Wt::Mono, 14.0, r.cx(), r.y + 7.0 + 9.0, Al::C, MARK);
+    let bar = R::new(r.cx() - 29.0, r.y + LEVER_HEAD, 58.0, th);
     let bb = bar.bottom();
-    c.round(
-        R::new(bar.cx() - 2.0, bar.y, 4.0, th),
-        2.0,
-        Some([1.0, 1.0, 1.0, 0.22]),
-        None,
-    );
+    c.round(R::new(bar.cx() - 2.0, bar.y, 4.0, th), 2.0, Some(TRACK), None);
     if level > 0.0 {
+        let half = if hot { 4.0 } else { 2.0 };
         c.round(
-            R::new(bar.cx() - 2.0, bb - th * level, 4.0, th * level),
-            2.0,
-            Some(col),
+            R::new(bar.cx() - half, bb - th * level, half * 2.0, th * level),
+            half,
+            Some(if hot { MARK } else { LIT }),
             None,
         );
     }
-    // Orange afterburner line at 100 %.
-    c.rect(R::new(bar.cx() - 13.5, bb - th * 5.0 / 6.0 - 2.0, 27.0, 2.0), ORANGE);
+    // Afterburner line at 100 %.
+    c.rect(R::new(bar.cx() - 13.5, bb - th * 5.0 / 6.0 - 2.0, 27.0, 2.0), LIT);
+    let (gw, gh) = if held { (37.0, 12.0) } else { (31.0, 8.0) };
     c.round(
-        R::new(bar.cx() - 15.5, bb - th * level - 4.0, 31.0, 8.0),
-        4.0,
-        Some(WHITE),
+        R::new(bar.cx() - gw * 0.5, bb - th * level - gh * 0.5, gw, gh),
+        gh * 0.5,
+        Some(MARK),
         None,
     );
-    c.text(
-        if hot { "加力" } else { "THR" },
-        Wt::Bold,
-        10.0,
-        r.cx(),
-        bb + 8.0 + 6.5,
-        Al::C,
-        if hot { ORANGE } else { WHITE },
-    );
-    c.zone(bar, Action::Lever);
+    if !lay.tight {
+        c.text(
+            if hot { "加力" } else { "THR" },
+            Wt::Bold,
+            10.0,
+            r.cx(),
+            bb + 8.0 + 6.5,
+            Al::C,
+            MARK,
+        );
+    }
+    let grab = R::new(bar.x, bar.y - LEVER_SLACK, bar.w, th + 2.0 * LEVER_SLACK);
+    c.zone(grab, Action::Lever);
 }
 
 fn brake(c: &mut Canvas, s: &Ui, r: R) {
-    instrument(c, r, r.h * 0.5);
+    control(c, r, r.h * 0.5, s.braking);
     if s.braking {
-        c.round(r, r.h * 0.5, Some(ORANGE), None);
+        c.round(r, r.h * 0.5, Some(LIT), None);
     }
-    c.text("BRAKE", Wt::Bold, 11.0, r.cx(), r.cy(), Al::C, WHITE);
+    let col = if s.braking { DARK } else { MARK };
+    c.text("BRAKE", Wt::Bold, 11.0, r.cx(), r.cy(), Al::C, col);
     c.hit(r, Action::Brake);
 }
 
 fn gear(c: &mut Canvas, s: &Ui, r: R) {
-    instrument(c, r, 16.0);
-    c.text("GEAR", Wt::Medium, 10.0, r.cx(), r.cy() - 8.0, Al::C, WHITE);
+    // Selected down: brighter rim and a light wash. Position in letters.
+    control(c, r, 16.0, s.gear);
+    if s.gear {
+        c.round(r, 16.0, Some(with_a(WHITE, 0.10)), None);
+    }
+    c.text("GEAR", Wt::Medium, 10.0, r.cx(), r.cy() - 8.0, Al::C, MARK);
     let state = if s.gear_pos > 0.99 {
         "DN"
     } else if s.gear_pos < 0.01 {
@@ -2121,56 +2365,16 @@ fn gear(c: &mut Canvas, s: &Ui, r: R) {
     } else {
         "···"
     };
-    let col = if s.gear { SEA } else { WHITE };
-    c.text(state, Wt::Mono, 14.0, r.cx(), r.cy() + 8.0, Al::C, col);
+    c.text(state, Wt::Mono, 14.0, r.cx(), r.cy() + 8.0, Al::C, MARK);
     c.hit(r, Action::Gear);
 }
 
-/// Throttle, brake, gear and rudder opposite the stick.
 fn hand_controls(c: &mut Canvas, s: &Ui, lay: &Layout) {
-    let (w, h) = (c.w, c.h);
-    let mirror = s.left;
-    let pw = lay.pads.max(130.0);
-    let bottom = h - lay.bottom;
-    let px = if mirror {
-        w - lay.pad_right - pw
-    } else {
-        lay.pad_left
-    };
-    pedals(c, s, R::new(px, bottom - TOOL, pw, TOOL));
-    let row_b = bottom - TOOL - 8.0;
-    let ph = lay.throttle + 57.0;
-    let aux = !lay.stack_power;
-    let col_w = if lay.stack_power { 64.0 } else { 58.0 };
-    let total = col_w + if aux { 8.0 + 64.0 } else { 0.0 };
-    let x0 = if mirror {
-        w - lay.pad_right - total
-    } else {
-        lay.pad_left
-    };
-    let (col_x, aux_x) = if mirror {
-        (x0 + if aux { 72.0 } else { 0.0 }, x0)
-    } else {
-        (x0, x0 + col_w + 8.0)
-    };
-    let mut y = row_b - ph;
-    power(c, s, R::new(col_x + (col_w - 58.0) * 0.5, y, 58.0, ph), lay.throttle);
-    if lay.stack_power {
-        y -= 6.0 + TOOL;
-        brake(c, s, R::new(col_x + (col_w - 64.0) * 0.5, y, 64.0, TOOL));
-    }
-    if !lay.gear_beside {
-        y -= 6.0 + TOOL;
-        gear(c, s, R::new(col_x + (col_w - 58.0) * 0.5, y, 58.0, TOOL));
-    }
-    if aux {
-        let mut y = row_b - TOOL;
-        brake(c, s, R::new(aux_x, y, 64.0, TOOL));
-        if lay.gear_beside {
-            y -= 7.0 + TOOL;
-            gear(c, s, R::new(aux_x + 3.0, y, 58.0, TOOL));
-        }
-    }
+    let f = hand_frames(lay, c.w, c.h, s.left);
+    pedals(c, s, f.yaw);
+    power(c, s, f.power, lay);
+    brake(c, s, f.brake);
+    gear(c, s, f.gear);
 }
 
 fn quad_sticks(c: &mut Canvas, s: &Ui, lay: &Layout) {
@@ -2186,7 +2390,7 @@ fn quad_sticks(c: &mut Canvas, s: &Ui, lay: &Layout) {
         instrument(c, lr, 13.0);
         c.text(label, Wt::Bold, 12.0, lr.cx(), lr.cy(), Al::C, WHITE);
         let tip = (s.quad[i][0], s.quad[i][1]);
-        draw_stick(c, r.cx(), r.cy(), d, tip, 1.0);
+        draw_stick(c, r.cx(), r.cy(), d, d, tip, 1.0);
         if !s.paused {
             c.zone(r, Action::Quad(left));
         }
@@ -2195,21 +2399,13 @@ fn quad_sticks(c: &mut Canvas, s: &Ui, lay: &Layout) {
 
 fn floating_stick(c: &mut Canvas, s: &Ui, lay: &Layout) {
     let zone = stick_zone(lay, c.w, c.h, s.left);
-    let d = lay.pads;
+    let d = lay.stick;
     c.zone(zone, Action::Stick(d.round() as u16));
     let (x, y, tip, alpha) = match s.stick {
         Some([ax, ay, tx, ty]) => (ax, ay, (tx, ty), 1.0),
-        None => {
-            let x = if s.left {
-                zone.x + d * 0.5
-            } else {
-                zone.right() - d * 0.5
-            };
-            let y = zone.y + (d * 0.5).max(zone.h - d * 0.5 - 40f32.min(zone.h - d));
-            (x, y, (0.0, 0.0), 0.58)
-        }
+        None => (lay.rest[usize::from(!s.left)], lay.rest_y, (0.0, 0.0), 0.78),
     };
-    draw_stick(c, x, y, d, tip, alpha);
+    draw_stick(c, x, y, d, lay.pads, tip, alpha);
 }
 
 fn loading(c: &mut Canvas, s: &Ui) {
@@ -2672,13 +2868,11 @@ fn flight(c: &mut Canvas, s: &Ui, _ins: (f32, f32, f32, f32)) {
         if !seated && !(s.debug && lay.compact) {
             strip(c, s, &lay);
         }
-        monitor(c, s, &lay);
+        let panel = monitor(c, s, &lay);
         if s.finished {
             let lw = c.measure("重新开始", Wt::Bold, TOOL * 0.32);
             let rw = 14.0 + 16.0 + 6.0 + lw + 14.0;
-            let x=if lay.vertical.is_some() {lay.leading+6.} else {w*0.5-rw*0.5};
-            let y=if lay.vertical.is_some() || lay.horizontal.is_some() {lay.top+TOOL+52.} else {h*0.5-TOOL*0.5};
-            let r = R::new(x,y,rw,TOOL);
+            let r = reset_frame(s, &lay, w, h, rw, panel);
             instrument(c, r, 22.0);
             glyph(c, Glyph::Replay, r.x + 22.0, r.cy(), 16.0, WHITE);
             c.text("重新开始", Wt::Bold, TOOL * 0.32, r.x + 36.0, r.cy(), Al::L, WHITE);
@@ -2712,6 +2906,8 @@ fn apple_hit_regions() {
     for (drone, left, large, debug, finished) in [
         (false, true, false, true, true),
         (false, false, true, false, false),
+        (false, true, true, true, true),
+        (false, false, true, true, true),
         (true, false, false, true, false),
         (true, false, true, false, false),
     ] {
@@ -2765,7 +2961,7 @@ fn apple_hit_regions() {
         clean: true,
         ..Ui::default()
     });
-    for (w, h) in [(667, 375), (678, 466), (720, 420), (812, 375), (1280, 800)] {
+    for (w, h) in [(667, 375), (678, 466), (720, 375), (720, 420), (812, 375), (1280, 800)] {
         for state in &states {
             let (px, hits) = paint(state, w, h, 1.);
             assert_eq!(px.len(), 4 * w * h);
@@ -2822,7 +3018,7 @@ fn legacy_sensor_and_fold_layout() {
     assert!(stick_zone(&l,678.,466.,true).right()<335.);
     assert!(stick_zone(&l,678.,466.,false).x>343.);
     assert!(flyout_width(&l,678.)+l.leading<335.);
-    assert_eq!((l.top, l.bottom, l.stack_power),(9.,43.,false));
+    assert_eq!((l.top, l.bottom),(9.,43.));
     assert!((stick_zone(&l,678.,466.,true).y - 144.).abs()<0.001);
     for x in [300.,375.] {
         s.regions.as_mut().unwrap().divider=Some([x,0.,8.,466.]);
@@ -2864,7 +3060,6 @@ fn cover_camera_in_view_coordinates() {
 fn legacy_touch_layout() {
     let lay = layout(&Ui::default(), 667.0, 375.0);
     assert!(lay.compact && !lay.slim);
-    assert!(lay.gear_beside && !lay.stack_power);
     assert!((lay.pads - 667.0 * 0.164).abs() < 0.01);
     assert!((lay.throttle - lay.pads * 0.93).abs() < 0.01);
     let big = layout(
@@ -2875,13 +3070,24 @@ fn legacy_touch_layout() {
         1280.0,
         800.0,
     );
-    assert!(big.stack_power && !big.gear_beside && !big.compact);
+    assert!(!big.compact);
     assert_eq!(big.pads, 178.0);
 
     // Detent at 100 %, full travel 120 %.
     assert_eq!(power_response(100.0 - 100.0 / 1.2, 100.0), 1.0);
     assert_eq!(power_response(0.0, 100.0), 1.2);
     assert_eq!(power_response(100.0, 100.0), 0.0);
+    // Idle takes the last 6 pt of any track, then the lever is continuous.
+    for track in [85.0f32, 105.0, 138.0, 166.0] {
+        assert_eq!(power_response(track - 5.5, track), 0.0);
+        let first = power_response(track - 6.5, track);
+        assert!((first - 6.5 / track * 1.2).abs() < 1e-5 && first > 0.02);
+        // The surface overhangs the track; both ends are flat there.
+        let full = track + 2.0 * LEVER_SLACK;
+        assert_eq!(lever_response(0.0, full), 1.2);
+        assert_eq!(lever_response(LEVER_SLACK + track / 6.0, full), 1.0);
+        assert_eq!(lever_response(full, full), 0.0);
+    }
     // Dead zone and full deflection.
     assert_eq!(stick_response(2.0, 1.0, 120.0), (0.0, 0.0));
     let (x, y) = stick_response(0.0, 120.0 * 0.355, 120.0);
@@ -3273,5 +3479,345 @@ fn capture_legacy_hud() {
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         enc.write_header().unwrap().write_image_data(&img).unwrap();
+    }
+}
+
+#[cfg(test)]
+fn apart(a: R, b: R) -> bool {
+    a.right() <= b.x + 0.01 || b.right() <= a.x + 0.01 || a.bottom() <= b.y + 0.01 || b.bottom() <= a.y + 0.01
+}
+
+#[cfg(test)]
+fn duo_regions() -> Vec<(f32, f32, Option<super::FlightRegions>)> {
+    let zone = |left: f32, right: f32, occlusions: Vec<[f32; 4]>, divider| {
+        Some(super::FlightRegions { left, right, bottom: 34., occlusions, divider, ..Default::default() })
+    };
+    let fold = |x: f32| Some([x, 0., 8., 466.]);
+    let camera = vec![[0., 0., 85., 48.]];
+    vec![
+        (667., 375., None),
+        (678., 466., None),
+        (720., 375., None),
+        (720., 420., None),
+        (812., 375., None),
+        (951., 669., None),
+        (1280., 800., None),
+        // Cover: camera inset on either side.
+        (678., 466., zone(0., 84., vec![], None)),
+        (678., 466., zone(0., 84., vec![[0., 0., 84., 82.]], None)),
+        (678., 466., zone(84., 0., vec![[594., 384., 84., 82.]], None)),
+        // Inner: flat, book fold and tabletop, one with a low obstruction.
+        (678., 466., zone(84., 0., camera.clone(), fold(335.))),
+        (678., 466., zone(84., 0., camera.clone(), fold(300.))),
+        (678., 466., zone(84., 0., camera, fold(375.))),
+        (951., 669., zone(0., 0., vec![], Some([0., 330., 951., 9.]))),
+        (951., 669., zone(0., 0., vec![[900., 530., 51., 110.]], Some([0., 330., 951., 9.]))),
+    ]
+}
+
+/// Ring and travel are 1.3 times the 158 pad at every ordinary size; yaw
+/// rests at the stick's mirror image with the throttle above it.
+#[cfg(test)]
+#[test]
+fn stick_scale_and_mirrored_yaw() {
+    for (w, h, regions) in duo_regions() {
+        for (left, large) in [(false, false), (false, true), (true, false), (true, true)] {
+            let s = Ui { mode: 2, left, large, regions: regions.clone(), ..Ui::default() };
+            let lay = layout(&s, w, h);
+            let at = format!("{w}x{h} left {left} large {large} {:?}", regions.as_ref().map(|r| r.divider));
+            assert!((lay.stick - lay.pads * 1.3).abs() < 0.01, "{at}: {} vs {}", lay.stick, lay.pads);
+            let off_centre = regions.as_ref().and_then(|r| r.divider).is_some_and(|d| d[0] == 300. || d[0] == 375.);
+            if !off_centre {
+                assert!((lay.rest[0] + lay.rest[1] - w).abs() < 0.01, "{at}: {:?}", lay.rest);
+            }
+            let f = hand_frames(&lay, w, h, left);
+            let stick = lay.rest[usize::from(!left)];
+            assert!((f.yaw.cx() - lay.rest[usize::from(left)]).abs() < 0.01);
+            assert_eq!(f.yaw.cy(), lay.rest_y);
+            assert!(f.yaw.w > f.yaw.h * 2.);
+            assert!((f.power.cx() - f.yaw.cx()).abs() < 0.01);
+            assert!(f.power.bottom() <= f.yaw.y - GAP + 0.01);
+            assert!(lay.throttle >= LEVER_MIN, "{at}: throttle {}", lay.throttle);
+            if !large && lay.horizontal.is_none() {
+                // Standard size loses nothing against the 158 track.
+                assert!((lay.throttle - (lay.pads * 0.93).max(94.)).abs() < 0.01 && !lay.tight, "{at}");
+            }
+            // Buttons start at the outer safe edge.
+            if left {
+                assert!((f.brake.right() - (w - lay.pad_right)).abs() < 0.01);
+            } else {
+                assert_eq!(f.brake.x, lay.pad_left);
+            }
+            assert!((f.brake.bottom() - (h - lay.bottom)).abs() < 0.01);
+            // Everything stays inside the safe area, off the fold, apart.
+            let d = lay.stick;
+            let ring = R::new(stick - d * 0.5, lay.rest_y - d * 0.5, d, d);
+            let all = [ring, f.yaw, f.power, f.brake, f.gear];
+            for (i, r) in all.iter().enumerate() {
+                assert!(r.x >= lay.pad_left - 0.01 && r.right() <= w - lay.pad_right + 0.01, "{at}: {i}");
+                assert!(r.y >= lay.top + TOOL && r.bottom() <= h - lay.bottom + 0.01, "{at}: {i}");
+                if let Some([x, y, dx, dy]) = regions.as_ref().and_then(|r| r.divider) {
+                    assert!(apart(*r, R::new(x, y, dx, dy)), "{at}: {i} on the fold");
+                }
+                for (j, q) in all[..i].iter().enumerate() {
+                    assert!(apart(*r, *q), "{at}: {i} over {j}");
+                }
+            }
+            // The resting ring lies inside its own touch surface.
+            let zone = stick_zone(&lay, w, h, left);
+            assert!(ring.x >= zone.x - 0.01 && ring.right() <= zone.right() + 0.01, "{at}");
+            assert!(ring.y >= zone.y - 0.01 && ring.bottom() <= zone.bottom() + 0.01, "{at}");
+        }
+    }
+    // Same finger movement, 1/1.3 of the relative travel.
+    for pads in [109.4f32, 148., 178.] {
+        for (x, y) in [(20., 0.), (0., -31.), (18., 22.), (60., 5.)] {
+            let old = stick_response(x, y, pads);
+            let new = stick_response(x * 1.3, y * 1.3, pads * 1.3);
+            assert!((old.0 - new.0).abs() < 1e-4 && (old.1 - new.1).abs() < 1e-4);
+        }
+        assert!(stick_response(20., 0., pads * 1.3).0 < stick_response(20., 0., pads).0);
+    }
+}
+
+/// Windows below the ordinary sizes give up ring before they overlap.
+#[cfg(test)]
+#[test]
+fn small_windows_converge() {
+    for (w, h) in [(568., 320.), (500., 375.), (375., 812.), (480., 300.)] {
+        for (left, large) in [(false, false), (true, false), (false, true), (true, true)] {
+            let s = Ui { mode: 2, left, large, ..Ui::default() };
+            let lay = layout(&s, w, h);
+            assert!(lay.stick >= 82. && lay.stick <= lay.pads * 1.3 + 0.01);
+            let f = hand_frames(&lay, w, h, left);
+            let stick = lay.rest[usize::from(!left)];
+            let d = lay.stick;
+            let ring = R::new(stick - d * 0.5, lay.rest_y - d * 0.5, d, d);
+            let all = [ring, f.yaw, f.power, f.brake, f.gear];
+            for (i, r) in all.iter().enumerate() {
+                assert!(r.x >= -0.01 && r.right() <= w + 0.01, "{w}x{h} {i}");
+                assert!(r.y >= lay.top + TOOL && r.bottom() <= h - lay.bottom + 0.01, "{w}x{h} {i}");
+                for q in &all[..i] {
+                    assert!(apart(*r, *q), "{w}x{h} left {left} large {large}: {i}");
+                }
+            }
+        }
+    }
+}
+
+/// Real hit regions: each thumb reaches its own control at the same time.
+#[cfg(test)]
+#[test]
+fn both_thumbs_reach_their_controls() {
+    for (w, h, regions) in duo_regions() {
+        for (left, large) in [(false, false), (true, false), (false, true), (true, true)] {
+            let s = Ui { mode: 2, left, large, debug: true, finished: true, regions: regions.clone(), ..Ui::default() };
+            let lay = layout(&s, w, h);
+            let (_, hits) = paint(&s, w as usize, h as usize, 1.);
+            // Same lookup as Client::pointer: the last region drawn wins.
+            let touch = |x: f32, y: f32| {
+                hits.iter()
+                    .rev()
+                    .find(|r| x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h)
+                    .expect("a control")
+            };
+            let (stick, hand) = (lay.rest[usize::from(!left)], lay.rest[usize::from(left)]);
+            assert_eq!(touch(stick, lay.rest_y).action, Action::Stick(lay.stick.round() as u16));
+            let f = hand_frames(&lay, w, h, left);
+            // Full yaw both ways without leaving the bar, neutral between.
+            for (side, want) in [(-1f32, -1f32), (0., 0.), (1., 1.)] {
+                let x = hand + side * f.yaw.w * 0.36;
+                let t = touch(x, lay.rest_y);
+                assert_eq!(t.action, Action::Rudder);
+                assert!((yaw_response(x - t.x, t.w) - want).abs() < 1e-4);
+            }
+            // The whole throttle track, idle to afterburner.
+            let bar = f.power.y + LEVER_HEAD;
+            let end = bar + lay.throttle;
+            let dry = bar + lay.throttle / 6.;
+            // Both halves of the handle at either end, and a finger that
+            // lifts 5 pt short of idle still closes the throttle.
+            for (y, want) in [(bar - 7., 1.2), (bar + 0.1, 1.2), (dry, 1.), (end - 5., 0.), (end, 0.), (end + 7., 0.)] {
+                let t = touch(hand, y);
+                assert_eq!(t.action, Action::Lever, "{w}x{h} left {left} large {large} at {y}");
+                assert!((lever_response(y - t.y, t.h) - want).abs() < 0.01);
+            }
+            assert_eq!(touch(f.brake.cx(), f.brake.cy()).action, Action::Brake);
+            assert_eq!(touch(f.gear.cx(), f.gear.cy()).action, Action::Gear);
+            // No button covers another control, the restart button included.
+            let buttons: Vec<_> = hits
+                .iter()
+                .filter(|q| !matches!(q.action, Action::Stick(_)))
+                .map(|q| (q.action, R::new(q.x, q.y, q.w, q.h)))
+                .collect();
+            for (i, (a, r)) in buttons.iter().enumerate() {
+                for (b, q) in &buttons[..i] {
+                    assert!(apart(*r, *q), "{w}x{h} left {left} large {large}: {a:?} over {b:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A grip next to the edge still reaches full deflection on the glass; the
+/// resting grip and inward travel keep the plain 1.3 response.
+#[cfg(test)]
+#[test]
+fn edge_grips_keep_full_travel() {
+    for (w, h, regions) in duo_regions() {
+        for (left, large) in [(false, false), (true, false), (false, true), (true, true)] {
+            let s = Ui { mode: 2, left, large, regions: regions.clone(), ..Ui::default() };
+            let lay = layout(&s, w, h);
+            let at = format!("{w}x{h} left {left} large {large}");
+            let z = stick_zone(&lay, w, h, left);
+            let (zone, size, d) = ([z.x, z.y, z.w, z.h], Vec2::new(w, h), lay.stick);
+            let input = |a: Vec2, p: Vec2| stick_input(a, p, d, zone, size);
+            // Positions carry rounding; the plain response sees exact offsets.
+            let plain = |a: Vec2, v: Vec2| {
+                input(a, a + v).0.abs_diff_eq(Vec2::from(stick_response(v.x, v.y, d)), 1e-3)
+            };
+            let range = d * 0.355;
+            let rest = Vec2::new(lay.rest[usize::from(!left)], lay.rest_y);
+            for i in 0..16 {
+                let (sn, cs) = (i as f32 * std::f32::consts::PI / 8.).sin_cos();
+                for r in [2., range * 0.4, range, range * 2.] {
+                    let v = Vec2::new(cs, sn) * r;
+                    assert!(plain(rest, v), "{at}: {v}");
+                }
+            }
+            // Outer bottom corner of the surface, the worst grip there is.
+            let out = if left { -1. } else { 1. };
+            let grip = Vec2::new(if left { z.x + 1. } else { z.right() - 1. }, z.bottom() - 1.);
+            let edge = Vec2::new(if left { 1. } else { w - 1. }, h - 1.);
+            assert_eq!(input(grip, grip), (Vec2::ZERO, Vec2::ZERO));
+            assert_eq!(input(grip, grip + Vec2::new(out * 2., 2.)).0, Vec2::ZERO);
+            let (side, tip) = input(grip, Vec2::new(edge.x, grip.y));
+            assert!((side.x - out).abs() < 1e-3 && side.y == 0., "{at}: {side}");
+            assert!((0. ..=w).contains(&(grip.x + tip.x)), "{at}: knob off the glass");
+            let (down, tip) = input(grip, Vec2::new(grip.x, edge.y));
+            assert!((down.y - 1.).abs() < 1e-3 && down.x == 0., "{at}: {down}");
+            assert!(grip.y + tip.y <= h, "{at}: knob off the glass");
+            assert!((input(grip, edge).0.length() - 1.).abs() < 1e-3, "{at}");
+            // Inward and up from the same grip is the ordinary stick.
+            let v = Vec2::new(-out * 20., -14.);
+            assert!(plain(grip, v), "{at}");
+            // Never past full, never backwards while the finger moves out.
+            let mut last = 0.;
+            for i in 0..=40 {
+                let v = input(grip, grip + Vec2::new(out * i as f32, 0.)).0.x * out;
+                assert!(v >= last - 1e-4 && v <= 1.0001, "{at} at {i}: {v} after {last}");
+                last = v;
+            }
+        }
+    }
+}
+
+/// The restart button clears the debug panel and every flight control, also
+/// in the windows around 720×375 where the panel moves beside the throttle.
+#[cfg(test)]
+#[test]
+fn restart_clears_the_debug_panel() {
+    let mut sizes = duo_regions();
+    for w in (700..=780).step_by(5) {
+        sizes.extend((355..=395).step_by(5).map(|h| (w as f32, h as f32, None)));
+    }
+    for (w, h, regions) in sizes {
+        for (left, large) in [(false, false), (true, false), (false, true), (true, true)] {
+            let s = Ui { mode: 2, left, large, debug: true, finished: true, regions: regions.clone(), ..Ui::default() };
+            let lay = layout(&s, w, h);
+            let at = format!("{w}x{h} left {left} large {large}");
+            for (pw, lines) in [(MONITOR, 5), (153., 4)] {
+                let (_, panel) = monitor_frame(&s, &lay, w, h, (pw, monitor_height(lines)));
+                let r = reset_frame(&s, &lay, w, h, 110., Some(panel));
+                assert!(apart(r, panel), "{at}: restart over the panel");
+                let f = hand_frames(&lay, w, h, left);
+                let d = lay.stick;
+                let ring = R::new(lay.rest[usize::from(!left)] - d * 0.5, lay.rest_y - d * 0.5, d, d);
+                for q in [ring, f.yaw, f.power, f.brake, f.gear] {
+                    assert!(apart(r, q), "{at}: restart over a control");
+                }
+            }
+        }
+    }
+}
+
+/// Version and build are complete at every size, clear of the throttle, the
+/// fold and the screen edge; the Bug button stays put when toggled.
+#[cfg(test)]
+#[test]
+fn debug_panel_shows_the_build() {
+    let label = crate::build_label();
+    assert!(!label.is_empty());
+    let mut sizes = duo_regions();
+    sizes.extend([(568., 320., None), (500., 375., None), (375., 812., None)]);
+    for (w, h, regions) in sizes {
+        for (drone, left, large) in [(false, false, false), (false, true, false), (false, true, true), (true, false, false)] {
+            let s = Ui { mode: 2, drone, left, large, debug: true, regions: regions.clone(), ..Ui::default() };
+            let lay = layout(&s, w, h);
+            // 10 pt mono is about 6 pt a character.
+            for text in [label, "A1 0.10.40 · Build 236"] {
+                let wide = |t: &str| t.chars().count() as f32 * 6.2 + 16.;
+                let lines = version_lines(&s, &lay, w, h, text, wide(text));
+                assert_eq!(lines.join(" · "), text);
+                let pw = lines.iter().map(|t| wide(t)).fold(MONITOR, f32::max);
+                let (bug, r) = monitor_frame(&s, &lay, w, h, (pw, monitor_height(lines.len() + 3)));
+                assert_eq!(bug.is_some(), lay.slim);
+                let at = format!("{w}x{h} drone {drone} left {left} large {large}");
+                assert!(r.x >= 0. && r.right() <= w && r.y >= lay.top + TOOL && r.bottom() <= h, "{at}");
+                if let Some((a, b)) = lay.vertical {
+                    assert!(r.right() <= a || r.x >= b, "{at}: on the fold");
+                }
+                if !drone {
+                    let lever = hand_frames(&lay, w, h, left).power;
+                    assert!(apart(r, lever), "{at}: panel on the throttle");
+                    assert!(bug.is_none_or(|b| apart(b, lever)), "{at}: button on the throttle");
+                }
+            }
+            let bug = |debug| {
+                let (_, hits) = paint(&Ui { debug, ..s.clone() }, w as usize, h as usize, 1.);
+                hits.iter().find(|q| q.action == Action::Debug).map(|q| (q.x, q.y))
+            };
+            assert_eq!(bug(true), bug(false));
+            assert!(bug(true).is_some());
+        }
+    }
+}
+
+/// Flight controls are grey-scale whatever their state.
+#[cfg(test)]
+#[test]
+fn flight_controls_have_one_hue() {
+    for active in [false, true] {
+        for left in [false, true] {
+            let (w, h) = (812usize, 375usize);
+            let s = Ui {
+                mode: 2,
+                left,
+                throttle: 120,
+                gear: active,
+                gear_pos: 1.,
+                braking: active,
+                rudder: active,
+                yaw: if active { 0.7 } else { 0. },
+                lever: active.then_some(1.2),
+                ..Ui::default()
+            };
+            let lay = layout(&s, w as f32, h as f32);
+            let f = hand_frames(&lay, w as f32, h as f32, left);
+            let d = lay.stick;
+            let ring = R::new(lay.rest[usize::from(!left)] - d * 0.5, lay.rest_y - d * 0.5, d, d);
+            let (px, _) = paint(&s, w, h, 1.);
+            for r in [ring, f.yaw, f.power, f.brake, f.gear] {
+                for y in r.y.ceil() as usize..r.bottom() as usize {
+                    for x in r.x.ceil() as usize..r.right() as usize {
+                        let p = &px[4 * (y * w + x)..][..4];
+                        // Premultiplied BGRA: the navy base is the only tint.
+                        assert!(p[0] as i32 - p[2] as i32 <= 26 && p[2] <= p[0].saturating_add(3), "{p:?} at {x},{y}");
+                    }
+                }
+                let centre = &px[4 * (r.cy() as usize * w + r.x as usize + 6)..][..4];
+                assert!(centre[3] < 255, "opaque control: {centre:?}");
+            }
+        }
     }
 }

@@ -98,8 +98,9 @@ impl super::Mesh {
             assert!(lights.len() < 256);
             data[i][1] += lights.len() as f32 / 256.;
         }
-        let mut end = CELLS;
-        for h in &mut data {
+        super::vessels::append(&mut data, &self.vessels, self.bake);
+        let mut end = data.len();
+        for h in &mut data[..CELLS] {
             h[0] = end as f32;
             end += 3 * h[1] as usize + (h[1].fract() * 256.) as usize;
         }
@@ -158,23 +159,9 @@ impl super::Mesh {
         // Keep the last 128² records at their usual offset from the end.
         super::street_shadows::append(&mut data, &self.street_trees, self.bake);
         let grid_start = data.len();
-        // Append two conservative receiver ceilings per downtown cell.
-        // Shell indices and light offsets in the variable-length prefix stay intact.
-        data.extend((0..128 * 128).map(|i| {
-            let p = Vec3::new(
-                (i % 128) as f32 * STEP - 2048.,
-                0.,
-                (i / 128) as f32 * STEP - 7168.,
-            );
-            let limit = |day| {
-                if self.bake.needs(day) {
-                    ridge_limit(p, self.bake.direction(day))
-                } else {
-                    0.
-                }
-            };
-            [limit(true), limit(false), 0., 0.]
-        }));
+        // Keep the city's paving lookup at the same tail offset. The
+        // sunward sweep supersedes the old coarsely estimated ceilings.
+        data.resize(grid_start + 128 * 128, [0.; 4]);
         // Two 18-bit integer masks in unused channels of the downtown grid.
         #[cfg(not(feature = "survey143"))]
         if self.atlas.is_none() {
@@ -191,55 +178,6 @@ impl super::Mesh {
             super::kovik::replace_paving(&mut data[grid_start..], mask);
         }
         data
-    }
-}
-
-// Each translated 64 m cell spans four survey intervals. Include both
-// interpolation endpoints and a guard texel at either end for GPU rounding.
-// The max bounds every triangular sample, including the soft shadow fringe.
-fn ridge_limit(p: Vec3, sun: Vec3) -> f32 {
-    use super::{lighting, NODES};
-    let heights = lighting::heights();
-    let mut ceiling = f32::NEG_INFINITY;
-    let mut t = 16.;
-    for _ in 0..20 {
-        let q = p + sun * t;
-        let index = |v: f32| {
-            ((v / 16. + (NODES / 2) as f32).floor() as usize)
-                .saturating_sub(1)
-                .min(NODES - 8)
-        };
-        let x = index(q.x);
-        let z = index(q.z);
-        let mut hi = f32::NEG_INFINITY;
-        for j in z..z + 8 {
-            for &a in &heights[j * NODES + x..j * NODES + x + 8] {
-                hi = hi.max(a);
-            }
-        }
-        ceiling = ceiling.max(hi - q.y + 1.6 + 0.013 * t);
-        t = t * 1.37 + 6.;
-    }
-    ceiling
-}
-
-#[test]
-fn downtown_ridge_bound_preserves_sunlight() {
-    use super::lighting::{light, Bake};
-    for sun in [light(true), light(false), Bake::Sunset.direction(false)] {
-        for i in 0..2048 {
-            let p = Vec3::new(
-                ((i * 47) % 128) as f32 * STEP - 2048.,
-                0.,
-                ((i * 71 + i / 128) % 128) as f32 * STEP - 7168.,
-            );
-            let y = ridge_limit(p, sun);
-            for x in [0., 27.9, 63.999] {
-                for z in [0., 41.7, 63.999] {
-                    assert_eq!(super::lighting::eclipse(p + Vec3::new(x, y, z), sun), 0.);
-                }
-            }
-        }
     }
 }
 

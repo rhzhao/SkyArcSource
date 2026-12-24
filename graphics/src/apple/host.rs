@@ -596,7 +596,12 @@ impl ApplicationHandler for Host {
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 if let Some(stage) = &mut self.stage {
-                    stage.fit();
+                    let (w, h, _) = stage.fit();
+                    // Events of this batch may still follow before the next
+                    // frame. They must not reach buttons of the old layout.
+                    if let Some(c) = &mut self.client {
+                        c.resized(w, h);
+                    }
                 }
                 self.next = Instant::now();
             }
