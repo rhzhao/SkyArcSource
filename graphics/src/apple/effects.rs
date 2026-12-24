@@ -7,6 +7,7 @@
 #[path = "../gpu/surf.rs"]
 mod surf;
 
+use super::render::Uploads;
 use crate::period::TimeOfDay;
 use crate::session::{point, velocity, Sample, Session};
 use glam::Vec3;
@@ -21,6 +22,9 @@ const WAKE: usize = 302;
 #[derive(Default)]
 pub(super) struct Effects {
     coast: surf::Coast,
+    history: Vec<Instance>,
+    spray_upload: Uploads,
+    trail_upload: Uploads,
     /// Aircraft wake history followed by coastline anchors.
     instances: Option<Buffer>,
     /// Crest instance range (the last sample only feeds interpolation).
@@ -31,11 +35,17 @@ pub(super) struct Effects {
 }
 
 impl Effects {
+    pub fn cancel_uploads(&mut self, cmd: &metal::CommandBufferRef) {
+        self.spray_upload.cancel(cmd);
+        self.trail_upload.cancel(cmd);
+    }
+
     /// `eye` is relative to `s.p`. `enabled` is the settings fx switch.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
         d: &DeviceRef,
+        cmd: &metal::CommandBufferRef,
         session: Option<&Session>,
         s: Sample,
         eye: Vec3,
@@ -58,7 +68,9 @@ impl Effects {
             let trails = crate::vapour::segments(session, s);
             let n = trails.len().min(crate::vapour::CAP);
             if n > 0 {
-                self.eddies = super::render::buffer(d, bytemuck::cast_slice(&trails[..n]));
+                self.eddies = self
+                    .trail_upload
+                    .write(d, cmd, bytemuck::cast_slice(&trails[..n]));
                 if self.eddies.is_some() {
                     self.trails = n as u32;
                 }
@@ -66,7 +78,8 @@ impl Effects {
         }
 
         // Wake history: wave crests and aircraft spray.
-        let mut history: Vec<Instance> = Vec::with_capacity(WAKE + surf::LIMIT);
+        let history = &mut self.history;
+        history.clear();
         for f in session.into_iter().flat_map(|v| &v.frames) {
             if history.len() == WAKE {
                 break;
@@ -101,7 +114,9 @@ impl Effects {
         if history.is_empty() {
             return;
         }
-        self.instances = super::render::buffer(d, bytemuck::cast_slice(&history));
+        self.instances = self
+            .spray_upload
+            .write(d, cmd, bytemuck::cast_slice(history));
         if self.instances.is_none() {
             return;
         }

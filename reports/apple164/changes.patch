@@ -1,0 +1,1808 @@
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -45,6 +45,8 @@
+     deck: Geometry,
+     drone: Geometry,
+     cars: Vec<Cars>,
++    car_upload: super::render::Uploads,
++    poses: Vec<[f32; 11]>,
+     effects: Effects,
+     water: Vec<world::water::Patch>,
+     grid: Buffer,
+@@ -118,6 +120,8 @@
+             MTLStoreAction::Store
+         });
+     }
++    #[cfg(all(test, target_os = "macos"))]
++    super::review::observe(pass, name);
+     let e = cmd.new_render_command_encoder(pass);
+     e.set_label(name);
+     e
+@@ -150,6 +154,35 @@
+     }
+     m.draw(e, ix);
+ }
++// Same uniforms, material functions, depth state and triangle order as
++// the clipped pass. Only use the no-discard entry when every primitive
++// in the run has been proved to survive both mirror clip conditions.
++fn reflected_runs(
++    m: &Geometry,
++    e: &Encoder,
++    tiles: &[Tile],
++    opaque: &RenderPipelineStateRef,
++    clipped: &RenderPipelineStateRef,
++    mut visible: impl FnMut(&Tile) -> bool,
++) {
++    let mut ix = 0..0;
++    let mut mode = None;
++    for t in tiles.iter().filter(|t| visible(t)) {
++        let clear = m.above_water.contains(&t.far.start);
++        if ix.end != t.far.start || mode != Some(clear) {
++            m.draw(e, ix);
++            ix = t.far.clone();
++            if mode != Some(clear) {
++                e.set_render_pipeline_state(if clear { opaque } else { clipped });
++                mode = Some(clear);
++            }
++        } else {
++            ix.end = t.far.end;
++        }
++    }
++    m.draw(e, ix);
++}
++
+ fn triangle(e: &Encoder, pipe: &RenderPipelineStateRef, n: u64) {
+     e.set_render_pipeline_state(pipe);
+     e.draw_primitives(TRI, 0, n);
+@@ -177,7 +210,7 @@
+             if let Some(b) = builder.as_mut() {
+                 b.add(&m, false)
+             }
+-            pages.push(Geometry::upload(d, m));
++            pages.push(Geometry::district(d, m));
+         });
+         let mut pages = pages.into_iter().collect::<Result<Vec<_>, _>>()?;
+         if let Some(b) = builder.as_mut() {
+@@ -193,6 +226,22 @@
+             b.add(&terrain, true)
+         }
+         let land = Geometry::upload(d, terrain)?;
++        let outfit = world::outfit();
++        let airframe = world::aircraft_proxy(&outfit);
++        let drone = world::quad::model();
++        let trace = (|| -> Result<_, String> {
++            ray::support(d)?;
++            let trace = builder
++                .ok_or("RT unavailable")?
++                .finish(d, q, &gate, &land.v, &airframe, &drone)?;
++            eprintln!(
++                "SkyArc A1 Metal hardware RT • {} triangles",
++                trace.triangles()
++            );
++            Ok(trace)
++        })()
++        .map_err(|reason| eprintln!("SkyArc A1 RT OFF • {reason}"))
++        .ok();
+         // Each channel uses the same horizon integral as the Dev survey. At
+         // sea bake at the waterline, never at the height of the submerged bed.
+         let side = world::lighting::RIDGE_SIDE;
+@@ -229,9 +278,6 @@
+         drop(ridge);
+         let (indices, water) = world::water::grid();
+         let grid = buffer(d, bytemuck::cast_slice(&indices)).ok_or("water grid allocation")?;
+-        let outfit = world::outfit();
+-        let airframe = world::aircraft_proxy(&outfit);
+-        let drone = world::quad::model();
+         let cars = crate::traffic::for_map(true)
+             .models
+             .iter()
+@@ -248,20 +294,12 @@
+             })
+             .collect::<Result<Vec<_>, _>>()?;
+         let raster = Programs::new(d, false)?;
+-        let rt = (|| -> Result<_, String> {
+-            ray::support(d)?;
+-            let pipes = Programs::new(d, true)?;
+-            let trace = builder
+-                .ok_or("RT unavailable")?
+-                .finish(d, q, &gate, &airframe, &drone)?;
+-            eprintln!(
+-                "SkyArc A1 Metal hardware RT • {} triangles",
+-                trace.triangles()
+-            );
+-            Ok((pipes, trace))
+-        })()
+-        .map_err(|reason| eprintln!("SkyArc A1 RT OFF • {reason}"))
+-        .ok();
++        let rt = trace
++            .map(|trace| Programs::new(d, true).map(|pipes| (pipes, trace)))
++            .transpose()
++            .map_err(|reason| eprintln!("SkyArc A1 RT OFF • {reason}"))
++            .ok()
++            .flatten();
+         let sampler = SamplerDescriptor::new();
+         sampler.set_min_filter(MTLSamplerMinMagFilter::Linear);
+         sampler.set_mag_filter(MTLSamplerMinMagFilter::Linear);
+@@ -293,6 +331,8 @@
+             deck: Geometry::upload(d, world::decode(include_bytes!("../../assets/cabin.mesh")))?,
+             drone: Geometry::upload(d, drone)?,
+             cars,
++            car_upload: Default::default(),
++            poses: Vec::new(),
+             effects: Default::default(),
+             water,
+             grid,
+@@ -306,6 +346,10 @@
+             cell: None,
+         })
+     }
++    pub fn cancel_uploads(&mut self, cmd: &CommandBufferRef) {
++        self.car_upload.cancel(cmd);
++        self.effects.cancel_uploads(cmd);
++    }
+     pub fn invalidate_shadows(&mut self) {
+         self.cell = None;
+     }
+@@ -350,8 +394,12 @@
+         e.set_fragment_bytes(20, 12, sizes.as_ptr().cast());
+         e.set_vertex_bytes(20, 12, sizes.as_ptr().cast());
+     }
++    #[allow(clippy::too_many_arguments)]
+     fn traffic(
+-        &self,
++        cars: &[Cars],
++        poses: &mut Vec<[f32; 11]>,
++        upload: &mut super::render::Uploads,
++        cmd: &CommandBufferRef,
+         d: &DeviceRef,
+         e: &Encoder,
+         pipes: &Programs,
+@@ -359,11 +407,12 @@
+         time: f32,
+         clip: &[Vec4; 4],
+         cut: f32,
+-    ) -> Option<Buffer> {
++    ) -> Option<(Buffer, u64)> {
+         let f = crate::traffic::for_map(true);
+-        let mut poses = Vec::with_capacity(f.count);
++        poses.clear();
++        poses.reserve(f.count);
+         let mut groups = vec![];
+-        for (model, geo) in f.models.iter().zip(&self.cars) {
++        for (model, geo) in f.models.iter().zip(cars) {
+             let start = poses.len();
+             for car in &model.cars {
+                 let (pos, q) = f.pose(car, time);
+@@ -380,7 +429,7 @@
+                 groups.push((geo, start, poses.len() - start));
+             }
+         }
+-        let batch = buffer(d, bytemuck::cast_slice(&poses))?;
++        let batch = upload.write(d, cmd, bytemuck::cast_slice(poses))?;
+         e.set_render_pipeline_state(&pipes.traffic);
+         for (g, start, n) in groups {
+             e.set_vertex_buffer(0, Some(&g.v), 0);
+@@ -394,7 +443,7 @@
+                 n as u64,
+             );
+         }
+-        Some(batch)
++        Some((batch, poses.len() as u64))
+     }
+     pub fn encode(
+         &mut self,
+@@ -423,7 +472,7 @@
+         let quad = session.is_some_and(Session::is_quad);
+         let cabin = !quad && !map && v.camera == 7;
+         self.effects
+-            .prepare(d, session, s, eye, time, cabin, !v.preview);
++            .prepare(d, cmd, session, s, eye, time, cabin, !v.preview);
+         let hardware = self
+             .rt
+             .as_ref()
+@@ -487,9 +536,14 @@
+             let e = pass(cmd, "District depth", None, Some(&self.district));
+             e.set_depth_stencil_state(&self.shade);
+             send(e, &u);
+-            e.set_render_pipeline_state(&pipes.district);
++
+             let sides = planes(Mat4::from_cols_array(&u.district));
+             for m in &self.city {
++                e.set_render_pipeline_state(if m.facade {
++                    &pipes.facade_depth
++                } else {
++                    &pipes.district
++                });
+                 subset(m, e, &m.scenery, |t| {
+                     m.casters.contains(&t.far.start) && visible(&sides, t)
+                 });
+@@ -534,13 +588,27 @@
+                 e.set_render_pipeline_state(&pipes.air);
+                 proxy.draw(e, 0..end);
+             }
+-            e.set_render_pipeline_state(&pipes.mirror_land);
++
+             for m in &self.city {
+-                subset(m, e, &m.scenery, |t| visible(&sides, t) && range(t, 0.18));
+-            }
+-            e.set_render_pipeline_state(&pipes.mirror_ridge);
++                let (opaque, clipped) = if m.facade {
++                    (&pipes.facade, &pipes.facade_mirror)
++                } else {
++                    (&pipes.town, &pipes.mirror_land)
++                };
++                reflected_runs(m, e, &m.scenery, opaque, clipped, |t| {
++                    visible(&sides, t) && range(t, 0.18)
++                });
++            }
++
+             for tiles in [&self.land.scenery, &self.land.tiles] {
+-                subset(&self.land, e, tiles, |t| visible(&sides, t));
++                reflected_runs(
++                    &self.land,
++                    e,
++                    tiles,
++                    &pipes.ridge,
++                    &pipes.mirror_ridge,
++                    |t| visible(&sides, t),
++                );
+             }
+             e.set_depth_stencil_state(&self.alpha);
+             triangle(e, &pipes.sky, 3);
+@@ -578,19 +646,32 @@
+                 self.outfit.draw(e, 0..self.outfit.len);
+             }
+         }
+-        e.set_render_pipeline_state(&pipes.town);
++
+         let detail = if v.preview {
+             (0.42 * v.vp.row(1).truncate().length() / 1.73205).clamp(0.42, 1.)
+         } else {
+             1.
+         };
+         for m in &self.city {
++            e.set_render_pipeline_state(if m.facade { &pipes.facade } else { &pipes.town });
+             subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
+         }
+         let traffic = if map {
+             None
+         } else {
+-            self.traffic(d, e, pipes, absolute, s.time, &clip, cutoff)
++            Self::traffic(
++                &self.cars,
++                &mut self.poses,
++                &mut self.car_upload,
++                cmd,
++                d,
++                e,
++                pipes,
++                absolute,
++                s.time,
++                &clip,
++                cutoff,
++            )
+         };
+         e.set_render_pipeline_state(&pipes.ridge);
+         subset(&self.land, e, &self.land.scenery, |t| visible(&clip, t));
+@@ -627,11 +708,11 @@
+                 );
+             },
+         );
+-        if let Some(batch) = traffic.filter(|_| night) {
++        if let Some((batch, n)) = traffic.filter(|_| night) {
+             e.set_render_pipeline_state(&pipes.headlights);
+             e.set_depth_stencil_state(&self.alpha);
+             e.set_vertex_buffer(0, Some(&batch), 0);
+-            e.draw_primitives_instanced(TRI, 0, 30, batch.length() / 44);
++            e.draw_primitives_instanced(TRI, 0, 30, n);
+             e.set_depth_stencil_state(&self.opaque);
+         }
+         e.set_render_pipeline_state(&pipes.grove);
+--- a/graphics/src/apple/ray.rs
++++ b/graphics/src/apple/ray.rs
+@@ -58,7 +58,7 @@
+         objc::rc::autoreleasepool(|| {
+             let vertices = super::render::buffer(d, bytemuck::cast_slice(points))
+                 .ok_or("ray: vertex buffer allocation failed")?;
+-            build_inner(d, q, gate, vertices, triangles)
++            build_inner(d, q, gate, vertices, triangles, None)
+         })
+     }
+ 
+@@ -80,9 +80,35 @@
+         if vertices.length() < (triangles * 36) as u64 {
+             return Err("ray: vertex buffer shorter than triangle count".into());
+         }
+-        objc::rc::autoreleasepool(|| build_inner(d, q, gate, vertices, triangles))
+-    }
+-
++        objc::rc::autoreleasepool(|| build_inner(d, q, gate, vertices, triangles, None))
++    }
++
++    /// Reuse the survey's unmodified position stream and keep only the
++    /// opaque terrain indices. The filter operates on whole source faces.
++    pub(super) fn survey(
++        d: &DeviceRef,
++        q: &CommandQueueRef,
++        gate: &super::render::Gate,
++        vertices: &metal::BufferRef,
++        indices: &[u32],
++    ) -> Result<Self, String> {
++        let stride = super::geometry::SURVEY_STRIDE;
++        if indices.is_empty()
++            || indices.len() % 3 != 0
++            || indices.len() / 3 > u32::MAX as usize
++            || indices
++                .iter()
++                .any(|&i| u64::from(i) >= vertices.length() / stride)
++        {
++            return Err("ray: invalid survey indices".into());
++        }
++        let triangles = indices.len() / 3;
++        let index = super::render::buffer(d, bytemuck::cast_slice(indices))
++            .ok_or("ray: survey index allocation")?;
++        objc::rc::autoreleasepool(|| {
++            build_inner(d, q, gate, vertices.to_owned(), triangles, Some(index))
++        })
++    }
+     pub(super) fn bind(&self, encoder: &RenderCommandEncoderRef, slot: u64) {
+         // setFragmentAccelerationStructure also makes it resident for the pass.
+         encoder.set_fragment_acceleration_structure(slot, Some(&self.structure));
+@@ -151,59 +177,72 @@
+     gate: &super::render::Gate,
+     vertices: Buffer,
+     triangles: usize,
++    indices: Option<Buffer>,
+ ) -> Result<Rays, String> {
+-    let stride = std::mem::size_of::<[f32; 3]>() as u64; // packed_float3
+-    let geometry = AccelerationStructureTriangleGeometryDescriptor::descriptor();
+-    geometry.set_vertex_buffer(Some(&vertices));
+-    geometry.set_vertex_buffer_offset(0);
+-    geometry.set_vertex_stride(stride);
+-    geometry.set_triangle_count(triangles as u64);
+-    geometry.set_opaque(true);
+-    let gobj = geometry.as_ptr() as *mut Object;
+-    if responds(gobj, sel!(setVertexFormat:)) {
+-        // macOS 13 / iOS 16; Float3 (packed) is also the default before that.
+-        geometry.set_vertex_format(MTLAttributeFormat::Float3);
+-    }
+-    let geometry: AccelerationStructureGeometryDescriptor = geometry.into();
+-    let primitive = PrimitiveAccelerationStructureDescriptor::descriptor();
+-    primitive.set_geometry_descriptors(Array::from_slice(&[&*geometry]));
+-
+-    let sizes = d.acceleration_structure_sizes_with_descriptor(&primitive);
+-    if sizes.acceleration_structure_size == 0 {
+-        return Err("ray: Metal reported a zero-sized acceleration structure".into());
+-    }
+-    let full = new_structure(d, sizes.acceleration_structure_size)?;
+-    let allocate = |size: u64, options: MTLResourceOptions| unsafe {
+-        let raw: *mut Object = msg_send![d, newBufferWithLength:size options:options.bits()];
+-        if raw.is_null() {
+-            Err("ray: scratch allocation failed")
++    // Drain descriptor and command-buffer references before allocating the
++    // compacted structure. A Rust drop alone does not drain autoreleases.
++    let (full, capacity, size) = objc::rc::autoreleasepool(|| -> Result<_, String> {
++        let stride = std::mem::size_of::<[f32; 3]>() as u64; // packed_float3
++        let geometry = AccelerationStructureTriangleGeometryDescriptor::descriptor();
++        geometry.set_vertex_buffer(Some(&vertices));
++        geometry.set_vertex_buffer_offset(0);
++        if let Some(index) = indices.as_ref() {
++            geometry.set_index_buffer(Some(index));
++            geometry.set_index_type(metal::MTLIndexType::UInt32);
++            geometry.set_vertex_stride(super::geometry::SURVEY_STRIDE);
+         } else {
+-            Ok(Buffer::from_ptr(raw.cast()))
+-        }
+-    };
+-    let scratch = allocate(
+-        sizes.build_scratch_buffer_size.max(1),
+-        MTLResourceOptions::StorageModePrivate,
+-    )?;
+-    let compacted = allocate(4, MTLResourceOptions::StorageModeShared)?;
+-    // Pass 1: build + query compacted size.
+-    let cb = q.new_command_buffer();
+-    cb.set_label("SkyArc ray build");
+-    let enc = cb.new_acceleration_structure_command_encoder();
+-    enc.build_acceleration_structure(&full, &primitive, &scratch, 0);
+-    enc.write_compacted_acceleration_structure_size(&full, &compacted, 0);
+-    enc.end_encoding();
+-    gate.commit(cb)?;
+-    finished(cb, "build")?;
+-    // The structure owns its copy now; release inputs before compaction so
+-    // they never coexist with the compacted allocation.
+-    drop(primitive);
+-    drop(geometry);
+-    drop(vertices);
+-    drop(scratch);
+-
+-    let size = unsafe { *(compacted.contents() as *const u32) } as u64;
+-    if size == 0 || size >= sizes.acceleration_structure_size {
++            geometry.set_vertex_stride(stride);
++        }
++        geometry.set_triangle_count(triangles as u64);
++        geometry.set_opaque(true);
++        let gobj = geometry.as_ptr() as *mut Object;
++        if responds(gobj, sel!(setVertexFormat:)) {
++            // macOS 13 / iOS 16; Float3 (packed) is also the default before that.
++            geometry.set_vertex_format(MTLAttributeFormat::Float3);
++        }
++        let geometry: AccelerationStructureGeometryDescriptor = geometry.into();
++        let primitive = PrimitiveAccelerationStructureDescriptor::descriptor();
++        primitive.set_geometry_descriptors(Array::from_slice(&[&*geometry]));
++
++        let sizes = d.acceleration_structure_sizes_with_descriptor(&primitive);
++        if sizes.acceleration_structure_size == 0 {
++            return Err("ray: Metal reported a zero-sized acceleration structure".into());
++        }
++        let full = new_structure(d, sizes.acceleration_structure_size)?;
++        let allocate = |size: u64, options: MTLResourceOptions| unsafe {
++            let raw: *mut Object = msg_send![d, newBufferWithLength:size options:options.bits()];
++            if raw.is_null() {
++                Err("ray: scratch allocation failed")
++            } else {
++                Ok(Buffer::from_ptr(raw.cast()))
++            }
++        };
++        let scratch = allocate(
++            sizes.build_scratch_buffer_size.max(1),
++            MTLResourceOptions::StorageModePrivate,
++        )?;
++        let compacted = allocate(4, MTLResourceOptions::StorageModeShared)?;
++        // Pass 1: build + query compacted size.
++        let cb = q.new_command_buffer();
++        cb.set_label("SkyArc ray build");
++        let enc = cb.new_acceleration_structure_command_encoder();
++        enc.build_acceleration_structure(&full, &primitive, &scratch, 0);
++        enc.write_compacted_acceleration_structure_size(&full, &compacted, 0);
++        enc.end_encoding();
++        gate.commit(cb)?;
++        finished(cb, "build")?;
++        // The structure owns its copy now; release inputs before compaction so
++        // they never coexist with the compacted allocation.
++        drop(primitive);
++        drop(geometry);
++        drop(vertices);
++        drop(scratch);
++        drop(indices);
++
++        let size = unsafe { *(compacted.contents() as *const u32) } as u64;
++        Ok((full, sizes.acceleration_structure_size, size))
++    })?;
++    if size == 0 || size >= capacity {
+         // Compaction would not help; keep the full structure.
+         return Ok(Rays {
+             structure: full,
+@@ -211,7 +250,7 @@
+         });
+     }
+ 
+-    // Pass 2: compact into a tight allocation; `full`/`scratch` drop after.
++    // Pass 2: only the full and compacted structures must coexist.
+     let structure = new_structure(d, size)?;
+     let cb = q.new_command_buffer();
+     cb.set_label("SkyArc ray compact");
+--- a/graphics/src/apple/notes.rs
++++ b/graphics/src/apple/notes.rs
+@@ -26,7 +26,7 @@
+ const COORDINATES: &str = "SkyArc world metres, +X east, +Y elevation, +Z south. Camera angles in degrees, yaw clockwise from north. Area points form a closed ring. Line points are ordered and open. Missing camera lens defaults to 1x.";
+ /// Same strings as `periodsOfDay` in Atlas.swift: day, dusk, sunset, night.
+ const PERIODS: [&str; 4] = ["白天", "黄昏", "落日", "夜间"];
+-const EXPORT_NAME: &str = "SkyArc-地图标注-Build163.json";
++const EXPORT_NAME: &str = "SkyArc-地图标注-Build164.json";
+ const LIMIT: f32 = 24576.0;
+ const MAX_POINTS: usize = 512;
+ 
+--- a/graphics/src/apple/review.rs
++++ b/graphics/src/apple/review.rs
+@@ -99,11 +99,14 @@
+                 prime.commit();
+                 prime.wait_until_completed();
+                 assert_eq!(prime.status(), MTLCommandBufferStatus::Completed);
++                record(n, 0, 0.);
++                eprintln!("allocation[{n:02}] {} B", d.current_allocated_size());
+                 for idx in 1..=120 {
+                     objc::rc::autoreleasepool(|| {
+                         let now = Instant::now();
+                         let cmd = q.new_command_buffer();
+                         s.encode(d, cmd, &targets, &v, session, false);
++                        let cpu_ms = now.elapsed().as_secs_f64() * 1000.;
+                         cmd.commit();
+                         cmd.wait_until_completed();
+                         let ms = now.elapsed().as_secs_f64() * 1000.;
+@@ -113,6 +116,7 @@
+                             let end: f64 = msg_send![cmd, GPUEndTime];
+                             (end - start) * 1000.
+                         };
++                        record(n, idx, cpu_ms);
+                         writeln!(out, "{n:02},{idx},{ms:.4},{gpu_ms:.4}").unwrap();
+                     });
+                 }
+@@ -177,6 +181,273 @@
+         let d = Device::system_default().unwrap();
+         let q = d.new_command_queue();
+         let mut scene = Scene::build(&d, &q, Default::default()).unwrap();
++        if std::env::var_os("SKYARC_FRAME_TIMES").is_some() {
++            setup_passes(&d);
++        }
+         capture(&d, &q, &mut scene, &dir);
+     });
+ }
++
++// Optional real stage timestamps. Only enabled in the serialized Mac
++// benchmark. The retail path never creates or waits on a counter buffer.
++// Vertex and fragment execution (including different passes) can overlap.
++struct PassTimes {
++    counters: CounterSampleBuffer,
++    labels: Vec<String>,
++    file: std::fs::File,
++    ns_per_tick: f64,
++}
++thread_local! {
++    static PASSES: std::cell::RefCell<Option<PassTimes>> = const { std::cell::RefCell::new(None) };
++}
++
++fn setup_passes(d: &DeviceRef) {
++    let Some(path) = std::env::var_os("SKYARC_STAGE_TIMES") else {
++        return;
++    };
++    assert!(d.supports_counter_sampling(MTLCounterSamplingPoint::AtStageBoundary));
++    let sets = d.counter_sets();
++    eprintln!(
++        "GPU counter sets {:?}",
++        sets.iter().map(|s| s.name()).collect::<Vec<_>>()
++    );
++    let desc = CounterSampleBufferDescriptor::new();
++    desc.set_counter_set(
++        sets.iter()
++            .find(|s| s.name().to_ascii_lowercase().contains("timestamp"))
++            .unwrap(),
++    );
++    desc.set_sample_count(32);
++    desc.set_storage_mode(MTLStorageMode::Shared);
++    let counters = d.new_counter_sample_buffer_with_descriptor(&desc).unwrap();
++    let (mut cpu, mut lo, mut hi) = (0, 0, 0);
++    d.sample_timestamps(&mut cpu, &mut lo);
++    let start = Instant::now();
++    std::thread::sleep(std::time::Duration::from_millis(40));
++    d.sample_timestamps(&mut cpu, &mut hi);
++    let ns_per_tick = start.elapsed().as_nanos() as f64 / (hi - lo) as f64;
++    assert!(ns_per_tick.is_finite());
++    eprintln!("GPU timestamp estimate {ns_per_tick:.5} ns/tick");
++    PASSES.with(|s| {
++        *s.borrow_mut() = Some(PassTimes {
++            counters,
++            labels: Vec::new(),
++            file: std::fs::File::create(path).unwrap(),
++            ns_per_tick,
++        })
++    });
++}
++pub(super) fn observe(pass: &RenderPassDescriptorRef, name: &str) {
++    PASSES.with(|p| {
++        let mut p = p.borrow_mut();
++        let Some(s) = p.as_mut() else { return };
++        let index = s.labels.len() as u64 * 4;
++        assert!(index + 4 <= s.counters.sample_count());
++        s.labels.push(name.to_owned());
++        unsafe {
++            let attachments: *mut objc::runtime::Object = msg_send![pass, sampleBufferAttachments];
++            let a: *mut objc::runtime::Object =
++                msg_send![attachments,objectAtIndexedSubscript:0u64];
++            let _: () = msg_send![a,setSampleBuffer:&*s.counters];
++            let _: () = msg_send![a,setStartOfVertexSampleIndex:index];
++            let _: () = msg_send![a,setEndOfVertexSampleIndex:(index+1)];
++            let _: () = msg_send![a,setStartOfFragmentSampleIndex:(index+2)];
++            let _: () = msg_send![a,setEndOfFragmentSampleIndex:(index+3)];
++        }
++    });
++}
++fn record(n: u8, idx: usize, cpu_ms: f64) {
++    use std::io::Write;
++    PASSES.with(|p| {
++        let mut p = p.borrow_mut();
++        let Some(s) = p.as_mut() else { return };
++        let times = s.counters.resolve_counter_range(NSRange {
++            location: 0,
++            length: s.labels.len() as u64 * 4,
++        });
++        for (label, ts) in s.labels.drain(..).zip(times.chunks_exact(4)) {
++            if idx == 0 {
++                continue;
++            }
++            let delta = |a, b| u64::saturating_sub(a, b) as f64 * s.ns_per_tick * 1e-6;
++            assert!(!ts.contains(&u64::MAX), "{label} {ts:?}");
++            writeln!(
++                &mut s.file,
++                "{n:02},{idx},{label},{:.5},{:.5},{:.5},{:.5},{cpu_ms:.5}",
++                delta(ts[1], ts[0]),
++                delta(ts[3], ts[2]),
++                delta(ts[0], times[0]),
++                delta(ts[2], times[0])
++            )
++            .unwrap();
++        }
++    });
++}
++
++/// Optional readback run. Encode the copy before the next frame can touch the
++/// target, then read its own staging texture only once the command retires.
++/// Do not pool results from this diagnostic with the timing-only run.
++struct SampledFrame {
++    texture: Texture,
++    path: std::path::PathBuf,
++}
++
++impl SampledFrame {
++    fn take(
++        d: &DeviceRef,
++        cmd: &CommandBufferRef,
++        targets: &Targets,
++        folder: &Path,
++        id: u32,
++        frame: u32,
++    ) -> Self {
++        let [w, h] = targets.size.map(u64::from);
++        let td = TextureDescriptor::new();
++        td.set_width(w);
++        td.set_height(h);
++        td.set_pixel_format(COLOR);
++        td.set_storage_mode(MTLStorageMode::Shared);
++        td.set_usage(MTLTextureUsage::ShaderRead);
++        let texture = d.new_texture(&td);
++        let blit = cmd.new_blit_command_encoder();
++        let o = MTLOrigin { x: 0, y: 0, z: 0 };
++        blit.copy_from_texture(
++            &targets.color,
++            0,
++            0,
++            o,
++            MTLSize {
++                width: w,
++                height: h,
++                depth: 1,
++            },
++            &texture,
++            0,
++            0,
++            o,
++        );
++        blit.end_encoding();
++        Self {
++            texture,
++            path: folder.join(format!("{id:02}-{frame:04}.bgra")),
++        }
++    }
++
++    fn save(self) {
++        let (w, h) = (self.texture.width(), self.texture.height());
++        let mut data = vec![0u8; (w * h * 4) as usize];
++        self.texture.get_bytes(
++            data.as_mut_ptr().cast(),
++            w * 4,
++            MTLRegion::new_2d(0, 0, w, h),
++            0,
++        );
++        std::fs::write(self.path, data).unwrap();
++    }
++}
++
++// Same renderers and motion trace as a normal flight. Keep three frames in
++// flight, so the statistic below is completion spacing, not input latency.
++// No timer queries or readbacks between encode and commit.
++#[test]
++#[ignore = "Mac Metal moving-camera throughput"]
++fn moving_camera() {
++    use std::{collections::VecDeque, io::Write, time::Duration};
++    let dst = std::env::var("SKYARC_MOTION_CSV").unwrap();
++    let readback = std::env::var_os("SKYARC_MOTION_READBACK").map(std::path::PathBuf::from);
++    if let Some(folder) = &readback {
++        std::fs::create_dir_all(folder).unwrap();
++    }
++    let frames: u32 = std::env::var("SKYARC_MOTION_FRAMES")
++        .ok()
++        .and_then(|v| v.parse().ok())
++        .unwrap_or(360);
++    let mut file = std::io::BufWriter::new(std::fs::File::create(dst).unwrap());
++    writeln!(
++        file,
++        "case,frame,gpu_start_s,gpu_end_s,cpu_encode_ms,allocated_bytes,x,y,z"
++    )
++    .unwrap();
++    objc::rc::autoreleasepool(|| {
++        let d = Device::system_default().unwrap();
++        let q = d.new_command_queue();
++        let mut scene = Scene::build(&d, &q, Default::default()).unwrap();
++        assert!(scene.supports_rt());
++        let t = Targets::new(&d, [1536, 960]).unwrap();
++        for id in [3, 33, 34] {
++            let mut flight = Session::new(0, true);
++            let mut v = View {
++                eye: Vec3::ZERO,
++                vp: Mat4::IDENTITY,
++                pose: flight.sample(),
++                camera: if id == 34 { 7 } else { 0 },
++                period: 0,
++                quality: 1,
++                preview: false,
++                map: id == 3,
++                rays: true,
++            };
++            type Submitted = (CommandBuffer, u32, f64, Vec3, Option<SampledFrame>);
++            let mut live = VecDeque::new();
++            let mut retire = |(cmd, i, cpu, pos, sample): Submitted| {
++                cmd.wait_until_completed();
++                assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
++                if let Some(sample) = sample {
++                    sample.save();
++                }
++                let cb = &*cmd;
++                let (a, b): (f64, f64) =
++                    unsafe { (msg_send![cb, GPUStartTime], msg_send![cb, GPUEndTime]) };
++                writeln!(
++                    file,
++                    "{id:02},{i},{a:.9},{b:.9},{cpu:.5},{},{:.4},{:.4},{:.4}",
++                    d.current_allocated_size(),
++                    pos.x,
++                    pos.y,
++                    pos.z
++                )
++                .unwrap();
++            };
++            for n in 0..=frames {
++                if live.len() >= 3 {
++                    retire(live.pop_front().unwrap());
++                }
++                objc::rc::autoreleasepool(|| {
++                    if v.map {
++                        // Full-quality orbit around the east bank. Deliberately
++                        // stress the final image path, not interactive preview.
++                        let theta = n as f32 * std::f32::consts::TAU / 240.;
++                        v.pose = Sample::map(Vec3::new(2830., 151., -2930.), 1.);
++                        let dir = Quat::from_rotation_y(-(10. + 24. * theta.sin()).to_radians())
++                            * Quat::from_rotation_x(-18f32.to_radians());
++                        v.vp = Mat4::perspective_infinite_reverse_rh(60f32.to_radians(), 1.6, 0.15)
++                            * Mat4::from_quat(dir.conjugate());
++                    } else {
++                        if n > 0 {
++                            flight.update(Duration::from_secs_f64(1. / 60.), Default::default());
++                        }
++                        v.pose = flight.sample();
++                        (v.eye, v.vp) =
++                            super::camera::flight(&v.pose, v.camera, glam::Vec2::ZERO, 1.6);
++                    }
++                    let now = Instant::now();
++                    let cmd = q.new_command_buffer();
++                    scene.encode(&d, cmd, &t, &v, (!v.map).then_some(&flight), n == 0);
++                    let cpu = now.elapsed().as_secs_f64() * 1000.;
++                    let sample = readback
++                        .as_deref()
++                        .filter(|_| n > 0 && n % 30 == 0)
++                        .map(|folder| SampledFrame::take(&d, cmd, &t, folder, id, n));
++                    cmd.commit();
++                    live.push_back((cmd.to_owned(), n, cpu, v.pose.p, sample));
++                });
++                if n == 0 {
++                    retire(live.pop_front().unwrap());
++                }
++            }
++            for sample in live {
++                retire(sample);
++            }
++        }
++    });
++}
+--- a/graphics/src/apple/ui.rs
++++ b/graphics/src/apple/ui.rs
+@@ -758,7 +758,7 @@
+     c.text("天弧", Wt::Bold, 40.0, x, y + 22.0 * k, Al::L, INK);
+     y += 62.0 * k;
+     c.text(
+-        "SKYARC   /   APPLE  A1   163",
++        "SKYARC   /   APPLE  A1   164",
+         Wt::Light,
+         13.0,
+         x + 2.0,
+--- a/graphics/src/apple/lighting.wgsl
++++ b/graphics/src/apple/lighting.wgsl
+@@ -29,7 +29,7 @@
+  if ground<=0. || g.optics.x<.5{return ground;}
+  let rise=p.y-max(0.,bed(p.xz));
+  if rise<=1.5{return ground;}
+- let hit=reliefHit(p+vec3f(0.,1.55,0.),g.sun.xyz,12741.,16.);
++ let hit=reliefAny(p+vec3f(0.,1.55,0.),g.sun.xyz,12741.,16.);
+  let shadow=select(0.,1.,hit.y>=0.);
+  return mix(ground,shadow,smoothstep(1.5,7.5,rise));
+ }
+@@ -124,7 +124,7 @@
+          all(abs(q-vec2f(2175.,-8190.))<vec2f(490.,490.))) {return 1.;}
+  }
+  let sun=g.sun.xyz;
+- let t=nativeHit(p+sun*.017,sun,select(190.,495.,field),select(.07,.58,field));
++ let t=nativeAny(p+sun*.017,sun,select(190.,495.,field),select(.07,.58,field));
+  return 1.-.97*select(0.,1.,t.y>=0.)*(1.-smoothstep(1180.,1650.,dist));
+ }
+ // Bound each transformed aircraft ray to the local model before entering
+--- a/graphics/src/apple/render.rs
++++ b/graphics/src/apple/render.rs
+@@ -66,6 +66,17 @@
+         self.gate.close();
+     }
+ }
++pub(super) fn shared(d: &DeviceRef, bytes: u64) -> Result<Buffer, String> {
++    unsafe {
++        let raw: *mut Object = msg_send![d, newBufferWithLength:bytes options:MTLResourceOptions::StorageModeShared.bits()];
++        if raw.is_null() {
++            Err(format!("Metal shared allocation of {bytes} bytes failed"))
++        } else {
++            Ok(Buffer::from_ptr(raw.cast()))
++        }
++    }
++}
++
+ pub(super) fn buffer(d: &DeviceRef, bytes: &[u8]) -> Option<Buffer> {
+     if bytes.is_empty() {
+         return None;
+@@ -79,6 +90,51 @@
+     unsafe {
+         let raw: *mut Object = msg_send![d,newTextureWithDescriptor:td];
+         (!raw.is_null()).then(|| Texture::from_ptr(raw.cast()))
++    }
++}
++
++/// One stream writes once per encoded frame. A slot belongs to the exact
++/// command reading it. Keep at most three buffers, including during resize.
++#[derive(Default)]
++pub(super) struct Uploads(Vec<(Buffer, CommandBuffer)>);
++impl Uploads {
++    pub fn write(&mut self, d: &DeviceRef, cmd: &CommandBufferRef, bytes: &[u8]) -> Option<Buffer> {
++        if bytes.is_empty() {
++            return None;
++        }
++        let idle = self.0.iter().position(|(_, user)| {
++            matches!(
++                user.status(),
++                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
++            )
++        });
++        let size = bytes.len() as u64;
++        if let Some(i) = idle {
++            let (dst, user) = &mut self.0[i];
++            if dst.length() < size {
++                *dst = shared(d, size.next_multiple_of(4096)).ok()?;
++            }
++            // SAFETY: the sole previous reader retired, and the new buffer
++            // owns at least bytes.len() bytes. The CPU source is separate.
++            unsafe {
++                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.contents().cast(), bytes.len());
++            }
++            *user = cmd.to_owned();
++            Some(dst.clone())
++        } else if self.0.len() < IN_FLIGHT {
++            let dst = shared(d, size.next_multiple_of(4096)).ok()?;
++            unsafe {
++                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.contents().cast(), bytes.len());
++            }
++            self.0.push((dst.clone(), cmd.to_owned()));
++            Some(dst)
++        } else {
++            // A nonstandard caller with more frames in flight remains safe.
++            buffer(d, bytes)
++        }
++    }
++    pub fn cancel(&mut self, cmd: &CommandBufferRef) {
++        self.0.retain(|(_, user)| !std::ptr::eq(&**user, cmd));
+     }
+ }
+ 
+@@ -115,6 +171,134 @@
+     });
+     allocate_texture(d, &t)
+ }
++/// Most HUD textures alive at once: one per in-flight frame plus the one
++/// being written. Bounded so a fast-changing HUD cannot grow memory.
++const IN_FLIGHT: usize = 3;
++const HUD_SLOTS: usize = IN_FLIGHT + 1;
++#[derive(Debug, PartialEq, Eq)]
++enum HudPick {
++    /// Overwrite this idle slot in place (same size).
++    Reuse(usize),
++    /// Allocate a new slot.
++    Grow,
++    /// Reallocate this idle slot at the new size.
++    Replace(usize),
++    /// Everything is in flight: keep showing the last HUD, retry later.
++    Defer,
++}
++/// Pure slot policy. `slots` is (size, idle) per slot. The current slot is
++/// preferred so a static HUD keeps updating one texture.
++fn hud_pick(slots: &[([u32; 2], bool)], current: usize, want: [u32; 2]) -> HudPick {
++    let fits = |i: &usize| slots[*i] == (want, true);
++    if fits(&current) {
++        return HudPick::Reuse(current);
++    }
++    if let Some(i) = (0..slots.len()).find(fits) {
++        return HudPick::Reuse(i);
++    }
++    // Resizing a window must not fill the pool with stale large images.
++    if let Some(i) = (0..slots.len()).find(|&i| slots[i].1 && i != current) {
++        return HudPick::Replace(i);
++    }
++    if slots.len() < HUD_SLOTS {
++        return HudPick::Grow;
++    }
++    // Prefer keeping the visible texture; it is replaced only when idle.
++    (0..slots.len())
++        .filter(|&i| i != current)
++        .chain([current])
++        .find(|&i| slots[i].1)
++        .map_or(HudPick::Defer, HudPick::Replace)
++}
++struct HudSlot {
++    tex: Texture,
++    size: [u32; 2],
++    /// Committed command buffers that sample `tex` and have not finished.
++    users: Vec<CommandBuffer>,
++}
++impl HudSlot {
++    fn idle(&mut self) -> bool {
++        self.users.retain(|c| {
++            !matches!(
++                c.status(),
++                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
++            )
++        });
++        self.users.is_empty()
++    }
++    fn write(&self, data: &[u8]) {
++        let [w, h] = self.size.map(u64::from);
++        // Only called on idle slots: no committed GPU work reads `tex`.
++        self.tex.replace_region(
++            MTLRegion::new_2d(0, 0, w, h),
++            0,
++            data.as_ptr().cast(),
++            4 * w,
++        );
++    }
++}
++/// Bounded HUD texture pool. A texture is written by the CPU only when no
++/// committed, unfinished command buffer references it.
++struct Hud {
++    slots: Vec<HudSlot>,
++    current: usize,
++    /// Latest HUD that could not be uploaded yet (all slots busy or
++    /// allocation failed). Only the newest image is kept.
++    pending: Option<([u32; 2], Vec<u8>)>,
++}
++impl Hud {
++    fn texture(&self) -> &TextureRef {
++        &self.slots[self.current].tex
++    }
++    fn used_by(&mut self, cmd: &CommandBufferRef) {
++        let slot = &mut self.slots[self.current];
++        // A flight can submit many frames between two changes of the HUD.
++        // Release completed buffers even if the bitmap has not changed.
++        slot.idle();
++        slot.users.push(cmd.to_owned());
++        debug_assert!(slot.users.len() < HUD_SLOTS);
++    }
++    fn upload(&mut self, d: &DeviceRef, size: [u32; 2], data: &[u8]) -> bool {
++        let state: Vec<_> = self.slots.iter_mut().map(|s| (s.size, s.idle())).collect();
++        let new = |size| texture(d, size, MTLPixelFormat::BGRA8Unorm, true);
++        let i = match hud_pick(&state, self.current, size) {
++            HudPick::Reuse(i) => i,
++            HudPick::Grow => {
++                let Some(tex) = new(size) else { return false };
++                self.slots.push(HudSlot {
++                    tex,
++                    size,
++                    users: Vec::new(),
++                });
++                self.slots.len() - 1
++            }
++            HudPick::Replace(i) => {
++                let Some(tex) = new(size) else { return false };
++                self.slots[i] = HudSlot {
++                    tex,
++                    size,
++                    users: Vec::new(),
++                };
++                i
++            }
++            HudPick::Defer => return false,
++        };
++        self.slots[i].write(data);
++        self.current = i;
++        true
++    }
++    /// Retries a deferred HUD. Returns true when the visible HUD changed.
++    fn retry(&mut self, d: &DeviceRef) -> bool {
++        let Some((size, data)) = self.pending.take() else {
++            return false;
++        };
++        if self.upload(d, size, &data) {
++            return true;
++        }
++        self.pending = Some((size, data));
++        false
++    }
++}
+ struct Surface {
+     wants_fx: bool,
+     output: [u32; 2],
+@@ -128,7 +312,7 @@
+     q: CommandQueue,
+     overlay: RenderPipelineState,
+     surface: Option<Surface>,
+-    ui: Texture,
++    ui: Hud,
+     scene: Option<Scene>,
+     pending: Receiver<Scene>,
+     gate: Gate,
+@@ -176,7 +360,15 @@
+             q,
+             overlay,
+             surface: None,
+-            ui,
++            ui: Hud {
++                slots: vec![HudSlot {
++                    tex: ui,
++                    size: [1, 1],
++                    users: Vec::new(),
++                }],
++                current: 0,
++                pending: None,
++            },
+             scene: None,
+             pending,
+             gate,
+@@ -225,7 +417,11 @@
+                 _ => break,
+             }
+             self.submitted.pop_front();
+-        }
++            for slot in &mut self.ui.slots {
++                slot.idle();
++            }
++        }
++        changed |= self.ui.retry(&self.d);
+         if self.scene.is_none() && !self.failed {
+             match self.pending.try_recv() {
+                 Ok(s) => {
+@@ -250,20 +446,24 @@
+     pub fn supports_rt(&self) -> bool {
+         !self.disable_rt && self.scene.as_ref().is_some_and(|s| s.supports_rt())
+     }
++    /// Uploads the HUD. If every bounded texture is still read by in-flight
++    /// frames, or allocation fails, the previous HUD stays visible and the
++    /// newest image is retried from `poll`.
+     pub fn overlay(&mut self, size: [u32; 2], data: &[u8]) {
+-        let Some(tex) = texture(&self.d, size, MTLPixelFormat::BGRA8Unorm, true) else {
+-            eprintln!("HUD allocation failed");
+-            return;
+-        };
+         let [w, h] = size.map(u64::from);
+         assert_eq!(data.len(), (w * h * 4) as usize);
+-        tex.replace_region(
+-            MTLRegion::new_2d(0, 0, w, h),
+-            0,
+-            data.as_ptr().cast(),
+-            4 * w,
+-        );
+-        self.ui = tex;
++        if self.ui.upload(&self.d, size, data) {
++            self.ui.pending = None;
++            return;
++        }
++        if self.ui.pending.is_none() {
++            eprintln!("HUD upload deferred {size:?}");
++        }
++        // Reuse the deferred buffer's capacity when possible.
++        let mut buf = self.ui.pending.take().map(|p| p.1).unwrap_or_default();
++        buf.clear();
++        buf.extend_from_slice(data);
++        self.ui.pending = Some((size, buf));
+     }
+     pub fn draw(
+         &mut self,
+@@ -272,7 +472,7 @@
+         session: Option<&Session>,
+         verify: bool,
+     ) -> bool {
+-        if self.submitted.len() >= 3 {
++        if self.submitted.len() >= IN_FLIGHT {
+             return false;
+         }
+         let max = if v.quality == 2 {
+@@ -337,6 +537,7 @@
+         // acquisition fails, the encoded shadow update was never submitted.
+         let Some(drawable) = self.layer.next_drawable() else {
+             if let Some(scene) = &mut self.scene {
++                scene.cancel_uploads(cmd);
+                 scene.invalidate_shadows();
+             }
+             return false;
+@@ -350,11 +551,14 @@
+         let enc = cmd.new_render_command_encoder(pass);
+         enc.set_render_pipeline_state(&self.overlay);
+         enc.set_fragment_texture(0, Some(base));
+-        enc.set_fragment_texture(1, Some(&self.ui));
++        enc.set_fragment_texture(1, Some(self.ui.texture()));
+         enc.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
+         enc.end_encoding();
+         cmd.present_drawable(drawable);
+         cmd.commit();
++        // Track only committed work; a frame dropped for lack of a drawable
++        // never reaches the GPU and must not pin the HUD texture.
++        self.ui.used_by(cmd);
+         if verify {
+             cmd.wait_until_completed();
+             eprintln!(
+@@ -407,3 +611,60 @@
+         }
+     }
+ }
++
++#[test]
++fn hud_pool_reuses_idle_and_never_writes_busy_slots() {
++    use HudPick::*;
++    let a = [8, 4];
++    let b = [16, 4];
++    // Idle current slot of the same size is updated in place.
++    assert_eq!(hud_pick(&[(a, true)], 0, a), Reuse(0));
++    // Busy current slot is never written; another idle same-size slot is.
++    assert_eq!(hud_pick(&[(a, false), (a, true)], 0, a), Reuse(1));
++    // Busy or wrong size with room left grows the pool.
++    assert_eq!(hud_pick(&[(a, false)], 0, a), Grow);
++    assert_eq!(hud_pick(&[(a, true)], 0, b), Grow);
++    // Full pool: reallocate an idle non-current slot, else defer.
++    let full = [(a, true), (b, false), (b, false), (b, false)];
++    assert_eq!(hud_pick(&full, 1, a), Reuse(0));
++    let full = [(a, false), (b, true), (b, false), (b, false)];
++    assert_eq!(hud_pick(&full, 0, [1, 1]), Replace(1));
++    let busy = [(a, false); HUD_SLOTS];
++    assert_eq!(hud_pick(&busy, 0, a), Defer);
++    // An idle current slot is reallocated only as a last resort.
++    let full = [(a, true), (b, false), (b, false), (b, false)];
++    assert_eq!(hud_pick(&full, 0, [1, 1]), Replace(0));
++}
++
++#[test]
++#[ignore = "uses an actual Metal queue"]
++fn streaming_uploads_wait_for_the_actual_reader() {
++    objc::rc::autoreleasepool(|| {
++        let d = Device::system_default().unwrap();
++        let q = d.new_command_queue();
++        let mut pool = Uploads::default();
++        let first = q.new_command_buffer();
++        let second = q.new_command_buffer();
++        let a = pool.write(&d, first, &[1; 44]).unwrap();
++        let b = pool.write(&d, second, &[2; 44]).unwrap();
++        assert_ne!(a.contents(), b.contents());
++        assert_eq!(pool.0.len(), 2);
++        pool.cancel(first);
++        assert_eq!(pool.0.len(), 1);
++        // Still holding b for the second command. Only it can release the slot.
++        second.commit();
++        second.wait_until_completed();
++        assert_eq!(second.status(), MTLCommandBufferStatus::Completed);
++        let third = q.new_command_buffer();
++        let c = pool.write(&d, third, &[3; 88]).unwrap();
++        assert_eq!(b.contents(), c.contents());
++        // SAFETY: these are shared allocations of at least 44 and 88 bytes,
++        // respectively. Neither is submitted to the GPU at this point.
++        unsafe {
++            assert_eq!(*a.contents().cast::<u8>(), 1);
++            assert_eq!(*c.contents().cast::<u8>().add(87), 3);
++        }
++        pool.cancel(third);
++        assert!(pool.0.is_empty());
++    });
++}
+--- a/graphics/src/apple/effects.rs
++++ b/graphics/src/apple/effects.rs
+@@ -7,6 +7,7 @@
+ #[path = "../gpu/surf.rs"]
+ mod surf;
+ 
++use super::render::Uploads;
+ use crate::period::TimeOfDay;
+ use crate::session::{point, velocity, Sample, Session};
+ use glam::Vec3;
+@@ -21,6 +22,9 @@
+ #[derive(Default)]
+ pub(super) struct Effects {
+     coast: surf::Coast,
++    history: Vec<Instance>,
++    spray_upload: Uploads,
++    trail_upload: Uploads,
+     /// Aircraft wake history followed by coastline anchors.
+     instances: Option<Buffer>,
+     /// Crest instance range (the last sample only feeds interpolation).
+@@ -31,11 +35,17 @@
+ }
+ 
+ impl Effects {
++    pub fn cancel_uploads(&mut self, cmd: &metal::CommandBufferRef) {
++        self.spray_upload.cancel(cmd);
++        self.trail_upload.cancel(cmd);
++    }
++
+     /// `eye` is relative to `s.p`. `enabled` is the settings fx switch.
+     #[allow(clippy::too_many_arguments)]
+     pub fn prepare(
+         &mut self,
+         d: &DeviceRef,
++        cmd: &metal::CommandBufferRef,
+         session: Option<&Session>,
+         s: Sample,
+         eye: Vec3,
+@@ -58,7 +68,9 @@
+             let trails = crate::vapour::segments(session, s);
+             let n = trails.len().min(crate::vapour::CAP);
+             if n > 0 {
+-                self.eddies = super::render::buffer(d, bytemuck::cast_slice(&trails[..n]));
++                self.eddies = self
++                    .trail_upload
++                    .write(d, cmd, bytemuck::cast_slice(&trails[..n]));
+                 if self.eddies.is_some() {
+                     self.trails = n as u32;
+                 }
+@@ -66,7 +78,8 @@
+         }
+ 
+         // Wake history: wave crests and aircraft spray.
+-        let mut history: Vec<Instance> = Vec::with_capacity(WAKE + surf::LIMIT);
++        let history = &mut self.history;
++        history.clear();
+         for f in session.into_iter().flat_map(|v| &v.frames) {
+             if history.len() == WAKE {
+                 break;
+@@ -101,7 +114,9 @@
+         if history.is_empty() {
+             return;
+         }
+-        self.instances = super::render::buffer(d, bytemuck::cast_slice(&history));
++        self.instances = self
++            .spray_upload
++            .write(d, cmd, bytemuck::cast_slice(history));
+         if self.instances.is_none() {
+             return;
+         }
+--- a/graphics/src/apple/trace.rs
++++ b/graphics/src/apple/trace.rs
+@@ -12,10 +12,10 @@
+ //! There is no software intersection fallback: every failure is an `Err`.
+ 
+ use super::ray::Rays;
++use super::render::shared;
+ use crate::world::{Mesh, Vertex};
+-use foreign_types::ForeignType;
+ use glam::Vec3;
+-use metal::{Buffer, DeviceRef, MTLResourceOptions, RenderCommandEncoderRef};
++use metal::{Buffer, DeviceRef, RenderCommandEncoderRef};
+ use objc::runtime::{Object, BOOL, NO};
+ use objc::{msg_send, sel, sel_impl};
+ 
+@@ -55,6 +55,7 @@
+ pub(super) struct TraceBuilder {
+     classes: [Store; CLASSES],
+     terrain: Vec<[f32; 3]>,
++    indices: Vec<u32>,
+     /// Number of building classes still accepted (finest dropped first).
+     open: usize,
+     cap: usize,
+@@ -65,6 +66,7 @@
+         Self {
+             classes: Default::default(),
+             terrain: Vec::new(),
++            indices: Vec::new(),
+             open: CLASSES,
+             cap: device_cap(d),
+         }
+@@ -201,7 +203,7 @@
+             self.mobile_relief(crate::world::lighting::heights());
+             m.cut as usize
+         } else {
+-            self.terrain.reserve(m.indices.len());
++            self.indices.reserve(m.indices.len());
+             0
+         };
+         for tri in m.indices[first..].chunks_exact(3) {
+@@ -216,6 +218,8 @@
+             }
+             if rock(v[0].part) {
+                 self.classes[0].push(p, rock_surface(&v, p));
++            } else if self.cap >= 7_500_000 {
++                self.indices.extend_from_slice(tri);
+             } else {
+                 self.terrain.extend(p.map(|a| a.to_array()));
+             }
+@@ -312,8 +316,8 @@
+ 
+     /// Drops whole detail classes, finest first, until under `cap`.
+     fn fit(&mut self, cap: usize) {
+-        let reserve = if !self.terrain.is_empty() {
+-            self.terrain.len() / 3
++        let reserve = if !self.terrain.is_empty() || !self.indices.is_empty() {
++            (self.terrain.len() + self.indices.len()) / 3
+         } else {
+             if self.cap < 7_500_000 {
+                 2_000_000
+@@ -335,12 +339,13 @@
+         d: &metal::DeviceRef,
+         q: &metal::CommandQueueRef,
+         gate: &super::render::Gate,
++        survey: &metal::BufferRef,
+         proxy: &Mesh,
+         drone: &Mesh,
+     ) -> Result<Trace, String> {
+         super::ray::support(d)?;
+         self.fit(self.cap);
+-        let count = self.terrain.len() / 3;
++        let count = (self.terrain.len() + self.indices.len()) / 3;
+         let total = self.buildings();
+         if count + total > self.cap {
+             return Err(format!(
+@@ -349,48 +354,38 @@
+                 self.cap
+             ));
+         }
+-        // Release the CPU staging vector before allocating the AS scratch.
+-        let positions = super::render::buffer(d, bytemuck::cast_slice(&self.terrain))
+-            .ok_or("relief buffer allocation")?;
+-        drop(self.terrain);
+-        let terrain = Rays::build_buffer(d, q, gate, positions, count)?;
++        let levels = self.classes.each_ref().map(Store::len);
++        if total == 0 {
++            return Err("trace: no static triangles".into());
++        }
++        if total > (1 << 24) {
++            return Err(format!("trace: {total} triangles exceed Metal limits"));
++        }
++        // Build the largest AS before any other structures are resident.
++        // Each input class is consumed in the original primitive order.
++        let points = concatenate(
++            d,
++            total * 3,
++            self.classes
++                .each_mut()
++                .map(|v| std::mem::take(&mut v.points)),
++        )?;
++        let rays = Rays::build_buffer(d, q, gate, points, total)?;
++        let surfaces = concatenate(d, total, self.classes.map(|v| v.surfaces))?;
++        let terrain = if self.cap >= 7_500_000 {
++            Rays::survey(d, q, gate, survey, &self.indices)?
++        } else {
++            let positions = super::render::buffer(d, bytemuck::cast_slice(&self.terrain))
++                .ok_or("relief buffer allocation")?;
++            drop(self.terrain);
++            Rays::build_buffer(d, q, gate, positions, count)?
++        };
+         eprintln!(
+             "A1 RT detail levels {:?} · relief {} · target {}",
+-            self.classes.each_ref().map(Store::len),
++            levels,
+             terrain.triangles(),
+             self.cap
+         );
+-        if total == 0 {
+-            return Err("trace: no static triangles".into());
+-        }
+-        if total > (1 << 24) {
+-            return Err(format!("trace: {total} triangles exceed Metal limits"));
+-        }
+-        let points = shared(d, (total * 36) as u64)?;
+-        let surfaces = shared(d, (total * 16) as u64)?;
+-        let (mut tp, mut ts) = (0usize, 0usize);
+-        let stores = self.classes.iter_mut();
+-        for store in stores {
+-            unsafe {
+-                let src: &[u8] = bytemuck::cast_slice(&store.points);
+-                std::ptr::copy_nonoverlapping(
+-                    src.as_ptr(),
+-                    (points.contents() as *mut u8).add(tp),
+-                    src.len(),
+-                );
+-                tp += src.len();
+-                let src: &[u8] = bytemuck::cast_slice(&store.surfaces);
+-                std::ptr::copy_nonoverlapping(
+-                    src.as_ptr(),
+-                    (surfaces.contents() as *mut u8).add(ts),
+-                    src.len(),
+-                );
+-                ts += src.len();
+-            }
+-            store.clear();
+-        }
+-        debug_assert_eq!((tp, ts), (total * 36, total * 16));
+-        let rays = Rays::build_buffer(d, q, gate, points, total)?;
+         let aircraft = [
+             Vehicle::new(d, q, gate, proxy)?,
+             Vehicle::new(d, q, gate, drone)?,
+@@ -404,15 +399,32 @@
+     }
+ }
+ 
+-fn shared(d: &DeviceRef, bytes: u64) -> Result<Buffer, String> {
+-    unsafe {
+-        let raw: *mut Object = msg_send![d, newBufferWithLength:bytes options:MTLResourceOptions::StorageModeShared.bits()];
+-        if raw.is_null() {
+-            Err(format!("trace: allocation of {bytes} bytes failed"))
+-        } else {
+-            Ok(Buffer::from_ptr(raw.cast()))
+-        }
+-    }
++fn concatenate<T: bytemuck::Pod>(
++    d: &DeviceRef,
++    count: usize,
++    chunks: [Vec<T>; CLASSES],
++) -> Result<Buffer, String> {
++    let bytes = count
++        .checked_mul(std::mem::size_of::<T>())
++        .ok_or("ray: allocation overflow")?;
++    let out = shared(d, bytes as u64)?;
++    let mut offset = 0;
++    for chunk in chunks {
++        let src: &[u8] = bytemuck::cast_slice(&chunk);
++        assert!(src.len() <= bytes - offset);
++        // SAFETY: the new Shared allocation has no GPU users. The checked
++        // range belongs to this chunk only, and the sources are distinct.
++        unsafe {
++            std::ptr::copy_nonoverlapping(
++                src.as_ptr(),
++                out.contents().cast::<u8>().add(offset),
++                src.len(),
++            );
++        }
++        offset += src.len();
++    }
++    assert_eq!(offset, bytes);
++    Ok(out)
+ }
+ 
+ /// Triangle budget from the device's recommended working set (about a fifth
+--- a/graphics/src/apple/geometry.rs
++++ b/graphics/src/apple/geometry.rs
+@@ -32,7 +32,9 @@
+     vw: [i16; 2],
+     info: f32,
+ }
+-const _: () = assert!(std::mem::size_of::<SurveyVertex>() == 28 && STRIDE == 44);
++pub(super) const SURVEY_STRIDE: u64 = std::mem::size_of::<SurveyVertex>() as u64;
++const _: () =
++    assert!(SURVEY_STRIDE == 28 && std::mem::offset_of!(SurveyVertex, xyz) == 0 && STRIDE == 44);
+ impl SurveyVertex {
+     fn quantize(v: &Vertex) -> Self {
+         let [nx, ny, nz] = if v.n == [0.6, -0.8, 0.] {
+@@ -64,6 +66,74 @@
+         .ok_or_else(|| format!("Metal geometry allocation failed ({} bytes)", bytes.len()))
+ }
+ 
++// Write the final representation directly into a fresh shared Metal
++// allocation. The GPU cannot observe it until upload has returned.
++fn pack<S, T: Pod>(
++    d: &DeviceRef,
++    input: &[S],
++    convert: impl Fn(&S) -> T,
++) -> Result<Buffer, String> {
++    let bytes = input
++        .len()
++        .checked_mul(std::mem::size_of::<T>())
++        .filter(|&n| n <= isize::MAX as usize)
++        .ok_or("survey size overflow")?;
++    if bytes == 0 {
++        return store(d, &[0_u32]);
++    }
++    let dst = super::render::shared(d, bytes as u64)?;
++    let ptr = dst.contents().cast::<T>();
++    if ptr.is_null() {
++        return Err("unmapped Metal buffer".into());
++    }
++    // SAFETY: one private-to-the-CPU writer, exactly input.len() elements.
++    // write_unaligned does not read uninitialized memory or assume alignment.
++    for (i, v) in input.iter().enumerate() {
++        unsafe {
++            ptr.add(i).write_unaligned(convert(v));
++        }
++    }
++    Ok(dst)
++}
++
++// Standalone Kovik faces all have part=3.5 and an integer material.
++// Use the former class byte for that material. Keep every other bit and
++// index in place; no vertex merging, welding or triangle reordering.
++#[repr(C)]
++#[derive(Clone, Copy, Pod, Zeroable)]
++struct FacadeVertex {
++    xyz: [f32; 3],
++    normal_material: [i8; 4],
++    u: f32,
++    vw: [i16; 2],
++}
++pub(super) const FACADE_STRIDE: u64 = std::mem::size_of::<FacadeVertex>() as u64;
++const _: () = assert!(FACADE_STRIDE == 24);
++impl FacadeVertex {
++    fn eligible(v: &Vertex) -> bool {
++        let k = v.paint[3];
++        v.part == 3.5 && (k as i8 as f32).to_bits() == k.to_bits()
++    }
++    fn encode(v: &Vertex) -> Self {
++        let mut packed = SurveyVertex::quantize(v);
++        packed.normal_class[3] = packed.info as i8;
++        Self {
++            xyz: packed.xyz,
++            normal_material: packed.normal_class,
++            u: packed.u,
++            vw: packed.vw,
++        }
++    }
++}
++
++fn static_dry(v: &Vertex) -> bool {
++    v.p[1] > 1.0
++        && matches!(
++            v.part,
++            0. | 1. | 3. | 3.5 | 7. | 8. | 9. | 85. | 86. | 89. | 90.
++        )
++}
++
+ pub(super) struct Geometry {
+     pub v: Buffer,
+     i: Buffer,
+@@ -76,25 +146,51 @@
+     pub casters: Range<u32>,
+     pub tiles: Vec<Tile>,
+     pub scenery: Vec<Tile>,
++    pub above_water: HashSet<u32>,
++    pub facade: bool,
+ }
+ impl Geometry {
+-    /// Meshes with survey tiles or scenery use the 28 B `SurveyVertex`.
+-    /// Aircraft, city pages and streamed tiles keep the 44 B `Vertex`.
+     pub fn upload(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
++        Self::page(d, m, false)
++    }
++    pub fn district(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
++        let compact = !m.scenery.is_empty()
++            && m.tiles.is_empty()
++            && m.vertices.iter().all(FacadeVertex::eligible);
++        Self::page(d, m, compact)
++    }
++    fn page(d: &DeviceRef, m: Mesh, facade: bool) -> Result<Self, String> {
+         let count = m.vertices.len();
+-        let v = if !m.tiles.is_empty() || !m.scenery.is_empty() {
+-            let packed: Vec<_> = m
+-                .vertices
+-                .into_iter()
+-                .map(|v| SurveyVertex::quantize(&v))
+-                .collect();
+-            store(d, &packed)?
++        // Evaluate before packing. The 1 m guard keeps the no-discard path
++        // well away from roundoff in camera-relative interpolation. Moving
++        // props, enlarged lamps and RT-only exclusions stay on the original
++        // path. Both coarse ground and architecture keep the exact same LOD.
++        let above_water = m
++            .tiles
++            .iter()
++            .chain(&m.scenery)
++            .filter(|t| {
++                // The mixed scenery pages contain coplanar, distance-limited
++                // facade details. Changing discard/early depth on those runs
++                // changes reflected pixels in moving views. Leave them intact.
++                (facade || !m.tiles.is_empty() || !t.reach.is_finite())
++                    && !t.far.is_empty()
++                    && m.indices[t.far.start as usize..t.far.end as usize]
++                        .iter()
++                        .all(|&i| static_dry(&m.vertices[i as usize]))
++            })
++            .map(|t| t.far.start)
++            .collect();
++        let v = if facade {
++            pack(d, &m.vertices, FacadeVertex::encode)?
++        } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
++            pack(d, &m.vertices, SurveyVertex::quantize)?
+         } else {
+             store(d, &m.vertices)?
+         };
++        drop(m.vertices);
+         let (i, index_type) = if count <= 65536 {
+-            let indices: Vec<u16> = m.indices.iter().map(|&i| i as u16).collect();
+-            (store(d, &indices)?, MTLIndexType::UInt16)
++            (pack(d, &m.indices, |&i| i as u16)?, MTLIndexType::UInt16)
+         } else {
+             (store(d, &m.indices)?, MTLIndexType::UInt32)
+         };
+@@ -109,6 +205,8 @@
+             casters: m.casters,
+             tiles: m.tiles,
+             scenery: m.scenery,
++            above_water,
++            facade,
+         })
+     }
+     pub fn draw(&self, enc: &RenderCommandEncoderRef, ix: Range<u32>) {
+@@ -370,6 +468,56 @@
+             for i in 0..2 {
+                 assert!((f32::from(p.vw[i]) / 1024. - v.paint[i + 1]).abs() <= 0.00049);
+             }
++        }
++    }
++
++    #[test]
++    fn compact_facades_keep_every_input_bit_the_shader_consumes() {
++        let mut v = Vertex {
++            p: [24_339.074, 99.29, -17_820.],
++            n: [0.143, -0.81, 0.560],
++            paint: [7545.564, -4.391, 19.6, 0.],
++            part: 3.5,
++        };
++        for k in i8::MIN..=i8::MAX {
++            v.paint[3] = f32::from(k);
++            assert!(FacadeVertex::eligible(&v));
++            let old = SurveyVertex::quantize(&v);
++            let f = FacadeVertex::encode(&v);
++            assert_eq!(old.xyz, f.xyz);
++            assert_eq!(old.normal_class[3], 127);
++            assert_eq!(&old.normal_class[..3], &f.normal_material[..3]);
++            assert_eq!(
++                (old.u, old.vw, old.info),
++                (f.u, f.vw, f32::from(f.normal_material[3]))
++            );
++        }
++        for k in [-129., -0., 0.5, 128., f32::NAN] {
++            v.paint[3] = k;
++            assert!(!FacadeVertex::eligible(&v));
++        }
++        v.paint[3] = 0.;
++        v.part = 3.;
++        assert!(!FacadeVertex::eligible(&v));
++    }
++
++    #[test]
++    fn mirror_fast_path_excludes_moving_and_waterline_vertices() {
++        let mut v = Vertex {
++            p: [0., 1.01, 0.],
++            n: [0.; 3],
++            paint: [0.; 4],
++            part: 3.5,
++        };
++        assert!(static_dry(&v));
++        for part in [4., 6., 10., 57., 70., 83., 87., 88., 91., 101.] {
++            v.part = part;
++            assert!(!static_dry(&v));
++        }
++        v.part = 0.;
++        for y in [-1., 0., 1., f32::NAN] {
++            v.p[1] = y;
++            assert!(!static_dry(&v));
+         }
+     }
+ 
+--- a/graphics/src/apple/pipeline.rs
++++ b/graphics/src/apple/pipeline.rs
+@@ -34,6 +34,12 @@
+             44,
+             &[(Float3, 0), (Float3, 12), (Float4, 24), (Float, 40)],
+         ),
++        "facade_vs" | "facade_depth_vs" => stream(
++            0,
++            false,
++            super::geometry::FACADE_STRIDE,
++            &[(Float3, 0), (Char4, 12), (Float, 16), (Short2, 20)],
++        ),
+         "settlement_vs" | "ridge_vs" | "district_vs" => stream(
+             0,
+             false,
+@@ -120,6 +126,9 @@
+     pub district: Pipe,
+     pub land: Pipe,
+     pub town: Pipe,
++    pub facade: Pipe,
++    pub facade_depth: Pipe,
++    pub facade_mirror: Pipe,
+     pub ridge: Pipe,
+     pub sea: Pipe,
+     pub grove: Pipe,
+@@ -162,6 +171,9 @@
+             solar: rt.then(|| pipe("sky_vs", "solar_depth")).transpose()?,
+             district: pipe("district_vs", "")?,
+             land: pipe("land_vs", "land_fs")?,
++            facade: pipe("facade_vs", "land_fs")?,
++            facade_depth: pipe("facade_depth_vs", "")?,
++            facade_mirror: pipe("facade_vs", "mirror_land_fs")?,
+             town: pipe("settlement_vs", "land_fs")?,
+             ridge: pipe("ridge_vs", "ridge_fs")?,
+             sea: pipe("sea_vs", "sea_fs")?,
+@@ -199,7 +211,8 @@
+ fn native_programs_never_trace_in_software() {
+     let hardware = include_str!(concat!(env!("OUT_DIR"), "/hardware.metal"));
+     let raster = include_str!(concat!(env!("OUT_DIR"), "/apple.metal"));
+-    assert_eq!(hardware.matches("tracer.intersect(").count(), 3);
++    assert_eq!(hardware.matches("tracer.intersect(").count(), 5);
++    assert_eq!(hardware.matches("accept_any_intersection(true)").count(), 2);
+     for name in ["nativeScene", "nativeRelief", "nativeVehicle"] {
+         assert!(hardware.contains(&format!("primitive_acceleration_structure {name}")));
+         assert!(!raster.contains(name));
+--- a/graphics/native_shaders.rs
++++ b/graphics/native_shaders.rs
+@@ -37,6 +37,8 @@
+  @group(0) @binding(12) var<uniform> nativeRelief:vec4f;
+  @group(0) @binding(13) var<uniform> nativeVehicle:vec4f;
+  @group(0) @binding(14) var<storage,read> vehicleColors:array<vec4f>;
++ fn reliefAny(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return nativeRelief.xy;}
++ fn nativeAny(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return nativeScene.xy;}
+  fn reliefHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return nativeRelief.xy;}
+  fn airHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return nativeVehicle.xy;}
+  fn vehiclePaint(index:f32)->vec4f{return vehicleColors[u32(index)];}
+@@ -49,6 +51,8 @@
+         source.push_str(r#"
+  fn nativeHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
+  fn material(index:f32)->vec4f{return vec4f(0.);}
++ fn reliefAny(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
++ fn nativeAny(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
+  fn reliefHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
+  fn airHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
+  fn vehiclePaint(index:f32)->vec4f{return vec4f(0.);}
+@@ -90,6 +94,23 @@
+     ] {
+         source.push_str(&shader(name));
+     }
++    // Kovik pages have a fixed part code and an exact signed-byte material.
++    // Decode into the same survey input as other settlements.
++    source.push_str(
++        r#"
++struct Facade {
++ @location(0) p:vec3f, @location(1) normal_material:vec4i,
++ @location(2) u:f32, @location(3) vw:vec2i,
++}
++@vertex fn facade_vs(a:Facade)->Surface{
++ let packed=Survey(a.p,vec4i(a.normal_material.xyz,127),a.u,a.vw,f32(a.normal_material.w));
++ return place(unpack_survey(packed));
++}
++@vertex fn facade_depth_vs(a:Facade)->@builtin(position) vec4f{
++ return g.district*vec4f(a.p-g.origin.xyz,1.);
++}
++"#,
++    );
+     // All three fixed sun positions are available to water vertices.
+     let water = section(&source, "fn water_shadow(", "// Short crests").to_owned();
+     source = source.replace(
+@@ -216,9 +237,13 @@
+             ("nativeScene", "nativeHit"),
+             ("nativeRelief", "reliefHit"),
+             ("nativeVehicle", "airHit"),
++            ("nativeScene", "nativeAny"),
++            ("nativeRelief", "reliefAny"),
+         ] {
+             let ty = format!("constant metal::float4& {symbol}");
+-            assert!(out.contains(&ty), "native argument {symbol} was removed");
++            if !query.ends_with("Any") {
++                assert!(out.contains(&ty), "native argument {symbol} was removed");
++            }
+             out = out.replace(
+                 &ty,
+                 &format!("metal::raytracing::primitive_acceleration_structure {symbol}"),
+@@ -240,6 +265,12 @@
+             assert_eq!(args.len(), 5);
+             assert_eq!(args[4], symbol);
+             let mut implementation = include_str!("src/apple/intersection.metal").to_string();
++            if query.ends_with("Any") {
++                implementation = implementation.replace(
++                    "auto hit = tracer.intersect",
++                    "tracer.accept_any_intersection(true);\n    auto hit = tracer.intersect",
++                );
++            }
+             for (key, value) in [
+                 "rayStart",
+                 "rayVector",
+--- a/platform/Apple/build-native.sh
++++ b/platform/Apple/build-native.sh
+@@ -43,7 +43,7 @@
+ contents,platform,work=sys.argv[1:]
+ version=re.search(r'^version = "(.*)"',open('graphics/Cargo.toml').read(),re.M)[1]
+ p=dict(CFBundleExecutable="SkyArcApple",CFBundleIdentifier="org.skyarc.flightlab.apple",CFBundlePackageType="APPL",
+- CFBundleDisplayName="SkyArc Apple",CFBundleName="SkyArc Apple",CFBundleVersion="163",CFBundleShortVersionString=version,CFBundleInfoDictionaryVersion="6.0", CFBundleSupportedPlatforms=[platform])
++ CFBundleDisplayName="SkyArc Apple",CFBundleName="SkyArc Apple",CFBundleVersion="164",CFBundleShortVersionString=version,CFBundleInfoDictionaryVersion="6.0", CFBundleSupportedPlatforms=[platform])
+ if platform=="MacOSX":
+  p.update(NSHighResolutionCapable=True,NSPrincipalClass="NSApplication",LSMinimumSystemVersion="13.0",CFBundleIconFile="SkyArc.icns")
+ else:

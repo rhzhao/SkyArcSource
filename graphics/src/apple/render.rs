@@ -93,6 +93,51 @@ pub(super) fn allocate_texture(d: &DeviceRef, td: &TextureDescriptorRef) -> Opti
     }
 }
 
+/// One stream writes once per encoded frame. A slot belongs to the exact
+/// command reading it. Keep at most three buffers, including during resize.
+#[derive(Default)]
+pub(super) struct Uploads(Vec<(Buffer, CommandBuffer)>);
+impl Uploads {
+    pub fn write(&mut self, d: &DeviceRef, cmd: &CommandBufferRef, bytes: &[u8]) -> Option<Buffer> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let idle = self.0.iter().position(|(_, user)| {
+            matches!(
+                user.status(),
+                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+            )
+        });
+        let size = bytes.len() as u64;
+        if let Some(i) = idle {
+            let (dst, user) = &mut self.0[i];
+            if dst.length() < size {
+                *dst = shared(d, size.next_multiple_of(4096)).ok()?;
+            }
+            // SAFETY: the sole previous reader retired, and the new buffer
+            // owns at least bytes.len() bytes. The CPU source is separate.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.contents().cast(), bytes.len());
+            }
+            *user = cmd.to_owned();
+            Some(dst.clone())
+        } else if self.0.len() < IN_FLIGHT {
+            let dst = shared(d, size.next_multiple_of(4096)).ok()?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.contents().cast(), bytes.len());
+            }
+            self.0.push((dst.clone(), cmd.to_owned()));
+            Some(dst)
+        } else {
+            // A nonstandard caller with more frames in flight remains safe.
+            buffer(d, bytes)
+        }
+    }
+    pub fn cancel(&mut self, cmd: &CommandBufferRef) {
+        self.0.retain(|(_, user)| !std::ptr::eq(&**user, cmd));
+    }
+}
+
 pub(super) struct View {
     pub vp: Mat4,
     pub eye: Vec3,
@@ -128,7 +173,8 @@ pub(super) fn texture(
 }
 /// Most HUD textures alive at once: one per in-flight frame plus the one
 /// being written. Bounded so a fast-changing HUD cannot grow memory.
-const HUD_SLOTS: usize = 4;
+const IN_FLIGHT: usize = 3;
+const HUD_SLOTS: usize = IN_FLIGHT + 1;
 #[derive(Debug, PartialEq, Eq)]
 enum HudPick {
     /// Overwrite this idle slot in place (same size).
@@ -426,7 +472,7 @@ impl Renderer {
         session: Option<&Session>,
         verify: bool,
     ) -> bool {
-        if self.submitted.len() >= 3 {
+        if self.submitted.len() >= IN_FLIGHT {
             return false;
         }
         let max = if v.quality == 2 {
@@ -491,6 +537,7 @@ impl Renderer {
         // acquisition fails, the encoded shadow update was never submitted.
         let Some(drawable) = self.layer.next_drawable() else {
             if let Some(scene) = &mut self.scene {
+                scene.cancel_uploads(cmd);
                 scene.invalidate_shadows();
             }
             return false;
@@ -587,4 +634,37 @@ fn hud_pool_reuses_idle_and_never_writes_busy_slots() {
     // An idle current slot is reallocated only as a last resort.
     let full = [(a, true), (b, false), (b, false), (b, false)];
     assert_eq!(hud_pick(&full, 0, [1, 1]), Replace(0));
+}
+
+#[test]
+#[ignore = "uses an actual Metal queue"]
+fn streaming_uploads_wait_for_the_actual_reader() {
+    objc::rc::autoreleasepool(|| {
+        let d = Device::system_default().unwrap();
+        let q = d.new_command_queue();
+        let mut pool = Uploads::default();
+        let first = q.new_command_buffer();
+        let second = q.new_command_buffer();
+        let a = pool.write(&d, first, &[1; 44]).unwrap();
+        let b = pool.write(&d, second, &[2; 44]).unwrap();
+        assert_ne!(a.contents(), b.contents());
+        assert_eq!(pool.0.len(), 2);
+        pool.cancel(first);
+        assert_eq!(pool.0.len(), 1);
+        // Still holding b for the second command. Only it can release the slot.
+        second.commit();
+        second.wait_until_completed();
+        assert_eq!(second.status(), MTLCommandBufferStatus::Completed);
+        let third = q.new_command_buffer();
+        let c = pool.write(&d, third, &[3; 88]).unwrap();
+        assert_eq!(b.contents(), c.contents());
+        // SAFETY: these are shared allocations of at least 44 and 88 bytes,
+        // respectively. Neither is submitted to the GPU at this point.
+        unsafe {
+            assert_eq!(*a.contents().cast::<u8>(), 1);
+            assert_eq!(*c.contents().cast::<u8>().add(87), 3);
+        }
+        pool.cancel(third);
+        assert!(pool.0.is_empty());
+    });
 }

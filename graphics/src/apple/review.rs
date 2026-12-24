@@ -283,3 +283,171 @@ fn record(n: u8, idx: usize, cpu_ms: f64) {
         }
     });
 }
+
+/// Optional readback run. Encode the copy before the next frame can touch the
+/// target, then read its own staging texture only once the command retires.
+/// Do not pool results from this diagnostic with the timing-only run.
+struct SampledFrame {
+    texture: Texture,
+    path: std::path::PathBuf,
+}
+
+impl SampledFrame {
+    fn take(
+        d: &DeviceRef,
+        cmd: &CommandBufferRef,
+        targets: &Targets,
+        folder: &Path,
+        id: u32,
+        frame: u32,
+    ) -> Self {
+        let [w, h] = targets.size.map(u64::from);
+        let td = TextureDescriptor::new();
+        td.set_width(w);
+        td.set_height(h);
+        td.set_pixel_format(COLOR);
+        td.set_storage_mode(MTLStorageMode::Shared);
+        td.set_usage(MTLTextureUsage::ShaderRead);
+        let texture = d.new_texture(&td);
+        let blit = cmd.new_blit_command_encoder();
+        let o = MTLOrigin { x: 0, y: 0, z: 0 };
+        blit.copy_from_texture(
+            &targets.color,
+            0,
+            0,
+            o,
+            MTLSize {
+                width: w,
+                height: h,
+                depth: 1,
+            },
+            &texture,
+            0,
+            0,
+            o,
+        );
+        blit.end_encoding();
+        Self {
+            texture,
+            path: folder.join(format!("{id:02}-{frame:04}.bgra")),
+        }
+    }
+
+    fn save(self) {
+        let (w, h) = (self.texture.width(), self.texture.height());
+        let mut data = vec![0u8; (w * h * 4) as usize];
+        self.texture.get_bytes(
+            data.as_mut_ptr().cast(),
+            w * 4,
+            MTLRegion::new_2d(0, 0, w, h),
+            0,
+        );
+        std::fs::write(self.path, data).unwrap();
+    }
+}
+
+// Same renderers and motion trace as a normal flight. Keep three frames in
+// flight, so the statistic below is completion spacing, not input latency.
+// No timer queries or readbacks between encode and commit.
+#[test]
+#[ignore = "Mac Metal moving-camera throughput"]
+fn moving_camera() {
+    use std::{collections::VecDeque, io::Write, time::Duration};
+    let dst = std::env::var("SKYARC_MOTION_CSV").unwrap();
+    let readback = std::env::var_os("SKYARC_MOTION_READBACK").map(std::path::PathBuf::from);
+    if let Some(folder) = &readback {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let frames: u32 = std::env::var("SKYARC_MOTION_FRAMES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(360);
+    let mut file = std::io::BufWriter::new(std::fs::File::create(dst).unwrap());
+    writeln!(
+        file,
+        "case,frame,gpu_start_s,gpu_end_s,cpu_encode_ms,allocated_bytes,x,y,z"
+    )
+    .unwrap();
+    objc::rc::autoreleasepool(|| {
+        let d = Device::system_default().unwrap();
+        let q = d.new_command_queue();
+        let mut scene = Scene::build(&d, &q, Default::default()).unwrap();
+        assert!(scene.supports_rt());
+        let t = Targets::new(&d, [1536, 960]).unwrap();
+        for id in [3, 33, 34] {
+            let mut flight = Session::new(0, true);
+            let mut v = View {
+                eye: Vec3::ZERO,
+                vp: Mat4::IDENTITY,
+                pose: flight.sample(),
+                camera: if id == 34 { 7 } else { 0 },
+                period: 0,
+                quality: 1,
+                preview: false,
+                map: id == 3,
+                rays: true,
+            };
+            type Submitted = (CommandBuffer, u32, f64, Vec3, Option<SampledFrame>);
+            let mut live = VecDeque::new();
+            let mut retire = |(cmd, i, cpu, pos, sample): Submitted| {
+                cmd.wait_until_completed();
+                assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+                if let Some(sample) = sample {
+                    sample.save();
+                }
+                let cb = &*cmd;
+                let (a, b): (f64, f64) =
+                    unsafe { (msg_send![cb, GPUStartTime], msg_send![cb, GPUEndTime]) };
+                writeln!(
+                    file,
+                    "{id:02},{i},{a:.9},{b:.9},{cpu:.5},{},{:.4},{:.4},{:.4}",
+                    d.current_allocated_size(),
+                    pos.x,
+                    pos.y,
+                    pos.z
+                )
+                .unwrap();
+            };
+            for n in 0..=frames {
+                if live.len() >= 3 {
+                    retire(live.pop_front().unwrap());
+                }
+                objc::rc::autoreleasepool(|| {
+                    if v.map {
+                        // Full-quality orbit around the east bank. Deliberately
+                        // stress the final image path, not interactive preview.
+                        let theta = n as f32 * std::f32::consts::TAU / 240.;
+                        v.pose = Sample::map(Vec3::new(2830., 151., -2930.), 1.);
+                        let dir = Quat::from_rotation_y(-(10. + 24. * theta.sin()).to_radians())
+                            * Quat::from_rotation_x(-18f32.to_radians());
+                        v.vp = Mat4::perspective_infinite_reverse_rh(60f32.to_radians(), 1.6, 0.15)
+                            * Mat4::from_quat(dir.conjugate());
+                    } else {
+                        if n > 0 {
+                            flight.update(Duration::from_secs_f64(1. / 60.), Default::default());
+                        }
+                        v.pose = flight.sample();
+                        (v.eye, v.vp) =
+                            super::camera::flight(&v.pose, v.camera, glam::Vec2::ZERO, 1.6);
+                    }
+                    let now = Instant::now();
+                    let cmd = q.new_command_buffer();
+                    scene.encode(&d, cmd, &t, &v, (!v.map).then_some(&flight), n == 0);
+                    let cpu = now.elapsed().as_secs_f64() * 1000.;
+                    let sample = readback
+                        .as_deref()
+                        .filter(|_| n > 0 && n % 30 == 0)
+                        .map(|folder| SampledFrame::take(&d, cmd, &t, folder, id, n));
+                    cmd.commit();
+                    live.push_back((cmd.to_owned(), n, cpu, v.pose.p, sample));
+                });
+                if n == 0 {
+                    retire(live.pop_front().unwrap());
+                }
+            }
+            for sample in live {
+                retire(sample);
+            }
+        }
+    });
+}

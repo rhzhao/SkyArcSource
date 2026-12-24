@@ -45,6 +45,8 @@ pub(super) struct Scene {
     deck: Geometry,
     drone: Geometry,
     cars: Vec<Cars>,
+    car_upload: super::render::Uploads,
+    poses: Vec<[f32; 11]>,
     effects: Effects,
     water: Vec<world::water::Patch>,
     grid: Buffer,
@@ -208,7 +210,7 @@ impl Scene {
             if let Some(b) = builder.as_mut() {
                 b.add(&m, false)
             }
-            pages.push(Geometry::upload(d, m));
+            pages.push(Geometry::district(d, m));
         });
         let mut pages = pages.into_iter().collect::<Result<Vec<_>, _>>()?;
         if let Some(b) = builder.as_mut() {
@@ -329,6 +331,8 @@ impl Scene {
             deck: Geometry::upload(d, world::decode(include_bytes!("../../assets/cabin.mesh")))?,
             drone: Geometry::upload(d, drone)?,
             cars,
+            car_upload: Default::default(),
+            poses: Vec::new(),
             effects: Default::default(),
             water,
             grid,
@@ -341,6 +345,10 @@ impl Scene {
             district: texture(d, [2048; 2], DEPTH, false).ok_or("district depth")?,
             cell: None,
         })
+    }
+    pub fn cancel_uploads(&mut self, cmd: &CommandBufferRef) {
+        self.car_upload.cancel(cmd);
+        self.effects.cancel_uploads(cmd);
     }
     pub fn invalidate_shadows(&mut self) {
         self.cell = None;
@@ -386,8 +394,12 @@ impl Scene {
         e.set_fragment_bytes(20, 12, sizes.as_ptr().cast());
         e.set_vertex_bytes(20, 12, sizes.as_ptr().cast());
     }
+    #[allow(clippy::too_many_arguments)]
     fn traffic(
-        &self,
+        cars: &[Cars],
+        poses: &mut Vec<[f32; 11]>,
+        upload: &mut super::render::Uploads,
+        cmd: &CommandBufferRef,
         d: &DeviceRef,
         e: &Encoder,
         pipes: &Programs,
@@ -395,11 +407,12 @@ impl Scene {
         time: f32,
         clip: &[Vec4; 4],
         cut: f32,
-    ) -> Option<Buffer> {
+    ) -> Option<(Buffer, u64)> {
         let f = crate::traffic::for_map(true);
-        let mut poses = Vec::with_capacity(f.count);
+        poses.clear();
+        poses.reserve(f.count);
         let mut groups = vec![];
-        for (model, geo) in f.models.iter().zip(&self.cars) {
+        for (model, geo) in f.models.iter().zip(cars) {
             let start = poses.len();
             for car in &model.cars {
                 let (pos, q) = f.pose(car, time);
@@ -416,7 +429,7 @@ impl Scene {
                 groups.push((geo, start, poses.len() - start));
             }
         }
-        let batch = buffer(d, bytemuck::cast_slice(&poses))?;
+        let batch = upload.write(d, cmd, bytemuck::cast_slice(poses))?;
         e.set_render_pipeline_state(&pipes.traffic);
         for (g, start, n) in groups {
             e.set_vertex_buffer(0, Some(&g.v), 0);
@@ -430,7 +443,7 @@ impl Scene {
                 n as u64,
             );
         }
-        Some(batch)
+        Some((batch, poses.len() as u64))
     }
     pub fn encode(
         &mut self,
@@ -459,7 +472,7 @@ impl Scene {
         let quad = session.is_some_and(Session::is_quad);
         let cabin = !quad && !map && v.camera == 7;
         self.effects
-            .prepare(d, session, s, eye, time, cabin, !v.preview);
+            .prepare(d, cmd, session, s, eye, time, cabin, !v.preview);
         let hardware = self
             .rt
             .as_ref()
@@ -523,9 +536,14 @@ impl Scene {
             let e = pass(cmd, "District depth", None, Some(&self.district));
             e.set_depth_stencil_state(&self.shade);
             send(e, &u);
-            e.set_render_pipeline_state(&pipes.district);
+
             let sides = planes(Mat4::from_cols_array(&u.district));
             for m in &self.city {
+                e.set_render_pipeline_state(if m.facade {
+                    &pipes.facade_depth
+                } else {
+                    &pipes.district
+                });
                 subset(m, e, &m.scenery, |t| {
                     m.casters.contains(&t.far.start) && visible(&sides, t)
                 });
@@ -572,7 +590,12 @@ impl Scene {
             }
 
             for m in &self.city {
-                reflected_runs(m, e, &m.scenery, &pipes.town, &pipes.mirror_land, |t| {
+                let (opaque, clipped) = if m.facade {
+                    (&pipes.facade, &pipes.facade_mirror)
+                } else {
+                    (&pipes.town, &pipes.mirror_land)
+                };
+                reflected_runs(m, e, &m.scenery, opaque, clipped, |t| {
                     visible(&sides, t) && range(t, 0.18)
                 });
             }
@@ -623,19 +646,32 @@ impl Scene {
                 self.outfit.draw(e, 0..self.outfit.len);
             }
         }
-        e.set_render_pipeline_state(&pipes.town);
+
         let detail = if v.preview {
             (0.42 * v.vp.row(1).truncate().length() / 1.73205).clamp(0.42, 1.)
         } else {
             1.
         };
         for m in &self.city {
+            e.set_render_pipeline_state(if m.facade { &pipes.facade } else { &pipes.town });
             subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
         }
         let traffic = if map {
             None
         } else {
-            self.traffic(d, e, pipes, absolute, s.time, &clip, cutoff)
+            Self::traffic(
+                &self.cars,
+                &mut self.poses,
+                &mut self.car_upload,
+                cmd,
+                d,
+                e,
+                pipes,
+                absolute,
+                s.time,
+                &clip,
+                cutoff,
+            )
         };
         e.set_render_pipeline_state(&pipes.ridge);
         subset(&self.land, e, &self.land.scenery, |t| visible(&clip, t));
@@ -672,11 +708,11 @@ impl Scene {
                 );
             },
         );
-        if let Some(batch) = traffic.filter(|_| night) {
+        if let Some((batch, n)) = traffic.filter(|_| night) {
             e.set_render_pipeline_state(&pipes.headlights);
             e.set_depth_stencil_state(&self.alpha);
             e.set_vertex_buffer(0, Some(&batch), 0);
-            e.draw_primitives_instanced(TRI, 0, 30, batch.length() / 44);
+            e.draw_primitives_instanced(TRI, 0, 30, n);
             e.set_depth_stencil_state(&self.opaque);
         }
         e.set_render_pipeline_state(&pipes.grove);
