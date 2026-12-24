@@ -537,10 +537,14 @@ impl Renderer {
                 &s.targets,
                 &v,
                 session,
-                trial.as_ref().is_some_and(|t| t.photos || t.diagnostic),
+                trial.as_ref().is_some_and(|t| t.settle()),
             );
             if let Some(t) = trial.as_mut() {
                 t.enc = before.elapsed().as_secs_f64() * 1e3;
+                let (n, bytes) = scene.uploaded();
+                t.nora_stats.0 += n;
+                t.nora_stats.1 += bytes;
+                t.nora_stats.2 = scene.planar_encoded;
             }
         } else {
             let pass = RenderPassDescriptor::new();
@@ -603,6 +607,7 @@ impl Renderer {
         }
         if let Some(t) = trial.filter(|t| t.photos) {
             if let Err(e) = t.save_photo(cmd) {
+                t.interrupt();
                 eprintln!("Duo photo error {e}");
             }
         }

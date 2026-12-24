@@ -181,6 +181,16 @@ impl Flight {
         self.state = s;
         Ok(())
     }
+    /// Arc 49 engine (+12 % net thrust) for this flight only; no global state.
+    /// Default false in every build. Effective only with the `arc49` feature
+    /// in LocalFlow Sim/Arcade; Legacy and Reference160 stay Arc 07. Call it
+    /// right after `new`, before the first tick, when starting an Arc 49 session.
+    pub fn set_arc49(&mut self, enabled: bool) {
+        self.plane.set_arc49(enabled);
+    }
+    pub fn arc49(&self) -> bool {
+        self.plane.arc49()
+    }
     pub fn set_profile(&mut self, mode: Profile) {
         if self.mode != mode {
             self.mode = mode;

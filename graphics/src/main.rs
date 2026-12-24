@@ -3,7 +3,7 @@ use sky_arc::{capture, gpu, hud, session};
 mod window_test;
 use gpu::{Gpu, Renderer, Settings};
 use session::Session;
-use sky_sim::{Event, PilotInput};
+use sky_sim::{Event, PilotInput, Profile};
 use std::{collections::HashSet, sync::Arc, time::Instant};
 use winit::{
     application::ApplicationHandler,
@@ -52,6 +52,8 @@ struct Display {
 struct Game {
     d: Option<Display>,
     s: Session,
+    // The quad always flies live. Restore the jet lesson/replay when cycling back.
+    previous_jet: Option<(bool, Profile)>,
     opt: Settings,
     keys: HashSet<Key>,
     hud: bool,
@@ -83,15 +85,19 @@ impl Game {
         let drone = flags("--drone") && soak.is_none();
         let mut s = if drone {
             Session::quadcopter(index)
-        } else if index == 2 {
-            Session::with_profile(index, live, sky_sim::Profile::Arcade)
         } else {
-            Session::new(index, live)
+            let mode = if live || index == 2 {
+                Profile::Arcade
+            } else {
+                Profile::Legacy
+            };
+            Session::for_jet(index, live, mode, flags("--arc49"))
         };
         s.stop_at_end = soak.is_some();
         Self {
             d: None,
             s,
+            previous_jet: None,
             opt: Settings {
                 time_of_day: if flags("--night") {
                     gpu::TimeOfDay::Night
@@ -154,16 +160,48 @@ impl Game {
             ..Default::default()
         }
     }
+    fn reload(&mut self, next: Session) {
+        self.s.reload(next);
+        self.keys.clear();
+        self.drag = false;
+        // A new vehicle can have a different spawn even at the same preset.
+        // Prime that view before advancing the new simulation.
+        if let Some(d) = self.d.as_mut() {
+            d.destination = None;
+        }
+    }
+    fn replay(&mut self, demo: usize, mode: Profile) {
+        self.reload(Session::for_jet(demo, false, mode, self.s.is_arc49()));
+    }
+    fn next_vehicle(&mut self) {
+        let demo = self.s.demo;
+        let paused = self.s.paused && !self.s.finished();
+        let next = if self.s.is_quad() {
+            let (live, mode) = self.previous_jet.take().unwrap_or((true, Profile::Arcade));
+            Session::for_jet(demo, live, mode, false)
+        } else if cfg!(any()) && !self.s.is_arc49() {
+            Session::for_jet(demo, self.s.live, self.s.profile(), true)
+        } else {
+            self.previous_jet = Some((self.s.live, self.s.profile()));
+            Session::quadcopter(demo)
+        };
+        self.reload(next);
+        self.s.paused = paused;
+        self.opt.camera = 1;
+        self.opt.center();
+    }
     fn key(&mut self, k: Key) {
         use Key::*;
+        if matches!(k, F1 | Backquote) {
+            self.next_vehicle();
+            return;
+        }
         if self.s.is_quad() {
             match k {
                 KeyK | KeyC | KeyV | Digit0 => self.opt.toggle_exterior(),
                 KeyR | KeyP => {
-                    self.s.reload(Session::quadcopter(self.s.demo));
+                    self.reload(Session::quadcopter(self.s.demo));
                     self.opt.center();
-                    self.keys.clear();
-                    if let Some(d) = self.d.as_mut() { d.destination = None; }
                 }
                 KeyZ => self.opt.center(),
                 KeyH => self.hud = !self.hud,
@@ -191,19 +229,15 @@ impl Game {
             KeyJ => Event::ToggleBoost,
             KeyF => Event::ToggleSas,
             _ => {
-                let (weather, rays, visibility) = (self.s.weather, self.s.rays, self.s.visibility);
                 match k {
                     F2 | Comma => {
-                        self.s.set_weather((weather + 1) % 3);
-                        return;
+                        self.s.set_weather((self.s.weather + 1) % 3);
                     }
                     F4 | Semicolon => {
-                        self.s.visibility = (visibility + 1) % 4;
-                        return;
+                        self.s.visibility = (self.s.visibility + 1) % 4;
                     }
                     F3 | Slash => {
-                        self.s.rays = !rays;
-                        return;
+                        self.s.rays = !self.s.rays;
                     }
                     F5 | KeyU | F6 | BracketLeft | F7 | BracketRight | F8 | Backslash | F9
                     | Quote => {
@@ -214,10 +248,8 @@ impl Game {
                             F9 | Quote => (18, 1),
                             _ => (17, 1),
                         };
-                        self.s = Session::new(index, false);
-                        self.keys.clear();
-                        self.opt.orbit = 0.;
-                        self.opt.look = 0.;
+                        self.replay(index, Profile::Legacy);
+                        self.opt.center();
                         self.opt.camera = cam;
                     }
                     Digit1 | Digit2 | Digit3 | Digit4 | Digit5 | Digit6 | Digit7 | Digit8 => {
@@ -225,28 +257,27 @@ impl Game {
                             .iter()
                             .position(|v| *v == k)
                             .unwrap_or(10);
-                        self.s = if matches!(index, 1 | 2) {
-                            Session::with_profile(index, false, sky_sim::Profile::Arcade)
+                        let mode = if matches!(index, 1 | 2) {
+                            Profile::Arcade
                         } else {
-                            Session::new(index, false)
+                            Profile::Legacy
                         };
-                        self.keys.clear();
+                        self.replay(index, mode);
                         if self.opt.camera != 7 {
                             self.opt.camera = 0;
                         }
-                        self.opt.look = 0.;
-                        self.opt.orbit = 0.;
+                        self.opt.center();
                     }
                     KeyM if !self.s.finished() => self.s.switch_handling(),
                     KeyR => {
-                        let m = self.s.profile();
-                        self.s = Session::with_profile(self.s.demo, self.s.live, m);
-                        self.keys.clear()
+                        self.reload(Session::for_jet(
+                            self.s.demo,
+                            self.s.live,
+                            self.s.profile(),
+                            self.s.is_arc49(),
+                        ));
                     }
-                    KeyP => {
-                        self.s = Session::new(self.s.demo, false);
-                        self.keys.clear()
-                    }
+                    KeyP => self.replay(self.s.demo, Profile::Legacy),
                     Space => self.s.paused = !self.s.paused,
                     KeyK | Digit0 => {
                         self.opt.camera = if self.opt.camera == 7 { 0 } else { 7 };
@@ -254,15 +285,13 @@ impl Game {
                         self.opt.look = 0.;
                     }
                     KeyY => {
-                        self.s = Session::new(13, false);
-                        self.keys.clear();
+                        self.replay(13, Profile::Legacy);
                         self.opt.center();
                         self.opt.camera = 1;
                     }
                     Digit9 | KeyO => {
                         let demo = if k == Digit9 { 11 } else { 12 };
-                        self.s = Session::new(demo, false);
-                        self.keys.clear();
+                        self.replay(demo, Profile::Legacy);
                         self.opt.center();
                         self.opt.camera = 1;
                     }
@@ -292,14 +321,6 @@ impl Game {
                     }
                     _ => {}
                 }
-                if matches!(k, KeyP | KeyR) {
-                    if let Some(d) = self.d.as_mut() { d.destination = None; }
-                }
-                if self.s.weather != weather {
-                    self.s.set_weather(weather);
-                }
-                self.s.rays = rays;
-                self.s.visibility = visibility;
                 return;
             }
         };
@@ -633,11 +654,11 @@ impl ApplicationHandler<Notice> for Host {
         let start = Instant::now();
         let attrs = Window::default_attributes()
             .with_visible(false)
-            .with_title(if cfg!(any()) {
-                "SkyArc   /   Arc 49   /   Dev 214"
-            } else {
-                concat!("SkyArc   /   Dev   ", env!("CARGO_PKG_VERSION"), "   /   Build 165")
-            })
+            .with_title(concat!(
+                "SkyArc   /   Dev   ",
+                env!("CARGO_PKG_VERSION"),
+                "   /   Build 217"
+            ))
             .with_inner_size(LogicalSize::new(1120, 660))
             .with_min_inner_size(LogicalSize::new(720, 420));
         let window = Arc::new(el.create_window(attrs).unwrap());
@@ -719,15 +740,26 @@ impl ApplicationHandler<Notice> for Host {
         }
     }
 }
+fn launch_args(mut args: Vec<String>) -> Result<Vec<String>, &'static str> {
+    if args.iter().any(|v| v == "--arc49") {
+        if !cfg!(any()) {
+            return Err("--arc49 requires a build with the arc49 feature");
+        }
+        if args.iter().any(|v| v == "--drone") {
+            return Err("choose one aircraft with --arc49 or --drone");
+        }
+        // Keep the command, destination and optional width in their legacy slots
+        // even when --arc49 precedes --shots or --video.
+        args.retain(|v| v != "--arc49");
+        args.push("--arc49".into());
+    }
+    Ok(args)
+}
 fn main() {
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
-    // Finder starts the standalone model preview in a live flight, not a replay.
-    #[cfg(any())]
-    let args = if args.iter().all(|a| a.starts_with("-psn_")) {
-        ["--live", "--day", "--follow"].map(String::from).to_vec()
-    } else {
-        args
-    };
+    let args = launch_args(std::env::args().skip(1).collect()).unwrap_or_else(|message| {
+        eprintln!("SkyArc: {message}");
+        std::process::exit(2)
+    });
     #[cfg(target_os = "macos")]
     if let Some(i) = args.iter().position(|x| x == "--studio") {
         let path = args.get(i + 1).expect("missing studio plan");
@@ -736,7 +768,8 @@ fn main() {
             std::process::exit(2)
         }
         if let Some(i) = args.iter().position(|x| x == "--studio-shot") {
-            let mut s = Session::new(0, true);
+            let arc49 = args.iter().any(|v| v == "--arc49");
+            let mut s = Session::for_jet(0, true, Profile::Arcade, arc49);
             let cap = capture::Capture::new([1500, 950], 4);
             for _ in 0..506 {
                 s.tick(Default::default());
@@ -781,6 +814,100 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn aircraft_flags_keep_the_numbered_capture_command() {
+        let shots = ["--shots", "out", "1280", "--fjord", "--only", "299"].map(String::from);
+        assert_eq!(launch_args(shots.to_vec()).unwrap(), shots);
+        let mut selected = shots.to_vec();
+        selected.insert(0, "--arc49".into());
+        let parsed = launch_args(selected);
+        if cfg!(any()) {
+            let args = parsed.unwrap();
+            assert_eq!(&args[..shots.len()], &shots);
+            assert_eq!(args.last().unwrap(), "--arc49");
+        } else {
+            assert!(parsed.is_err());
+        }
+        assert!(launch_args(["--drone", "--arc49"].map(String::from).to_vec()).is_err());
+    }
+
+    #[test]
+    fn cycle_aircraft_preserves_lesson_and_environment() {
+        let mut app = Game::new(&["--preset", "3", "--night"].map(String::from));
+        assert!(!app.s.is_quad() && !app.s.is_arc49() && !app.s.live);
+        assert!(!app.s.sample().arc49);
+        assert_eq!(app.s.profile(), Profile::Arcade);
+        for key in [Key::Comma, Key::Slash, Key::Semicolon, Key::Space] {
+            app.key(key);
+        }
+        app.keys.insert(Key::KeyE);
+        app.drag = true;
+        if cfg!(any()) {
+            app.key(Key::F1);
+            assert!(app.s.is_arc49() && !app.s.is_quad() && !app.s.live);
+            assert!(app.s.sample().arc49);
+            assert_eq!(app.s.profile(), Profile::Arcade);
+        }
+        app.key(Key::Backquote);
+        assert!(app.s.is_quad() && !app.s.is_arc49() && app.s.paused);
+        assert!(!app.s.sample().arc49);
+        assert_eq!(app.opt.camera, 1);
+        assert!(app.keys.is_empty() && !app.drag);
+        app.key(Key::KeyP);
+        assert!(app.s.is_quad());
+        app.key(Key::F1);
+        assert!(!app.s.is_quad() && !app.s.is_arc49() && !app.s.live);
+        assert_eq!((app.s.demo, app.s.profile()), (2, Profile::Arcade));
+        assert_eq!((app.s.weather, app.s.rays, app.s.visibility), (1, false, 1));
+        assert_eq!(app.opt.time_of_day, gpu::TimeOfDay::Night);
+    }
+
+    #[cfg(any())]
+    #[test]
+    fn aircraft_cycle_matches_the_fjord_299_replay_pose() {
+        let mut app = Game::new(&["--preset", "13", "--day"].map(String::from));
+        app.s.seek(188);
+        let stock = app.s.sample();
+        assert!(!stock.arc49);
+        app.key(Key::F1);
+        app.s.seek(188);
+        let selected = app.s.sample();
+        assert!(selected.arc49);
+        assert_eq!((app.s.demo, app.s.cur().tick), (12, 188));
+        assert_eq!((selected.p, selected.q), (stock.p, stock.q));
+        let (eye, projection) = selected.camera(4, -0.26, 16. / 9.);
+        assert!(eye.is_finite() && projection.is_finite());
+    }
+
+    #[cfg(any())]
+    #[test]
+    fn arc49_survives_restart_replay_seek_and_scene_changes() {
+        let mut app = Game::new(&["--arc49", "--preset", "14", "--live"].map(String::from));
+        assert!(app.s.live && app.s.is_arc49());
+        app.key(Key::KeyM);
+        app.key(Key::KeyR);
+        assert!(app.s.live && app.s.is_arc49());
+        assert_eq!((app.s.demo, app.s.profile()), (13, Profile::Sim));
+        app.key(Key::KeyP);
+        assert!(!app.s.live && app.s.is_arc49());
+        assert_eq!(app.s.profile(), Profile::Legacy);
+        for (key, demo) in [
+            (Key::Digit3, 2),
+            (Key::Digit8, 10),
+            (Key::Digit9, 11),
+            (Key::KeyO, 12),
+            (Key::F9, 18),
+            (Key::KeyY, 13),
+        ] {
+            app.key(key);
+            assert_eq!(app.s.demo, demo);
+            assert!(!app.s.live && app.s.is_arc49());
+            app.s.seek(6);
+            app.s.seek(1);
+            assert!(app.s.is_arc49() && app.s.sample().arc49);
+        }
+    }
+
     #[test]
     fn quad_keys_do_not_select_a_jet_or_cockpit() {
         let mut app = Game::new(&["--preset", "14", "--drone"].map(String::from));

@@ -104,7 +104,7 @@ impl Quad {
 }
 impl Session {
     pub fn quadcopter(demo: usize) -> Self {
-        Self::create(demo, true, Profile::Arcade, Some(Quad::new(demo)))
+        Self::create(demo, true, Profile::Arcade, Some(Quad::new(demo)), false)
     }
     pub fn is_quad(&self) -> bool {
         self.quad.is_some()

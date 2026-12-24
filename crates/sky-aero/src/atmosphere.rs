@@ -112,6 +112,7 @@ pub(crate) fn isa(alt: f32, offset: f32, wind: Vec3) -> Air {
         wind_velocity_world: wind,
         flow: Flow::Legacy,
         heat: Heat::default(),
+        arc49: false,
     }
 }
 
@@ -179,6 +180,7 @@ pub(crate) fn local(m: &Model, alt: f32) -> Air {
         wind_velocity_world: m.ambient_wind_world,
         flow,
         heat: Heat::from_mixture(gamma, gas),
+        arc49: m.arc49,
     }
 }
 

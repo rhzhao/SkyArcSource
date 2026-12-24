@@ -104,12 +104,22 @@ pub struct Mesh {
 }
 /// Airframe levels: full, medium (distant view and cockpit exterior) and
 /// coarse (shadow, mirror and ray proxy). Every pass reads this one set.
-#[cfg(not(any()))]
-const AIRFRAME: [&[u8]; 3] = [
+const ARC07: [&[u8]; 3] = [
     include_bytes!("../assets/arc09.mesh") as &[u8],
     include_bytes!("../assets/arc09-lod1.mesh") as &[u8],
     include_bytes!("../assets/arc09-lod2.mesh") as &[u8],
 ];
+/// Legacy mesh validation only. Runtime selection is always per flight.
+#[cfg(test)]
+const DEFAULT_ARC49: bool = cfg!(any());
+#[cfg(test)]
+const AIRFRAME: [&[u8]; 3] = airframe(DEFAULT_ARC49);
+/// Runtime model choice. Without the arc49 feature only Arc07 exists.
+const fn airframe(arc49: bool) -> [&'static [u8]; 3] {
+    #[cfg(not(any()))]
+    assert!(!arc49, "Arc49 airframe requires the arc49 feature");
+    ARC07
+}
 /// Paint w offset of rigid vertices (air.wgsl returns early at w >= 100).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const RIGID: f32 = 100.;
@@ -119,21 +129,39 @@ pub(crate) const RIGID: f32 = 100.;
 pub(crate) fn skin_finish(w: f32) -> f32 {
     if w >= RIGID { w - RIGID } else { w }
 }
+#[cfg(test)]
 pub(crate) fn flight_deck() -> Mesh {
-    #[cfg(not(any()))]
-    let bytes = include_bytes!("../assets/cabin.mesh");
-    decode(bytes)
+    flight_deck_for(DEFAULT_ARC49)
 }
+pub(crate) fn flight_deck_for(arc49: bool) -> Mesh {
+    let _ = airframe(arc49);
+    decode(include_bytes!("../assets/cabin.mesh"))
+}
+#[cfg(test)]
 pub fn aircraft() -> Mesh {
-    decode(AIRFRAME[0])
+    aircraft_for(DEFAULT_ARC49)
 }
+pub(crate) fn aircraft_for(arc49: bool) -> Mesh {
+    decode(airframe(arc49)[0])
+}
+#[cfg(test)]
 pub(crate) fn medium_aircraft() -> Mesh {
-    decode(AIRFRAME[1])
+    medium_aircraft_for(DEFAULT_ARC49)
+}
+pub(crate) fn medium_aircraft_for(arc49: bool) -> Mesh {
+    decode(airframe(arc49)[1])
+}
+#[cfg(test)]
+pub(crate) fn outfit() -> Mesh {
+    outfit_for(DEFAULT_ARC49)
+}
+pub(crate) fn outfit_for(arc49: bool) -> Mesh {
+    let _ = airframe(arc49);
+    outfit07()
 }
 // Flush, segmented formation strips follow the taper of the upper wing.
 // Navigation lenses are visible across the wing edge, including from below.
-#[cfg(not(any()))]
-pub(crate) fn outfit() -> Mesh {
+fn outfit07() -> Mesh {
     let mut m = decode(include_bytes!("../assets/outfit.mesh"));
     for side in [-1., 1.] {
         let lens = if side < 0. { [1., 0.004, 0.001, 11.] } else { [0.002, 1., 0.045, 11.] };
@@ -157,8 +185,14 @@ pub(crate) fn outfit() -> Mesh {
 }
 /// Complete the trimmed rear silhouette for the shadow and reflection
 /// passes. Keep the landing gear optional, regardless of the outfit order.
+#[cfg(test)]
 pub(crate) fn aircraft_proxy(details: &Mesh) -> Mesh {
-    let mut m = decode_parts(AIRFRAME[2], 0..3);
+    aircraft_proxy_for(details, DEFAULT_ARC49)
+}
+/// `details` must come from outfit_for() with the same `arc49` choice.
+pub(crate) fn aircraft_proxy_for(details: &Mesh, arc49: bool) -> Mesh {
+    let frame = airframe(arc49);
+    let mut m = decode_parts(frame[2], 0..3);
     let mut remap = vec![u32::MAX; details.vertices.len()];
     for tri in details.indices.chunks_exact(3) {
         let part = details.vertices[tri[0] as usize].part;
@@ -179,7 +213,7 @@ pub(crate) fn aircraft_proxy(details: &Mesh) -> Mesh {
     // its moving shadow can miss the wheel by half a metre. Decode only
     // the articulated groups of the medium mesh. Raster, the software
     // tree and the hardware vehicle AS consume this same ordered range.
-    let gear = decode_parts(AIRFRAME[1], 3..u32::MAX);
+    let gear = decode_parts(frame[1], 3..u32::MAX);
     let first = m.vertices.len() as u32;
     m.vertices.extend(gear.vertices);
     m.indices.extend(gear.indices.into_iter().map(|v| first + v));
@@ -1163,5 +1197,36 @@ mod tests {
             assert!(!detail.vertices.iter().any(rigid));
             assert!(!proxy.vertices.iter().any(rigid));
         }
+    }
+    /// JET04: both airframes from one process via the runtime selector.
+    #[test]
+    fn runtime_selector_keeps_arc07_and_matches_legacy() {
+        let rigid = |v: &Vertex| v.paint[3] >= RIGID;
+        let a = aircraft_for(false);
+        assert_eq!(a.indices.len() / 3, 478828);
+        assert!(!a.vertices.iter().any(rigid));
+        let detail = outfit_for(false);
+        assert!(!detail.vertices.iter().any(rigid));
+        let proxy = aircraft_proxy_for(&detail, false);
+        assert!(!proxy.vertices.iter().any(rigid));
+        let gear = |m: &Mesh| m.indices[m.cut as usize..].iter().map(|&i| {
+            let v = m.vertices[i as usize];
+            (v.part as u8, v.p)
+        }).collect::<Vec<_>>();
+        assert_eq!(gear(&proxy), gear(&medium_aircraft_for(false)));
+        assert_eq!(flight_deck_for(false).indices, decode(include_bytes!("../assets/cabin.mesh")).indices);
+        // Legacy entry points still follow the compile-time choice.
+        let d = DEFAULT_ARC49;
+        assert_eq!(aircraft().indices, aircraft_for(d).indices);
+        assert_eq!(medium_aircraft().indices, medium_aircraft_for(d).indices);
+        assert_eq!(outfit().indices, outfit_for(d).indices);
+        assert_eq!(flight_deck().indices, flight_deck_for(d).indices);
+        assert_eq!(aircraft_proxy(&outfit()).indices, aircraft_proxy_for(&outfit_for(d), d).indices);
+    }
+    #[cfg(not(any()))]
+    #[test]
+    #[should_panic(expected = "arc49 feature")]
+    fn arc49_choice_needs_the_feature() {
+        let _ = aircraft_for(true);
     }
 }

@@ -244,6 +244,15 @@ impl Aircraft {
     pub fn set_aerodynamics(&mut self, version: Aerodynamics) {
         self.model.aerodynamics = version;
     }
+    /// Request the Arc 49 engine (+12 % net thrust) for this instance only.
+    /// Takes effect only with the `arc49` feature and LocalFlow air; Legacy
+    /// and Reference160 keep Arc 07. Default false. Set before the first tick.
+    pub fn set_arc49(&mut self, enabled: bool) {
+        self.model.arc49 = enabled;
+    }
+    pub fn arc49(&self) -> bool {
+        self.model.arc49
+    }
     pub fn handling(&mut self, profile: Profile) {
         let m = &mut self.model;
         if m.sky_profile == profile as u32 {

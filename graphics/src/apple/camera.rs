@@ -119,7 +119,7 @@ pub(super) fn flight(
     aspect: f32,
 ) -> (Vec3, Mat4) {
     if view == 7 {
-        if let Some(c) = sky_view::Eye::desktop(aspect).compose(s.q, head(orbit)) {
+        if let Some(c) = sky_view::Eye::desktop(aspect).compose_for(s.q, head(orbit), s.arc49) {
             return c;
         }
     }

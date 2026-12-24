@@ -203,6 +203,7 @@ pub(super) struct Stream {
     stopped: bool,
     costs: [Option<u64>; TILE_COUNT],
     pub active: HashMap<usize, Geometry>,
+    pub uploaded: (u32, u64),
     bytes: u64,
     limit: u64,
 }
@@ -231,6 +232,7 @@ impl Stream {
             stopped: worker.is_err(),
             costs: [None; TILE_COUNT],
             active: HashMap::new(),
+            uploaded: (0, 0),
             bytes: 0,
             limit: LIMIT,
         }
@@ -249,6 +251,8 @@ impl Stream {
             Ok(g) => {
                 self.bytes += size;
                 self.active.insert(id, g);
+                self.uploaded.0 += 1;
+                self.uploaded.1 += size;
             }
             // Out of memory: live within what is resident now. The next plan
             // trades the farthest tiles for nearer ones.
@@ -261,6 +265,7 @@ impl Stream {
     /// Plan residency around `p` moving at `v`, and take finished tiles.
     /// `settle` returns only once every tile that fits the budget is resident.
     pub fn advance(&mut self, d: &DeviceRef, tiles: &[Tile], p: Vec3, v: Vec3, settle: bool) {
+        self.uploaded = (0, 0);
         if self.stopped {
             return;
         }

@@ -489,28 +489,106 @@ impl Geometry {
         }
     }
 }
-// The airport BVH and terrain maps are identical for every district combination.
-// Keep both views bound to the same new reflection grid on each layer change.
+// A world build publishes every supported vehicle together. A switch only
+// selects an immutable entry, even when an earlier frame is still in flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Model {
+    Map,
+    Quad,
+    Jet { arc49: bool },
+}
+impl Model {
+    fn available(map: bool) -> &'static [Self] {
+        if map {
+            &[Self::Map]
+        } else {
+            &[
+                Self::Jet { arc49: false },
+                Self::Quad,
+            ]
+        }
+    }
+
+    fn for_frame(session: Option<&Session>, sample: &Sample) -> Self {
+        match session {
+            None => Self::Map,
+            Some(s) if s.is_quad() => Self::Quad,
+            Some(s) => {
+                debug_assert_eq!(s.is_arc49(), sample.arc49);
+                Self::Jet {
+                    arc49: sample.arc49,
+                }
+            }
+        }
+    }
+
+    fn arc49(self) -> bool {
+        self == Self::Jet { arc49: true }
+    }
+
+    fn camera(self, requested: u8) -> u8 {
+        // A fixed-wing cockpit request can survive a switch for one frame.
+        if self == Self::Quad && requested == 7 {
+            0
+        } else {
+            requested
+        }
+    }
+}
+
+struct Jet {
+    plane: Geometry,
+    medium: Geometry,
+    outfit: Geometry,
+    deck: Geometry,
+}
+struct Vehicle {
+    model: Model,
+    jet: Option<Jet>,
+    proxy: Geometry,
+    group: w::BindGroup,
+    mirror_frame: w::BindGroup,
+}
+
+// Terrain, lighting and the reflection grid are shared. Binding 7 contains
+// the same static scene prefix plus the selected vehicle's local trees.
 struct SceneBindings {
-    base:w::BindGroupLayout,
-    map:w::TextureView,
-    sampler:w::Sampler,
-    height:w::TextureView,
-    letters:w::TextureView,
-    grove:w::TextureView,
-    flight_bvh:w::Buffer,
-    ridge_mask:w::TextureView,
-    twilight:w::TextureView,
+    base: w::BindGroupLayout,
+    map: w::TextureView,
+    sampler: w::Sampler,
+    height: w::TextureView,
+    letters: w::TextureView,
+    grove: w::TextureView,
+    ridge_mask: w::TextureView,
+    twilight: w::TextureView,
 }
 impl SceneBindings {
-    fn group(&self,d:&w::Device,frame:&w::Buffer,blocks:&w::Buffer,crowns:&w::Buffer)->w::BindGroup{
-        use w::BindingResource::{Sampler,TextureView};
-        bind(d,&self.base,&[
-            frame.as_entire_binding(),TextureView(&self.map),Sampler(&self.sampler),
-            TextureView(&self.height),TextureView(&self.letters),TextureView(&self.grove),
-            blocks.as_entire_binding(),self.flight_bvh.as_entire_binding(),
-            crowns.as_entire_binding(),TextureView(&self.ridge_mask),TextureView(&self.twilight),
-        ])
+    fn group(
+        &self,
+        d: &w::Device,
+        frame: &w::Buffer,
+        blocks: &w::Buffer,
+        crowns: &w::Buffer,
+        flight_bvh: &w::Buffer,
+    ) -> w::BindGroup {
+        use w::BindingResource::{Sampler, TextureView};
+        bind(
+            d,
+            &self.base,
+            &[
+                frame.as_entire_binding(),
+                TextureView(&self.map),
+                Sampler(&self.sampler),
+                TextureView(&self.height),
+                TextureView(&self.letters),
+                TextureView(&self.grove),
+                blocks.as_entire_binding(),
+                flight_bvh.as_entire_binding(),
+                crowns.as_entire_binding(),
+                TextureView(&self.ridge_mask),
+                TextureView(&self.twilight),
+            ],
+        )
     }
 }
 pub struct Renderer {
@@ -544,12 +622,9 @@ pub struct Renderer {
     land: Geometry,
     places: Vec<Geometry>,
     terrain: std::cell::RefCell<stream::Stream>,
-    plane: Option<Geometry>,
-    outfit: Option<Geometry>,
+    vehicles: Vec<Vehicle>,
     canopy: w::RenderPipeline,
-    medium: Option<Geometry>,
-    proxy: Geometry,
-    deck: Option<Geometry>,
+    rotor: Option<w::RenderPipeline>,
     deck_pipe: w::RenderPipeline,
     glass_pipe: w::RenderPipeline,
     windscreen: w::RenderPipeline,
@@ -558,11 +633,9 @@ pub struct Renderer {
     mirror: w::TextureView,
     mirror_depth: w::TextureView,
     mirror_buf: w::Buffer,
-    mirror_frame: w::BindGroup,
     mirror_layout: w::BindGroupLayout,
     mirror_group: w::BindGroup,
     reflected: [w::RenderPipeline; 2],
-    group: w::BindGroup,
     shadow_group: w::BindGroup,
     sky_pipe: w::RenderPipeline,
     air_pipe: w::RenderPipeline,
@@ -761,13 +834,15 @@ impl Renderer {
     pub fn for_period(gpu: &Gpu, size: [u32; 2], samples: u32, period: TimeOfDay) -> Self {
         Self::for_vehicle(gpu, size, samples, period, false)
     }
+    /// Keep the host's initial vehicle hint for compatibility. The session
+    /// selects the active vehicle on every draw, including after a reload.
     pub fn for_vehicle(gpu: &Gpu, size: [u32; 2], samples: u32, period: TimeOfDay, drone: bool) -> Self {
         Self::build(gpu, size, samples, period.bake(), drone,None)
     }
     pub(crate) fn atlas(gpu:&Gpu,size:[u32;2],period:TimeOfDay)->Self{
         Self::build(gpu,size,1,period.bake(),false,Some(127))
     }
-    fn build(gpu: &Gpu, size: [u32; 2], samples: u32, bake: world::lighting::Bake, drone: bool, atlas:Option<u8>) -> Self {
+    fn build(gpu: &Gpu, size: [u32; 2], samples: u32, bake: world::lighting::Bake, _drone: bool, atlas:Option<u8>) -> Self {
         let night_only = bake == world::lighting::Bake::Night;
         let d = &gpu.device;
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
@@ -794,10 +869,6 @@ impl Renderer {
             &[[0f32; 12]; 302 + surf::LIMIT],
             w::BufferUsages::VERTEX | w::BufferUsages::COPY_DST,
         );
-        // The small quad uses one mesh for both the exterior and shadow passes.
-        let plane = (!drone && atlas.is_none()).then(|| Geometry::upload(d, world::aircraft()));
-        let outfit = (!drone && atlas.is_none()).then(world::outfit);
-        let proxy = if atlas.is_some(){Mesh::default()}else{outfit.as_ref().map_or_else(world::quad::model, world::aircraft_proxy)};
         // Both modes use the fused districts. Aircraft and traffic remain flight-only.
         #[cfg(feature = "survey143")]
         let districts = atlas;
@@ -810,14 +881,7 @@ impl Renderer {
             world::kovik::districts(&mut city, |page| places.push(Geometry::district(d, page)));
         }
         let lights = std::mem::take(&mut city.lights);
-        let trees = flight_rays::trees(&proxy, &city);
-        let flight_bvh = array(
-            d,
-            "Aircraft reflection trees",
-            &trees,
-            w::BufferUsages::STORAGE,
-        );
-        drop(trees);
+        let scene_trees = flight_rays::SceneTrees::new(&city);
         let (terrain, heights) = world::terrain_for(bake);
         // Reuse the survey's fixed-sun channel at the reflected point, not
         // at the water pixel. Other periods bind a single unshadowed texel.
@@ -906,18 +970,65 @@ impl Renderer {
                 tex(w::TextureSampleType::Float { filterable: true }),
             ],
         );
-        let twilight = bytes_map(gpu, world::lighting::CLOUD_SIDE, w::TextureFormat::Rg8Unorm, world::lighting::CLOUDS);
-        let shared=SceneBindings { base,map,sampler,height,letters,grove,flight_bvh,ridge_mask,twilight,
+        let twilight = bytes_map(
+            gpu,
+            world::lighting::CLOUD_SIDE,
+            w::TextureFormat::Rg8Unorm,
+            world::lighting::CLOUDS,
+        );
+        let shared = SceneBindings {
+            base,
+            map,
+            sampler,
+            height,
+            letters,
+            grove,
+            ridge_mask,
+            twilight,
         };
-        let base=&shared.base;
-        let group=shared.group(d,&uniforms,&blocks,&crowns);
+        let base = &shared.base;
         let mirror_buf = array(
             d,
             "reflection frame",
             &[Uniforms::zeroed()],
             w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
         );
-        let mirror_frame=shared.group(d,&mirror_buf,&blocks,&crowns);
+        let vehicles = Model::available(atlas.is_some())
+            .iter()
+            .map(|&model| {
+                let (jet, proxy) = match model {
+                    Model::Map => (None, Mesh::default()),
+                    // The quad shares one mesh across the exterior and proxy passes.
+                    Model::Quad => (None, world::quad::model()),
+                    Model::Jet { arc49 } => {
+                        let details = world::outfit_for(arc49);
+                        let proxy = world::aircraft_proxy_for(&details, arc49);
+                        let jet = Jet {
+                            plane: Geometry::upload(d, world::aircraft_for(arc49)),
+                            medium: Geometry::upload(d, world::medium_aircraft_for(arc49)),
+                            outfit: Geometry::upload(d, details),
+                            deck: Geometry::upload(d, world::flight_deck_for(arc49)),
+                        };
+                        (Some(jet), proxy)
+                    }
+                };
+                let flight_bvh = array(
+                    d,
+                    "Aircraft reflection trees",
+                    &scene_trees.with_vehicle(model, &proxy),
+                    w::BufferUsages::STORAGE,
+                );
+                let group = |frame| shared.group(d, frame, &blocks, &crowns, &flight_bvh);
+                Vehicle {
+                    model,
+                    jet,
+                    proxy: Geometry::upload(d, proxy),
+                    group: group(&uniforms),
+                    mirror_frame: group(&mirror_buf),
+                }
+            })
+            .collect();
+        drop(scene_trees);
         let mirror_layout =
             group_layout(d, &[tex(w::TextureSampleType::Float { filterable: true })]);
         let (mirror, mirror_depth, mirror_group) = mirrored(gpu, size, &mirror_layout);
@@ -1108,7 +1219,8 @@ impl Renderer {
                     sea,
                 )
             });
-        let canopy = pipe("air_vs", if drone { "rotor_fs" } else { "canopy_fs" }, &packed, true);
+        let canopy = pipe("air_vs", "canopy_fs", &packed, true);
+        let rotor = atlas.is_none().then(|| pipe("air_vs", "rotor_fs", &packed, true));
         let glass_pipe = pipe("glass_vs", "glass_fs", &[], true);
         let windscreen = pipe("windscreen_vs", "windscreen_fs", &[], true);
         // The reflection and primary views use the same target format,
@@ -1134,7 +1246,6 @@ impl Renderer {
             mirror,
             mirror_depth,
             mirror_buf,
-            mirror_frame,
             mirror_layout,
             mirror_group,
             reflected,
@@ -1167,21 +1278,14 @@ impl Renderer {
             land,
             places,
             terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
-            plane,
-            outfit: outfit.map(|mesh| Geometry::upload(d, mesh)),
+            vehicles,
             canopy,
-            medium: (!drone && atlas.is_none()).then(|| Geometry::upload(
-                d,
-                world::medium_aircraft(),
-            )),
-            proxy: Geometry::upload(d, proxy),
-            deck: (!drone && atlas.is_none()).then(|| Geometry::upload(d, world::flight_deck())),
+            rotor,
             deck_pipe,
             glass_pipe,
             windscreen,
             grid,
             water: patches,
-            group,
             shadow_group,
             sky_pipe,
             air_pipe,
@@ -1287,8 +1391,8 @@ impl Renderer {
             // or advance flight for the second eye.
             settings
                 .tracked
-                .and_then(|(lens, pose)| lens.compose(s.q, pose))
-                .unwrap_or_else(|| base.compose(s.q, manual).unwrap())
+                .and_then(|(lens, pose)| lens.compose_for(s.q, pose, s.arc49))
+                .unwrap_or_else(|| base.compose_for(s.q, manual, s.arc49).unwrap())
         } else {
             s.camera_at(settings.camera, settings.orbit, settings.look, aspect)
         }
@@ -1364,13 +1468,25 @@ impl Renderer {
         let (output, spatial_depth, advance_terrain) = targets;
         let target = &self.post.target;
 
+        let model = Model::for_frame(session, &s);
+        let vehicle = self
+            .vehicles
+            .iter()
+            .find(|v| v.model == model)
+            .expect("map and flight require their respective renderer");
+        let proxy = &vehicle.proxy;
+        let map = model == Model::Map;
+        let quad = model == Model::Quad;
+        let settings = Settings {
+            camera: model.camera(settings.camera),
+            ..settings
+        };
         let aspect = self.dim[0] as f32 / self.dim[1] as f32;
-        let cabin = settings.camera == 7;
+        let cabin = !map && settings.camera == 7;
         let (eye,vp)=if session.is_some(){Self::camera_frame(&s,settings,aspect)}else{
             let rotation=glam::Quat::from_rotation_y(-settings.orbit)*glam::Quat::from_rotation_x(settings.look);
             (Vec3::ZERO,Mat4::perspective_infinite_reverse_rh(settings.map_fov,aspect,0.15)*Mat4::from_quat(rotation.conjugate()))
         };
-        let map = session.is_none();
         let preview = map && !settings.fx;
         let rays_requested = session.is_none_or(|v| v.rays);
         #[cfg(test)]
@@ -1441,7 +1557,6 @@ impl Renderer {
         };
         let empty=sky_sim::Frame{tick:0,side_g:0.,state:[0.;76],extra:[0.;20],end:sky_sim::End::Flying};
         let f = session.map_or(&empty,Session::cur);
-        let quad=session.is_some_and(Session::is_quad);
         let look = settings.time_of_day.look();
         let sun = settings.time_of_day.sun();
         let light = Mat4::orthographic_rh(-12., 12., -12., 12., 0.01, 2250.)
@@ -1528,7 +1643,7 @@ impl Renderer {
                 f.state[54] / f.state[55].max(1.),
                 f.state[17],
             ],
-            seat: sky_view::SEAT
+            seat: sky_view::seat_for(model.arc49())
                 .extend(if cabin { 1. } else { 0. })
                 .to_array(),
             vp: vp.to_cols_array(),
@@ -1604,20 +1719,22 @@ impl Renderer {
         // its body, glazing or exhaust there. Shadows and reflections retain
         // their own view and the light proxy even when the aircraft is offscreen.
         let air_visible = session.is_some() && !(quad && settings.camera == 0) && main_planes.iter().all(|a| a.w >= -15.);
-        let plane = if eye.length() > 108. || (eye.length() > 37. && self.samples == 1) {
-            self.medium.as_ref().unwrap_or(&self.proxy)
-        } else {
-            self.plane.as_ref().unwrap_or(&self.proxy)
-        };
+        let plane = vehicle.jet.as_ref().map_or(proxy, |jet| {
+            if eye.length() > 108. || (eye.length() > 37. && self.samples == 1) {
+                &jet.medium
+            } else {
+                &jet.plane
+            }
+        });
         let end = if s.act[3] > 0.01 {
             plane.len
         } else {
             plane.cut
         };
-        let proxy_end = if s.act[3] > 0.01 {
-            self.proxy.len
+        let proxy_end = if !quad && s.act[3] > 0.01 {
+            proxy.len
         } else {
-            self.proxy.cut
+            proxy.cut
         };
         let depth_ops = w::Operations {
             load: w::LoadOp::Clear(0.),
@@ -1636,7 +1753,7 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
-            r.set_bind_group(0, &self.group, &[]);
+            r.set_bind_group(0, &vehicle.group, &[]);
             r.set_pipeline(&self.clouds);
             r.draw(0..3, 0..1);
         }
@@ -1664,12 +1781,12 @@ impl Renderer {
             });
             if rays && !is_scene {
                 p.set_pipeline(&self.solar_pipe);
-                p.set_bind_group(0, &self.group, &[]);
+                p.set_bind_group(0, &vehicle.group, &[]);
                 p.draw(0..3, 0..1);
                 continue;
             }
             p.set_pipeline(pipe);
-            p.set_bind_group(0, &self.group, &[]);
+            p.set_bind_group(0, &vehicle.group, &[]);
             if is_scene {
                 let light_planes = planes(district);
                 for page in &self.places {
@@ -1682,7 +1799,7 @@ impl Renderer {
                     );
                 }
             } else {
-                if proxy_end>0{self.proxy.draw(&mut p, 0..proxy_end);}
+                if proxy_end > 0 { proxy.draw(&mut p, 0..proxy_end); }
             }
         }
         let mut sea = world::water::visible(
@@ -1716,12 +1833,12 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            r.set_bind_group(0, &self.mirror_frame, &[]);
+            r.set_bind_group(0, &vehicle.mirror_frame, &[]);
             r.set_bind_group(1, &self.shadow_group, &[]);
             r.set_pipeline(&self.reflected[0]);
             let reflection_planes = planes(vp * reflect);
             if !rays && reflection_planes.iter().all(|a| a.w >= -15.) {
-                if proxy_end>0{self.proxy.draw(&mut r, 0..proxy_end);}
+                if proxy_end > 0 { proxy.draw(&mut r, 0..proxy_end); }
             }
             for page in &self.places {
                 page.bind(&mut r);
@@ -1769,24 +1886,27 @@ impl Renderer {
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        p.set_bind_group(0, &self.group, &[]);
+        p.set_bind_group(0, &vehicle.group, &[]);
         p.set_bind_group(1, &self.shadow_group, &[]);
         p.set_pipeline(&self.air_pipe);
         if cabin {
             // The internal camera sees the outside airframe beyond the tub.
-            let medium = self.medium.as_ref().unwrap();
+            let jet = vehicle.jet.as_ref().unwrap();
+            let medium = &jet.medium;
             medium.draw(&mut p, 0..medium.glass_start);
             p.set_pipeline(&self.deck_pipe);
-            let deck = self.deck.as_ref().unwrap();
+            let deck = &jet.deck;
             deck.draw(&mut p, 0..deck.len)
         } else if air_visible && quad {
-            if proxy_end>0{self.proxy.draw(&mut p, 0..proxy_end);}
+            if proxy_end > 0 { proxy.draw(&mut p, 0..proxy_end); }
         } else if air_visible {
             plane.draw(&mut p, 0..plane.glass_start);
             if end > plane.cut {
                 p.draw_indexed(plane.cut..end, 0, 0..1);
             }
-            if let Some(outfit) = &self.outfit { outfit.draw(&mut p, 0..outfit.len); }
+            if let Some(jet) = &vehicle.jet {
+                jet.outfit.draw(&mut p, 0..jet.outfit.len);
+            }
         }
         // The simulator counts actual indexed submissions, excluding effects,
         // aircraft, billboards, shadow and mirror work.
@@ -1913,11 +2033,11 @@ impl Renderer {
             p.draw(0..6 * 2 * 37, 0..spray_count as u32);
         }
         if !cabin && air_visible {
-            p.set_pipeline(&self.canopy);
+            p.set_pipeline(if quad { self.rotor.as_ref().unwrap() } else { &self.canopy });
             let transparent = if quad { plane.cut..plane.len } else { plane.glass_start..plane.cut };
             plane.draw(&mut p, transparent);
         }
-        if air_visible && !cabin && u.power[2] > 0.001 {
+        if air_visible && !quad && !cabin && u.power[2] > 0.001 {
             p.set_pipeline(&self.plume_pipe);
             p.draw(0..6 * 6 * 2, 0..1);
         }
@@ -1981,6 +2101,54 @@ fn shaders_are_valid_even_without_a_gpu() {
 #[cfg(test)]
 mod static_upload_tests {
     use super::*;
+
+    #[test]
+    fn one_flight_roster_handles_switches_and_the_return_to_arc07() {
+        let available = Model::available(false);
+        let jet = Model::Jet { arc49: false };
+        assert_eq!(available.len(), 2 + usize::from(cfg!(any())));
+        assert!(available.contains(&jet) && available.contains(&Model::Quad));
+        assert_eq!(available.iter().any(|m| m.arc49()), cfg!(any()));
+        assert_eq!(Model::available(true), &[Model::Map]);
+        assert_eq!(
+            Model::for_frame(None, &Sample::map(Vec3::ZERO, 0.)),
+            Model::Map
+        );
+
+        let mut session = Session::new(1, false);
+        for model in available.iter().copied().chain([jet]) {
+            session.reload(match model {
+                Model::Jet { arc49 } => Session::for_jet(1, false, sky_sim::Profile::Arcade, arc49),
+                Model::Quad => Session::quadcopter(1),
+                Model::Map => unreachable!(),
+            });
+            let sample = session.sample();
+            assert_eq!(Model::for_frame(Some(&session), &sample), model);
+            assert_eq!(sample.arc49, model.arc49());
+            let mut settings = Settings {
+                camera: model.camera(7),
+                ..Default::default()
+            };
+            let (eye, vp) = Renderer::camera_frame(&sample, settings, 1.6);
+            assert!(vp.is_finite());
+            if model == Model::Quad {
+                assert_eq!(settings.camera, 0);
+                assert_eq!(eye, sample.camera(0, 0., 1.6).0);
+                continue;
+            }
+            assert_eq!(settings.camera, 7);
+            let seat = sky_view::seat_for(model.arc49());
+            assert_eq!(seat.z < -5., model.arc49());
+            assert!(eye.abs_diff_eq(sample.q * seat, 1e-5));
+            let lens = sky_view::Eye::desktop(1.6);
+            let lean = Vec3::new(0.07, 0.01, -0.12);
+            settings.tracked = Some((lens, Mat4::from_translation(lean)));
+            let tracked = Renderer::camera_frame(&sample, settings, 1.6).0;
+            assert!(tracked.abs_diff_eq(sample.q * (seat + lean), 1e-5));
+            settings.tracked = Some((lens, Mat4::ZERO));
+            assert_eq!(Renderer::camera_frame(&sample, settings, 1.6).0, eye);
+        }
+    }
 
     #[test]
     fn expanding_mist_keeps_the_near_plane_and_both_wings() {

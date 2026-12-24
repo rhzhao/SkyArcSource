@@ -67,15 +67,7 @@ fn taxi_both_sides_and_stop() {
         let h = run(&src, Profile::Sim);
         assert_eq!(h.len(), 1680);
         assert!(h[480].extra[6] > 5.);
-        // Identical pedal timing, but Arc 49 reaches 27.5 m/s before braking
-        // and still has ~1.1 m/s at 12 s. Check both the approach and the hold.
-        let stop = if sky_sim::LIVE_NET_THRUST_GAIN > 1.0 {
-            assert!((26.0..29.0).contains(&h[539].extra[6]));
-            assert!(h[1439].extra[6] < 1.3);
-            1559
-        } else {
-            1439
-        };
-        assert!(h[stop..].iter().all(|t| t.extra[6] < 0.3));
+        // Replays never request Arc 49, so the Arc 07 stop holds in every build.
+        assert!(h[1439..].iter().all(|t| t.extra[6] < 0.3));
     }
 }

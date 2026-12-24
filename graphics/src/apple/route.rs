@@ -3,6 +3,10 @@
 use glam::{Quat, Vec3};
 use std::f32::consts::TAU;
 
+#[cfg(feature = "apple-native")]
+#[path = "route/nora.rs"]
+pub mod nora;
+
 pub struct Leg {
     pub name: &'static str,
     pub seconds: f32,

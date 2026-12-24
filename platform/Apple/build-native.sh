@@ -11,9 +11,9 @@ export CARGO_TARGET_DIR="$CARGO_TARGET_DIR/native-$source_id"
 unset IPHONEOS_DEPLOYMENT_TARGET
 out="${SKYARC_NATIVE_OUT:-$HOME/Applications/SkyArc-Apple}"
 case "${2:-}" in
- "") features=apple-native;;
- --arc49) features=apple-native;;
- *) echo 'usage: build-native.sh mac|sim|ios [--arc49]' >&2; exit 2;;
+ --arc49) echo "This source distribution contains Arc07." >&2; exit 2;;
+ ""|--arc07-only) features=apple-native;;
+ *) echo 'usage: build-native.sh mac|sim|ios [--arc07-only]' >&2; exit 2;;
 esac
 args=(--release --locked -p sky-arc --no-default-features --features "$features" --bin sky-apple)
 assets="$PWD/platform/Apple/FlightLab/Assets.xcassets"
@@ -25,6 +25,15 @@ case "${1:-mac}" in
   export IPHONEOS_DEPLOYMENT_TARGET=17.0
   platform=iPhoneOS; target=aarch64-apple-ios; sdk=iphoneos
   if [[ $1 == sim ]];then target+=-sim; sdk=iphonesimulator; platform=iPhoneSimulator;fi
+  # Pin Apple's linker to the selected platform, even when the host
+  # compiler defaults to the macOS sysroot under a non-Xcode shell.
+  export SDKROOT="$(xcrun --sdk "$sdk" --show-sdk-path)"
+  test -d "$SDKROOT/System/Library/Frameworks/UIKit.framework"
+  if [[ "$platform" == iPhoneOS ]]; then
+    export CARGO_TARGET_AARCH64_APPLE_IOS_LINKER="$(xcrun --sdk "$sdk" --find clang)"
+  else
+    export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_LINKER="$(xcrun --sdk "$sdk" --find clang)"
+  fi
   args+=(--target "$target"); bin="$CARGO_TARGET_DIR/$target/release/sky-apple";;
  *) exit 2;;
 esac
@@ -53,7 +62,7 @@ import plistlib,sys,re
 contents,platform,work=sys.argv[1:]
 version=re.search(r'^version = "(.*)"',open('graphics/Cargo.toml').read(),re.M)[1]
 p=dict(CFBundleExecutable="SkyArcApple",CFBundleIdentifier="org.skyarc.flightlab.apple",CFBundlePackageType="APPL",
- CFBundleDisplayName="SkyArc Apple",CFBundleName="SkyArc Apple",CFBundleVersion="216",CFBundleShortVersionString=version,CFBundleInfoDictionaryVersion="6.0", CFBundleSupportedPlatforms=[platform])
+ CFBundleDisplayName="SkyArc Apple",CFBundleName="SkyArc Apple",CFBundleVersion="217",CFBundleShortVersionString=version,CFBundleInfoDictionaryVersion="6.0", CFBundleSupportedPlatforms=[platform])
 if platform=="MacOSX":
  p.update(NSHighResolutionCapable=True,NSPrincipalClass="NSApplication",LSMinimumSystemVersion="13.0",CFBundleIconFile="SkyArc.icns")
 else:

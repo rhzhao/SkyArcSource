@@ -14,6 +14,8 @@ pub(crate) struct Air {
     pub wind_velocity_world: Vec3,
     pub flow: crate::atmosphere::Flow,
     pub heat: crate::atmosphere::Heat,
+    /// Copied from `Model::arc49`; only LocalFlow with the `arc49` feature uses it.
+    pub arc49: bool,
 }
 
 #[derive(Debug, Copy, Clone, Default)]
@@ -247,6 +249,8 @@ pub(crate) struct Model {
     pub aerodynamics: crate::Aerodynamics,
     pub sky_humidity: f32,
     pub sky_starter_tick: u32,
+    /// Per-instance Arc 49 engine request. Off by default in every build.
+    pub arc49: bool,
 }
 
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]

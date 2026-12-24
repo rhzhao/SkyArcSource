@@ -163,6 +163,7 @@ impl LeafKey {
 pub(super) struct Scene {
     pub(super) mist_test: MistTest,
     pub(super) full_mirror: bool,
+    pub(super) planar_encoded: bool,
     cover: super::mirror_crop::Cover,
     rects: Vec<[f32; 4]>,
     leaves: Option<LeafKey>,
@@ -184,11 +185,9 @@ pub(super) struct Scene {
     settle_at: Option<(Vec3, Vec3)>,
     avenues: Option<Buffer>,
     beacons: Option<Buffer>,
-    jet: Geometry,
-    mid: Geometry,
-    proxy: Geometry,
-    outfit: Geometry,
-    deck: Geometry,
+    // JET03: Arc07 at 0, Arc49 at 1 (feature builds only). Each frame
+    // selects one set for shadow, mirror, RT, main image and cockpit.
+    fleet: Vec<Airframe>,
     drone: Geometry,
     cars: Vec<Cars>,
     car_upload: super::render::Uploads,
@@ -363,6 +362,31 @@ fn depth(d: &DeviceRef, write: bool, reverse: bool) -> DepthStencilState {
     d.new_depth_stencil_state(&z)
 }
 
+/// One aircraft's complete raster set. The proxy is the same mesh the
+/// hardware Vehicle BLAS of this type was built from.
+struct Airframe {
+    jet: Geometry,
+    mid: Geometry,
+    proxy: Geometry,
+    outfit: Geometry,
+    deck: Geometry,
+}
+impl Airframe {
+    /// `outfit` and `proxy` come from the same type's selectors that fed
+    /// its Vehicle BLAS, so raster and RT consume one ordered range.
+    fn load(d: &DeviceRef, arc49: bool, outfit: world::Mesh, proxy: world::Mesh) -> Result<Self, String> {
+        Ok(Self {
+            jet: skin(d, world::aircraft_for(arc49))?,
+            mid: skin(d, world::medium_aircraft_for(arc49))?,
+            proxy: Geometry::upload(d, proxy)?,
+            outfit: Geometry::upload(d, outfit)?,
+            deck: Geometry::upload(d, world::flight_deck_for(arc49))?,
+        })
+    }
+}
+/// Types loaded into this package: Arc07 always, Arc49 with the feature.
+const FLEET: &[bool] = if cfg!(any()) { &[false, true] } else { &[false] };
+
 fn skin(d: &DeviceRef, m: world::Mesh) -> Result<Geometry, String> {
     // All interpolated material IDs must stay below the daytime
     // navigation-light cutout. The cockpit uses air_fs separately.
@@ -498,14 +522,18 @@ impl Scene {
             b.sun_bounds(&mut blocks);
         }
         let land = Geometry::upload(d, terrain)?;
-        let outfit = world::outfit();
-        let airframe = world::aircraft_proxy(&outfit);
+        let outfits: Vec<_> = FLEET.iter().map(|&arc49| world::outfit_for(arc49)).collect();
+        let proxies: Vec<_> = FLEET
+            .iter()
+            .zip(&outfits)
+            .map(|(&arc49, outfit)| world::aircraft_proxy_for(outfit, arc49))
+            .collect();
         let drone = world::quad::model();
         let trace = (|| -> Result<_, String> {
             ray::support(d)?;
             let trace = builder
                 .ok_or("RT unavailable")?
-                .finish(d, q, &gate, &land.v, &airframe, &drone)?;
+                .finish_fleet(d, q, &gate, &land.v, &proxies, &drone)?;
             eprintln!(
                 "SkyArc A1 Metal hardware RT • {} triangles",
                 trace.triangles()
@@ -638,6 +666,7 @@ impl Scene {
         Ok(Self {
             mist_test: MistTest::Normal,
             full_mirror: false,
+            planar_encoded: false,
             cover: super::mirror_crop::Cover::new(heights),
             rects: Vec::new(),
             raster,
@@ -656,11 +685,11 @@ impl Scene {
             settle_at: None,
             avenues,
             beacons,
-            jet: skin(d, world::aircraft())?,
-            mid: skin(d, world::medium_aircraft())?,
-            proxy: Geometry::upload(d, airframe)?,
-            outfit: Geometry::upload(d, outfit)?,
-            deck: Geometry::upload(d, world::flight_deck())?,
+            fleet: FLEET
+                .iter()
+                .zip(outfits.into_iter().zip(proxies))
+                .map(|(&arc49, (outfit, proxy))| Airframe::load(d, arc49, outfit, proxy))
+                .collect::<Result<_, _>>()?,
             drone: Geometry::upload(d, drone)?,
             cars,
             car_upload: Default::default(),
@@ -696,6 +725,7 @@ impl Scene {
     }
     // While the camera is stationary, accept completed uploads without
     // submitting frames. Present once when the new terrain set has settled.
+    pub(super) fn uploaded(&self) -> (u32, u64) { self.stream.uploaded }
     pub fn streaming(&self) -> bool {
         self.stream.pending()
     }
@@ -740,8 +770,9 @@ impl Scene {
         let mut sizes = [self.block_count as u32 * 16, 0, 0];
         if let Some((_, accel)) = self.rt.as_ref().filter(|_| u.optics[0] > 0.5) {
             let quad = u.flap[3] > 0.5;
-            accel.bind(e, quad);
-            sizes = accel.sizes(self.block_count, quad);
+            let arc49 = u.seat[2] < -5.0;
+            accel.bind_for(e, quad, arc49);
+            sizes = accel.sizes_for(self.block_count, quad, arc49);
         }
         // Naga's buffer size table follows the original runtime array declarations.
         e.set_fragment_bytes(20, 12, sizes.as_ptr().cast());
@@ -895,6 +926,10 @@ impl Scene {
         let absolute = s.p + eye;
         let (focus, _) = s.streaming_focus(v.camera, eye);
         let quad = session.is_some_and(Session::is_quad);
+        // Map and preview have no session: Arc07.
+        let arc49 = session.is_some_and(Session::is_arc49);
+        // Field borrow only: later passes mutate other Scene fields.
+        let plane = self.fleet.get(usize::from(arc49)).unwrap_or(&self.fleet[0]);
         let cabin = !quad && !map && v.camera == 7;
         self.effects
             .prepare(d, cmd, session, s, eye, time, cabin, !v.preview);
@@ -945,7 +980,7 @@ impl Scene {
         let range = |tile: &Tile, ratio: f32| {
             tile.center.distance_squared(absolute) <= (tile.reach * ratio + tile.radius).powi(2)
         };
-        let proxy = if quad { &self.drone } else { &self.proxy };
+        let proxy = if quad { &self.drone } else { &plane.proxy };
         let end = if s.act[3] > 0.01 {
             proxy.len
         } else {
@@ -1063,7 +1098,8 @@ impl Scene {
         let mut sea =
             world::water::visible(&self.water, Vec3::new(eye.x, -s.p.y, eye.z), &clip, cutoff)
                 .peekable();
-        if u.atmosphere[3] > 0. && sea.peek().is_some() {
+        self.planar_encoded = u.atmosphere[3] > 0. && sea.peek().is_some();
+        if self.planar_encoded {
             let rev = u.mirror();
             let sides = planes(Mat4::from_cols_array(&rev.vp));
             let e = pass(
@@ -1141,17 +1177,17 @@ impl Scene {
         let body = if quad {
             proxy
         } else if eye.length() > 37. {
-            &self.mid
+            &plane.mid
         } else {
-            &self.jet
+            &plane.jet
         };
         if cabin {
             e.set_render_pipeline_state(&pipes.air);
-            self.mid.draw(e, 0..self.mid.glass_start);
+            plane.mid.draw(e, 0..plane.mid.glass_start);
             e.set_render_pipeline_state(&pipes.deck);
             e.set_front_facing_winding(MTLWinding::CounterClockwise);
             e.set_cull_mode(MTLCullMode::Back);
-            self.deck.draw(e, 0..self.deck.len);
+            plane.deck.draw(e, 0..plane.deck.len);
             e.set_cull_mode(MTLCullMode::None);
         } else if aircraft {
             if quad {
@@ -1170,7 +1206,7 @@ impl Scene {
                     body.draw(e, body.cut..body.len)
                 }
                 e.set_render_pipeline_state(&pipes.air);
-                self.outfit.draw(e, 0..self.outfit.len);
+                plane.outfit.draw(e, 0..plane.outfit.len);
             }
         }
 

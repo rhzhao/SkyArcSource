@@ -921,33 +921,22 @@ fn menu(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
         );
     }
     y += bh + gap;
-    let hw = (bw - gap) * 0.5;
-    c.button(
-        R::new(x, y, hw, bh * 0.86),
-        "地图",
-        14.0,
-        Style::Plain,
-        Some(Action::Map),
-    );
-    let craft = if s.drone { "无人机" } else if cfg!(any()) { "Arc 49" } else { "固定翼" };
-    c.button(
-        R::new(x + hw + gap, y, hw, bh * 0.86),
-        craft,
-        14.0,
-        Style::Plain,
-        Some(Action::Aircraft),
-    );
+    let choices = R::new(x, y, bw, bh * 0.86);
+    if cfg!(any()) {
+        c.segments(choices, &["Arc 07", "Arc 49", "无人机"],
+            if s.drone { 2 } else { usize::from(s.arc49) }, 13.,
+            |i| Action::Aircraft(i as u8));
+    } else {
+        c.segments(choices, &["Arc 07", "无人机"], usize::from(s.drone), 13.,
+            |i| Action::Aircraft((i * 2) as u8));
+    }
     y += bh * 0.86 + 10.0 * k;
+    let hw = (bw - gap) * 0.5;
+    c.button(R::new(x, y, hw, bh * 0.8), "地图", 14., Style::Plain, Some(Action::Map));
     c.button(
-        R::new(x, y, bw, bh * 0.8),
-        if s.cold {
-            "起点   ·   冷启动"
-        } else {
-            "起点   ·   掠海"
-        },
-        13.,
-        Style::Plain,
-        Some(Action::Cold),
+        R::new(x + hw + gap, y, hw, bh * 0.8),
+        if s.cold { "冷启动" } else { "掠海起飞" },
+        13., Style::Plain, Some(Action::Cold),
     );
 
     // Bottom-right: time of day + quality.
@@ -2796,6 +2785,13 @@ fn apple_hit_regions() {
                         b.action
                     );
                 }
+            }
+            if state.mode == 0 && !state.loading {
+                let ids: Vec<_> = hits.iter().filter_map(|hit| match hit.action {
+                    Action::Aircraft(id) => Some(id),
+                    _ => None,
+                }).collect();
+                assert_eq!(ids, if cfg!(any()) { vec![0, 1, 2] } else { vec![0, 2] });
             }
             if state.mode == 2 && !state.loading {
                 // Buttons are pushed after the stick surface so they win.

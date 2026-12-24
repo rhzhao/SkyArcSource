@@ -42,7 +42,7 @@ enum Action {
     Home,
     Fly,
     Map,
-    Aircraft,
+    Aircraft(u8),
     Start,
     Cold,
     Period(u8),
@@ -179,6 +179,7 @@ struct Ui {
     marks: Vec<(f32, f32, String)>,
     lines: Vec<(bool, Vec<(f32, f32)>)>,
     drone: bool,
+    arc49: bool,
     cold: bool,
     flyout: u8,
     scroll: f32,
@@ -291,6 +292,10 @@ impl Client {
                 .find(|a| a[0] == name)
                 .and_then(|a| a[1].parse::<u8>().ok())
         };
+        let trial = trial::Trial::new(&args);
+        let drone = trial.is_none() && args.iter().any(|s| s == "--drone");
+        let arc49 = cfg!(any()) && !drone && trial.as_ref().map_or_else(
+            || args.iter().any(|s| s == "--arc49"), |t| t.inspecting_arc49());
         let mut c = Self {
             gpu: Renderer::new(layer).expect("Apple Metal renderer"),
             painter: instruments::Painter::default(),
@@ -298,7 +303,8 @@ impl Client {
                 loading: true,
                 quality: arg("--quality").unwrap_or(1).min(2),
                 period: arg("--period").unwrap_or(0).min(3),
-                drone: args.iter().any(|s| s == "--drone"),
+                drone,
+                arc49,
                 cold: args.iter().any(|s| s == "--cold"),
                 ..Ui::default()
             },
@@ -317,7 +323,7 @@ impl Client {
             active: true,
             rt: !args.iter().any(|s| s == "--rt-off"),
             verify: args.iter().any(|s| s == "--verify" || s == "--verify-tour"),
-            trial: trial::Trial::new(&args),
+            trial,
             tour: args.iter().any(|s| s == "--verify-tour").then_some(0),
             start: now,
             last: now,
@@ -384,7 +390,10 @@ impl Client {
                 self.preview = None;
                 self.ui.message.clear();
             }
-            Aircraft => self.ui.drone = !self.ui.drone,
+            Aircraft(id) => {
+                self.ui.drone = id == 2;
+                self.ui.arc49 = id == 1 && cfg!(any());
+            }
             Cold => self.ui.cold = !self.ui.cold,
             // A restart replays a route-menu flight (158 `deck.choose`).
             Reset if self.ui.replay && self.session.is_some() => self.action(Replay),
@@ -400,14 +409,14 @@ impl Client {
                     _ if self.ui.cold => 15,
                     _ => 0,
                 };
-                self.enter(scene_session(id, self.ui.drone, false));
+                self.enter(scene_aircraft(id, self.ui.drone, false, self.ui.arc49));
                 self.ui.replay = false;
                 self.ui.view = if self.ui.drone { 1 } else { 0 };
             }
             Route(id) => {
                 let n = usize::from(id.clamp(1, crate::session::DEMOS.len() as u8)) - 1;
                 let drone = self.ui.drone;
-                self.enter(scene_session(n, drone, true));
+                self.enter(scene_aircraft(n, drone, true, self.ui.arc49));
                 self.ui.replay = !drone;
                 let (view, orbit) = route_view(n, drone, self.ui.view);
                 self.ui.view = view;
@@ -549,6 +558,9 @@ impl Client {
     /// Shared start of every flight: release controls, close menus, keep
     /// weather and visibility across restarts.
     fn enter(&mut self, next: Session) {
+        self.ui.drone = next.is_quad();
+        self.ui.arc49 = next.is_arc49();
+        eprintln!("SkyArc selected aircraft={}", if next.is_quad() { "Quad" } else if next.is_arc49() { "Arc49" } else { "Arc07" });
         self.release_controls();
         self.ui.flyout = 0;
         self.ui.finished = false;
@@ -1007,11 +1019,17 @@ impl Client {
                 Pause,
                 Pause,
                 Home,
-                Aircraft,
+                Aircraft(1),
+                Start,
+                View,
+                Instruments,
+                Reset,
+                Home,
+                Aircraft(2),
                 Start,
                 View,
                 Home,
-                Aircraft,
+                Aircraft(0),
                 Cold,
                 Start,
                 Home,
@@ -1239,16 +1257,17 @@ fn restart(slot: &mut Option<Session>, next: Session) {
 /// 158 bridge: route-menu scenes start the original recording (`start_scene`,
 /// with the landing lesson in ARCADE+); 开始飞行 and 进入飞行 fly live from
 /// the start. The drone always flies its scene.
-fn scene_session(n: usize, drone: bool, replay: bool) -> Session {
+fn scene_aircraft(n: usize, drone: bool, replay: bool, arc49: bool) -> Session {
     if drone {
-        Session::quadcopter(n)
-    } else if !replay {
-        Session::new(n, true)
-    } else if n == 2 {
-        Session::with_profile(n, false, sky_sim::Profile::Arcade)
-    } else {
-        Session::new(n, false)
+        return Session::quadcopter(n);
     }
+    let profile = if !replay || n == 2 { sky_sim::Profile::Arcade } else { sky_sim::Profile::Legacy };
+    Session::for_jet(n, !replay, profile, arc49)
+}
+
+#[cfg(test)]
+fn scene_session(n: usize, drone: bool, replay: bool) -> Session {
+    scene_aircraft(n, drone, replay, false)
 }
 
 /// Camera after choosing a route, as mobile.rs `controls` for a preset.

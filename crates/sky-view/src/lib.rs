@@ -1,8 +1,11 @@
 //! One physical pose, one or two independently projected eyes. All distances
 //! are metres. Right handed, +Y up and -Z forward. Keep render coordinates local.
 use glam::{Mat4, Quat, Vec3};
-#[cfg(not(any()))]
 pub const SEAT: Vec3 = Vec3::new(0., 1.26, -3.51);
+/// Physical eye point shared with the selected cockpit and its shader.
+pub const fn seat_for(arc49: bool) -> Vec3 {
+    let _ = arc49; SEAT
+}
 #[derive(Debug, Clone, Copy)]
 pub struct Eye {
     pub head_from_eye: Mat4,
@@ -17,6 +20,9 @@ impl Eye {
         }
     }
     pub fn compose(self, body: Quat, seat_from_head: Mat4) -> Option<(Vec3, Mat4)> {
+        self.compose_for(body, seat_from_head, false)
+    }
+    pub fn compose_for(self, body: Quat, seat_from_head: Mat4, arc49: bool) -> Option<(Vec3, Mat4)> {
         // Small drift during f64-to-f32 handoff must not snap to a desktop
         // camera mid-flight. Reject non-rigid poses before taking an inverse.
         let rigid = |m: Mat4| {
@@ -36,7 +42,7 @@ impl Eye {
             return None;
         }
         let eye = Mat4::from_quat(body.normalize())
-            * Mat4::from_translation(SEAT)
+            * Mat4::from_translation(seat_for(arc49))
             * seat_from_head
             * self.head_from_eye;
         if !eye.is_finite() || eye.determinant().abs() < 1e-6 {
@@ -133,5 +139,17 @@ mod tests {
         e.projection.z_axis.x = 0.27;
         let (_, vp) = e.compose(Quat::IDENTITY, Mat4::IDENTITY).unwrap();
         assert!((vp.project_point3(SEAT + Vec3::NEG_Z).x + 0.27).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn selected_cockpit_tracks_head_without_moving_the_other_seat() {
+    let eye = Eye::desktop(1.5);
+    let head = Mat4::from_translation(Vec3::new(0.1, -0.1, 0.02));
+    let body = Quat::from_rotation_y(0.4);
+    for alt in [false, true, false] {
+        let (p, _) = eye.compose_for(body, head, alt).unwrap();
+        assert!(p.abs_diff_eq(body * seat_for(alt) + body * head.w_axis.truncate(), 1e-5));
+        assert_eq!(seat_for(alt), SEAT);
     }
 }

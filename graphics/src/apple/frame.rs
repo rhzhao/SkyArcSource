@@ -174,7 +174,7 @@ pub(super) fn make(
             f.state[54] / f.state[55].max(1.),
             f.state[17],
         ],
-        seat: sky_view::SEAT
+        seat: sky_view::seat_for(s.arc49)
             .extend(if cabin { 1. } else { 0. })
             .to_array(),
         vp: vp.to_cols_array(),
@@ -389,6 +389,7 @@ mod tests {
         assert_eq!(build(&session).page, [3., 1., 1., 0.39]);
         assert_eq!(build(&Session::new(0, true)).page, first.page);
     }
+
 
     #[test]
     fn flight_frame_reads_the_session() {

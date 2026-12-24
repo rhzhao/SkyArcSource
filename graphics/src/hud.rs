@@ -57,12 +57,38 @@ impl Draw {
         };
         let f = s.cur();
         if s.is_quad() {
-            let mode = if s.paused { "PAUSED" } else if settings.camera == 0 { "GIMBAL" } else { "FOLLOW" };
-            d.glyph([22., 22., 530., 68.], PANEL, -1.);
-            d.label(36., 35., SEA, &format!("Q4  {}   {:.1} M/S   {:.1} M AGL   {} FPS", mode, f.extra[6], f.extra[7], fps));
-            d.label(36., 62., WHITE, "WASD MOVE   QE TURN   SHIFT CTRL LIFT   C CAMERA");
+            let mode = if s.paused {
+                "PAUSED"
+            } else if settings.camera == 0 {
+                "GIMBAL"
+            } else {
+                "FOLLOW"
+            };
+            d.glyph([22., 22., 650., 68.], PANEL, -1.);
+            d.label(
+                36.,
+                35.,
+                SEA,
+                &format!(
+                    "Q4  {mode}   {:.1} M/S   {:.1} M AGL   {fps} FPS",
+                    f.extra[6], f.extra[7]
+                ),
+            );
+            d.label(
+                36.,
+                62.,
+                WHITE,
+                "WASD MOVE   QE TURN   SHIFT CTRL LIFT   C CAMERA   F1 OR `  NEXT ARC 07",
+            );
             return d;
         }
+        let aircraft = if s.is_arc49() {
+            "ARC 49    F1 OR `  NEXT Q4"
+        } else if cfg!(any()) {
+            "ARC 07    F1 OR `  NEXT ARC 49"
+        } else {
+            "ARC 07    F1 OR `  NEXT Q4"
+        };
         let state = f.channels();
         let color = if s.live { SEA } else { AMBER };
         let weather = ["CLEAR", "SEA MIST", "GUSTS"][s.weather as usize];
@@ -99,19 +125,20 @@ impl Draw {
                     sky_sim::Profile::Legacy => "LEGACY WEB",
                 }
             };
-            d.glyph([22., 21., 253., 30.], [0.01, 0.035, 0.055, 0.72], -1.);
+            d.glyph([22., 21., 295., 56.], [0.01, 0.035, 0.055, 0.72], -1.);
             d.label(
                 33.,
                 31.,
                 color,
                 &format!("{status}  /  {}", DEMOS[s.demo].0),
             );
+            d.label(33., 55., WHITE, aircraft);
             return d;
         }
         d.glyph([0., 0., w, 127.], PANEL, -2.);
         d.glyph([0., h - 130., w, 130.], PANEL, -3.);
         d.glyph([31., 29., 4., 39.], color, -1.);
-        d.text(48., 29., 18., WHITE, "S K Y A R C   /   09");
+        d.text(48., 29., 18., WHITE, &format!("SKYARC  /  {aircraft}"));
         d.label(
             49.,
             54.,

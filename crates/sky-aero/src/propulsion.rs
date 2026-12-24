@@ -11,17 +11,20 @@ use crate::{Ground, G};
 /// mass flow so gross thrust, ram drag and fuel flow scale together.
 pub(crate) const ARC49_NET_THRUST_GAIN: f32 = 1.12;
 
-/// Net-thrust multiplier of live LocalFlow gameplay in this build: 1.12 with
-/// the `arc49` feature (Arc 49), otherwise exactly 1 (Arc 07).
+/// Net-thrust multiplier an Arc 49 instance gets in this build: 1.12 with the
+/// `arc49` feature, otherwise exactly 1. Kept for compatibility: it is NOT the
+/// default. Every aircraft flies Arc 07 (gain 1) unless `set_arc49(true)` was
+/// called on that instance.
 pub const LIVE_NET_THRUST_GAIN: f32 = if cfg!(feature = "arc49") {
     ARC49_NET_THRUST_GAIN
 } else {
     1.0
 };
 
-/// Live gameplay only: Legacy and Reference160 air keep the recorded engine.
-pub(crate) fn net_thrust_gain(flow: Flow) -> f32 {
-    if flow == Flow::Local {
+/// Live gameplay of an Arc 49 instance only: Legacy and Reference160 air and
+/// every instance without the explicit request keep the Arc 07 engine.
+pub(crate) fn net_thrust_gain(a: &Air) -> f32 {
+    if a.flow == Flow::Local && a.arc49 {
         LIVE_NET_THRUST_GAIN
     } else {
         1.0
@@ -188,7 +191,7 @@ pub(crate) fn force(
     beta: f32,
     commit: bool,
 ) -> Vec3 {
-    let gain = net_thrust_gain(a.flow);
+    let gain = net_thrust_gain(a);
     force_with_gain(t, a, tas, mach, alpha, beta, commit, gain)
 }
 
@@ -562,7 +565,18 @@ mod tests {
     const MACHS: [f32; 7] = [0.0, 0.2, 0.5, 0.8, 0.95, 1.2, 1.6];
 
     fn run(flow: Flow, spool: f32, ab: f32, mach: f32, gain: Option<f32>) -> (Thruster, Vec3) {
-        let a = air(flow);
+        run_arc(flow, false, spool, ab, mach, gain)
+    }
+
+    fn run_arc(
+        flow: Flow,
+        arc49: bool,
+        spool: f32,
+        ab: f32,
+        mach: f32,
+        gain: Option<f32>,
+    ) -> (Thruster, Vec3) {
+        let a = Air { arc49, ..air(flow) };
         let mut t = engine();
         t.current_spool = spool;
         t.afterburner_ratio = ab;
@@ -628,23 +642,33 @@ mod tests {
             for mach in MACHS {
                 let (b, fb) = run(Flow::Local, spool, ab, mach, Some(1.0));
                 for flow in [Flow::Legacy, Flow::Reference] {
-                    let (o, fo) = run(flow, spool, ab, mach, None);
                     let (r, fr) = run(flow, spool, ab, mach, Some(1.0));
-                    assert_eq!(bits(&o, fo), bits(&r, fr), "{flow:?} M{mach}");
+                    for arc49 in [false, true] {
+                        let (o, fo) = run_arc(flow, arc49, spool, ab, mach, None);
+                        assert_eq!(bits(&o, fo), bits(&r, fr), "{flow:?} {arc49} M{mach}");
+                    }
                 }
-                let (l, fl) = run(Flow::Local, spool, ab, mach, None);
+                // Default instance: Arc 07 bit for bit, with or without the feature.
+                let (l, fl) = run_arc(Flow::Local, false, spool, ab, mach, None);
+                assert_eq!(bits(&l, fl), bits(&b, fb));
+                // Explicit request: Arc 49 only when the feature is compiled in.
+                let (e, fe) = run_arc(Flow::Local, true, spool, ab, mach, None);
+                let (n, fnew) = run(Flow::Local, spool, ab, mach, Some(1.12));
                 if cfg!(feature = "arc49") {
-                    let (n, fnew) = run(Flow::Local, spool, ab, mach, Some(1.12));
-                    assert_eq!(bits(&l, fl), bits(&n, fnew));
+                    assert_eq!(bits(&e, fe), bits(&n, fnew));
                 } else {
-                    assert_eq!(bits(&l, fl), bits(&b, fb));
+                    assert_eq!(bits(&e, fe), bits(&b, fb));
                 }
             }
         }
-        assert_eq!(net_thrust_gain(Flow::Legacy), 1.0);
-        assert_eq!(net_thrust_gain(Flow::Reference), 1.0);
+        let gain = |flow, arc49| net_thrust_gain(&Air { arc49, ..air(flow) });
         let live = 1.0;
-        assert_eq!(net_thrust_gain(Flow::Local), live);
+        for arc49 in [false, true] {
+            assert_eq!(gain(Flow::Legacy, arc49), 1.0);
+            assert_eq!(gain(Flow::Reference, arc49), 1.0);
+        }
+        assert_eq!(gain(Flow::Local, false), 1.0);
+        assert_eq!(gain(Flow::Local, true), live);
         assert_eq!(LIVE_NET_THRUST_GAIN, live);
     }
 

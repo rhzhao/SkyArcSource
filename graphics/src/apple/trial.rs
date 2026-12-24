@@ -3,7 +3,7 @@
 use super::{
     pipeline::COLOR,
     render::{texture, View},
-    route::{self, LEGS},
+    route::{self, nora, LEGS},
 };
 use crate::session::Session;
 use block2::RcBlock;
@@ -41,6 +41,10 @@ struct Row {
 }
 pub(super) struct Trial {
     pub photos: bool,
+    nora: Option<u8>,
+    nora_throttle: f64,
+    pub nora_stats: (u32, u64, bool),
+    telemetry: Vec<String>,
     airframe: bool,
     photo_weather: u8,
     pub diagnostic: bool,
@@ -78,13 +82,21 @@ impl Trial {
         };
         let mode = arg("--duo")?;
         let airframe = mode == "airframe" && cfg!(feature = "arc49");
-        if !airframe && !matches!(
+        let nora = if matches!(mode, "nora" | "nora-photos" | "nora-stages") {
+            if args.iter().any(|a| matches!(a.as_str(), "--only-shot" | "--photo-weather" | "--mist-test" | "--full-mirror")) {
+                return None;
+            }
+            Some(arg("--only-period").unwrap_or("1").parse::<u8>().ok().filter(|&n| n <= 1)?)
+        } else {
+            None
+        };
+        if nora.is_none() && !airframe && !matches!(
             mode,
             "photos" | "timing" | "stages" | "city" | "check" | "shock"
         ) {
             return None;
         }
-        let photos = mode == "photos" || airframe;
+        let photos = matches!(mode, "photos" | "nora-photos") || airframe;
         let photo_weather = match arg("--photo-weather") {
             None => 0,
             Some(s) if photos => s.parse::<u8>().ok().filter(|&n| n <= 2)?,
@@ -103,7 +115,13 @@ impl Trial {
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&p| p < 4)
         {
-            order.retain(|i| i / LEGS.len() == p);
+            order.retain(|&i| {
+                if airframe {
+                    usize::from(AIRFRAME_SHOTS[i].1) == p
+                } else {
+                    i / LEGS.len() == p
+                }
+            });
         }
         if let Some(n) = arg("--only-shot")
             .and_then(|s| s.parse::<usize>().ok())
@@ -111,6 +129,7 @@ impl Trial {
         {
             order.retain(|i| i + 1 == n);
         }
+        if nora.is_some() { order = vec![0]; }
         if order.is_empty() {
             return None;
         }
@@ -133,7 +152,11 @@ impl Trial {
             photos,
             airframe,
             photo_weather,
-            diagnostic: mode == "stages",
+            nora,
+            nora_throttle: 0.,
+            nora_stats: (0, 0, false),
+            telemetry: vec![],
+            diagnostic: matches!(mode, "stages" | "nora-stages"),
             full_mirror: args.iter().any(|a| a == "--full-mirror"),
             mist_test: match arg("--mist-test") {
                 Some("clear") => super::scene::MistTest::Clear,
@@ -166,6 +189,10 @@ impl Trial {
     }
     pub fn camera(&self, sample: &crate::session::Sample, aspect: f32) -> (glam::Vec3, glam::Mat4, u8) {
         use glam::{Mat4, Vec2, Vec3};
+        if self.nora.is_some() {
+            let (eye, vp) = nora::camera(self.pose, aspect);
+            return (eye, vp, 0);
+        }
         if !self.airframe || self.id == 0 {
             let (eye, vp) = self.pose.camera(aspect);
             return (eye, vp, 0);
@@ -188,10 +215,58 @@ impl Trial {
     pub fn rejected(&mut self) {
         self.rejected += 1
     }
+    pub fn inspecting_arc49(&self) -> bool { self.airframe }
+    pub fn settle(&self) -> bool {
+        self.nora.is_none() && (self.photos || self.diagnostic)
+    }
+    fn capture(&self) -> bool {
+        self.photos && (self.nora.is_none() ||
+            nora::PHOTOS.contains(&self.frames.len().wrapping_sub((nora::LEAD * 30.) as usize)))
+    }
+    // Clock, simulation, chase, caches and streaming stay live at all markers.
+    // Index deterministic captures by committed frames, retrying a lost drawable.
+    fn advance_nora(&mut self, s: &mut Session, now: Instant, period: u8) -> bool {
+        if self.interrupted { return false; }
+        if self.epoch.is_none() {
+            *s = Session::new(10, true);
+            self.epoch = Some(now);
+        }
+        self.period = period;
+        self.local = if self.frames.is_empty() || self.photos || self.diagnostic {
+            // Keep exact frame boundaries shared with the offline 30 Hz replay.
+            nora::frame_time(self.frames.len())
+        } else {
+            now.duration_since(self.epoch.unwrap()).as_secs_f32() - nora::LEAD
+        };
+        if self.local >= nora::DURATION { return false; }
+        self.pose = nora::fly(s, self.local);
+        self.nora_throttle = s.cur().extra[0];
+        let id = nora::marker(self.local);
+        if self.id != id {
+            self.id = id;
+            eprintln!("{} period={period} t={:.4}", nora::LABELS[id - 1], self.local);
+        }
+        true
+    }
     // The first five legs are a single shot. Each subsequent cut gets its own warmup.
     pub fn advance(&mut self, s: &mut Session, now: Instant) -> bool {
         self.cpu = now;
         self.hud = 0.;
+        let ready = if let Some(period) = self.nora {
+            self.advance_nora(s, now, period)
+        } else {
+            self.advance_survey(s, now)
+        };
+        if ready && self.checked.is_none_or(|prev| now.duration_since(prev).as_secs_f32() >= 0.5) {
+            unsafe {
+                let info: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
+                self.thermal = (msg_send![info, thermalState], msg_send![info, isLowPowerModeEnabled]);
+            }
+            self.checked = Some(now);
+        }
+        ready
+    }
+    fn advance_survey(&mut self, s: &mut Session, now: Instant) -> bool {
         while self.cursor < self.order.len() {
             let n = self.order[self.cursor];
             let i = n % LEGS.len();
@@ -218,7 +293,7 @@ impl Trial {
                 let (name, period, demo, ticks, _) = AIRFRAME_SHOTS[i];
                 self.period = period;
                 self.id = i + 1;
-                *s = Session::new(demo, true);
+                *s = Session::for_jet(demo, true, sky_sim::Profile::Arcade, true);
                 s.set_weather(self.photo_weather);
                 while s.cur().tick < ticks && !s.finished() {
                     s.tick(sky_sim::PilotInput { wheel_brake: demo == 1, ..Default::default() });
@@ -230,7 +305,7 @@ impl Trial {
                 self.local = f.time;
                 eprintln!("Arc49 A{:02} {name} period={period} tick={} gear={:.3} ground={} net_n={:.1} gain={} end={:?}",
                     self.id, s.cur().tick, f.act[3], s.cur().state[27], s.cur().state[35],
-                    sky_sim::LIVE_NET_THRUST_GAIN, s.cur().end);
+                    if s.is_arc49() { sky_sim::LIVE_NET_THRUST_GAIN } else { 1.0 }, s.cur().end);
             } else {
                 if self.id != id {
                     let cut = self.id + 1 != id || warm > 0. || self.id == 0;
@@ -250,19 +325,6 @@ impl Trial {
                 self.pose = route::at(i, t);
                 self.local = t;
             }
-            if self
-                .checked
-                .is_none_or(|prev| now.duration_since(prev).as_secs_f32() >= 0.5)
-            {
-                unsafe {
-                    let info: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
-                    self.thermal = (
-                        msg_send![info, thermalState],
-                        msg_send![info, isLowPowerModeEnabled],
-                    );
-                }
-                self.checked = Some(now);
-            }
             return true;
         }
         false
@@ -279,11 +341,19 @@ impl Trial {
         out: [u32; 2],
         stream: bool,
     ) {
-        if self.photos {
+        let aircraft = if v.pose.arc49 { "Arc49" } else { "Arc07" };
+        if self.frames.is_empty() {
+            eprintln!("Duo aircraft={aircraft}");
+        }
+        if v.pose.arc49 != self.airframe {
+            self.interrupted = true;
+        }
+        if self.capture() {
             let size = [base.width() as u32, base.height() as u32];
             let Some(read) = texture(d, size, COLOR, true) else {
                 eprintln!("Duo capture allocation failed");
                 self.cursor += 1;
+                self.interrupted = true;
                 return;
             };
             let b = cmd.new_blit_command_encoder();
@@ -339,17 +409,32 @@ impl Trial {
         let i = (self.id - 1) % LEGS.len();
         let [x, y, z] = v.pose.p.to_array();
         let prefix=format!("{:02},{},{},{},{:.5},{x:.3},{y:.3},{z:.3},{:.3},{:.4},{:.2},{:.2},{:.2},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{},{},{},{},{},{},{},{}",
-        self.id,v.period,if self.airframe { AIRFRAME_SHOTS[i].0 } else { LEGS[i].name },
-        (!self.airframe && LEGS[i].city) as u8,self.local,v.pose.v.length(),self.pose.mach(),self.pose.bank,self.pose.yaw,-self.pose.pitch,
+        self.id,v.period,if self.nora.is_some() { nora::LABELS[i] } else if self.airframe { AIRFRAME_SHOTS[i].0 } else { LEGS[i].name },
+        (self.nora.is_some() || (!self.airframe && LEGS[i].city)) as u8,self.local,v.pose.v.length(),self.pose.mach(),self.pose.bank,self.pose.yaw,-self.pose.pitch,
         self.cpu.elapsed().as_secs_f64()*1e3,self.hud,self.enc,self.wait,
         self.thermal.0,self.thermal.1,d.current_allocated_size(),stream as u8,std::mem::take(&mut self.rejected),
         v.quality,v.rays as u8,fx as u8,input[0],input[1],out[0],out[1]);
+        if self.nora.is_some() {
+            if self.frames.is_empty() {
+                // Anchor real time at the first successful submission. Exclude
+                // pipeline creation, first-city initialization and retry waits.
+                let now = Instant::now();
+                let start = self.epoch.replace(now).unwrap();
+                eprintln!("Nora startup_ms={:.3}", now.duration_since(start).as_secs_f64() * 1000.);
+            }
+            let (tiles, bytes, planar) = std::mem::take(&mut self.nora_stats);
+            let (serial, shot) = (self.frames.len()+1, self.capture());
+            let c = v.pose.p + v.eye;
+            self.telemetry.push(format!("{serial},{:02},{:.5},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.4},{},{aircraft},{:.4}",
+                self.id,self.local,tiles,bytes,planar as u8,c.x,c.y,c.z,self.pose.agl(),v.pose.act[3],shot as u8,self.nora_throttle));
+        }
         self.frames.push(Row { prefix, stamp });
     }
     pub fn start_diagnostic(&mut self, d: &DeviceRef) {
         if !self.initialized {
             self.initialized = true;
             if let Err(e) = super::stages::begin(d, &self.path) {
+                self.interrupted = true;
                 eprintln!("Duo counters: {e}");
             }
         }
@@ -357,6 +442,12 @@ impl Trial {
     }
     pub fn diagnostic_finished(&mut self, cmd: &CommandBufferRef) {
         cmd.wait_until_completed();
+        if self.nora.is_some() {
+            if cmd.status() == MTLCommandBufferStatus::Completed {
+                super::stages::finish(self.id, self.frames.len());
+            }
+            return;
+        }
         if cmd.status() == MTLCommandBufferStatus::Completed {
             super::stages::finish(self.id, self.repeat);
         }
@@ -387,7 +478,7 @@ impl Trial {
         }
         // The first render may differ from an identical, settled replay. Keep
         // the cold sample (including its callback) outside the numbered set.
-        let cold = self.cursor == 0 && self.cold_photo.is_none();
+        let cold = self.nora.is_none() && self.cursor == 0 && self.cold_photo.is_none();
         let dir = if cold {
             let dir = self.path.join("warmup");
             fs::create_dir_all(&dir)?;
@@ -413,7 +504,7 @@ impl Trial {
                     .pop()
                     .ok_or_else(|| io::Error::other("missing photo stamp"))?,
             );
-        } else {
+        } else if self.nora.is_none() {
             self.cursor += 1;
         }
         Ok(())
@@ -434,6 +525,13 @@ impl Trial {
         true
     }
     fn flush(&self) -> io::Result<()> {
+        if self.nora.is_some() {
+            if self.telemetry.len() != self.frames.len() { return Err(io::Error::other("Nora telemetry mismatch")); }
+            let mut out = io::BufWriter::new(fs::File::create(self.path.join("nora.csv"))?);
+            writeln!(out,"serial,id,t,uploads,charged_bytes,planar,cx,cy,cz,agl,gear,shot,aircraft,throttle")?;
+            for line in &self.telemetry { writeln!(out,"{line}")?; }
+            out.flush()?;
+        }
         if let Some(row) = &self.cold_photo {
             self.write_rows(
                 self.path.join("warmup/flight.csv"),

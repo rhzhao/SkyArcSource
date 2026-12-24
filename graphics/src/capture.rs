@@ -1,5 +1,6 @@
 use crate::gpu::*;
 use crate::session::Session;
+use sky_sim::Profile;
 use std::{
     fs::File,
     io::{BufWriter, Write},
@@ -142,7 +143,12 @@ impl Capture {
     }
 }
 pub fn run(a: &[String]) {
-    let w: u32 = a.get(2).map_or(1280, |v| v.parse().unwrap());
+    let arc49 = cfg!(any()) && a.iter().any(|v| v == "--arc49");
+    let replay = |demo| Session::for_jet(demo, false, Profile::Legacy, arc49);
+    let w: u32 = a
+        .get(2)
+        .filter(|v| !v.starts_with("--"))
+        .map_or(1280, |v| v.parse().unwrap());
     let dim = [
         w,
         if a.iter().any(|q| q == "--phone") {
@@ -168,7 +174,7 @@ pub fn run(a: &[String]) {
     }
     if a[0] == "--video" && a.iter().any(|v| v == "--showcase") {
         let mut out = BufWriter::new(std::io::stdout().lock());
-        let mut s = Session::new(0, false);
+        let mut s = replay(0);
         // A camera reel, independent from the unchanged 30 s parity replay.
         // Only the second view of the condensation is at quarter speed.
         for i in 0..900u32 {
@@ -214,7 +220,7 @@ pub fn run(a: &[String]) {
                 ),
             };
             if s.demo != demo {
-                s = Session::new(demo, false);
+                s = replay(demo);
             }
             s.seek(tick);
             let mut opt = Settings {
@@ -238,7 +244,7 @@ pub fn run(a: &[String]) {
         return;
     }
     if a[0] == "--video" {
-        let mut s = Session::new(0, false);
+        let mut s = replay(0);
         let mut out = BufWriter::new(std::io::stdout().lock());
         for i in 0..900 {
             s.seek((i + 1) * 4);
@@ -270,7 +276,7 @@ pub fn run(a: &[String]) {
             ("288-terminal", 1, 1613, 0, 0.49),
             ("289-waterfront", 13, 821, 3, 0.65),
         ] {
-            let mut sim = Session::new(demo, false);
+            let mut sim = replay(demo);
             sim.seek(tick);
             eprintln!("{name} {:?}", sim.sample().p);
             cap.shot(
@@ -287,11 +293,12 @@ pub fn run(a: &[String]) {
         return;
     }
     if a.iter().any(|v| v == "--fjord") {
+        let airframe = if arc49 { "299-arc49" } else { "299-arc07" };
         for (name, demo, tick, camera, day, weather, orbit) in [
             ("296-fjord", 14, 335, 8, true, 0, 0.),
             ("297-waterfront", 13, 1820, 9, true, 0, 0.),
             ("298-terminal", 17, 366, 10, true, 0, 0.),
-            (if cfg!(any()) {"299-arc49"} else {"299-arc07"}, 12, 188, 4, true, 0, -0.26),
+            (airframe, 12, 188, 4, true, 0, -0.26),
             ("300-approach", 15, 1630, 7, true, 0, 0.),
             ("301-forest", 16, 665, 3, true, 0, 0.15),
             ("302-bay-mist", 14, 335, 8, true, 1, 0.),
@@ -372,7 +379,7 @@ pub fn run(a: &[String]) {
                     continue;
                 }
             }
-            let mut s = Session::new(demo, false);
+            let mut s = replay(demo);
             s.set_weather(weather);
             s.rays = !a.iter().any(|v| v == "--no-rays");
             s.seek(tick);
@@ -399,17 +406,21 @@ pub fn run(a: &[String]) {
             root,
             a.iter().any(|v| v == "--measure"),
             a.iter().any(|v| v == "--extended"),
+            arc49,
         );
         return;
     }
     if a.iter().any(|q| q == "--check") {
+        if arc49 {
+            eprintln!("--check uses the original Arc 07 reference probes");
+        }
         crate::probes::waves(&cap.gpu, root);
         crate::probes::spray(&cap, root, w);
         crate::probes::stereo(&cap, root, dim);
         crate::probes::visual_effects(&cap, root, dim);
     }
     if a.iter().any(|q| q == "--bench") {
-        cap.bench(root);
+        cap.bench(root, arc49);
     }
     if a.iter().any(|v| v == "--gallery") {
         for (name, index, tick, camera, day, orbit, look) in [
@@ -420,7 +431,7 @@ pub fn run(a: &[String]) {
             ("265-dissipation", 11, 310, 1, true, 0.13, 0.),
             ("266-sea", 0, 2546, 0, false, -0.25, 0.),
         ] {
-            let mut s = Session::new(index, false);
+            let mut s = replay(index);
             s.seek(tick);
             let mut opt = Settings {
                 camera,
@@ -449,9 +460,9 @@ pub fn run(a: &[String]) {
             ("259-panel", 4, 174, 7, true, -0.33, -0.29),
         ] {
             let mut s = if matches!(index, 1 | 2) {
-                Session::with_profile(index, false, sky_sim::Profile::Arcade)
+                Session::for_jet(index, false, Profile::Arcade, arc49)
             } else {
-                Session::new(index, false)
+                replay(index)
             };
             s.seek(tick);
             cap.shot(
@@ -480,7 +491,7 @@ pub fn run(a: &[String]) {
         if a.iter().any(|q| q == "--web") && name != "249-match" {
             continue;
         }
-        let mut s = Session::new(demo, false);
+        let mut s = replay(demo);
         s.seek(tick);
         let opt = Settings {
             camera,
@@ -493,7 +504,7 @@ pub fn run(a: &[String]) {
 impl Capture {
     // One harness for both revisions. Capture and disk writes are outside
     // the timed interval. One fence per frame measures completed work.
-    fn review(&self, root: &Path, measure: bool, extended: bool) {
+    fn review(&self, root: &Path, measure: bool, extended: bool, arc49: bool) {
         let view = self.target.create_view(&Default::default());
         let mut rows = String::from("scene,tick,submit_us,completed_us\n");
         for (name, demo, tick, camera, day, orbit, look) in [
@@ -513,7 +524,7 @@ impl Capture {
             if !extended && !original {
                 continue;
             }
-            let mut sim = Session::new(demo, false);
+            let mut sim = Session::for_jet(demo, false, Profile::Legacy, arc49);
             sim.seek(tick);
             let opt = Settings {
                 camera,
@@ -556,9 +567,9 @@ impl Capture {
             std::fs::write(root.join("review.csv"), rows).unwrap();
         }
     }
-    fn bench(&self, root: &Path) {
+    fn bench(&self, root: &Path, arc49: bool) {
         let mut samples = Vec::new();
-        let mut s = Session::new(0, false);
+        let mut s = Session::for_jet(0, false, Profile::Legacy, arc49);
         let hud = crate::hud::Hud::new(&self.gpu);
         let view = self.target.create_view(&Default::default());
         self.renderer.prime(&self.gpu, &s);

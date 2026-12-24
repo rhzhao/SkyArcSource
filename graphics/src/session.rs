@@ -143,9 +143,16 @@ impl Session {
         )
     }
     pub fn with_profile(demo: usize, live: bool, mode: Profile) -> Self {
-        Self::create(demo, live, mode, None)
+        Self::for_jet(demo, live, mode, false)
     }
-    fn create(demo: usize, live: bool, mode: Profile, quad: Option<quad::Quad>) -> Self {
+    pub fn for_jet(demo: usize, live: bool, mode: Profile, arc49: bool) -> Self {
+        assert!(!arc49 || cfg!(any()));
+        Self::create(demo, live, mode, None, arc49)
+    }
+    pub fn is_arc49(&self) -> bool {
+        self.flight.arc49()
+    }
+    fn create(demo: usize, live: bool, mode: Profile, quad: Option<quad::Quad>, arc49: bool) -> Self {
         // The native landing lesson keeps the Web approach start, then
         // adds braking. P always restarts the unmodified recording.
         let source = if demo == 2 && mode != Profile::Legacy && !live {
@@ -161,6 +168,7 @@ impl Session {
         };
         let scenario = Scenario::parse(source).unwrap();
         let mut flight = scenario.spawn().unwrap();
+        flight.set_arc49(arc49);
         flight.set_profile(mode);
         let drone = quad.is_some();
         let mut s = Self {
@@ -352,7 +360,7 @@ impl Session {
                     break;
                 }
                 let (clock, blend) = (self.clock, self.blend);
-                self.reload(Self::with_profile(self.demo, false, self.profile()));
+                self.reload(Self::for_jet(self.demo, false, self.profile(), self.is_arc49()));
                 self.clock = clock;
                 self.blend = blend;
             } else {
@@ -367,7 +375,7 @@ impl Session {
     pub fn seek(&mut self, tick: u32) {
         if self.is_quad() { return; }
         if self.cur().tick > tick {
-            self.reload(Self::with_profile(self.demo, false, self.profile()))
+            self.reload(Self::for_jet(self.demo, false, self.profile(), self.is_arc49()))
         }
         while self.cur().tick < tick && !self.finished() {
             self.tick(Default::default());
@@ -389,6 +397,7 @@ impl Session {
         let stick = std::array::from_fn(|i| previous[i] + t * (current[i]-previous[i]));
         Sample {
             quad: self.is_quad(),
+            arc49: self.is_arc49(),
             chase: self.chase[0].slerp(self.chase[1], t).normalize(),
             track: self.tracking[0].slerp(self.tracking[1], t).normalize(),
             p,
@@ -406,6 +415,7 @@ impl Session {
 
 #[derive(Clone, Copy)]
 pub struct Sample {
+    pub arc49: bool,
     quad: bool,
     track: Quat,
     chase: Quat,
@@ -457,7 +467,7 @@ impl Sample {
     }
 
     pub(crate) fn map(p:Vec3,time:f32)->Self{
-        Self{p,time,quad:false,track:Quat::IDENTITY,chase:Quat::IDENTITY,q:Quat::IDENTITY,v:Vec3::ZERO,tail:[0.;2],flap:[0.;2],act:[0.;4],power:[0.;4],wheel:[0.;4]}
+        Self{p,time,quad:false,arc49:false,track:Quat::IDENTITY,chase:Quat::IDENTITY,q:Quat::IDENTITY,v:Vec3::ZERO,tail:[0.;2],flap:[0.;2],act:[0.;4],power:[0.;4],wheel:[0.;4]}
     }
     // A fixed lookout must not lose its forest as the aircraft flies away.
     pub(crate) fn streaming_focus(&self, camera: u8, eye: Vec3) -> (Vec3, Vec3) {
@@ -888,3 +898,21 @@ mod tests {
 
 #[cfg(all(test, feature = "apple-native", target_os = "macos"))]
 include!("../../bench/render024/roll.rs");
+
+#[cfg(all(test, any()))]
+#[test]
+fn airframe_is_local_to_one_flight_and_survives_rewind() {
+    let mut alt = Session::for_jet(0, false, Profile::Legacy, true);
+    let mut stock = Session::new(0, false);
+    for tick in [12, 3, 25] {
+        alt.seek(tick);
+        stock.seek(tick);
+        assert!(alt.is_arc49() && alt.sample().arc49);
+        assert!(!stock.is_arc49() && !stock.sample().arc49);
+        assert_eq!(stock.cur().state, alt.cur().state);
+    }
+    alt.reload(Session::quadcopter(0));
+    assert!(alt.is_quad() && !alt.sample().arc49);
+    alt.reload(Session::new(10, true));
+    assert!(!alt.is_quad() && !alt.is_arc49());
+}
