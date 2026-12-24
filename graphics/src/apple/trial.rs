@@ -37,6 +37,7 @@ struct Stamp {
 }
 struct Row {
     prefix: String,
+    sample218: (super::lab218::Stats, (u32,u64,bool)),
     stamp: Arc<Mutex<Stamp>>,
 }
 pub(super) struct Trial {
@@ -44,6 +45,7 @@ pub(super) struct Trial {
     nora: Option<u8>,
     nora_throttle: f64,
     pub nora_stats: (u32, u64, bool),
+    pub sample218: super::lab218::Stats,
     telemetry: Vec<String>,
     airframe: bool,
     photo_weather: u8,
@@ -155,6 +157,7 @@ impl Trial {
             nora,
             nora_throttle: 0.,
             nora_stats: (0, 0, false),
+            sample218: Default::default(),
             telemetry: vec![],
             diagnostic: matches!(mode, "stages" | "nora-stages"),
             full_mirror: args.iter().any(|a| a == "--full-mirror"),
@@ -414,6 +417,7 @@ impl Trial {
         self.cpu.elapsed().as_secs_f64()*1e3,self.hud,self.enc,self.wait,
         self.thermal.0,self.thermal.1,d.current_allocated_size(),stream as u8,std::mem::take(&mut self.rejected),
         v.quality,v.rays as u8,fx as u8,input[0],input[1],out[0],out[1]);
+        let traffic=std::mem::take(&mut self.nora_stats);
         if self.nora.is_some() {
             if self.frames.is_empty() {
                 // Anchor real time at the first successful submission. Exclude
@@ -422,13 +426,13 @@ impl Trial {
                 let start = self.epoch.replace(now).unwrap();
                 eprintln!("Nora startup_ms={:.3}", now.duration_since(start).as_secs_f64() * 1000.);
             }
-            let (tiles, bytes, planar) = std::mem::take(&mut self.nora_stats);
+            let (tiles, bytes, planar) = traffic;
             let (serial, shot) = (self.frames.len()+1, self.capture());
             let c = v.pose.p + v.eye;
             self.telemetry.push(format!("{serial},{:02},{:.5},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.4},{},{aircraft},{:.4}",
                 self.id,self.local,tiles,bytes,planar as u8,c.x,c.y,c.z,self.pose.agl(),v.pose.act[3],shot as u8,self.nora_throttle));
         }
-        self.frames.push(Row { prefix, stamp });
+        self.frames.push(Row { prefix, stamp, sample218: (self.sample218,traffic) });
     }
     pub fn start_diagnostic(&mut self, d: &DeviceRef) {
         if !self.initialized {
@@ -538,6 +542,15 @@ impl Trial {
                 std::slice::from_ref(row),
             )?;
         }
+        let mut ext = io::BufWriter::new(fs::File::create(self.path.join("route218.csv"))?);
+        writeln!(ext,"serial,arm,library,uploads,charged,planar,hidden_sea,batches,candidates,tris,candidate_tris")?;
+        let arm=super::lab218::arm();
+        for (i,r) in self.frames.iter().enumerate() {
+            let (s,(n,b,m))=r.sample218;
+            writeln!(ext,"{},{arm:?},{},{n},{b},{},{},{},{},{},{}",i+1,s.library,m as u8,
+                s.hidden_sea as u8,s.batches,s.rejected,s.selected,s.triangles)?;
+        }
+        ext.flush()?;
         self.write_rows(self.path.join("flight.csv"), &self.frames)
     }
     fn write_rows(&self, file: PathBuf, rows: &[Row]) -> io::Result<()> {

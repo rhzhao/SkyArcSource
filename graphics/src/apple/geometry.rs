@@ -77,6 +77,8 @@ pub(super) struct Geometry {
     pub scenery: Vec<Tile>,
     pub above_water: MirrorFlags,
     pub facade: bool,
+    /// Bounds of this immutable page, allocated only for a city experiment.
+    pub occ: Vec<[f32; 6]>,
 }
 impl Geometry {
     pub fn upload(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
@@ -89,6 +91,7 @@ impl Geometry {
     fn page(d: &DeviceRef, m: Mesh, facade: bool) -> Result<Self, String> {
         let count = m.vertices.len();
         let above_water = MirrorFlags::new(&m, facade);
+        let occ = super::lab218::tile_boxes(&m.vertices, &m.indices, &m.scenery, facade);
         let v = if facade {
             pack(d, &m.vertices, FacadeVertex::encode)?
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
@@ -115,6 +118,7 @@ impl Geometry {
             scenery: m.scenery,
             above_water,
             facade,
+            occ,
         })
     }
     pub fn draw(&self, enc: &RenderCommandEncoderRef, ix: Range<u32>) {

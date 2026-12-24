@@ -10,6 +10,7 @@ mod inputs;
 mod instruments;
 mod mirror_crop;
 mod notes;
+mod lab218;
 mod pipeline;
 mod ray;
 #[cfg(all(test, target_os = "macos"))]
@@ -293,6 +294,7 @@ impl Client {
                 .and_then(|a| a[1].parse::<u8>().ok())
         };
         let trial = trial::Trial::new(&args);
+        lab218::init(&args, trial.is_some());
         let drone = trial.is_none() && args.iter().any(|s| s == "--drone");
         let arc49 = cfg!(any()) && !drone && trial.as_ref().map_or_else(
             || args.iter().any(|s| s == "--arc49"), |t| t.inspecting_arc49());
@@ -1067,6 +1069,12 @@ impl Client {
         }
         let input = self.controls();
         let out = [w, h].map(|x| (x * scale).round().clamp(1., 8192.) as u32);
+        // Cocoa rounds odd dimensions to whole backing points. Keep the test
+        // drawable at the requested phone size even if NSView adds a pixel.
+        #[cfg(target_os = "macos")]
+        let out = if self.trial.is_some() && std::env::var_os("SKYARC_CHECK218_EXACT").is_some() {
+            [2853, 2007]
+        } else { out };
         let elapsed = self.start.elapsed().as_secs_f32();
         let mut v = View {
             pose: crate::session::Sample::map(self.cam.eye, elapsed),

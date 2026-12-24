@@ -545,6 +545,7 @@ impl Renderer {
                 t.nora_stats.0 += n;
                 t.nora_stats.1 += bytes;
                 t.nora_stats.2 = scene.planar_encoded;
+                t.sample218=scene.experiment218;
             }
         } else {
             let pass = RenderPassDescriptor::new();

@@ -1476,7 +1476,7 @@ version = "0.8.0"
 
 [[package]]
 name = "sky-arc"
-version = "0.10.30"
+version = "0.10.31"
 dependencies = [
  "block2",
  "bytemuck",

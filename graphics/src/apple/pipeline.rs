@@ -158,7 +158,7 @@ pub(super) struct Programs {
 impl Programs {
     pub fn new(d: &DeviceRef, rt: bool) -> Result<Self, String> {
         let src = if rt {
-            include_str!(concat!(env!("OUT_DIR"), "/hardware.metal"))
+            if super::lab218::arm().terrain() { include_str!("bench218/hardware.metal") } else { include_str!(concat!(env!("OUT_DIR"), "/hardware.metal")) }
         } else {
             include_str!(concat!(env!("OUT_DIR"), "/apple.metal"))
         };
@@ -172,22 +172,22 @@ impl Programs {
     }
 
     pub(super) fn clear_dusk(d: &DeviceRef) -> Result<Self, String> {
-        Self::compile(d, true, include_str!(concat!(env!("OUT_DIR"), "/clear_dusk.metal")))
+        Self::compile(d, true, if super::lab218::arm().terrain() { include_str!("bench218/clear_dusk.metal") } else { include_str!(concat!(env!("OUT_DIR"), "/clear_dusk.metal")) })
     }
 
     pub(super) fn daylight(d: &DeviceRef) -> Result<Self, String> {
-        Self::compile(d, true, include_str!(concat!(env!("OUT_DIR"), "/daylight.metal")))
+        Self::compile(d, true, if super::lab218::arm().terrain() { include_str!("bench218/daylight.metal") } else { include_str!(concat!(env!("OUT_DIR"), "/daylight.metal")) })
     }
 
     #[cfg(any(target_os = "ios", test))]
     pub(super) fn nocturnal(d: &DeviceRef) -> Result<Self, String> {
-        Self::compile(d, true, include_str!(concat!(env!("OUT_DIR"), "/nocturnal.metal")))
+        Self::compile(d, true, if super::lab218::arm().terrain() { include_str!("bench218/nocturnal.metal") } else { include_str!(concat!(env!("OUT_DIR"), "/nocturnal.metal")) })
     }
 
     // Fall back to the former mixed town PSO if the full night library fails.
     #[cfg(any(target_os = "ios", test))]
     pub(super) fn night_town(d: &DeviceRef) -> Result<Pipe, String> {
-        let source = include_str!(concat!(env!("OUT_DIR"), "/night.metal"));
+        let source = if super::lab218::arm().terrain() { include_str!("bench218/night.metal") } else { include_str!(concat!(env!("OUT_DIR"), "/night.metal")) };
         let shader = d.new_library_with_source(source, &CompileOptions::new())?;
         make(d, &shader, "settlement_vs", "land_fs", false)
     }

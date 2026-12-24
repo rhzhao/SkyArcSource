@@ -315,6 +315,12 @@ unsafe fn front_scene() -> Id {
 #[cfg(target_os = "macos")]
 fn attributes() -> WindowAttributes {
     use winit::dpi::LogicalSize;
+    if std::env::args().any(|x|x=="--duo") && std::env::args().any(|x|x=="--experiment218") {
+        return Window::default_attributes()
+            .with_title("SkyArc 218 · Metal check")
+            .with_resizable(false)
+            .with_inner_size(winit::dpi::PhysicalSize::new(2853u32,2007u32));
+    }
     Window::default_attributes()
         .with_title("SkyArc Apple")
         .with_inner_size(LogicalSize::new(1280., 800.))
