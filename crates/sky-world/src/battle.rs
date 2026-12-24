@@ -1,6 +1,11 @@
 //! Persistent identities in the Arc 07 sandbox. Distances are metres, Y up.
 use glam::{Vec2, Vec3};
 pub mod parts;
+pub mod damage;
+pub mod save;
+pub mod wildfire;
+pub mod fuel;
+pub use damage::hit_live;
 pub mod registry;
 pub mod rubble;
 pub use registry::{buildings, hit};

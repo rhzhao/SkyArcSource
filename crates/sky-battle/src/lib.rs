@@ -8,6 +8,7 @@ pub mod air;
 mod engine;
 pub mod radar;
 pub mod weapons;
+pub mod strike;
 pub use engine::Battle;
 pub type Id = u32;
 pub const PLAYER: Id = 1;
@@ -90,6 +91,8 @@ pub struct Plane {
     pub ir: u8,
     pub fox: u8,
     pub flares: u8,
+    pub bombs: u8,
+    pub ag: u8,
 }
 impl Default for Plane {
     fn default() -> Self {
@@ -107,6 +110,8 @@ impl Default for Plane {
             ir: 4,
             fox: 4,
             flares: 24,
+            bombs: 4,
+            ag: 4,
         }
     }
 }

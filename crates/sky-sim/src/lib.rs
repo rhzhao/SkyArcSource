@@ -1,6 +1,7 @@
 //! A fixed-step simulation with no browser, platform or GPU dependencies.
 #![forbid(unsafe_code)]
 pub mod broken;
+pub mod ordnance;
 mod assist;
 #[cfg(test)]
 mod brake_tests;

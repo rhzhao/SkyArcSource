@@ -48,7 +48,7 @@ pub(crate) mod kit;
 mod landmark_detail;
 mod lodge;
 mod mainland;
-mod reflection;
+pub(crate) mod reflection;
 pub(crate) mod vessels;
 mod street_shadows;
 mod skerries;
