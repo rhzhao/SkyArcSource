@@ -513,7 +513,8 @@
         .shadow(color: .black.opacity(0.14), radius: 7, y: 3)
     }
   }
-  private struct AtlasView: View {
+  struct AtlasView: View {
+    let home: () -> Void
     @StateObject private var host = MapHost()
     @StateObject private var notes = NoteStore()
     @State private var draft: MarkKind?
@@ -902,6 +903,7 @@
             pins.toggle()
             if !pins { editing = nil }
           }
+          icon("house", "返回主界面") { home() }
           icon("map", "回到全景") {
             host.camera = Camera()
             editing = nil
@@ -997,7 +999,7 @@
       }.buttonStyle(.plain).preferredColorScheme(.dark)
         .fileExporter(
           isPresented: $showingExport, document: exportFile, contentType: .json,
-          defaultFilename: exportingTrace ? "SkyArc-运行诊断-152" : "SkyArc-地图标注-152"
+          defaultFilename: exportingTrace ? "SkyArc-运行诊断-153" : "SkyArc-地图标注-153"
         ) {
           result in
           switch result {
@@ -1024,14 +1026,53 @@
     }
   }
 
+  #if os(macOS)
+  private struct MacHome: View {
+    @State private var editing = CommandLine.arguments.contains("--studio-editor")
+    @State private var selection = FlightChoice(drone: CommandLine.arguments.contains("--drone"))
+    @State private var flight: Process?
+    @State private var failed = false
+
+    private func fly(_ choice: FlightChoice) {
+      if flight != nil { return }
+      let task = Process()
+      task.executableURL = Bundle.main.url(forAuxiliaryExecutable: "sky-arc")
+      task.arguments = ["--preset", String(choice.route),
+                        ["--day", "--dusk", "--night", "--sunset"][choice.time], "--follow"]
+                        + (choice.drone ? ["--drone"] : [])
+      let window = NSApp.keyWindow
+      task.terminationHandler = { _ in
+        DispatchQueue.main.async {
+          flight = nil
+          window?.makeKeyAndOrderFront(nil)
+          NSApp.activate(ignoringOtherApps: true)
+        }
+      }
+      do {
+        try task.run()
+        flight = task
+        window?.orderOut(nil)
+      } catch { failed = true }
+    }
+
+    var body: some View {
+      if editing { AtlasView { editing = false } }
+      else {
+        Departure(start: fly, openEditor: { editing = true }, choice: $selection)
+          .alert("无法启动飞行模式", isPresented: $failed) { Button("好") {} }
+      }
+    }
+  }
+  #endif
+
   @main struct AtlasApp: App {
     var body: some Scene {
-      WindowGroup("SkyArc · 科维克地图标注") {
-        AtlasView()
-          #if os(macOS)
+      WindowGroup("SkyArc") {
+        #if os(macOS)
+        MacHome()
             .frame(minWidth: 810, minHeight: 550)
-          #else
-            .statusBarHidden().persistentSystemOverlays(.hidden)
+        #else
+        SkyArc().statusBarHidden().persistentSystemOverlays(.hidden)
           #endif
       }
       #if os(macOS)

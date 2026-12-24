@@ -57,13 +57,8 @@ struct FlightChoice {
 // No engine state, renderer, CADisplayLink or live world preview on this screen.
 struct Departure: View {
   let start: (FlightChoice) -> Void
-  #if os(iOS)
-  @State private var editing = false
-  @State private var choice = FlightChoice(route: 1, drone: CommandLine.arguments.contains("--drone"))
-  #else
   let openEditor: () -> Void
-  @State private var choice = FlightChoice(drone: CommandLine.arguments.contains("--drone"))
-  #endif
+  @Binding var choice: FlightChoice
   private let mint = Color(red: 0.38, green: 0.96, blue: 0.83)
   private let ink = Color(red: 0.025, green: 0.066, blue: 0.11)
   private let order: [UInt32] = [1,14,19,2,3,16,5,15,17,18,20,11,4,12,13]
@@ -177,7 +172,7 @@ struct Departure: View {
           .foregroundStyle(.white.opacity(0.72))
       }
       timeSelector(small)
-      editorButton("地图编辑器", small: small) { editing = true }
+      editorButton("三维地图与标注", small: small, action: openEditor)
       departButton(small)
     }.buttonStyle(.plain).padding(.vertical, tight ? 6 : gap)
   }
@@ -219,7 +214,7 @@ struct Departure: View {
           .padding(small ? 10 : 16).background(.white.opacity(0.055),in: RoundedRectangle(cornerRadius:10))
       }
       timeSelector(small)
-      editorButton("地图 / 资产编辑器", small: small, action: openEditor)
+      editorButton("三维地图与标注", small: small, action: openEditor)
       departButton(small)
     }.buttonStyle(.plain)
   }
@@ -269,85 +264,6 @@ struct Departure: View {
         }.frame(width:proxy.size.width*(small ? 0.54 : 0.50))
       }
     }.foregroundStyle(.white).background(ink.ignoresSafeArea()).preferredColorScheme(.dark)
-    #if os(iOS)
-    .fullScreenCover(isPresented: $editing) {
-      StudioScreen(exitTitle: "返回开始菜单") { editing = false }.statusBarHidden()
-    }
-    #endif
   }
 }
-
-#if os(macOS)
-@main @MainActor final class MenuHost: NSObject, NSApplicationDelegate, NSWindowDelegate {
-  weak var menu: NSWindow?
-  private var editor: NSWindow?
-  private var studio: Studio?
-  func showStudio() {
-    if let editor { editor.makeKeyAndOrderFront(nil); return }
-    let s = Studio(frame: NSRect(x: 0, y: 0, width: 860, height: 740))
-    studio = s
-    let editor = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1220, height: 780),
-                          styleMask: [.titled,.closable,.resizable,.miniaturizable], backing: .buffered, defer: false)
-    editor.isReleasedWhenClosed = false
-    editor.title = "SkyArc   /   地图与资产编辑器"
-    editor.contentView = NSHostingView(rootView: Panel(s: s, close: { [weak editor] in editor?.performClose(nil) }))
-    editor.contentMinSize = NSSize(width: 900, height: 640)
-    editor.delegate = self
-    editor.acceptsMouseMovedEvents = true
-    self.editor = editor
-    editor.center()
-    menu?.orderOut(nil)
-    editor.makeKeyAndOrderFront(nil)
-    s.resumeDraft()
-  }
-  func windowWillClose(_ notification: Notification) {
-    studio?.backup(immediate: true)
-    studio?.refresh?.cancel()
-    studio = nil
-    editor = nil
-    menu?.makeKeyAndOrderFront(nil)
-  }
-  func applicationWillTerminate(_ notification: Notification) { studio?.backup(immediate: true) }
-  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
-  static func fly(_ arguments: [String]) -> Never {
-    let engine = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/sky-arc").path
-    let argv = ([engine] + arguments).map { strdup($0) } + [nil]
-    _ = argv.withUnsafeBufferPointer { execv(engine,$0.baseAddress!) }
-    perror("SkyArc")
-    exit(1)
-  }
-
-  static func main() {
-    let args = Array(CommandLine.arguments.dropFirst())
-    if args.contains(where: { $0.hasPrefix("--") }) && !args.contains("--preview") && !args.contains("--studio-editor") { fly(args) }
-    let app = NSApplication.shared
-    let host = MenuHost()
-    app.delegate = host
-    app.setActivationPolicy(.regular)
-    let frame = NSRect(x:0,y:0,width:1080,height:670)
-    let window = NSWindow(contentRect:frame,styleMask:[.titled,.closable,.miniaturizable],backing:.buffered,defer:false)
-    window.title = "SkyArc"
-    let view = NSHostingView(rootView: Departure(start: { c in
-      window.orderOut(nil)
-      fly(["--preset",String(c.route),["--day","--dusk","--night","--sunset"][c.time],"--follow"] + (c.drone ? ["--drone"] : []))
-    }, openEditor: { host.showStudio() }))
-    window.contentView = view
-    window.center()
-    window.makeKeyAndOrderFront(nil)
-    host.menu = window
-    app.activate(ignoringOtherApps:true)
-    if args.contains("--studio-editor") { host.showStudio() }
-    if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--preview" {
-      DispatchQueue.main.asyncAfter(deadline:.now()+0.6) {
-        if let rep = view.bitmapImageRepForCachingDisplay(in:view.bounds) {
-          view.cacheDisplay(in:view.bounds,to:rep)
-          try! rep.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:CommandLine.arguments[2]))
-        }
-        exit(0)
-      }
-    }
-    withExtendedLifetime((host,window)) { app.run() }
-  }
-}
-#endif
 #endif

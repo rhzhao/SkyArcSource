@@ -15,7 +15,8 @@ extension View {
           .white.opacity(0.21), lineWidth: 0.8))
   }
 }
-struct SkyArc: App {
+struct SkyArc: View {
+  @State private var selection = FlightChoice(route: 1, drone: CommandLine.arguments.contains("--drone"))
   @State private var editing = CommandLine.arguments.contains("--studio-editor")
   @State private var choice: FlightChoice? = {
     let direct = ["--verify", "--profile-simulator", "--ui-test", "--idle-test", "--capture", "--preset"]
@@ -23,17 +24,15 @@ struct SkyArc: App {
     guard args.contains(where: direct.contains) else { return nil }
     return FlightChoice(route: 0, time: FlightChoice.launchTime(args) ?? 0, drone: args.contains("--drone"))
   }()
-  var body: some Scene {
-    WindowGroup {
+  var body: some View {
       Group {
-        if editing { StudioScreen {editing=false} }
+        if editing { AtlasView { editing = false } }
         else if let current = choice {
-          FlightScreen(choice: current, openStudio: { editing=true }, back: { choice=nil })
+          FlightScreen(choice: current, openStudio: { choice = nil; editing = true }, back: { choice=nil })
         } else {
-          Departure { choice=$0 }.statusBarHidden()
+          Departure(start: { choice = $0 }, openEditor: { editing = true }, choice: $selection).statusBarHidden()
         }
       }.preferredColorScheme(.dark)
-    }
   }
 }
 struct FlightScreen: View {
@@ -176,7 +175,7 @@ struct FlightScreen: View {
     } else {
       row(largeControls ? "标准双摇杆" : "加大双摇杆", "plus.magnifyingglass") { largeControls.toggle() }
     }
-    row("地图编辑器", "map.fill") { openStudio() }.accessibilityIdentifier("StudioEntry")
+    row("三维地图与标注", "map.fill") { openStudio() }.accessibilityIdentifier("StudioEntry")
     row("回正视线", "scope") { deck.action(32) }
     if seated {
       row("仪表特写", "gauge.with.dots.needle.50percent") { deck.action(512) }

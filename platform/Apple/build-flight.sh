@@ -16,7 +16,9 @@ esac
 app="$out/$1/SkyArc.app"
 mkdir -p "$app"
 if [[ "$target" == ios* ]]; then
-    sources=("$src/Atlas.swift" "$src/MapNotes.swift" "$src/MapTrace.swift" "$src/FlightFX.swift")
+    sources=("$src/Atlas.swift" "$src/MapNotes.swift" "$src/MapTrace.swift" "$src/FlightFX.swift"
+             "$src/Departure.swift" "$src/Display.swift" "$src/TouchControls.swift" "$src/SkyArc.swift")
+    cp "$src/Coast.jpg" "$src/Quad.jpg" "$app/"
 else
     sources=("$src"/*.swift)
 fi
@@ -36,7 +38,7 @@ p=dict(CFBundleExecutable='SkyArc',CFBundleIdentifier='org.skyarc.flightlab',CFB
     MinimumOSVersion='2.0' if xr else '17.0',LSRequiresIPhoneOS=True,UILaunchScreen={},
     UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=xr))
 if not xr:
-    p.update(CFBundleShortVersionString='0.10.7',CFBundleVersion='152',UISupportedInterfaceOrientations=['UIInterfaceOrientationLandscapeRight','UIInterfaceOrientationLandscapeLeft'],
+    p.update(CFBundleShortVersionString='0.10.8',CFBundleVersion='153',UISupportedInterfaceOrientations=['UIInterfaceOrientationLandscapeRight','UIInterfaceOrientationLandscapeLeft'],
              UIStatusBarHidden=True,UIRequiresFullScreen=True)
 with open(app+'/Info.plist','wb') as f: plistlib.dump(p,f)
 PY

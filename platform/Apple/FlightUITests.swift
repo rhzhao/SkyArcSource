@@ -27,6 +27,7 @@ final class FlightUITests: XCTestCase {
       let app = XCUIApplication()
       app.launchEnvironment["ATLAS_NOTES_TEST_ID"] = UUID().uuidString
       app.launch()
+      app.buttons["DepartureStudio"].tap()
       let menu = app.buttons["地图标注"]
       XCTAssertTrue(menu.waitForExistence(timeout: 30))
       func start(_ name: String) {
@@ -55,6 +56,7 @@ final class FlightUITests: XCTestCase {
       app.buttons["完成"].firstMatch.tap()
       app.terminate()
       app.launch()
+      app.buttons["DepartureStudio"].tap()
       XCTAssertTrue(menu.waitForExistence(timeout: 20))
       menu.tap()
       XCTAssertTrue(app.staticTexts["Lake A"].exists || app.buttons.matching(NSPredicate(format:"label CONTAINS 'Lake A'")).firstMatch.exists)
@@ -149,7 +151,7 @@ final class FlightUITests: XCTestCase {
       app.buttons["Route-16"].tap()
       app.buttons["Time-3"].tap()
       app.buttons["DepartureStudio"].tap()
-      let exit = app.buttons["StudioExit"].firstMatch
+      let exit = app.buttons["返回主界面"].firstMatch
       XCTAssertTrue(exit.waitForExistence(timeout: 30))
       exit.tap()
       XCTAssertTrue(start.waitForExistence(timeout: 10))
@@ -184,39 +186,9 @@ final class FlightUITests: XCTestCase {
       let editor = app.buttons["StudioEntry"]
       XCTAssertTrue(editor.waitForExistence(timeout:8))
       editor.tap()
-      let tools=app.buttons["StudioTools"]
-      XCTAssertTrue(tools.waitForExistence(timeout:30))
-      let w=app.windows.firstMatch
-      let p=w.coordinate(withNormalizedOffset: CGVector(dx:0.5,dy:0.5))
-      p.tap()
-      app.buttons["平移"].firstMatch.tap()
-      p.press(forDuration:0.1,thenDragTo:p.withOffset(CGVector(dx:60,dy:22)))
-      app.buttons["抬升"].firstMatch.tap()
-      p.press(forDuration:0.1,thenDragTo:p.withOffset(CGVector(dx:55,dy:20)))
-      XCTAssertTrue(app.staticTexts.matching(NSPredicate(format:"label CONTAINS %@", "已修改")).firstMatch.waitForExistence(timeout:10))
-      app.buttons["撤销"].firstMatch.tap()
-      tools.tap()
-      let sample=app.buttons["西湾示例"].firstMatch
-      XCTAssertTrue(sample.waitForExistence(timeout:10))
-      if !sample.isHittable {app.swipeUp()}
-      sample.tap()
-      app.buttons["规划"].firstMatch.tap()
-      let plan = app.buttons["自动规划并整合地形"].firstMatch
-      if !plan.isHittable { app.swipeUp() }
-      plan.tap()
-      let clear = app.buttons["ClearAllPlans"].firstMatch
-      XCTAssertTrue(clear.waitForExistence(timeout: 10))
-      if !clear.isHittable { app.swipeUp() }
-      XCTAssertTrue(clear.isEnabled)
-      clear.tap()
-      let cleared = app.staticTexts.matching(NSPredicate(format:"label CONTAINS %@", "保留 1 个圈选区域")).firstMatch
-      XCTAssertTrue(cleared.waitForExistence(timeout:10))
-      XCTAssertFalse(clear.isEnabled)
-      XCTAssertTrue(plan.isEnabled)
-      XCTAssertTrue(app.buttons["导出全部 JSON"].firstMatch.exists)
-      app.buttons["回到地图"].firstMatch.tap()
-      app.buttons["StudioExit"].firstMatch.tap()
-      XCTAssertTrue(app.descendants(matching:.any)["Stick"].waitForExistence(timeout:30))
+      XCTAssertTrue(app.buttons["地图标注"].waitForExistence(timeout:30))
+      app.buttons["返回主界面"].tap()
+      XCTAssertTrue(app.buttons["Depart"].waitForExistence(timeout:10))
     }
     @MainActor
     func testThumbControls() {

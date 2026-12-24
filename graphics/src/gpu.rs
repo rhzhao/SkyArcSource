@@ -771,10 +771,15 @@ impl Renderer {
         let plane = (!drone && atlas.is_none()).then(|| Geometry::upload(d, world::aircraft()));
         let outfit = (!drone && atlas.is_none()).then(world::outfit);
         let proxy = if atlas.is_some(){Mesh::default()}else{outfit.as_ref().map_or_else(world::quad::model, world::aircraft_proxy)};
-        let mut city = world::map_settlements(true,bake,atlas);
+        // Both modes use the fused districts. Aircraft and traffic remain flight-only.
+        #[cfg(feature = "survey143")]
+        let districts = atlas;
+        #[cfg(not(feature = "survey143"))]
+        let districts = Some(127);
+        let mut city = world::map_settlements(true,bake,districts);
         let mut places = Vec::new();
         #[cfg(not(feature = "survey143"))]
-        if atlas.is_some() {
+        if districts.is_some() {
             world::kovik::districts(&mut city, |page| places.push(Geometry::upload(d, page)));
         }
         let lights = std::mem::take(&mut city.lights);
@@ -1108,7 +1113,7 @@ impl Renderer {
             mist_pipe: pipe("sky_vs", "mist_fs", &[], true),
             land,
             places,
-            terrain: std::cell::RefCell::new(stream::Stream::new(bake,atlas)),
+            terrain: std::cell::RefCell::new(stream::Stream::new(bake,districts)),
             plane,
             outfit: outfit.map(|mesh| Geometry::upload(d, mesh)),
             canopy,
@@ -1141,7 +1146,7 @@ impl Renderer {
             plume_pipe,
             crest_pipe,
             spray_pipe,
-            traffic: atlas.is_none().then(|| traffic::Traffic::new(atlas,
+            traffic: atlas.is_none().then(|| traffic::Traffic::new(districts,
                 d,
                 pipe(
                     "traffic_vs",
@@ -1174,7 +1179,7 @@ impl Renderer {
             beacons: array(
                 d,
                 "Rooftop lamp centres",
-                if atlas.is_some(){bytemuck::cast_slice(&lights)}else{world::beacon_data()},
+                if districts.is_some(){bytemuck::cast_slice(&lights)}else{world::beacon_data()},
                 w::BufferUsages::VERTEX,
             ),
             beacon_pipe: pipe(
