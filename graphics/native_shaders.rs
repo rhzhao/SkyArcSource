@@ -331,6 +331,161 @@ fn compile(source: &str, rt: bool) -> String {
 
     out
 }
+const DETAIL_FN: &str = "fn detail_sun(p:vec3f,dist:f32)->f32{\n";
+const DETAIL_RAY: &str = " let t=nativeAny(p+sun*.017,sun,select(190.,495.,field),select(.07,.58,field));\n";
+/// True only where no triangle of `nativeScene` can lie on the ray. Otherwise the ray is traced.
+const DETAIL_CLEAR: &str = "fn detail_clear(p:vec3f)->bool{
+ // p.xz just inside 24576 can round to 49152 here, which is cell 768. Test the cell itself.
+ let cell=floor((p.xz+24576.)/64.);
+ if !(all(cell>=vec2f(0.)) && all(cell<=vec2f(767.))) {return false;}
+ let limits=u32(blocks[u32(cell.x)+768u*u32(cell.y)].z);
+ let bound=select(limits>>12u,limits&4095u,g.sun.w>.5);
+ // 4095 marks the map edge, where a caster outside the grid may be in reach.
+ if bound==4095u {return false;}
+ return p.y>=f32(bound)-8.;
+}
+";
+/// Candidate text for pick240.rs. `split`: `facade_fs` runs the facade materials in their own
+/// function, common groups first, same formulas. `bound`: `detail_sun` first reads the 64 m
+/// bound that `sun_bounds` packs from the hardware triangles.
+fn source240(source: &str, split: bool, bound: bool) -> String {
+    let mut out = source.to_string();
+    if bound {
+        for (old, new) in [
+            (DETAIL_FN, [DETAIL_CLEAR, DETAIL_FN].concat()),
+            (DETAIL_RAY, [" if detail_clear(p) {return 1.;}\n", DETAIL_RAY].concat()),
+        ] {
+            assert_eq!(out.matches(old).count(), 1, "detail anchor: {old}");
+            out = out.replacen(old, &new, 1);
+        }
+    }
+    if !split {
+        return out;
+    }
+    const ENTRY: &str = "fn landscape(s:Surface)->vec4f{";
+    const FACADE: &str = " }else if s.part==3.5{\n";
+    const NEXT: &str = " }else if s.part<1.5&&n.y<.7{\n";
+    const MATERIAL: &str = "    let material=round(s.paint.w);\n";
+    const KOVIK: &str = "    if material>=54. && material<=60. {\n";
+    const WALL: &str = "    if (s.paint.w>=38. && s.paint.w<=45.) || material==64. {\n";
+    const METAL: &str = "    // Facade metals and shadow-box liners have no masonry joints.\n";
+    const PAVING: &str = "    c=district_paving(s.paint,p,footprint,n,light*vis);\n";
+    let land = section(&out, ENTRY, "\n}\n").to_string();
+    for marker in [ENTRY, FACADE, NEXT, MATERIAL, KOVIK, WALL, METAL, PAVING] {
+        assert_eq!(land.matches(marker).count(), 1, "facade: {marker}");
+    }
+    let from = land.find(FACADE).unwrap() + FACADE.len();
+    let to = land.find(NEXT).unwrap();
+    let branch = &land[from..to];
+    let at = |marker: &str| branch.find(marker).expect("facade order");
+    let cut = [at(MATERIAL), at(KOVIK), at(WALL), at(METAL), at(PAVING)];
+    assert!(cut.windows(2).all(|w| w[0] < w[1]));
+    // Exact tags 47, 49, 51, 52 and 53, then the four groups that need a rounded tag of 32 or
+    // more. All tests are mutually exclusive, so their order does not change the choice.
+    let forward = [
+        "    if s.paint.w>=47. && s.paint.w<=53. {\n",
+        &branch[..cut[0]],
+        "    }\n",
+        MATERIAL,
+        "    if material>=32. {\n",
+        &branch[cut[3]..cut[4]],
+        &branch[cut[2]..cut[3]],
+        &branch[cut[1]..cut[2]],
+        "    }\n",
+        &branch[cut[4]..],
+    ]
+    .concat();
+    let mut body = String::new();
+    let mut rest = forward.as_str();
+    let mut exits = 0;
+    while let Some(i) = rest.find("return ") {
+        let end = i + rest[i..].find(';').expect("facade return");
+        body.push_str(&rest[..i]);
+        body.push_str("return FacadeOut(");
+        body.push_str(&rest[i + "return ".len()..end]);
+        body.push_str(",true);");
+        rest = &rest[end + 1..];
+        exits += 1;
+    }
+    body.push_str(rest);
+    assert_eq!(exits, 9, "facade exits");
+    let common = [
+        &land[..from],
+        "    let facade=facade_forward(s,p,n,dist,footprint,light,vis,c);\n    if facade.done {return facade.color;}\n    c=facade.color.rgb;\n",
+        &land[to..],
+        "\n}\n",
+    ]
+    .concat()
+    .replacen("fn landscape(", "fn facade_landscape(", 1);
+    let entry = "@fragment fn facade_fs(s:Surface)->@location(0) vec4f{\n    var f=s;f.part=3.5;return landscape(f);";
+    assert_eq!(out.matches(entry).count(), 1, "facade entry");
+    out = out.replacen(entry, &entry.replace("return landscape(", "return facade_landscape("), 1);
+    out.push_str("\nstruct FacadeOut{color:vec4f,done:bool}\nfn facade_forward(s:Surface,p:vec3f,n:vec3f,dist:f32,footprint:f32,light:f32,vis:f32,albedo:vec3f)->FacadeOut{\n    var c=albedo;\n");
+    out.push_str(&body);
+    out.push_str("    return FacadeOut(vec4f(c,0.),false);\n}\n");
+    out.push_str(&common);
+    out
+}
+/// The constants `generate` freezes for a clear dusk, applied to a candidate.
+fn clear_dusk240(day: &str) -> String {
+    let mut clear = day.to_string();
+    for (field, value) in [("g.sun.w", "0.24f"), ("g.climate.x", "0.0f"), ("g.atmosphere.x", "0.0f")] {
+        let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let s = clear.as_bytes();
+        for (i, _) in clear.match_indices(field) {
+            assert!(i == 0 || (!ident(s[i - 1]) && s[i - 1] != b'.'));
+            assert!(!s.get(i + field.len()).is_some_and(|&b| ident(b)));
+        }
+        clear = clear.replace(field, value);
+    }
+    clear
+}
+/// 243, Mac experiment in the place of library D. Edits the five hardware queries, nothing else.
+/// H: a helper thread answers "miss" without a ray. N: the same test, never true. W: a helper
+/// thread sends four extra rays first, so W is slower than N only if helpers get this far.
+fn helper243(msl: &str, mode: &str) -> String {
+    const HEAD: &str = "    using namespace metal::raytracing;\n";
+    fn between<'a>(s: &'a str, a: &str, b: &str) -> &'a str {
+        let tail = &s[s.find(a).unwrap_or_else(|| panic!("helper243: {a}")) + a.len()..];
+        &tail[..tail.find(b).unwrap_or_else(|| panic!("helper243: {b}"))]
+    }
+    let parts = msl.split(HEAD).collect::<Vec<_>>();
+    assert_eq!(parts.len(), 6, "helper243: hardware queries");
+    let mut out = parts[0].to_string();
+    for body in &parts[1..] {
+        let query = &body[..body.find("\n}\n").expect("helper243: end of query")];
+        let origin = between(query, "    r.origin = ", ";");
+        let vector = between(query, "    r.direction = ", ";");
+        let bias = between(query, "    r.min_distance = ", ";");
+        let reach = between(query, "    r.max_distance = ", ";");
+        let scene = between(query, ".intersect(r, ", ")");
+        let miss = between(query, "    if (hit.type == intersection_type::none) ", "\n");
+        assert!(miss.starts_with("return metal::float2(") && miss.ends_with(", -1.0f);"), "helper243: {miss}");
+        out.push_str(&match mode {
+            "H" => format!("    if (metal::simd_is_helper_thread()) {miss}\n"),
+            "N" => format!("    if (metal::simd_is_helper_thread() && {origin}.y > 1.0e30f) {miss}\n"),
+            "W" => format!(
+                "    if (metal::simd_is_helper_thread()) {{
+        metal::raytracing::ray extra;
+        extra.direction = {vector};
+        extra.min_distance = {bias};
+        extra.max_distance = {reach};
+        metal::raytracing::intersector<metal::raytracing::triangle_data> again;
+        float sum = 0.0f;
+        for (int k = 1; k < 5; ++k) {{
+            extra.origin = {origin} + {vector} * (0.001f * float(k));
+            sum += again.intersect(extra, {scene}).distance;
+        }}
+        if (sum < 0.0f) {miss}
+    }}\n"
+            ),
+            _ => panic!("helper243: mode {mode}"),
+        });
+        out.push_str(HEAD);
+        out.push_str(body);
+    }
+    out
+}
 // Build 189 D and Build 191 N both specialize the two predicates in MSL.
 // The sun direction, sky, lamps, RT and material inputs remain frame data.
 // Keep every entry point, argument, hardware intersection and sampling site.
@@ -394,6 +549,18 @@ pub(super) fn generate() {
             fs::write(dir.join("clear_dusk.metal"), clear).unwrap();
             fs::write(dir.join("daylight.metal"), day).unwrap();
             fs::write(dir.join("nocturnal.metal"), period_library(library, true)).unwrap();
+            // The first line tells pick240.rs which text it has compiled.
+            for (tag, split, bound) in [("f", true, false), ("d", false, false), ("fd", true, true)] {
+                let mut day = period_library(compile(&source240(&source, split, bound), true), false);
+                let mut label = format!("// pick240 {}\n", tag.to_uppercase());
+                if tag == "d" {
+                    day = helper243(&day, "H");
+                    label = "// pick240 D helper243=H\n".into();
+                }
+                fs::write(dir.join(format!("daylight_{tag}.metal")), format!("{label}{day}")).unwrap();
+                let clear = clear_dusk240(&day);
+                fs::write(dir.join(format!("clear_dusk_{tag}.metal")), format!("{label}{clear}")).unwrap();
+            }
             // Build from the same hardware source. The runtime guard mirrors this
             // exact predicate, so a change to the WGSL must be reviewed here.
             let predicate = "fn at_night()->bool {return g.sun.w==0.&&!sunset();}";

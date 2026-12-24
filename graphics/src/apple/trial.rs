@@ -270,6 +270,8 @@ impl Trial {
                 self.interrupted=true;return false;
             }
         }
+        // Counts committed frames, so a lost drawable repeats its index and its library.
+        super::rt240::frame(self.frames.len());
         let ready = if let Some(period) = self.nora {
             self.advance_nora(s, now, period)
         } else {
@@ -553,12 +555,21 @@ impl Trial {
             )?;
         }
         let mut ext = io::BufWriter::new(fs::File::create(self.path.join("route218.csv"))?);
-        writeln!(ext,"serial,arm,library,uploads,charged,planar,hidden_sea,batches,candidates,tris,candidate_tris")?;
+        writeln!(ext,"serial,arm,library,uploads,charged,planar,hidden_sea,batches,candidates,tris,candidate_tris,phase242,asked242,candidate242,refused242")?;
         let arm=super::lab218::arm();
+        // -1: no alternation in this run.
+        let phase=super::rt240::phase().map_or(-1,i32::from);
         for (i,r) in self.frames.iter().enumerate() {
             let (s,(n,b,m))=r.sample218;
-            writeln!(ext,"{},{arm:?},{},{n},{b},{},{},{},{},{},{}",i+1,s.library,m as u8,
-                s.hidden_sea as u8,s.batches,s.rejected,s.selected,s.triangles)?;
+            writeln!(ext,"{},{arm:?},{},{n},{b},{},{},{},{},{},{},{phase},{},{},{}",i+1,s.library,m as u8,
+                s.hidden_sea as u8,s.batches,s.rejected,s.selected,s.triangles,
+                s.use242.asked,s.use242.candidate as u8,s.use242.refused as u8)?;
+        }
+        if super::rt240::enabled() {
+            let count=|f:fn(&super::phase242::Use)->bool|self.frames.iter().filter(|r|f(&r.sample218.0.use242)).count();
+            let refused=count(|u|u.refused);
+            eprintln!("Duo242 rows={} phase={phase} candidate={} refused={refused} {}",self.frames.len(),count(|u|u.candidate),
+                if refused==0 {"OK"} else {"REJECTED"});
         }
         ext.flush()?;
         self.write_rows(self.path.join("flight.csv"), &self.frames)

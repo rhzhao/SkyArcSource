@@ -67,8 +67,8 @@ fn pack<S, T: Pod>(
 /// repeat between lists, the address cannot.
 pub(super) fn slot(tiles: &[Tile], tile: &Tile) -> Option<usize> {
     let offset = (tile as *const Tile as usize).checked_sub(tiles.as_ptr() as usize)?;
-    let i = offset / std::mem::size_of::<Tile>();
-    (i < tiles.len()).then_some(i)
+    let size = std::mem::size_of::<Tile>();
+    (offset % size == 0 && offset / size < tiles.len()).then_some(offset / size)
 }
 
 pub(super) struct Geometry {
@@ -89,8 +89,6 @@ pub(super) struct Geometry {
     pub occ: Vec<[f32; 6]>,
     /// Bounds of the plants below 4 m in a streamed tile.
     pub low: Option<[Vec3; 2]>,
-    /// Its plants may be drawn in two parts, see leaf_layers.rs.
-    pub fit: bool,
 }
 impl Geometry {
     pub fn upload(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
@@ -137,7 +135,6 @@ impl Geometry {
             facade,
             occ,
             low: None,
-            fit: false,
         })
     }
     /// Exact bounds of one of this page's own `scenery` ranges. None if a
@@ -194,19 +191,6 @@ impl Geometry {
         }
         enc.set_vertex_buffer(0, Some(&self.v), u64::from(self.glass_start) * STRIDE);
         enc.draw_primitives_instanced(MTLPrimitiveType::Triangle, 0, 12, self.tail.into());
-    }
-    /// Trees of 4 m and more. `casters` ends that tier in a streamed tile.
-    pub(super) fn has_tall(&self) -> bool {
-        self.casters.end.min(self.tail) != 0
-    }
-    pub(super) fn shadow_tier(&self, enc: &RenderCommandEncoderRef, low: bool) {
-        let ix = super::scene::leaf_layers::tier(self.casters.end, self.tail, low);
-        if ix.is_empty() {
-            return;
-        }
-        let first = (u64::from(self.glass_start) + u64::from(ix.start)) * STRIDE;
-        enc.set_vertex_buffer(0, Some(&self.v), first);
-        enc.draw_primitives_instanced(MTLPrimitiveType::Triangle, 0, 12, ix.len() as u64);
     }
     /// Trees of a streamed tile. Vertex buffer 0 holds one 44 B `Vertex` per
     /// instance. `eye` is the absolute world position of the camera.
@@ -314,16 +298,9 @@ impl Stream {
         let low = super::scene::leaf_hold::low_bounds(
             m.vertices.get(m.glass_start as usize..).unwrap_or(&[]),
         );
-        // For every arm of a trial: paired replays upload under one, draw under another.
-        let fit = super::rt240::enabled()
-            && super::scene::leaf_layers::fits(
-                m.vertices.get(m.glass_start as usize..).unwrap_or(&[]),
-                m.casters.end as usize,
-            );
         match Geometry::upload(d, m) {
             Ok(mut g) => {
                 g.low = low;
-                g.fit = fit;
                 self.bytes += size;
                 self.active.insert(id, g);
                 self.uploaded.0 += 1;

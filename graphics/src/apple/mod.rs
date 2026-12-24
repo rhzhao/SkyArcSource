@@ -12,6 +12,8 @@ mod mirror_crop;
 mod notes;
 mod lab218;
 mod rt240;
+mod phase242;
+mod pick240;
 mod pipeline;
 mod ray;
 #[cfg(all(test, target_os = "macos"))]
