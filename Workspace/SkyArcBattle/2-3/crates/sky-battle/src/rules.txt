@@ -1,0 +1,8 @@
+# Playfield tuning. SI units and seconds.
+fighter_radar=35000
+awacs_radar=70000
+radar_min=5000
+radar_max=25000
+ir_min=800
+ir_max=8000
+gun_range=1000

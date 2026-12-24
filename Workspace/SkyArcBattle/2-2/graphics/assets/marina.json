@@ -1,0 +1,114 @@
+[
+  {
+    "id": 0,
+    "name": "Harbour taxi",
+    "length": 13.4,
+    "beam": 4.2,
+    "vertices": 1155,
+    "triangles": 577
+  },
+  {
+    "id": 1,
+    "name": "Gaff sloop",
+    "length": 19.0,
+    "beam": 4.7,
+    "vertices": 786,
+    "triangles": 392
+  },
+  {
+    "id": 2,
+    "name": "Pot hauler",
+    "length": 17.0,
+    "beam": 5.4,
+    "vertices": 1507,
+    "triangles": 747
+  },
+  {
+    "id": 3,
+    "name": "Stern trawler",
+    "length": 25.0,
+    "beam": 7.6,
+    "vertices": 1659,
+    "triangles": 821
+  },
+  {
+    "id": 4,
+    "name": "Azimuth tug",
+    "length": 29.0,
+    "beam": 10.0,
+    "vertices": 1633,
+    "triangles": 795
+  },
+  {
+    "id": 5,
+    "name": "Island catamaran",
+    "length": 27.0,
+    "beam": 9.0,
+    "vertices": 1423,
+    "triangles": 711
+  },
+  {
+    "id": 6,
+    "name": "Seine boat",
+    "length": 33.0,
+    "beam": 8.9,
+    "vertices": 1879,
+    "triangles": 927
+  },
+  {
+    "id": 7,
+    "name": "Car ferry",
+    "length": 44.0,
+    "beam": 12.0,
+    "vertices": 1399,
+    "triangles": 699
+  },
+  {
+    "id": 8,
+    "name": "Rescue launch",
+    "length": 17.0,
+    "beam": 5.3,
+    "vertices": 1263,
+    "triangles": 621
+  },
+  {
+    "id": 9,
+    "name": "Feeder",
+    "length": 119.0,
+    "beam": 21.0,
+    "vertices": 2399,
+    "triangles": 1189
+  },
+  {
+    "id": 10,
+    "name": "Hydrographer",
+    "length": 66.0,
+    "beam": 15.0,
+    "vertices": 1615,
+    "triangles": 797
+  },
+  {
+    "id": 11,
+    "name": "Coastal liner",
+    "length": 98.0,
+    "beam": 19.0,
+    "vertices": 1939,
+    "triangles": 959
+  },
+  {
+    "id": 12,
+    "name": "Product tanker",
+    "length": 108.0,
+    "beam": 17.0,
+    "vertices": 2467,
+    "triangles": 1199
+  },
+  {
+    "id": 13,
+    "name": "Platform tender",
+    "length": 54.0,
+    "beam": 14.0,
+    "vertices": 1519,
+    "triangles": 749
+  }
+]

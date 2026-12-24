@@ -1,0 +1,502 @@
+#!/usr/bin/env python3
+"""M06 sky, atmosphere, volumetric cloud and fog transmittance (Materials 211).
+
+apply(root) rewrites three segments of root/graphics/shaders/common.wgsl:
+  s2_sky     twilight bands/sheets, skyBase, sky_from        (Build 210 lines 126-243)
+  s3_fog     fog() transmittance and twilight veil           (Build 210 lines 268-305)
+  s4_clouds  wind field, density, cloud lighting, march, cloud_fs, aerial
+             clouds and sky_fs                                (Build 210 lines 312-513)
+No other file is touched. Every public function keeps its name and signature;
+phase, sample placement, step counts, jitter and integration are unchanged.
+Each original segment must match its Build 210 hash exactly once; a second
+application, or any drift in a segment, aborts without writing.
+Standalone: python3 -B patch.py ROOT
+"""
+import hashlib
+import pathlib
+import sys
+
+MARKER = "// M06 sky chain."
+TARGET = pathlib.Path("graphics/shaders/common.wgsl")
+
+SEGMENTS = [
+    ('s2_sky', '// ---- Twilight (sun centre', '// Integrate the visible chord', 'b6af0f6e6d7df82dbfc43bb8b30a9e142dca65e48541fa5345bdaee5433703b0', 5657, r'''// ---- Twilight (sun centre about -2.1 deg, no direct sun) ------------------
+// M06 sky chain. Same bands, sheets and colours as Build 210. A ray now
+// evaluates marine_scatter and the sheet phase once; callers that already
+// hold the scattered horizon pass it in (fog, sky_fs, twilight_distance).
+// Sky bands by azimuth from the sun: sunward orange band, side lavender,
+// antisolar Earth shadow with the Venus belt above it, cool zenith.
+fn twilight_sky(rd:vec3f)->vec3f{
+ let y=max(rd.y,0.);
+ let az=dot(rd.xz,normalize(g.sun.xz));
+ let fwd=sat(az);
+ let back=sat(-az);
+ let dep=max(-g.sun.y,0.);
+ let moist=sat(g.climate.x*.5);
+ let haze=moist*(1.-smoothstep(2300.,4200.,g.origin.y+g.eye.y));
+ let zenith=mix(vec3f(.065,.095,.183),vec3f(.036,.061,.156),smoothstep(.30,.96,y));
+ var c=mix(vec3f(.180,.170,.222),zenith,1.-exp(-y*4.3));
+ c+=vec3f(.95,.195,.008)*exp(-y*36.)*fwd*fwd*fwd;
+ c+=vec3f(.44,.148,.010)*exp(-sq((y-.046)*18.))*fwd*fwd;
+ c+=vec3f(.150,.058,.074)*exp(-sq((y-.145)*8.5))*fwd*(.4+.6*fwd);
+ c+=vec3f(.039,.027,.050)*exp(-sq((y-.29)*5.))*(.35+.65*fwd);
+ // The Earth shadow rises with the solar depression.
+ let top=.016+.95*dep;
+ let reach=smoothstep(.05,.85,back);
+ let shadow=1.-smoothstep(top-.028,top+.025,y);
+ c=mix(c,vec3f(.055,.134,.215),shadow*reach*.94);
+ c+=vec3f(.125,.047,.062)*exp(-sq((y-top-.062)/.048))*reach;
+ return mix(c,vec3f(.148,.122,.190),haze*.85);
+}
+// Cloud catalog v2 (world/lighting/cloud_map.rs). Two optical coverage
+// fields in RG; the horizon, view, weather and scattering are evaluated live.
+const TW_HIGH_ALT=8500.;
+const TW_MID_ALT=3000.;
+const EARTH_RADIUS=6371000.;
+// Sun visibility at a world point from its own horizon (small-angle sphere,
+// no refraction). About 4.28 km above the map origin at -2.1 deg.
+fn tw_sun_reach(p:vec3f)->f32{
+ let dep=-g.sun.y-dot(p.xz,normalize(g.sun.xz))/EARTH_RADIUS;
+ return smoothstep(-.0046,.0046,sqrt(2.*max(p.y,0.)/EARTH_RADIUS)-dep);
+}
+// Approximate pixel footprint on a horizontal sheet, in metres.
+fn tw_footprint(t:f32,rd:vec3f)->f32{return t*1.1/max(g.size.y,240.)/max(abs(rd.y),.06);}
+// One sheet along a ray, before it is blended. alpha 0 means no cover.
+struct TwSheet{light:vec3f,haze:f32,alpha:f32}
+fn tw_layer(eye:vec3f,rd:vec3f,limit:f32,high:bool,phase:f32)->TwSheet{
+ let none=TwSheet(vec3f(0.),0.,0.);
+ let alt=select(TW_MID_ALT,TW_HIGH_ALT,high);
+ let t=(alt-eye.y)/(select(-1.,1.,rd.y>=0.)*max(abs(rd.y),.00001));
+ let far=select(vec2f(24000.,52000.),vec2f(42000.,88000.),high);
+ if t<=0.||t>=limit||t>=far.y{return none;}
+ let w=eye.xz+rd.xz*t;
+ let blur=tw_footprint(t,rd);
+ let uv=w/245760.+.5;
+ if any(abs(uv-.5)>vec2f(.499)){return none;}
+ let cover=textureSampleLevel(twilight_map,repeat_samp,uv,0.).rg;
+ let amount=select(cover.y,cover.x,high);
+ if amount<.002{return none;}
+ let wisps=noise(rotate(w,-.47)*vec2f(.003,.009));
+ let grit=noise(w*.0137);
+ let dens=amount*mix(.52+.65*wisps+.30*grit,1.,smoothstep(48.,260.,blur));
+ let alpha=dens*smoothstep(0.,60.,t)*(1.-smoothstep(far.x,far.y,t));
+ if alpha<.002{return none;}
+ // High cloud keeps a pink-gold rim where it still sees the sun; the
+ // middle layer is mostly lit by the violet sky (cool belly).
+ let lit=tw_sun_reach(vec3f(w.x,alt,w.y))*(1.-.62*sat(g.climate.x*.5));
+ let thin=1.-smoothstep(.12,.68,dens);
+ let shade=select(vec3f(.074,.060,.132),vec3f(.118,.090,.156),high);
+ let warm=mix(vec3f(.64,.24,.27),vec3f(.90,.47,.23),sq(sq(phase)));
+ let light=shade*(.86+.14*thin)+warm*lit*(.30+.42*thin)*(.55+.95*phase*phase*phase);
+ return TwSheet(light,.75*(1.-exp(-t/46000.)),alpha);
+}
+fn tw_apply(c:vec3f,s:TwSheet,scatter:vec3f)->vec3f{
+ if s.alpha<=0.{return c;}
+ return mix(c,mix(s.light,scatter,s.haze),s.alpha);
+}
+// Both sheets along one ray, farther sheet first. limit clips at a surface.
+struct TwPair{far:TwSheet,near:TwSheet}
+fn tw_pair(eye:vec3f,rd:vec3f,limit:f32)->TwPair{
+ let phase=sat(dot(rd,g.sun.xyz));
+ let low=eye.y<(TW_MID_ALT+TW_HIGH_ALT)*.5;
+ return TwPair(tw_layer(eye,rd,limit,low,phase),tw_layer(eye,rd,limit,!low,phase));
+}
+// scatter must equal marine_scatter(rd).
+fn twilight_clouds_s(c:vec3f,eye:vec3f,rd:vec3f,limit:f32,scatter:vec3f)->vec3f{
+ let s=tw_pair(eye,rd,limit);
+ return tw_apply(tw_apply(c,s.far,scatter),s.near,scatter);
+}
+// Without a known horizon colour, evaluate it only when a sheet covers the ray.
+fn twilight_clouds(c:vec3f,eye:vec3f,rd:vec3f,limit:f32)->vec3f{
+ let s=tw_pair(eye,rd,limit);
+ if max(s.far.alpha,s.near.alpha)<=0.{return c;}
+ let scatter=marine_scatter(rd);
+ return tw_apply(tw_apply(c,s.far,scatter),s.near,scatter);
+}
+// Geometry path: the same sheets in front of a surface (peaks, look-down).
+fn twilight_veil(c:vec3f,ray:vec3f,d:f32)->vec3f{
+ if !afterglow(){return c;}
+ return twilight_clouds(c,g.origin.xyz+g.eye.xyz,ray/max(.001,d),d);
+}
+// fog() form: rd=ray/d with d>=.01 and scatter=marine_scatter(rd).
+fn twilight_veil_s(c:vec3f,rd:vec3f,d:f32,scatter:vec3f)->vec3f{
+ if !afterglow(){return c;}
+ return twilight_clouds_s(c,g.origin.xyz+g.eye.xyz,rd,d,scatter);
+}
+// At altitude the horizon is beyond the finite square wave grid. Both
+// the last ocean patches and the part below the horizon in sky_fs use
+// this continuation. Do not extend terrain, RT, or the wave mesh.
+fn twilight_far(rd:vec3f,eye:vec3f,scatter:vec3f)->vec3f{
+ let dep=sqrt(2.*max(eye.y,0.)/EARTH_RADIUS);
+ let sea=smoothstep(max(0.,dep-.005),dep+.005,-rd.y);
+ let haze=mix(twilight_sky(rd),scatter*.82,sea);
+ return twilight_clouds_s(haze,eye,rd,1e9,scatter);
+}
+fn twilight_distance(rd:vec3f,eye:vec3f)->vec3f{return twilight_far(rd,eye,marine_scatter(rd));}
+// Twilight view from a world point, with the horizon colour already known.
+fn twilight_view(world:vec3f,rd:vec3f,scatter:vec3f)->vec3f{
+ if world.y>0. && rd.y<0. {return twilight_far(rd,world,scatter);}
+ return twilight_clouds_s(twilight_sky(rd),world,rd,1e9,scatter);
+}
+fn skyBase(rd:vec3f)->vec3f{return sky_from(g.origin.xyz+g.eye.xyz,rd);}
+fn sky_from(world:vec3f,rd:vec3f)->vec3f{
+ if afterglow(){
+    if world.y>0. && rd.y<0. {return twilight_distance(rd,world);}
+    return twilight_clouds(twilight_sky(rd),world,rd,1e9);
+ }
+ return sky_open(rd);
+}
+// Night, sunset with a direct sun, and day. Twilight never reaches here.
+fn sky_open(rd:vec3f)->vec3f{
+ if at_night(){
+    let y=max(0.,rd.y);
+    let air=exp(-5.2*y);
+    return mix(vec3f(.002,.0055,.019),horizon(),air);
+ }
+ let a=sat(dot(rd,g.sun.xyz));
+ let y=max(rd.y,0.);
+ let moist=sat(g.climate.x*.5);
+ let above=smoothstep(2300.,4200.,g.origin.y+g.eye.y);
+ if sunset(){
+    // Warm horizon in the solar direction only. Keep the antisolar belt
+    // distinct from the cooler atmosphere directly above the viewer.
+    let haze=moist*(1.-above);
+    let violet=mix(vec3f(.063,.052,.180),vec3f(.042,.032,.121),smoothstep(.31,.94,y));
+    let belt=mix(horizon(),violet,1.-exp(-y*5.7));
+    let rose=vec3f(.075,.019,.027)*exp(-sq((y-.115)*7.4));
+    let glow=vec3f(.55,.187,.036)*pow(a,6.)*exp(-y*3.2);
+    let disc=sunColor()*(.295*pow(a,23.)+.65*pow(a,162.)+1.22*pow(a,920.));
+    return mix(belt+rose+glow+disc,vec3f(.155,.127,.196)+.24*disc,haze*.88);
+ }
+ let clear=mix(vec3f(.024,.096,.202),vec3f(.015,.094,.295),g.sun.w);
+ let zenith=mix(clear,vec3f(.136,.206,.303),moist*(1.-above));
+ var c=mix(horizon(),zenith,1.-exp(-y*mix(6.2,3.6,moist)));
+ c+=sunColor()*(.166*pow(a,4.)+.454*pow(a,23.)+.81*pow(a,162.)+1.02*pow(a,920.));
+ return c;
+}
+'''),
+    ('s3_fog', 'fn fog(c:vec3f,p:vec3f)->vec3f{', 'struct Quad {', '7a2389f74d3907188c6987cb9197fbc67aa10d4c2132ba94656e3aa87875ed98', 1676, r'''fn fog(c:vec3f,p:vec3f)->vec3f{
+ let ray=p-g.eye.xyz;
+ let d=max(.01,length(ray));
+ let rd=ray/d;
+ let h0=max(0.,g.origin.y+g.eye.y);
+ let h1=max(0.,g.origin.y+p.y);
+ let h=(h0+h1)*.5;
+ let sea=sat(g.climate.x);
+ let storm=sat(g.climate.x-1.);
+ // Always integrate from the lower endpoint. This keeps a nearly horizontal
+ // ray and a ray entering the marine layer from above numerically stable.
+ let falloff=1./(435.-sea*260.+storm*170.);
+ let slope=abs(h1-h0)*falloff;
+ let path=exp(-min(h0,h1)*falloff)*select((1.-exp(-slope))/max(slope,.002),1.-.5*slope,slope<.002);
+ var extinction=.000051+sea*.00033+storm*.00047;
+ if sea>.01 && min(h0,h1)<1080.{
+   let uv=g.origin.xz+(g.eye.xz+p.xz)*.5-marine_drift();
+   let bank=.71+.39*noise(uv*.00092)+.20*noise(uv*.0024);
+   extinction*=mix(1.,bank,sea);
+ }
+ let clear=(.000032+.000012*sea+.000043*storm)*exp(-h*.00015);
+ // Lift only the distant clear-air veil. Leave coastal fog and storms intact.
+ let reach=1.-.26*(1.-sea)*smoothstep(1500.,9200.,d);
+ // Additional haze never clears a weather bank. Contrast drops to 2% at
+ // the selected range; the last third fades into the same sky as culled tiles.
+ let v=g.atmosphere.x;
+ let ratio=select(0.,d/max(v,1.),v>0.);
+ let attenuation=max(d*(clear+path*extinction)*reach,3.912*ratio);
+ // One horizon colour serves the veil, the twilight sheets and their haze.
+ let hue=marine_scatter(rd);
+ let transmittance=exp(-attenuation)*(1.-smoothstep(.96,1.32,ratio));
+ if transmittance<.002{return twilight_veil_s(hue,rd,d,hue);}
+ let eye=g.origin.xyz+g.eye.xyz;
+ var shaded=c;
+ if eye.x>3800. && eye.x<10300. && eye.z< -2700. && eye.z> -8500. {
+   shaded=plunge_mist(c,eye,rd,d);
+ }
+ return twilight_veil_s(aerial_clouds(mix(hue,shaded,transmittance),p,ray),rd,d,hue);
+}
+'''),
+    ('s4_clouds', '// Coordinates remain anchored to the survey', None, '10594140c6db43615a1b2f5e70f47543f303d725ff96c7e75f8dc47bcc887933', 9453, r'''// Coordinates remain anchored to the survey, including for the mirrored eye.
+const LOW=1660.;
+const HIGH=3760.;
+fn wind_coord(p:vec3f)->vec3f{
+ // Weather can still add an overcast bank. Anchor it to the same map as
+ // the two twilight layers, including erosion used by the cockpit.
+ if afterglow(){return p*vec3f(.00037,.00064,.00037)+vec3f(0.,42.,3.81);}
+ let shear=(p.y-2560.)*.00034;
+ let low=marine_drift();
+ let drift=vec3f(9.6+shear*5.,.25,-3.2)*g.eye.w-vec3f(low.x,0.,low.y)*1.54;
+ return (p+drift)*vec3f(.00037,.00064,.00037)+vec3f(0.,42.,3.81);
+}
+fn mass(q:vec3f)->f32{return .59*noise3(q)+.26*noise3(q*2.16)+.125*noise3(q*4.48);}
+// Band-limit the erosion noise to the length of this ray segment.
+// Replace unresolved octaves with their mean, fading before skipping reads.
+fn cloud_density(pos:vec3f,ds:f32)->f32{
+ if afterglow() && g.climate.x==0. {return 0.;}
+ return cloud_core(pos,ds);
+}
+// The march has already rejected a cloudless twilight; it calls this directly.
+fn cloud_core(pos:vec3f,ds:f32)->f32{
+ let q=wind_coord(pos);
+ let h=(pos.y-LOW)/(HIGH-LOW);
+ let bulk=mass(q)-select(.576,.536,at_night())-.285*sq((pos.y-2660.)/958.)+.052*g.climate.x;
+ // Conservative bound for the three erosion terms and the curl of
+ // the crown. Keep it in sync with the .021 perturbation below.
+ if bulk< -.174{return 0.;}
+ let b=noise3(q*10.1+vec3f(0.,select(-g.eye.w*.009,0.,afterglow()),0.));
+ var curl=.5;
+ var grit=.5;
+ if ds<360. {curl=mix(noise3(q*23.+b),.5,smoothstep(96.,360.,ds));}
+ if ds<172. {grit=mix(noise3(q*53.-curl),.5,smoothstep(48.,172.,ds));}
+ let details=.085*b+.051*curl+.027*grit;
+ // Hollow, turbulent edges. Larger updrafts have a rounded crown and
+ // strings of ragged droplets below, held in the same moving air mass.
+ let padding=smoothstep(.27,.68,h)*(1.-smoothstep(.74,.98,h));
+ let d=bulk+details-(1.-padding)*.031*(1.-b)+.021*padding*(curl-.5);
+ return sat(d*7.8)*smoothstep(.0,.21,h)*(1.-smoothstep(.69,1.,h));
+}
+fn field(pos:vec3f)->f32{return cloud_density(pos,0.);}
+fn sun_visibility(p:vec3f)->f32{
+ // Also keeps a negative sun.y out of the division below.
+ if no_direct_sun(){return 0.;}
+ if p.y>=HIGH{return 1.;}
+ let q=wind_coord(p+g.sun.xyz*max(0.,(2600.-p.y)/g.sun.y));
+ return 1.-smoothstep(.463,.695,mass(q)+g.climate.x*.052)*(.43+.058*g.climate.x);
+}
+fn interval(y:f32,dy:f32,max_dist:f32)->vec2f{
+ let inv=select(-1.,1.,dy>=0.)/max(.00001,abs(dy));
+ let a=(LOW-y)*inv;let b=(HIGH-y)*inv;
+ return vec2f(max(0.,min(a,b)),min(max(a,b),max_dist));
+}
+// Terms of density_color that depend only on the ray and the frame. The
+// march evaluates them once per ray instead of at every lit sample.
+struct CloudRay{forward:f32,silver:f32,rim:vec3f,key:vec3f,wet:f32}
+fn cloud_ray(sun:f32)->CloudRay{
+ var r=CloudRay(0.,0.,vec3f(0.),vec3f(0.),sat(.5*g.climate.x));
+ if at_night(){return r;}
+ r.forward=.56+pow(sun,7.)*.93+pow(sun,32.)*1.76;
+ r.silver=pow(sun,28.);
+ if sunset(){
+    r.rim=mix(vec3f(.66,.221,.243),vec3f(1.19,.515,.223),sq(sq(sun)));
+ }else{
+    r.key=sunColor()*mix(vec3f(1.26,.71,.40),vec3f(1.),g.sun.w);
+ }
+ return r;
+}
+fn density_color(pl:vec3f,den:f32,sun:f32,ds:f32)->vec3f{return cloud_tint(pl,den,ds,cloud_ray(sun));}
+fn cloud_tint(pl:vec3f,den:f32,ds:f32,r:CloudRay)->vec3f{
+ let k=sat((pl.y-1770.)*.00056);
+ let wet=r.wet;
+ if at_night(){
+    // Cloud-base light pollution is fixed to the map, not the view or wind.
+    let glow=city_halo(pl.xz);
+    let lower=(1.-smoothstep(.14,.78,k))*(.54+.46*den);
+    return NIGHT_CLOUD*(.75+.54*k)+CITY_UPLIGHT*glow*lower;
+ }
+ let qa=wind_coord(pl+g.sun.xyz*107.);
+ let qb=wind_coord(pl+g.sun.xyz*415.);
+ // The third octave spans about 350 m vertically. Filter it out of
+ // the sun probe on long segments, retaining its expected contribution.
+ var nearMass=.59*noise3(qa)+.26*noise3(qa*2.16)+.0625;
+ if ds<205. {nearMass+=.125*(noise3(qa*4.48)-.5)*(1.-smoothstep(85.,205.,ds));}
+ let a=sat((nearMass-.483+.102*wet-.285*sq((pl.y-2660.)/958.))*7.4);
+ // At 415 m, the reflected sky footprint spans many fine noise cells.
+ // Keep their mean density for the water pass and full detail overhead.
+ var far=.59*noise3(qb)+.1925;
+ if g.origin.w<.5 && ds<520. {
+   far+=(1.-smoothstep(180.,520.,ds))*(.26*noise3(qb*2.16)+.125*noise3(qb*4.48)-.1925);
+ }
+ let b=sat((far-.466+.102*wet)*5.);
+ let direct=exp(-1.84*a-1.06*b);
+ let edge=sat(.49+(den-a)*.67);
+ let skylight=mix(vec3f(.067,.094,.145),vec3f(.37,.469,.575),k)*(1.-.19*wet);
+ let multiple=exp(-.46*a-.26*b);
+ let silver=r.silver*edge*(1.-smoothstep(.19,.91,den));
+ let under=1.-smoothstep(.05,.53,k);
+ let scattered=skylight*(.81+.19*multiple)+vec3f(.026,.037,.049)*under;
+ if sunset(){
+    let base=mix(vec3f(.058,.038,.098),vec3f(.209,.141,.261),k);
+    let shade=base*(.65+.35*multiple)+vec3f(.038,.012,.030)*under;
+    // Twilight: only cloud above its own horizon sees the sun.
+    let reach=select(1.,tw_sun_reach(pl),afterglow());
+    let lit=(direct*(.36+.60*edge)*r.forward+.092*edge+.36*silver)*reach;
+    return mix(shade+r.rim*lit,scattered*vec3f(.83,.75,.9)+r.rim*lit*.35,wet);
+ }
+ return scattered+r.key*(.169*multiple+direct*(.56+.63*edge)*r.forward+.142*edge+.48*silver);
+}
+// Non-uniform ray intervals concentrate samples close to the eye inside the layer.
+// RGB stores premultiplied in-scattering. A stores residual transmittance.
+fn volume(p:vec3f,rd:vec3f,span:vec2f,seed:f32,n:f32)->vec4f{
+ return cloud_march(p,rd,span,seed,n,false,vec3f(0.));
+}
+// known=true passes skyBase(rd) as sky. Otherwise the distant sky is
+// evaluated at the first lit sample that blends towards it (t>3700 m); a
+// zero blend weight returns the cloud light unchanged, as mix() did.
+fn cloud_march(p:vec3f,rd:vec3f,span:vec2f,seed:f32,n:f32,known:bool,sky:vec3f)->vec4f{
+ if span.y<=span.x || (afterglow() && g.climate.x==0.) {return vec4f(0.,0.,0.,1.);}
+ let ray=cloud_ray(sat(dot(rd,g.sun.xyz)));
+ var distant=sky;
+ var ready=known;
+ var trans=1.;var inscatter=vec3f(0.);
+ var a=span.x;
+ // Only the last interval grows as the sample count crosses an integer.
+ // Existing samples move continuously through the cloud-base transition.
+ // Retain the first 38% of the samples verbatim. Increase the
+ // interval gradually after that, with no jump at the transition.
+ let budget=1.-.21*smoothstep(1800.,6200.,span.y-span.x);
+ let count=i32(ceil(n*budget));
+ for(var i=1;i<=count;i++){
+   let t0=min(f32(i)/n,budget);
+   let u=min(1.,t0+(1.-budget)*sq(max(0.,t0-.38)/(budget-.38)));
+   let b=mix(span.x,span.y,u*(.18+u*.82));
+   let t=mix(a,b,seed);
+   let pl=p+rd*t;
+   let den=cloud_core(pl,b-a);
+   if den>.0005{
+     var lighting=cloud_tint(pl,den,b-a,ray);
+     let fade=smoothstep(3700.,23800.,t)*.91;
+     if fade>0.{
+       if !ready{distant=skyBase(rd);ready=true;}
+       lighting=mix(lighting,distant,fade);
+     }
+     let alpha=1.-exp(-den*(b-a)*.00425);
+     inscatter+=lighting*trans*alpha;
+     trans*=1.-alpha;
+     if trans<.009{break;}
+   }
+   a=b;
+ }
+ return vec4f(inscatter,trans);
+}
+fn ray_direction(uv:vec2f)->vec3f{
+ let h=g.inv*vec4f(uv,.5,1.);
+ return normalize(h.xyz/h.w-g.eye.xyz);
+}
+@fragment fn cloud_fs(in:Quad)->@location(0) vec4f{
+ let rd=ray_direction(in.uv);
+ let p=g.eye.xyz+g.origin.xyz;
+ let jitter=fract(52.982*fract(dot(in.clip.xy,vec2f(.06711056,.00583715))));
+ let climb=smoothstep(1420.,1850.,p.y);
+ let steps=select(29.+20.*climb,23.+15.*climb,g.optics.y>.5);
+ return volume(p,rd,interval(p.y,rd.y,35600.),.5+(jitter-.5)*.43,steps);
+}
+fn sky_lookup(uv:vec2f)->vec4f{
+ let pad=.51/vec2f(textureDimensions(sky_volume));
+ return textureSampleLevel(sky_volume,repeat_samp,clamp(uv,pad,1.-pad),0.);
+}
+fn aerial_clouds(c:vec3f,p:vec3f,ray:vec3f)->vec3f{
+ let eye=g.origin.xyz+g.eye.xyz;
+ let y=g.origin.y+p.y;
+ if g.origin.w>.5 || max(eye.y,y)<LOW || min(eye.y,y)>HIGH{return c;}
+ let rd=normalize(ray);
+ let span=interval(eye.y,rd.y,35600.);
+ let limit=length(ray);
+ if limit<=span.x{return c;}
+ var fogbank=vec4f(0.,0.,0.,1.);
+ if limit<span.y{
+   // Stop at solid surfaces, including mountain peaks embedded in a cloud.
+   fogbank=volume(eye,rd,vec2f(span.x,limit),.5,12);
+ }else{
+   let clip=g.vp*vec4f(p,1.);
+   fogbank=sky_lookup(clip.xy/clip.w*vec2f(.5,-.5)+.5);
+ }
+ return c*fogbank.a+fogbank.rgb;
+}
+@fragment fn sky_fs(in:Quad)->@location(0) vec4f{
+ let rd=ray_direction(in.uv);let p=g.eye.xyz+g.origin.xyz;
+ let sun=sat(dot(rd,g.sun.xyz));
+ // One horizon colour for the twilight sheets and the final veil.
+ let scatter=marine_scatter(rd);
+ var base=vec3f(0.);
+ if afterglow(){base=twilight_view(p,rd,scatter);}else{base=sky_open(rd);}
+ var col=base;
+ if at_night() && rd.y>.004 {
+    let phase=sat(dot(rd,MOON));
+    col+=vec3f(.65,.79,1.)*moon_strength()*(1.58*smoothstep(.999937,.999985,phase)+.078*pow(phase,570.));
+    let dir=rd.xz/(rd.y+.15);
+    let uv=dir*640.;
+    let star=smoothstep(.995,1.,noise(floor(uv)))*sq(sat(1.-length(fract(uv)-.5)*2.));
+    let deck=p.xz+rd.xz*max(0.,1200.-p.y)/max(rd.y,.035);
+    let veil=fbm((deck-marine_drift())*.00052);
+    let haze=smoothstep(.36,.72,veil)*city_halo(deck)*smoothstep(.01,.19,rd.y)*(1.-smoothstep(600.,1200.,p.y));
+    col+=vec3f(.18,.24,.31)*star*smoothstep(.15,.44,rd.y)*(1.-sat(g.climate.x));
+    col+=CITY_UPLIGHT*.43*haze;
+ }else if rd.y>.004 && !afterglow() {
+    // Twilight replaces this view-anchored cirrus with the map-fixed sheets.
+    let u=p.xz*.00014+rd.xz/(rd.y+.39)*1.24;
+    let stretch=rotate(u,.28);
+    let high=fbm(stretch*vec2f(2.,8.3));
+    let feather=noise(stretch*vec2f(11.,43.)+high*2.85);
+    let cirrus=smoothstep(.376,.809,high+.125*(feather-.5))*smoothstep(.003,.22,rd.y);
+    let highTint=select(mix(vec3f(.15,.079,.06),vec3f(.093,.115,.128),g.sun.w),vec3f(.102,.033,.084),sunset());
+    col+=highTint*cirrus;
+    col+=vec3f(.021,.013,.004)*pow(sun,12.)*cirrus;
+ }
+ col+=sunColor()*(smoothstep(.999932,.999956,sun)*8.+pow(sun,6300.)*2.);
+ var layer=vec4f(0.,0.,0.,1.);
+ if g.origin.w>.5 {
+   // Ripple blur and distance fog remove fine sky detail in water.
+   // The march reuses this pixel's sky instead of evaluating it again.
+   let detail=select(10.,8.,g.optics.y>.5);
+   layer=cloud_march(p,rd,interval(p.y,rd.y,35600.),.5,detail,true,base);
+ }else{
+   layer=sky_lookup(in.uv*vec2f(.5,-.5)+.5);
+ }
+ let veil=(1.-smoothstep(.0,.046+.083*g.climate.x,abs(rd.y)))*exp(-max(0.,p.y)*.00144);
+ let coverage=mix(select(.66,.24,afterglow()),.997,sat(g.climate.x));
+ let limit=g.atmosphere.x;
+ let blanket=select(0.,1.-smoothstep(.015,.185+min(1.,max(0.,p.y)/max(1.,limit)),rd.y),limit>0.);
+ // Alpha 0 marks open sky in the planar mirror only (sea_fs reads it as
+ // "nothing blocks this reflection"). Mirror geometry and the main view
+ // keep alpha 1; every mirror pipeline writes without blending.
+ let mirrorSky=select(1.,0.,g.origin.w>.5);
+ return vec4f(tonemap(mix(col*layer.a+layer.rgb,scatter,max(coverage*veil,blanket))).rgb,mirrorSky);
+}
+'''),
+]
+
+
+def _locate(text, name, start, end):
+    if text.count(start) != 1:
+        raise SystemExit(f"M06 {name}: start anchor found {text.count(start)}x: {start!r}")
+    i = text.index(start)
+    if end is None:
+        return i, len(text)
+    if text.count(end) != 1:
+        raise SystemExit(f"M06 {name}: end anchor found {text.count(end)}x: {end!r}")
+    j = text.index(end)
+    if j <= i:
+        raise SystemExit(f"M06 {name}: end anchor precedes start")
+    return i, j
+
+
+def apply(root):
+    root = pathlib.Path(root)
+    path = root / TARGET
+    text = path.read_text()
+    if MARKER in text:
+        raise SystemExit("M06 already applied: refusing to patch twice")
+    spans = []
+    for name, start, end, digest, length, new in SEGMENTS:
+        i, j = _locate(text, name, start, end)
+        old = text[i:j]
+        got = hashlib.sha256(old.encode()).hexdigest()
+        if len(old) != length or got != digest:
+            raise SystemExit(f"M06 {name}: segment differs from Build 210 ({len(old)} B, {got[:12]})")
+        spans.append((i, j, new))
+    spans.sort()
+    for (a, b, _), (c, _d, _n) in zip(spans, spans[1:]):
+        if c < b:
+            raise SystemExit("M06: segments overlap")
+    for i, j, new in reversed(spans):
+        text = text[:i] + new + text[j:]
+    if text.count(MARKER) != 1:
+        raise SystemExit("M06: marker check failed")
+    path.write_text(text)
+    return [str(TARGET)]
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: python3 -B patch.py ROOT")
+    for changed in apply(sys.argv[1]):
+        print("M06 patched", changed)

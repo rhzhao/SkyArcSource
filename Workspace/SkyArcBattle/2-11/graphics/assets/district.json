@@ -1,0 +1,151 @@
+{
+  "version": "0.7.4",
+  "plots": 2443,
+  "detached": 1830,
+  "towers": [
+    81,
+    100,
+    84,
+    67,
+    19,
+    10,
+    55,
+    21,
+    46,
+    38,
+    56,
+    36
+  ],
+  "anchors": {
+    "gateway": 1,
+    "beacon": 1,
+    "sail": 1,
+    "observation": 1,
+    "spiral": 1,
+    "wheel": 1,
+    "stadium": 1,
+    "park": 2,
+    "industry": 2
+  },
+  "waterfrontParcels": 813,
+  "venues": {
+    "buildings": 154,
+    "palms": 144,
+    "parasols": 156,
+    "yachts": 48,
+    "canopies": 10,
+    "courts": 8,
+    "stalls": 47,
+    "courtsBuilt": 23
+  },
+  "roadLengthM": 102983,
+  "bayRoadM": 7399,
+  "links": 185,
+  "junctions": 383,
+  "clippedJunctionPatches": 4282,
+  "riverM": 2650,
+  "blocks": 5929,
+  "urbanTrees": 7297,
+  "main": {
+    "box": 54507,
+    "drum": 497,
+    "taper": 303,
+    "octagon": 303,
+    "tank": 814,
+    "flare": 102,
+    "loop": 2,
+    "cone": 324,
+    "gable": 4517,
+    "vault": 787,
+    "frond": 3624,
+    "dome": 470,
+    "rim": 18,
+    "shell0": 1,
+    "shell1": 1,
+    "shell2": 1,
+    "Headland wheel and coaster": 341
+  },
+  "streetParts": 17326,
+  "traffic": {
+    "Saloon": 299,
+    "City taxi": 94,
+    "Delivery van": 96,
+    "Transit bus": 71,
+    "Sports coupe": 173,
+    "Pickup": 192,
+    "Box lorry": 63,
+    "Crossover": 183,
+    "Double decker": 67,
+    "Estate": 179,
+    "Milk tanker": 69,
+    "City compact": 296
+  },
+  "districts": {
+    "suburb": {
+      "buildings": 1217,
+      "metres": 28668,
+      "meanHeight": 10.4,
+      "buildingsPerKm": 42
+    },
+    "mixed": {
+      "buildings": 344,
+      "metres": 15224,
+      "meanHeight": 25.7,
+      "buildingsPerKm": 23
+    },
+    "centre": {
+      "buildings": 187,
+      "metres": 16937,
+      "meanHeight": 87,
+      "buildingsPerKm": 11
+    },
+    "hills": {
+      "buildings": 231,
+      "metres": 7877,
+      "meanHeight": 9,
+      "buildingsPerKm": 29
+    },
+    "station": {
+      "buildings": 139,
+      "metres": 9047,
+      "meanHeight": 69.3,
+      "buildingsPerKm": 15
+    },
+    "town": {
+      "buildings": 325,
+      "metres": 6869,
+      "meanHeight": 8,
+      "buildingsPerKm": 47
+    }
+  },
+  "features": {
+    "porches": 7320,
+    "porchSteps": 1830,
+    "solarPanels": 2171,
+    "arcadeCanopies": 684,
+    "shopfronts": 1384,
+    "balconies": 3844,
+    "balconyPlanters": 1052,
+    "roofParapets": 1468,
+    "roofWalks": 212,
+    "roofGarden": 1176,
+    "parkBenches": 64,
+    "fountainJets": 160,
+    "grandstand": 240,
+    "fountainRings": 64,
+    "extractors": 2202,
+    "facadeFins": 2610,
+    "arcadeColumns": 4964,
+    "stairHousings": 367,
+    "stonePiers": 1338,
+    "dormers": 258,
+    "playingFields": 1,
+    "landingPadMarkings": 18
+  },
+  "pavingVertices": 218106,
+  "pavingTriangles": 214309,
+  "sheetCount": 16320,
+  "vertices": 1300518,
+  "triangles": 1735249,
+  "bytes": 5716327
+}

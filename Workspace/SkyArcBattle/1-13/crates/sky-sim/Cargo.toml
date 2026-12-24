@@ -1,0 +1,15 @@
+[package]
+name = "sky-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+glam = "0.29"
+sky-world = { path = "../sky-world" }
+sky-aero = { path = "../sky-aero" }
+
+[features]
+# Arc 49 airframe for live Sim/Arcade LocalFlow; Legacy and Reference160 replays unchanged.
+arc49 = ["sky-aero/arc49"]
