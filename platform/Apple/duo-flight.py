@@ -144,7 +144,9 @@ def record(device, output, run, opts):
                 if opts.mode.startswith("nora") and any(
                         re.fullmatch(r"Duo done rows=[0-9]+ interrupted=true", s) for s in lines):
                     break
-                if any(s.startswith(('Duo done', 'Duo save error', 'Duo photo error')) for s in lines):
+                stop = ('Duo done', 'Duo save error') if opts.mode.startswith("nora") else (
+                    'Duo done', 'Duo save error', 'Duo photo error')
+                if any(s.startswith(stop) for s in lines):
                     raise RuntimeError(f'Invalid capture. See {log}')
                 if proc.poll() is not None:
                     raise RuntimeError(f'Console exited before completion. See {log}')

@@ -2721,117 +2721,7 @@ float water_light(
     return metal::mix(0.18, 1.0, metal::smoothstep(0.045, 0.83, exposure_1));
 }
 
-metal::float3 facade_glass(
-    metal::float3 p_41,
-    metal::float3 n_11,
-    metal::float3 tint_3,
-    float light,
-    float fp_5,
-    bool framed,
-    constant Globals& g,
-    metal::texture2d<float, metal::access::sample> noise_tex,
-    metal::sampler repeat_samp,
-    metal::texture2d<float, metal::access::sample> height_tex,
-    metal::texture2d<float, metal::access::sample> twilight_map,
-    device type_15 const& vehicleColors,
-    metal::raytracing::primitive_acceleration_structure nativeVehicle,
-    metal::raytracing::primitive_acceleration_structure nativeScene,
-    device type_15 const& surfaceColors,
-    metal::raytracing::primitive_acceleration_structure nativeRelief,
-    metal::texture2d<float, metal::access::sample> ridge_mask,
-    constant _mslBufferSizes& _buffer_sizes
-) {
-    metal::float3 environment = {};
-    float ridge = -2.0;
-    int i_11 = 0;
-    metal::float4 _e8 = g.origin;
-    metal::float4 _e13 = g.eye;
-    metal::float3 eyeRay = metal::normalize((p_41 - _e8.xyz) - _e13.xyz);
-    metal::float3 ray_9 = metal::reflect(eyeRay, n_11);
-    bool _e18 = no_direct_sun(g);
-    metal::float4 _e21 = g.sun;
-    float _e24 = sat(metal::dot(n_11, _e21.xyz));
-    float exposure_2 = _e18 ? 0.0 : (light * _e24);
-    metal::float3 _e28 = window_sky(p_41, ray_9, exposure_2, g, noise_tex, repeat_samp, twilight_map);
-    environment = _e28;
-    float _e33 = g.optics.x;
-    bool _e40 = afterglow(g);
-    if (((_e33 > 0.5) && (ray_9.y > 0.025)) && !(_e40)) {
-        metal::float3 _e52 = wind_coord(p_41 + (ray_9 * metal::max(1.0, (2450.0 - p_41.y) / ray_9.y)), g);
-        float _e53 = mass(_e52, noise_tex, repeat_samp);
-        metal::float3 _e54 = environment;
-        float _e62 = g.sun.w;
-        float _e73 = g.climate.x;
-        environment = metal::mix(_e54, metal::float3(0.69, 0.74, 0.79) * (0.44 + (0.56 * _e62)), 0.64 * metal::smoothstep(0.43, 0.68, _e53 + (0.035 * _e73)));
-    }
-    float blend_1 = metal::smoothstep(-0.04, 0.06, ray_9.y);
-    float _e88 = g.optics.x;
-    float _e94 = g.optics.x;
-    float _e100 = g.origin.w;
-    if ((_e88 >= 0.0) && ((_e94 < 0.5) || (_e100 > 0.5))) {
-        bool loop_init_7 = true;
-        while(true) {
-            if (!loop_init_7) {
-                int _e135 = i_11;
-                i_11 = _e135 + 1;
-            }
-            loop_init_7 = false;
-            int _e109 = i_11;
-            if (_e109 < 3) {
-            } else {
-                break;
-            }
-            {
-                int _e116 = i_11;
-                float d_10 = metal::float3(420.0, 2250.0, 6380.0)[_e116];
-                float _e118 = ridge;
-                float _e127 = bed(p_41.xz + (metal::normalize(ray_9.xz + metal::float2(0.00001)) * d_10), height_tex);
-                ridge = metal::max(_e118, (metal::max(_e127, 0.0) - p_41.y) / d_10);
-            }
-            LOOP_IS_BOUNDED
-        }
-        float slope_3 = ray_9.y / metal::max(metal::length(ray_9.xz), 0.001);
-        metal::float3 _e147 = environment;
-        float _e148 = ridge;
-        float _e151 = ridge;
-        environment = metal::mix(metal::float3(0.073, 0.112, 0.12), _e147, metal::smoothstep(_e148 - 0.017, _e151 + 0.017, slope_3));
-    } else {
-        if (ray_9.y < 0.0) {
-            metal::float3 _e163 = environment;
-            environment = metal::mix(metal::float3(0.042, 0.097, 0.105), _e163, blend_1);
-        }
-    }
-    metal::float3 _e165 = environment;
-    metal::float3 _e166 = city_reflection(p_41, n_11, ray_9, fp_5, _e165, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
-    float _e169 = sat(metal::abs(metal::dot(eyeRay, n_11)));
-    float fresnel = 0.055 + (0.945 * metal::pow(1.0 - _e169, 5.0));
-    metal::float4 _e180 = g.sun;
-    float _e183 = sat(metal::dot(ray_9, _e180.xyz));
-    float gloss_1 = _e18 ? 0.0 : metal::pow(_e183, 1650.0 / (1.0 + (metal::min(fp_5, 3.0) * 2.0)));
-    float _e198 = g.sun.w;
-    metal::float3 back = (tint_3 * (0.28 + (0.23 * _e198))) + metal::float3(0.009, 0.016, 0.021);
-    float clear_3 = 1.0 - metal::smoothstep(0.049, 0.084, tint_3.x);
-    float _e226 = g.optics.x;
-    float faceWeight = (_e226 > 0.5) ? (0.25 + (0.39 * clear_3)) : (0.15 + (0.18 * clear_3));
-    float _e235 = twilight(g);
-    metal::float3 _e250 = sunColor(g);
-    metal::float4 _e257 = g.sun;
-    metal::float3 glass_2 = metal::mix(back * (0.5 + (0.71 * exposure_2)), _e166 * (1.0 - (_e235 * (0.43 - (0.52 * metal::smoothstep(0.0, 0.46, exposure_2))))), metal::mix(faceWeight, 0.965, fresnel)) + (((((_e250 * gloss_1) * light) * metal::smoothstep(0.0, 0.07, metal::dot(n_11, _e257.xyz))) * (0.69 + (1.6 * fresnel))) * blend_1);
-    if (framed) {
-        float _e276 = g.sun.w;
-        float _e279 = sq(1.0 - _e276);
-        float occupied = metal::smoothstep(0.103, 0.131, tint_3.x) * _e279;
-        return glass_2 + ((metal::float3(0.63, 0.34, 0.14) * occupied) * (1.0 - fresnel));
-    }
-    metal::float2 cells = metal::float2((metal::abs(n_11.x) > metal::abs(n_11.z)) ? p_41.z : p_41.x, p_41.y) / metal::float2(2.55, 3.35);
-    metal::float2 joint = metal::abs(metal::fract(cells) - metal::float2(0.5));
-    float _e313 = curb_line(joint.x, 0.009, fp_5 / 2.55);
-    float _e318 = curb_line(joint.y, 0.009, fp_5 / 3.35);
-    float mullion = metal::max(_e313, _e318);
-    return metal::mix(glass_2, metal::float3(0.024, 0.036, 0.051), (0.67 * mullion) * (1.0 - metal::smoothstep(0.15, 0.56, fp_5)));
-}
-
-// F2 R1. Keep the exact per-library arithmetic in the inserted blocks.
+// F2 R2. Keep the exact per-library arithmetic in the inserted blocks.
 // Per invocation only. No references to a preceding frame or another view.
 struct F2Environment {
     metal::float3 sky;
@@ -2903,17 +2793,45 @@ inline F2Environment f2_environment(
     return F2Environment{_e165, blend_1};
 }
 
+inline metal::float3 f2_trace(
+    metal::float3 p_41, metal::float3 n_11, metal::float3 ray_9,
+    float fp_5, metal::float3 _e165,
+    constant Globals& g,
+    metal::texture2d<float, metal::access::sample> noise_tex,
+    metal::sampler repeat_samp,
+    metal::texture2d<float, metal::access::sample> height_tex,
+    metal::texture2d<float, metal::access::sample> twilight_map,
+    device type_15 const& vehicleColors,
+    metal::raytracing::primitive_acceleration_structure nativeVehicle,
+    metal::raytracing::primitive_acceleration_structure nativeScene,
+    device type_15 const& surfaceColors,
+    metal::raytracing::primitive_acceleration_structure nativeRelief,
+    metal::texture2d<float, metal::access::sample> ridge_mask,
+    constant _mslBufferSizes& _buffer_sizes
+) {
+    metal::float3 _e166 = city_reflection(p_41, n_11, ray_9, fp_5, _e165, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+    return _e166;
+}
+
+inline float f2_fresnel(
+    float _e169
+) {
+    float fresnel = 0.055 + (0.945 * metal::pow(1.0 - _e169, 5.0));
+    return fresnel;
+}
+
+inline float f2_gloss(
+    bool _e18, float _e183, float fp_5
+) {
+    float gloss_1 = _e18 ? 0.0 : metal::pow(_e183, 1650.0 / (1.0 + (metal::min(fp_5, 3.0) * 2.0)));
+    return gloss_1;
+}
+
 inline metal::float3 f2_finish_glass(
     metal::float3 p_41, metal::float3 n_11, metal::float3 tint_3,
     float light, float fp_5, bool framed, constant Globals& g,
-    bool _e18, float exposure_2, float blend_1, metal::float3 _e166,
-    float _e169, float _e183
+    float exposure_2, float blend_1, metal::float3 _e166, float fresnel, float gloss_1
 ) {
-
-    float fresnel = 0.055 + (0.945 * metal::pow(1.0 - _e169, 5.0));
-
-    float gloss_1 = _e18 ? 0.0 : metal::pow(_e183, 1650.0 / (1.0 + (metal::min(fp_5, 3.0) * 2.0)));
-    // Preserve the framed warm interior and unframed subpixel mullions.
     float _e198 = g.sun.w;
     metal::float3 back = (tint_3 * (0.28 + (0.23 * _e198))) + metal::float3(0.009, 0.016, 0.021);
     float clear_3 = 1.0 - metal::smoothstep(0.049, 0.084, tint_3.x);
@@ -2937,7 +2855,9 @@ inline metal::float3 f2_finish_glass(
     return metal::mix(glass_2, metal::float3(0.024, 0.036, 0.051), (0.67 * mullion) * (1.0 - metal::smoothstep(0.15, 0.56, fp_5)));
 }
 
-inline metal::float3 f2_curtain(
+// Two short drivers keep 59 and the terminal on the A angular schedule.
+// One shared sky/ridge loop, one city query site, one composition body.
+metal::float3 facade_glass(
     metal::float3 p_41,
     metal::float3 n_11,
     metal::float3 tint_3,
@@ -2967,13 +2887,57 @@ inline metal::float3 f2_curtain(
     float exposure_2 = _e18 ? 0.0 : (light * _e24);
     F2Environment horizon = f2_environment(p_41, ray_9, exposure_2, g,
         noise_tex, repeat_samp, height_tex, twilight_map);
-    metal::float3 _e165 = horizon.sky;
+    metal::float3 _e166 = f2_trace(p_41, n_11, ray_9, fp_5, horizon.sky,
+        g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors,
+        nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
     float _e169 = sat(metal::abs(metal::dot(eyeRay, n_11)));
+    float fresnel = f2_fresnel(_e169);
     metal::float4 _e180 = g.sun;
     float _e183 = sat(metal::dot(ray_9, _e180.xyz));
-    metal::float3 _e166 = city_reflection(p_41, n_11, ray_9, fp_5, _e165, g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors, nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+    float gloss_1 = f2_gloss(_e18, _e183, fp_5);
     return f2_finish_glass(p_41, n_11, tint_3, light, fp_5, framed, g,
-        _e18, exposure_2, horizon.blend, _e166, _e169, _e183);
+        exposure_2, horizon.blend, _e166, fresnel, gloss_1);
+}
+
+metal::float3 f2_curtain(
+    metal::float3 p_41,
+    metal::float3 n_11,
+    metal::float3 tint_3,
+    float light,
+    float fp_5,
+    bool framed,
+    constant Globals& g,
+    metal::texture2d<float, metal::access::sample> noise_tex,
+    metal::sampler repeat_samp,
+    metal::texture2d<float, metal::access::sample> height_tex,
+    metal::texture2d<float, metal::access::sample> twilight_map,
+    device type_15 const& vehicleColors,
+    metal::raytracing::primitive_acceleration_structure nativeVehicle,
+    metal::raytracing::primitive_acceleration_structure nativeScene,
+    device type_15 const& surfaceColors,
+    metal::raytracing::primitive_acceleration_structure nativeRelief,
+    metal::texture2d<float, metal::access::sample> ridge_mask,
+    constant _mslBufferSizes& _buffer_sizes
+) {
+    metal::float4 _e8 = g.origin;
+    metal::float4 _e13 = g.eye;
+    metal::float3 eyeRay = metal::normalize((p_41 - _e8.xyz) - _e13.xyz);
+    metal::float3 ray_9 = metal::reflect(eyeRay, n_11);
+    float _e169 = sat(metal::abs(metal::dot(eyeRay, n_11)));
+    bool _e18 = no_direct_sun(g);
+    metal::float4 _e21 = g.sun;
+    float _e24 = sat(metal::dot(n_11, _e21.xyz));
+    float exposure_2 = _e18 ? 0.0 : (light * _e24);
+    F2Environment horizon = f2_environment(p_41, ray_9, exposure_2, g,
+        noise_tex, repeat_samp, height_tex, twilight_map);
+    float _e183 = _e18 ? 0.0 : sat(metal::dot(ray_9, g.sun.xyz));
+    metal::float3 _e166 = f2_trace(p_41, n_11, ray_9, fp_5, horizon.sky,
+        g, noise_tex, repeat_samp, height_tex, twilight_map, vehicleColors,
+        nativeVehicle, nativeScene, surfaceColors, nativeRelief, ridge_mask, _buffer_sizes);
+    float fresnel = f2_fresnel(_e169);
+    float gloss_1 = f2_gloss(_e18, _e183, fp_5);
+    return f2_finish_glass(p_41, n_11, tint_3, light, fp_5, framed, g,
+        exposure_2, horizon.blend, _e166, fresnel, gloss_1);
 }
 
 // Separate continuous coverage from the binary film gate. The footprint
@@ -2985,12 +2949,16 @@ struct F2Coverage {
     float halfHeight;
     float story;
     float ribs;
-    float fade;
     float mask;
     metal::float3 wall;
 };
 
-inline F2Coverage f2_coverage(
+struct F2Pane {
+    F2Coverage geometry;
+    float fade;
+};
+
+inline F2Pane f2_coverage(
     metal::float3 p_42, metal::float3 n_12, float fp_6,
     float k_6, metal::float3 c_19, metal::float2 w
 ) {
@@ -3024,7 +2992,7 @@ inline F2Coverage f2_coverage(
     float _e454 = w.x;
     float _e456 = w.y;
     float mask_1 = metal::mix(band_2.x * band_2.y, (_e454 * _e456) * 4.0, fade_1);
-    return F2Coverage{cells_1, pitch_2, panes, w.y, _e366, _e379, fade_1, mask_1, c_19};
+    return F2Pane{F2Coverage{cells_1, pitch_2, panes, w.y, _e366, _e379, mask_1, c_19}, fade_1};
 }
 
 inline metal::float3 f2_frontage(
@@ -3075,9 +3043,10 @@ inline metal::float3 f2_window(
     metal::texture2d<float, metal::access::sample> ridge_mask,
     constant _mslBufferSizes& _buffer_sizes
 ) {
-    F2Coverage cover = f2_coverage(p_42, n_12, fp_6, k_6, baseColor, w);
+    F2Pane pane = f2_coverage(p_42, n_12, fp_6, k_6, baseColor, w);
+    F2Coverage cover = pane.geometry;
     metal::float2 cells_1 = cover.cells;
-    float fade_1 = cover.fade;
+    float fade_1 = pane.fade;
     float mask_1 = cover.mask;
     metal::float3 c_19 = cover.wall;
     metal::float3 glass = {};

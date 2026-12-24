@@ -305,6 +305,7 @@ impl Client {
         };
         let trial = trial::Trial::new(&args);
         lab218::init(&args, trial.is_some());
+        let trial=if v3::init(&args,trial.is_some()){trial}else{None};
         let drone = trial.is_none() && args.iter().any(|s| s == "--drone");
         let arc49 = cfg!(any()) && !drone && trial.as_ref().map_or_else(
             || args.iter().any(|s| s == "--arc49"), |t| t.inspecting_arc49());
@@ -378,6 +379,7 @@ impl Client {
         self.last = Instant::now();
         self.dirty = true;
         if !on {
+            self.gpu.abort_v3("background");
             if let Some(t) = self.trial.as_mut() {
                 t.interrupt();
             }
@@ -1085,12 +1087,12 @@ impl Client {
         }
         if let Some(t) = self.trial.as_mut().filter(|_| self.gpu.ready()) {
             let Some(s) = self.session.as_mut() else {
-                self.trial = None;
+                self.gpu.abort_v3("lost session"); self.trial = None;
                 return;
             };
             if !t.advance(s, now) {
                 if t.finished(now) {
-                    self.trial = None;
+                    self.gpu.abort_v3("trial ended before seal"); self.trial = None;
                     self.action(Action::Home);
                 }
                 return;

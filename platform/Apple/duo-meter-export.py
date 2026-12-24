@@ -52,8 +52,19 @@ def passed_samples(checks,seen):
                     'checkTraceCoherent','checkTraceSpread','repeatWrites'))
     require(plan==seen,'Incomplete meter workload plan')
     times={k:[] for k in plan}
+    roles={k:[] for k in plan}
     for sample in checks['samples']:
         require(not sample.get('cancelled') and sample['errors']==0,'Bad passing sample')
+        key=(sample['block'],sample['block_n'])
+        role=sample['role']
+        require(key in plan and role in ('reference_warmup','warmup','before','after','sample','check'),
+                'Unknown sample block or role')
+        if role in ('before','after','reference_warmup'):
+            require((sample['test'],sample['n'])==('writes',base),'Bad reference probe')
+        else:
+            require((sample['test'],sample['n'])==key,'Mixed workload block')
+        if role!='reference_warmup':
+            roles[key].append((role,sample['ordinal']))
         if sample['valid']:
             key=(sample['block'],sample['block_n'])
             require(sample['role']=='sample' and (sample['test'],sample['n'])==key
@@ -67,6 +78,11 @@ def passed_samples(checks,seen):
         count=16 if label=='repeatWrites' else 8 if full else 4
         if label.startswith('checkTrace'):
             count=0
+            require(row['checks']==2, 'Missing non-timed trace checks')
+        sequence=[('warmup',0)]+[('before',i) for i in range(3)]
+        sequence+=([('sample',i) for i in range(count)] if count else [('check',0),('check',1)])
+        sequence+=[('after',i) for i in range(3)]
+        require(roles[label,row['n']]==sequence,'Wrong boundary or sample count/order')
         require(len(ms)==row['valid'] and (len(ms)==count or (label=='empty' and len(ms)<count)),
                 'Unexpected sample count')
         if ms:
@@ -135,12 +151,21 @@ def validate(dest,run=None,build=None,mode=None):
         require(checks['errors']>0, 'Failed run has no recorded error')
     complete=(checks['completed']==checks['submitted'] and checks['submitted']>0
               and checks['resources']['live']==0)
+    if int(checks['build'])>=220:
+        require(isinstance(checks['drift_incomplete'],bool) and isinstance(checks['drift_reasons'],list),
+                'Missing drift evidence')
+        complete=(complete and checks['retired'] is True and checks['recovery_safe'] is True
+                  and checks['seal_before']==checks['seal_after']==device['app_libraries']['seal']
+                  and bool(re.fullmatch('[a-f0-9]{16}',checks['seal_before'])))
+        if status=='passed':
+            require(not checks['drift_incomplete'],'Incomplete passing drift block')
     expected=complete and (status=='passed' or
               (checks['mode']=='cancel' and status=='cancelled' and checks['reason']=='auto-cancel') or
               (checks['mode']=='fail' and status=='failed' and checks['injected'] is True
                and checks['errors']==1 and checks['reason'].startswith('injected')))
     return dict(run=checks['run'],build=checks['build'],mode=checks['mode'],status=status,
-                expected=expected,valid=valid,errors=checks['errors'],drift=checks['drift'],
+                expected=expected,drift_incomplete=checks.get('drift_incomplete'),
+                drift_reasons=checks.get('drift_reasons'),valid=valid,errors=checks['errors'],drift=checks['drift'],
                 submitted=checks['submitted'],completed=checks['completed'],reason=checks['reason'],
                 sha256={k:hashlib.sha256((dest/k).read_bytes()).hexdigest() for k in FILES})
 

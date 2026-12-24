@@ -31,6 +31,20 @@ pub fn generate() {
     println!("cargo:rerun-if-changed=lab219_build.rs");
     println!("cargo:rerun-if-env-changed=SKYARC_EXPERIMENT219");
     println!("cargo:rerun-if-changed=src/apple/bench219");
+    // N01-R1-02: directory mtimes do not change on in-place edits, so list
+    // every arm directory and every file explicitly.
+    let dir = std::path::Path::new("src/apple/bench219");
+    for arm in ARMS {
+        let a = dir.join(arm);
+        if a.is_dir() {
+            println!("cargo:rerun-if-changed={}", a.display());
+            if let Ok(rd) = fs::read_dir(&a) {
+                for e in rd.flatten() {
+                    println!("cargo:rerun-if-changed={}", e.path().display());
+                }
+            }
+        }
+    }
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let off = matches!(
@@ -144,30 +158,103 @@ pub fn build(dir: &Path, out: &Path, native: bool, off: bool) -> (String, String
     (t, man)
 }
 
-/// Lines that start an MSL entry point in the naga output: `vertex T name(`.
-pub fn entries(src: &str) -> Vec<&str> {
-    let mut v: Vec<&str> = src
-        .lines()
-        .filter_map(|l| {
-            let rest = l
-                .strip_prefix("vertex ")
-                .or_else(|| l.strip_prefix("fragment "))
-                .or_else(|| l.strip_prefix("kernel "))?;
-            let name = rest.split('(').next()?.split_whitespace().last()?;
-            Some(name)
-        })
-        .collect();
+/// Removes `//` and `/* */` comments (string literals kept), then joins
+/// whitespace before `(` so `name (` and `name(` compare equal.
+pub fn normalize(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut o = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'"' {
+            let s = i;
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                i += if b[i] == b'\\' { 2 } else { 1 };
+            }
+            i = (i + 1).min(b.len());
+            o.push_str(&src[s..i]);
+        } else if b[i..].starts_with(b"//") {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if b[i..].starts_with(b"/*") {
+            i += 2;
+            while i < b.len() && !b[i..].starts_with(b"*/") {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            o.push(' ');
+        } else {
+            let ch = src[i..].chars().next().unwrap();
+            o.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    let mut n = String::with_capacity(o.len());
+    let mut pending = String::new();
+    for ch in o.chars() {
+        if ch.is_whitespace() {
+            pending.push(ch);
+        } else {
+            if ch != '(' {
+                n.push_str(&pending);
+            }
+            pending.clear();
+            n.push(ch);
+        }
+    }
+    n.push_str(&pending);
+    n
+}
+
+/// MSL entry points on normalized text: `[[attr]]* (vertex|fragment|kernel) T name(`,
+/// allowing leading whitespace, attributes and signatures across lines.
+pub fn entries(src: &str) -> Vec<String> {
+    let t = normalize(src);
+    let words: Vec<&str> = t.split(|c: char| c.is_whitespace()).filter(|w| !w.is_empty()).collect();
+    let mut v = Vec::new();
+    for (k, w) in words.iter().enumerate() {
+        let kw = w.trim_start_matches(|c: char| c == ']' || c == '[' || c == ';' || c == '}');
+        if !matches!(kw, "vertex" | "fragment" | "kernel") {
+            continue;
+        }
+        // Statement start: previous token ends a statement/attribute, or none.
+        let prev_ok = k == 0 || {
+            let p = words[k - 1];
+            p.ends_with(';') || p.ends_with('}') || p.ends_with("]]") || p.starts_with('#') || p.ends_with('{')
+        };
+        if !prev_ok {
+            continue;
+        }
+        for w2 in &words[k + 1..(k + 6).min(words.len())] {
+            if let Some((name, _)) = w2.split_once('(') {
+                let name = name.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+                if !name.is_empty() {
+                    v.push(name.to_string());
+                }
+                break;
+            }
+        }
+    }
     v.sort_unstable();
     v.dedup();
     v
 }
 
-/// Hard rejects: binding-visible structure the app relies on. Soft warnings
-/// (count changes the variant author must explain) are returned as text.
+const ORDER: &str = "distance == closest && candidate < index";
+
+/// Hard rejects: binding-visible structure the app relies on, judged on
+/// comment-free text. Soft warnings (count changes the author must explain)
+/// are returned as text.
 pub fn validate(bytes: &[u8], a: &str) -> Result<String, String> {
-    let v = std::str::from_utf8(bytes).map_err(|_| "not utf-8".to_string())?;
-    if v.trim().is_empty() {
+    let raw = std::str::from_utf8(bytes).map_err(|_| "not utf-8".to_string())?;
+    if raw.trim().is_empty() {
         return Err("empty".into());
+    }
+    let v = normalize(raw);
+    let an = normalize(a);
+    if v.trim().is_empty() {
+        return Err("only comments".into());
     }
     if v.contains("flight_hit(") || v.contains("relief_hit(") {
         return Err("software tracing".into());
@@ -180,11 +267,14 @@ pub fn validate(bytes: &[u8], a: &str) -> Result<String, String> {
     }
     for name in ["nativeScene", "nativeRelief", "nativeVehicle"] {
         let s = format!("primitive_acceleration_structure {name}");
-        if a.contains(&s) && !v.contains(&s) {
+        if an.contains(&s) && !v.contains(&s) {
             return Err(format!("missing {name}"));
         }
     }
-    let have = entries(v);
+    if an.contains(ORDER) && !v.contains(ORDER) {
+        return Err("missing equal-distance id order".into());
+    }
+    let have = entries(raw);
     for e in entries(a) {
         if have.binary_search(&e).is_err() {
             return Err(format!("missing entry {e}"));
@@ -198,9 +288,13 @@ pub fn validate(bytes: &[u8], a: &str) -> Result<String, String> {
         "accept_any_intersection(true)",
         "forced_opacity::non_opaque",
     ] {
-        let (x, y) = (a.matches(pat).count(), v.matches(pat).count());
+        let (x, y) = (an.matches(pat).count(), v.matches(pat).count());
         if x != y {
             let _ = write!(warn, " warn:{}={y}/A{x}", pat.trim_end_matches('('));
+        }
+        let r = raw.matches(pat).count();
+        if r != y {
+            let _ = write!(warn, " warn:{}-in-comments={}", pat.trim_end_matches('('), r as i64 - y as i64);
         }
     }
     Ok(warn)

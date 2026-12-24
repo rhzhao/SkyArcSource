@@ -40,7 +40,31 @@ struct Row {
     sample218: (super::lab218::Stats, (u32,u64,bool)),
     stamp: Arc<Mutex<Stamp>>,
 }
+// I2 motion219: inclusive, zero-based, excluding the fixed lead.
+fn parse_motion219(args: &[String], mode: &str) -> Result<Option<(usize, usize)>, ()> {
+    let mut flags = args.iter().enumerate().filter(|(_, a)|
+        a.as_str() == "--motion219" || a.starts_with("--motion219="));
+    let Some((pos, key)) = flags.next() else { return Ok(None) };
+    if key != "--motion219" || flags.next().is_some() || mode != "nora-photos"
+        || args.iter().any(|a| a.starts_with("--gp219") || matches!(a.as_str(),
+            "--meter-recover" | "--v3-proof" | "--v3-hiz" | "--map-cut219"))
+        || args.windows(2).any(|p| p[0] == "--experiment219" &&
+            !matches!(p[1].as_str(), "A" | "VS" | "VO" | "V" | "G" | "GS" | "FS" | "F" | "F2"))
+    {
+        return Err(());
+    }
+    let (lo, hi) = args.get(pos + 1).ok_or(())?.split_once('-').ok_or(())?;
+    let index = |s: &str| -> Result<usize, ()> {
+        if !s.bytes().all(|b| b.is_ascii_digit()) { return Err(()) }
+        s.parse::<usize>().map_err(|_| ())
+    };
+    let (lo, hi) = (index(lo)?, index(hi)?);
+    if lo > hi || hi >= 630 || hi - lo >= 32 { return Err(()) }
+    Ok(Some((lo, hi)))
+}
+
 pub(super) struct Trial {
+    motion219: Option<(usize, usize)>,
     pub photos: bool,
     nora: Option<u8>,
     nora_throttle: f64,
@@ -86,12 +110,22 @@ impl Trial {
                 .map(|p| p[1].as_str())
         };
         let mode = arg("--duo")?;
+        let Ok(motion219) = parse_motion219(args, mode) else {
+            eprintln!("Duo save error --motion219 requires non-GP nora-photos and 0..629 LO-HI (1..32 frames)");
+            return None;
+        };
         // GP219 is never an arm for timing, stages, meters or gameplay.
         let gp219 = arg("--experiment219") == Some("GP")
             && args.iter().filter(|a| a.as_str() == "--experiment219").count() == 1;
+        if !super::gp219::configure(args, mode, gp219) {
+            eprintln!("Duo save error GP219 invalid or unavailable diagnostic plane");
+            return None;
+        }
         if gp219 && (!matches!(mode, "photos" | "nora-photos")
             || args.iter().filter(|a| a.as_str() == "--duo").count() != 1
-            || args.iter().any(|a| matches!(a.as_str(), "--rt-off" | "--meter" | "--verify"))) {
+            || args.iter().any(|a| matches!(a.as_str(), "--rt-off" | "--meter" | "--verify" | "--verify-tour" |
+                "--map" | "--drone" | "--arc49" | "--full-mirror" | "--mist-test" | "--photo-weather" |
+                "--experiment218" | "--meter-recover" | "--diag219" | "--v3-proof" | "--v3-hiz"))) {
             eprintln!("Duo save error GP219 requires an RT photo trial");
             return None;
         }
@@ -99,9 +133,9 @@ impl Trial {
         let nora = if matches!(mode, "nora" | "nora-photos" | "nora-stages") {
             let unique = |key: &str| {
                 let n = args.iter().filter(|v| v.as_str() == key).count();
-                n == 0 || (n == 1 && arg(key).is_some())
+                n == 0 || (n == 1 && arg(key).is_some_and(|v| !v.starts_with("--")))
             };
-            if !["--duo", "--quality", "--only-period", "--run"].iter().all(|k| unique(k))
+            if !["--duo", "--quality", "--only-period", "--run", "--experiment219"].iter().all(|k| unique(k))
                 || !matches!(arg("--quality").unwrap_or("1"), "1" | "2")
                 || !matches!(arg("--only-period").unwrap_or("1"), "0" | "1")
                 || args.iter().any(|a| matches!(a.as_str(),
@@ -192,8 +226,15 @@ impl Trial {
             eprintln!("Duo directory: {e}");
             return None;
         }
+        if motion219.is_some() {
+            if let Err(e) = fs::create_dir(path.join("Motion")) {
+                eprintln!("Duo save error Motion directory: {e}");
+                return None;
+            }
+        }
         eprintln!("Duo start mode={mode} run={label} legs={}", order.len());
         Some(Self {
+            motion219,
             photos,
             airframe,
             photo_weather,
@@ -273,6 +314,11 @@ impl Trial {
         !self.interrupted && (self.capture() ||
             (self.gp219_east && (550..580).contains(&(self.frames.len()+1))))
     }
+    fn motion_index219(&self, frame: usize) -> Option<usize> {
+        let (lo, hi) = self.motion219?;
+        let index = frame.checked_sub((nora::LEAD * 30.) as usize)?;
+        (lo..=hi).contains(&index).then_some(index)
+    }
     fn capture(&self) -> bool {
         self.photos && (self.nora.is_none() ||
             nora::PHOTOS.contains(&self.frames.len().wrapping_sub((nora::LEAD * 30.) as usize)))
@@ -315,7 +361,7 @@ impl Trial {
         } else {
             self.advance_survey(s, now)
         };
-        if ready && (self.nora.is_some() || self.checked.is_none_or(|prev| now.duration_since(prev).as_secs_f32() >= 0.5)) {
+        if ready && self.nora.is_none() && self.checked.is_none_or(|prev| now.duration_since(prev).as_secs_f32() >= 0.5) {
             unsafe {
                 let info: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
                 let low:objc::runtime::BOOL=msg_send![info, isLowPowerModeEnabled];
@@ -421,7 +467,8 @@ impl Trial {
         if v.pose.arc49 != self.airframe {
             self.interrupted = true;
         }
-        if self.capture() {
+        // Only the readback gate expands. capture() still defines shot and GP identity.
+        if self.capture() || (!self.interrupted && self.motion_index219(self.frames.len()).is_some()) {
             let size = [base.width() as u32, base.height() as u32];
             let Some(read) = texture(d, size, COLOR, true) else {
                 eprintln!("Duo capture allocation failed");
@@ -459,8 +506,12 @@ impl Trial {
             }
         });
         let gpu = stamp.clone();
+        let live = self.probe219.as_ref().map(|p| Arc::clone(&p.live));
         let complete = RcBlock::new(move |raw: *mut std::ffi::c_void| {
             let obj = raw.cast::<Object>();
+            if let Some(counter) = &live {
+                counter.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
             let times = unsafe {
                 (
                     msg_send![obj, GPUStartTime],
@@ -584,7 +635,12 @@ impl Trial {
         } else {
             self.path.clone()
         };
-        let dest = if self.nora.is_some() {
+        // observe has appended the committed row. Reuse its one readback.
+        let motion = self.frames.len().checked_sub(1).and_then(|frame| self.motion_index219(frame));
+        let motion_path = |i: usize| dir.join("Motion").join(format!("frame-{i:04}.png"));
+        let dest = if let Some(i) = motion.filter(|i| !nora::PHOTOS.contains(i)) {
+            motion_path(i)
+        } else if self.nora.is_some() {
             dir.join(format!("Nora-{:02}.png",self.id))
         } else {
             dir.join(format!("{:02}.png",self.id))
@@ -600,6 +656,10 @@ impl Trial {
         let mut writer = png.write_header()?;
         writer.write_image_data(&bytes)?;
         writer.finish()?;
+        if let Some(i) = motion.filter(|i| nora::PHOTOS.contains(i)) {
+            // The numbered PNG is final. Copy encoded bytes, never the texture again.
+            fs::copy(&dest, motion_path(i))?;
+        }
         if let Some(targets) = gp219 {
             if self.interrupted {
                 return Err(io::Error::other("GP219 interrupted capture"));
@@ -623,6 +683,9 @@ impl Trial {
         Ok(())
     }
     pub fn finished(&mut self, now: Instant) -> bool {
+        if self.end.is_none() {
+            if let Some(probe) = &mut self.probe219 { probe.finish_power(); }
+        }
         if now.duration_since(*self.end.get_or_insert(now)) < Duration::from_millis(800) {
             return false;
         }
@@ -638,6 +701,8 @@ impl Trial {
         true
     }
     fn flush(&self) -> io::Result<()> {
+        // Snapshot each row once. No lock survives the collection.
+        let stamps: Vec<Stamp> = self.frames.iter().map(|r| *r.stamp.lock().unwrap()).collect();
         if self.nora.is_some() {
             if self.telemetry.len() != self.frames.len() { return Err(io::Error::other("Nora telemetry mismatch")); }
             let mut out = io::BufWriter::new(fs::File::create(self.path.join("nora.csv"))?);
@@ -646,8 +711,8 @@ impl Trial {
                 return Err(io::Error::other("Nora submission count mismatch"));
             }
             writeln!(out,"serial,id,t,uploads,charged_bytes,planar,cx,cy,cz,agl,gear,shot,aircraft,throttle,submit_s,in_flight,battery_state,footprint_bytes,process_peak_bytes,vm_age_ms,present_seen")?;
-            for ((line,sub),frame) in self.telemetry.iter().zip(&probe.submissions).zip(&self.frames) {
-                let seen=frame.stamp.lock().unwrap().present.is_some();
+            for ((line,sub),stamp) in self.telemetry.iter().zip(&probe.submissions).zip(&stamps) {
+                let seen=stamp.present.is_some();
                 writeln!(out,"{line},{:.8},{},{},{},{},{:.3},{}",sub.time,sub.in_flight,
                     sub.battery,sub.footprint,sub.peak,sub.age_ms,seen as u8)?;
             }
@@ -657,7 +722,25 @@ impl Trial {
             self.write_rows(
                 self.path.join("warmup/flight.csv"),
                 std::slice::from_ref(row),
+                &[*row.stamp.lock().unwrap()],
             )?;
+        }
+        if let Some(row) = &self.cold_photo {
+            let mut ext = io::BufWriter::new(fs::File::create(self.path.join("warmup/route218.csv"))?);
+            writeln!(ext,"serial,arm,library,uploads,charged,planar,hidden_sea,batches,candidates,tris,candidate_tris,requested,actual,library_sha256,resources,library_origin")?;
+            let arm=super::lab218::arm();
+            let requested=super::lab218::requested();
+            let requested=if requested.bytes().all(|b|b.is_ascii_alphanumeric()) {requested} else {"INVALID"};
+            let actual=super::lab218::actual();
+            let resources=super::lab218::resources();
+            for (i,r) in std::iter::once(row).enumerate() {
+                let (s,(n,b,m))=r.sample218;
+                let sha=super::lab218::lib_sha(s.library);
+                let origin=super::lab218::lib_origin(s.library);
+                writeln!(ext,"{},{arm:?},{},{n},{b},{},{},{},{},{},{},{requested},{actual},{sha},{resources},{origin}",i+1,s.library,m as u8,
+                    s.hidden_sea as u8,s.batches,s.rejected,s.selected,s.triangles)?;
+            }
+            ext.flush()?;
         }
         let mut ext = io::BufWriter::new(fs::File::create(self.path.join("route218.csv"))?);
         writeln!(ext,"serial,arm,library,uploads,charged,planar,hidden_sea,batches,candidates,tris,candidate_tris,requested,actual,library_sha256,resources,library_origin")?;
@@ -674,22 +757,34 @@ impl Trial {
                 s.hidden_sea as u8,s.batches,s.rejected,s.selected,s.triangles)?;
         }
         ext.flush()?;
-        self.write_rows(self.path.join("flight.csv"), &self.frames)?;
+        self.write_rows(self.path.join("flight.csv"), &self.frames, &stamps)?;
         if let Some(probe)=&self.probe219 {
-            probe.save(&self.path)?;
+            probe.save(&self.path, self.interrupted)?;
         }
         Ok(())
     }
-    fn write_rows(&self, file: PathBuf, rows: &[Row]) -> io::Result<()> {
+    fn write_rows(&self, file: PathBuf, rows: &[Row], stamps: &[Stamp]) -> io::Result<()> {
         let mut out = io::BufWriter::new(fs::File::create(file)?);
         writeln!(out,"id,period,scene,city,t,x,y,z,speed,mach,bank,yaw,pitch,cpu_ms,hud_ms,encode_ms,drawable_ms,thermal,low_power,allocated_bytes,streaming,skips,quality,rt,fx,w,h,out_w,out_h,present_s,gpu_start_s,gpu_end_s,status,interrupted,mist_test,full_mirror,weather")?;
-        for r in rows {
-            let s = *r.stamp.lock().unwrap();
+        for (i,(r,s)) in rows.iter().zip(stamps).enumerate() {
+            let adjusted;
+            let prefix = if let Some(probe) = &self.probe219 {
+                // Prefix contains the 218 survey fields. Nora samples come
+                // from this row's post-commit observation.
+                let sub = &probe.submissions[i];
+                let mut fields: Vec<_> = r.prefix.split(',').collect();
+                let heat = sub.thermal.to_string();
+                let low = sub.low_power.to_string();
+                fields[17] = &heat;
+                fields[18] = &low;
+                adjusted = fields.join(",");
+                adjusted.as_str()
+            } else { r.prefix.as_str() };
             let (a, b, code) = s.gpu.unwrap_or_default();
             writeln!(
                 out,
                 "{},{:.8},{a:.8},{b:.8},{code},{},{},{},{}",
-                r.prefix,
+                prefix,
                 s.present.unwrap_or(-1.),
                 self.interrupted as u8,
                 self.mist_test as u8,
@@ -712,6 +807,8 @@ struct Submission219 {
     time: f64,
     in_flight: usize,
     battery: isize,
+    thermal: isize,
+    low_power: i8,
     footprint: u64,
     peak: u64,
     age_ms: f64,
@@ -741,6 +838,9 @@ struct Probe219 {
     #[cfg(target_os = "ios")]
     restore: bool,
     vm: (u64, u64),
+    power: (isize, isize, i8),
+    live: Arc<std::sync::atomic::AtomicUsize>,
+    pending: Option<(f64, usize)>,
     checked: Option<Instant>,
     submissions: Vec<Submission219>,
 }
@@ -818,50 +918,114 @@ impl Probe219 {
             #[cfg(target_os = "ios")]
             restore,
             vm: (0, 0),
+            power: (0, -1, -1),
+            live: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            pending: None,
             checked: None,
             submissions: Vec::with_capacity(3000),
         }
     }
 
-    fn submit(&mut self, pending: &std::collections::VecDeque<CommandBuffer>) {
+    // Main thread only, after commit or at the end of a run.
+    fn read_power() -> (isize, isize, i8) {
+        #[cfg(target_os = "ios")]
+        unsafe {
+            let device: *mut Object = msg_send![class!(UIDevice), currentDevice];
+            let info: *mut Object = msg_send![class!(NSProcessInfo), processInfo];
+            let low: objc::runtime::BOOL = msg_send![info, isLowPowerModeEnabled];
+            (
+                msg_send![device, batteryState],
+                msg_send![info, thermalState],
+                (low != objc::runtime::NO) as i8,
+            )
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            (0, -1, -1)
+        }
+    }
+
+    fn committed(&mut self) {
+        let Some((time, in_flight)) = self.pending.take() else {
+            return;
+        };
         let now = Instant::now();
         if self
             .checked
             .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(500))
         {
             self.vm = memory219();
+            self.power = Self::read_power();
             self.checked = Some(now);
         }
-        #[cfg(target_os = "ios")]
-        let battery: isize = unsafe {
-            let device: *mut Object = msg_send![class!(UIDevice), currentDevice];
-            msg_send![device, batteryState]
-        };
-        #[cfg(not(target_os = "ios"))]
-        let battery: isize = 0;
-        let live = pending
-            .iter()
-            .filter(|c| {
-                !matches!(
-                    c.status(),
-                    MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
-                )
-            })
-            .count();
+        let (battery, thermal, low_power) = self.power;
         self.submissions.push(Submission219 {
-            in_flight: live + 1,
+            time,
+            in_flight,
             battery,
+            thermal,
+            low_power,
             footprint: self.vm.0,
             peak: self.vm.1,
             age_ms: now.duration_since(self.checked.unwrap()).as_secs_f64() * 1000.,
-            time: unsafe { CACurrentMediaTime() },
         });
     }
 
-    fn save(&self, path: &std::path::Path) -> io::Result<()> {
+    fn finish_power(&mut self) {
+        let (battery, thermal, low_power) = Self::read_power();
+        self.meta["end_battery_state"] = battery.into();
+        self.meta["end_thermal"] = thermal.into();
+        self.meta["end_low_power"] = low_power.into();
+    }
+
+    // Recovery evidence is read only after flight. Keep malformed or absent
+    // records out of success paths without dropping the interrupted CSVs.
+    fn handoff(&self, path: &std::path::Path) -> Option<serde_json::Value> {
+        let label = self.meta["run"].as_str()?.strip_suffix("-nora")?;
+        let dir = path.parent()?.join(label);
+        let load = |name: &str| -> Option<serde_json::Value> {
+            serde_json::from_slice(&fs::read(dir.join(name)).ok()?).ok()
+        };
+        let checks = load("checks.json")?;
+        let device = load("device.json")?;
+        if !["run", "build", "mode", "status", "library_sha256"]
+            .iter()
+            .all(|k| checks[*k] == device[*k])
+        {
+            return None;
+        }
+        let mut handoff = serde_json::json!({
+            "live": checks["resources"]["live"],
+            "app_libraries": device["app_libraries"],
+        });
+        for k in [
+            "run",
+            "build",
+            "mode",
+            "status",
+            "reason",
+            "errors",
+            "injected",
+            "submitted",
+            "completed",
+            "retired",
+            "seal_before",
+            "seal_after",
+            "recovery_safe",
+        ] {
+            handoff[k] = checks[k].clone();
+        }
+        Some(handoff)
+    }
+
+    fn save(&self, path: &std::path::Path, interrupted: bool) -> io::Result<()> {
         let mut meta = self.meta.clone();
         meta["lab"] =
             serde_json::from_str(&super::lab218::meta_json()).map_err(io::Error::other)?;
+        meta["interrupted"] = interrupted.into();
+        if meta["recovery"] == true {
+            meta["meter_handoff"] = self.handoff(path).unwrap_or_default();
+        }
         meta["rows"] = self.submissions.len().into();
         let (current, peak) = memory219();
         meta["end_footprint_bytes"] = current.into();
@@ -882,19 +1046,38 @@ impl Probe219 {
         let mut sums = serde_json::Map::new();
         for name in files {
             let mut crc = flate2::Crc::new();
-            crc.update(&fs::read(path.join(&name))?);
+            match fs::read(path.join(&name)) {
+                Ok(bytes) => crc.update(&bytes),
+                Err(e) if interrupted && e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            }
             sums.insert(name, format!("{:08x}", crc.sum()).into());
         }
         meta["files_crc32"] = sums.into();
         let bytes = serde_json::to_vec_pretty(&meta).map_err(io::Error::other)?;
-        fs::File::create_new(path.join("nora219.json"))?.write_all(&bytes)
+        let tmp = path.join("nora219.json.part");
+        fs::File::create_new(&tmp)?.write_all(&bytes)?;
+        fs::rename(tmp, path.join("nora219.json"))
     }
 }
 
 impl Trial {
-    pub(super) fn submitting(&mut self, pending: &std::collections::VecDeque<CommandBuffer>) {
+    pub(super) fn submitting(&mut self, _pending: &std::collections::VecDeque<CommandBuffer>) {
         if let Some(probe) = &mut self.probe219 {
-            probe.submit(pending);
+            // An allocation failure exits observe before creating a row or handler.
+            if self.frames.len() == probe.submissions.len() + 1 && probe.pending.is_none() {
+                let live = probe
+                    .live
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                probe.pending = Some((unsafe { CACurrentMediaTime() }, live));
+            }
+        }
+    }
+
+    pub(super) fn committed219(&mut self) {
+        if let Some(probe) = &mut self.probe219 {
+            probe.committed();
         }
     }
 }

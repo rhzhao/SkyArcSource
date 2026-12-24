@@ -62,3 +62,19 @@ pub fn identity() -> (String, String, String) {
     };
     (build, os, machine())
 }
+
+// Match I2's TASK_VM_INFO_REV3 prefix. Called at the two meter boundaries
+// only. This includes the whole process (and the retained report itself).
+pub fn footprint() -> Option<u64> {
+    extern "C" {
+        static mach_task_self_: u32;
+        fn task_info(task: u32, flavor: u32, out: *mut i32, count: *mut u32) -> i32;
+    }
+    let mut words = [0u64; 42];
+    let mut count = (words.len() * 2) as u32;
+    // SAFETY: mach/task_info.h uses natural_t counts (84 32-bit words).
+    // The aligned, writable array lives throughout the synchronous call.
+    // Only consume phys_footprint when the returned prefix contains it.
+    let result = unsafe { task_info(mach_task_self_, 22, words.as_mut_ptr().cast(), &mut count) };
+    (result == 0 && count >= 38 && words[18] > 0).then_some(words[18])
+}

@@ -141,6 +141,7 @@ pub(super) struct Programs {
     pub district: Pipe,
     pub land: Pipe,
     pub town: Pipe,
+    pub v3_depth: Option<(Pipe,Pipe)>,
     pub facade: Pipe,
     pub facade_depth: Pipe,
     pub facade_mirror: Pipe,
@@ -182,19 +183,26 @@ impl Programs {
         mut build: impl FnMut(&str) -> Result<T, String>,
     ) -> Result<T, String> {
         use super::lab218 as lab;
-        let p = lab::pick(lib, a);
-        match build(p.src) {
-            Ok(t) if lab::freeze(lib, p) => Ok(t),
-            // A different choice froze first: drop this one, use the snapshot.
-            Ok(_) => build(lab::pick(lib, a).src),
+        let clock = lab::diag_clock();
+        let p = super::gp219::pick(lib, lab::pick(lib, a));
+        let (t, used) = match build(p.src) {
+            Ok(t) => (t, p),
             Err(e) if p.origin != "A" => {
                 eprintln!("Duo219 {lib:?} {} compile failed, using A: {e}", p.origin);
-                let t = build(a)?;
-                lab::freeze(lib, lab::fallback(lib, a));
-                Ok(t)
+                (build(a)?, lab::fallback(lib, a))
             }
-            Err(e) => Err(e),
-        }
+            Err(e) => return Err(e),
+        };
+        // A different record froze first (another thread or an earlier
+        // fallback): discard this build and compile the frozen source, so a
+        // library never has two generations in one process (N01-R1-11).
+        let t = if lab::freeze(lib, used) { t } else {
+            let f = lab::pick(lib, a);
+            lab::diag_lib(lib, f.origin, "refrozen", clock);
+            return build(f.src);
+        };
+        lab::diag_lib(lib, used.origin, used.note, clock);
+        Ok(t)
     }
 
     fn library(d: &DeviceRef, rt: bool, lib: super::lab218::Lib, a: &'static str) -> Result<Self, String> {
@@ -222,10 +230,19 @@ impl Programs {
 
     // Fall back to the former mixed town PSO if the full night library fails.
     #[cfg(any(target_os = "ios", test))]
+    #[allow(dead_code)]
     pub(super) fn night_town(d: &DeviceRef) -> Result<Pipe, String> {
+        Self::night_pair219(d).map(|pair| pair.0)
+    }
+    #[cfg(any(target_os = "ios", test))]
+    pub(super) fn night_pair219(d: &DeviceRef) -> Result<(Pipe, Option<Pipe>), String> {
         Self::picked(super::lab218::Lib::Night, include_str!(concat!(env!("OUT_DIR"), "/night.metal")), |source| {
             let shader = d.new_library_with_source(source, &CompileOptions::new())?;
-            make(d, &shader, "settlement_vs", "land_fs", false)
+            let primary = make(d, &shader, "settlement_vs", "land_fs", false)?;
+            let raw = if super::gp219::active() && super::gp219::shader(source) {
+                Some(make219(d, &shader, "settlement_vs", "land_fs", false, true)?)
+            } else { None };
+            Ok((primary, raw))
         })
     }
 
@@ -250,6 +267,11 @@ impl Programs {
             solar: rt.then(|| pipe("sky_vs", "solar_depth")).transpose()?,
             district: pipe("district_vs", "")?,
             land: pipe("land_vs", "terrain_fs")?,
+            v3_depth: if rt && super::v3::requested() {
+                pipe("facade_vs","").and_then(|facade|
+                    pipe("sky_vs","").map(|sky|(facade,sky)))
+                    .map_err(|e|eprintln!("V3 depth PSO unavailable: {e}")).ok()
+            } else {None},
             facade: pipe("facade_vs", "facade_fs")?,
             facade_depth: pipe("facade_depth_vs", "")?,
             facade_mirror: pipe("facade_vs", "facade_clip_fs")?,
@@ -274,7 +296,7 @@ impl Programs {
             post: make(d, &post, "vs", "fs", false)?,
         };
         if rt && matches!(super::lab218::arm(), super::lab218::Arm::GP)
-            && src.contains("struct GP219 {")
+            && super::gp219::shader(src)
         {
             // Same selected library object, no independent compile or AS.
             let mut raw = result.clone();

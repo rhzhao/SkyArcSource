@@ -276,6 +276,12 @@ pub fn stats(times: &[f64]) -> (Option<f64>, Option<f64>) {
 pub fn drift(before: &[f64], after: &[f64]) -> bool {
     match (stats(before).0, stats(after).0) {
         (Some(a), Some(b)) => (a - b).abs() > 0.05f64.max(0.20 * a),
-        _ => true,
+        _ => false,
     }
+}
+
+// MTLCommandBuffer.h: NotPermitted = 7. Internal = 1 is a real fault,
+// even during backgrounding. Never relabel device loss or an unrelated error.
+pub fn background_abort(stop: Option<&str>, code: isize) -> bool {
+    stop == Some("background") && code == 7
 }

@@ -181,6 +181,10 @@ pub(super) struct Scene {
     nocturnal: Option<Programs>,
     #[cfg(any(target_os = "ios", test))]
     night_town: Option<RenderPipelineState>,
+    #[cfg(any(target_os = "ios", test))]
+    gp219_night: Option<RenderPipelineState>,
+    gp219_leaf: Option<Box<serde_json::Value>>,
+    gp219_world: [u32; 5],
     inputs: Inputs,
     block_count: usize,
     city: Vec<Geometry>,
@@ -502,6 +506,7 @@ impl Scene {
 
     pub fn build(d: &DeviceRef, q: &CommandQueueRef, gate: Gate) -> Result<Self, String> {
         let start = Instant::now();
+        super::lab218::mark("scene_build_start", "");
         let bake = Bake::Survey;
         let can_trace = super::lab218::log_rt(d, ray::support(d));
         let mut builder = can_trace.then(|| TraceBuilder::new(d));
@@ -516,6 +521,11 @@ impl Scene {
         let mut pages = pages.into_iter().collect::<Result<Vec<_>, _>>()?;
         if let Some(b) = builder.as_mut() {
             b.add(&city, false)
+        }
+        let mut gp219_world = [0; 5];
+        if super::gp219::active() {
+            gp219_world[0] = super::gp219::crc(&city.lights);
+            gp219_world[1] = super::gp219::crc(&city.street_trees);
         }
         let beacons = buffer(d, bytemuck::cast_slice(&city.lights));
         let avenues = buffer(d, bytemuck::cast_slice(&city.street_trees));
@@ -579,6 +589,11 @@ impl Scene {
                 });
             }
         });
+        if super::gp219::active() {
+            gp219_world[2] = super::gp219::crc(heights);
+            gp219_world[3] = super::gp219::crc(&ridge);
+            gp219_world[4] = super::gp219::crc(&blocks);
+        }
         let inputs = Inputs::new(d, heights, &ridge, &blocks)?;
         drop(blocks);
         drop(ridge);
@@ -619,7 +634,7 @@ impl Scene {
                 }
                 Err(e) => {
                     eprintln!("SkyArc night N unavailable, using existing town path: {e}");
-                    let old = Programs::night_town(d).map_err(|error| {
+                    let old = Programs::night_pair219(d).map_err(|error| {
                         eprintln!("SkyArc night town using regular hardware RT: {error}");
                     }).ok();
                     (None, old)
@@ -627,6 +642,11 @@ impl Scene {
             })
         } else {
             (None, None)
+        };
+        #[cfg(any(target_os = "ios", test))]
+        let (night_town, gp219_night) = match night_town {
+            Some((primary, replay)) => (Some(primary), replay),
+            None => (None, None),
         };
         let daylight = rt.as_ref().and_then(|_| {
             let start = Instant::now();
@@ -682,7 +702,7 @@ impl Scene {
             full_mirror: false,
             proof218: super::lab218::arm().sea().then(||sea_proof::Relief::new(heights)),
             experiment218: Default::default(),
-            v3_probe: super::v3::Probe::open(d).map(Box::new),
+            v3_probe: None,
             v3_active: false,
             planar_encoded: false,
             cover: super::mirror_crop::Cover::new(heights),
@@ -695,6 +715,10 @@ impl Scene {
             nocturnal,
             #[cfg(any(target_os = "ios", test))]
             night_town,
+            #[cfg(any(target_os = "ios", test))]
+            gp219_night,
+            gp219_world,
+            gp219_leaf: None,
             inputs,
             block_count,
             city: pages,
@@ -923,6 +947,58 @@ impl Scene {
         self.encode_snapshot(d, cmd, t, v, session, true);
     }
 
+    fn gp219_leaf_inputs(&self, key: &LeafKey) -> Option<Box<serde_json::Value>> {
+        let mut casters = Vec::new();
+        for tile in &self.land.tiles {
+            if key.contains(tile.id) {
+                casters.push((tile.id, self.stream.active.get(&tile.id)?.gp219_input));
+            }
+        }
+        Some(Box::new(serde_json::json!({
+            "center": key.center.map(f32::to_bits), "clear": key.clear,
+            "specialized": key.specialized, "trees": self.gp219_world[1], "casters": casters
+        })))
+    }
+
+    fn gp219_snapshot(&self, u: &Uniforms, v: &View, mixed: bool) -> Option<serde_json::Value> {
+        let trace = self.rt.as_ref()?.1.gp219_stamp.as_deref()?;
+        let jet = self.fleet.first()?;
+        if u.direction[3] != 0. || u.flap[3] > 0.5 || u.seat[2] < -5.0 || u.optics[0] <= 0.5 {
+            return None;
+        }
+        let mut active = self.stream.active.iter().map(|(key, m)| (*key, m.gp219_input)).collect::<Vec<_>>();
+        active.sort_unstable_by_key(|p| p.0);
+        let city = self.city.iter().map(|m| m.gp219_input).collect::<Vec<_>>();
+        let globals: &[u32] = bytemuck::cast_slice(std::slice::from_ref(u));
+        let lib = self.experiment218.library;
+        let time = view_time(v);
+        let daylight = self.daylight.is_some() && use_daylight(time, v, true, true, u);
+        let clear = self.clear_dusk.is_some() && use_clear_dusk(daylight, time, u);
+        #[cfg(any(target_os = "ios", test))]
+        let nocturnal = self.nocturnal.is_some() && use_night_town(time, v.quality, true, true, u);
+        #[cfg(not(any(target_os = "ios", test)))]
+        let nocturnal = false;
+        let selected = if nocturnal { 4 } else if clear { 3 } else if daylight { 2 } else { 1 };
+        if lib != selected { return None; }
+        let leaves = if time.direct_sun() {
+            let key = self.leaves.as_ref()?;
+            let current = self.gp219_leaf_inputs(key)?;
+            if key.time != time || key.center != u.leaf_center || key.specialized != daylight ||
+                key.clear != clear || self.gp219_leaf.as_ref()? != &current { return None; }
+            Some(current)
+        } else { None };
+        Some(serde_json::json!({
+            "foliage": leaves,
+            "selection": [daylight, clear, nocturnal, mixed],
+            "trace": trace, "world": self.gp219_world, "city": city, "land": self.land.gp219_input,
+            "active": active, "aircraft": [jet.jet.gp219_input, jet.mid.gp219_input, jet.proxy.gp219_input,
+                jet.outfit.gp219_input, jet.deck.gp219_input],
+            "globals": globals, "camera": v.camera, "quality": v.quality, "period": v.period,
+            "library": lib, "town": if mixed { 5 } else { lib }, "planar": self.planar_encoded,
+            "uploads": self.stream.uploaded,
+        }))
+    }
+
     fn encode_snapshot(
         &mut self,
         d: &DeviceRef,
@@ -1042,6 +1118,7 @@ impl Scene {
         self.inputs.bind(e);
         triangle(e, &pipes.cloud, 3);
         e.end_encoding();
+        let gp219_pass = t.gp219.as_ref().filter(|gp| measured && gp.requested.get());
         if !map && direct {
             let e = pass(
                 "Articulated aircraft sunlight",
@@ -1050,6 +1127,9 @@ impl Scene {
             );
             e.set_depth_stencil_state(&self.shade);
             send(e, &u);
+            if let (Some(gp), Some((_, trace))) = (gp219_pass, hardware) {
+                gp.observe_pass(cmd, trace, &u, false);
+            }
             if let Some(solar) = &pipes.solar {
                 self.bind_rays(e, &u);
                 triangle(e, solar, 3);
@@ -1110,6 +1190,9 @@ impl Scene {
                     }
                 }
                 e.end_encoding();
+                if t.gp219.is_some() {
+                    self.gp219_leaf = self.gp219_leaf_inputs(&key);
+                }
                 self.leaves = Some(key);
             }
         }
@@ -1140,6 +1223,9 @@ impl Scene {
                 Some(&t.mirror_depth),
             );
             self.bind(e, &rev, t);
+            if let (Some(gp), Some((_, trace))) = (gp219_pass, hardware) {
+                gp.observe_pass(cmd, trace, &rev, true);
+            }
             e.set_depth_stencil_state(&self.opaque);
             if !self.full_mirror && !map && absolute.y >= 64. {
                 self.cover.mask(
@@ -1206,9 +1292,14 @@ impl Scene {
             let mixed_night = eligible_night && self.night_town.is_some();
             #[cfg(not(any(target_os = "ios", test)))]
             let mixed_night = false;
-            if gp.requested.get() && measured && !mixed_night && !map && !v.map && !v.preview
+            #[cfg(any(target_os = "ios", test))]
+            let has_town = !mixed_night || self.gp219_night.is_some();
+            #[cfg(not(any(target_os = "ios", test)))]
+            let has_town = true;
+            if gp.requested.get() && measured && has_town && !map && !v.map && !v.preview
                 && !quad && !arc49 && hardware.is_some() && u.direction[3] == 0.
             {
+                gp.before.set(self.gp219_snapshot(&u, v, mixed_night));
                 let mut u = u;
                 u.direction[3] = 219.;
                 let mut gp_poses = Vec::new();
@@ -1263,6 +1354,12 @@ impl Scene {
                     1.
                 };
                 let town = &pipes.town;
+                #[cfg(any(target_os = "ios", test))]
+                let town = if mixed_night {
+                    self.gp219_night.as_ref().expect("GP219 checked paired town")
+                } else {
+                    town
+                };
                 for m in &self.city {
                     e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
                     subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
@@ -1334,13 +1431,31 @@ impl Scene {
         if measured && self.v3_active && !map && !v.map && !v.preview {
             if let Some(mut probe) = self.v3_probe.take() {
                 probe.pending = Some((|| {
-                    if !v.vp.is_finite() || !v.rays || hardware.is_none() {
+                    if !v.vp.is_finite() || !v.rays || hardware.is_none() ||
+                        geometry::v219::View::new(&u.vp,&u.origin).is_none() {
                         return Err("invalid VO camera or missing hardware RT".to_owned());
                     }
                     let mut slots = Vec::new();
+                    let mut parents=Vec::new();
+                    let mut expected=Vec::new();
+                    let mut summary=super::v3::Summary::default();
                     let mut bad_parent = false;
                     for (page, m) in self.city.iter().enumerate() {
-                        m.visit219(page, &u.vp, &u.origin,
+                        let runs=summary.page(page,m.generation219(),m.main_index_bytes219(),
+                            m.scenery.iter().enumerate().filter_map(|(i,tile)| {
+                                if !visible(&clip,tile) || !range(tile,1.) {return None;}
+                                if page!=0 {parents.push((page,i,tile.far.clone()));}
+                                Some((i,tile.far.clone(),tile.reach.to_bits()))
+                            }))?;
+                        expected.extend(runs.into_iter().map(|ix|super::v3::Draw {
+                            object:m as *const Geometry as usize, generation:m.generation219(),
+                            width:u64::from(m.main_index_bytes219()), range:ix,
+                        }));
+                        if page==0 && !m.facade {continue;}
+                        if !m.facade || m.cuts219().is_none() {
+                            return Err(format!("V3 missing cuts on page {page}"));
+                        }
+                        if !m.visit219(page, &u.vp, &u.origin,
                             |tile| visible(&clip, tile) && range(tile, 1.),
                             |parent, r| {
                                 if page != r.page || !m.facade || parent.end > m.len ||
@@ -1352,12 +1467,19 @@ impl Scene {
                                     page, tile:r.tile, parent, first:r.first, count:r.count,
                                     bounds:r.bounds, plane:r.plane,
                                 });
-                            });
+                            }) {
+                            return Err(format!("V3 invalid visit page {page}"));
+                        }
                     }
                     if bad_parent { return Err("V3 wrong parent or PSO".to_owned()); }
-                    probe.issue(d, cmd, t.size, v.period, slots, &self.city, pipes, &self.alpha, |e| {
-                        self.bind(e, &u, t);
-                        e.set_fragment_texture(8, Some(&t.mirror));
+                    probe.issue(d, cmd, t.size, v.period, self.experiment218.library, slots, summary, expected, &parents, &self.city, pipes, &self.alpha, |e| {
+                        // Same VS globals, ridge sampler, block table and lengths.
+                        // No fragment execution, acceleration structure or RT lookup.
+                        send(e,&u);
+                        self.inputs.bind(e);
+                        let sizes=hardware.unwrap().1.sizes_for(self.block_count,
+                            u.flap[3]>0.5,u.seat[2]< -5.0);
+                        e.set_vertex_bytes(20,12,sizes.as_ptr().cast());
                     },  )
                 })());
                 self.v3_probe = Some(probe);
@@ -1417,7 +1539,7 @@ impl Scene {
             town
         };
         let v3_tap = measured && self.v3_active && self.v3_probe.as_ref().is_some_and(|p| p.pending.is_some());
-        if v3_tap { geometry::v219::v3_begin(); }
+        if v3_tap { geometry::v219::v3_begin(); super::v3::begin_calls(); }
         // V219 city begin
         use super::lab218::Arm;
         use geometry::v219::{Mode as CityMode, View as CityView};
@@ -1427,27 +1549,52 @@ impl Scene {
             Arm::V => Some(CityMode::Cull),
             _ => None,
         };
-        let plan219 = mode219
-            .filter(|_| measured && !v.preview && !v.map && !map)
-            .and_then(|mode| CityView::new(&u.vp, &u.origin).map(|view| (mode, view)));
+        let requested219 = mode219.filter(|_| measured && !v.preview && !v.map && !map);
+        // All-or-nothing before the first draw. An invalid late page
+        // must not leave an earlier page culled or submitted twice.
+        let plan219 = requested219.and_then(|mode| {
+            if mode == CityMode::Cull && !geometry::v219::EDGE_ENABLED { return None; }
+            let view = CityView::new(&u.vp, &u.origin)?;
+            let mut any = false;
+            for m in &self.city {
+                if m.facade {
+                    m.cuts219()?;
+                    any = true;
+                } else if m.generation219() != 0 {
+                    return None;
+                }
+            }
+            any.then_some((mode, view))
+        });
         if let Some((mode, view)) = plan219 {
+            let mut audit = geometry::v219::Frame::default();
             let stats = &mut self.experiment218;
             for (page, m) in self.city.iter().enumerate() {
                 e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
                 let selected = |t: &Tile| visible(&clip, t) && range(t, detail);
                 if let Some(table) = m.cuts219() {
-                    let c = table.submit(page, &m.scenery, mode, &view, selected, |ix| m.draw(e, ix));
+                    let c = table.submit(page, &m.scenery, mode, &view, selected, &mut audit, |ix| m.draw(e, ix));
                     stats.batches += c.batches;
                     stats.rejected += c.rejected;
                     stats.selected += c.selected;
                     stats.triangles += c.triangles;
-                    if mode != CityMode::Observe {
+                    if mode == CityMode::Cull {
                         continue;
                     }
+                } else {
+                    audit.check(page, m.main_index_bytes219(), 0, &m.scenery, selected, None);
                 }
-                subset(m, e, &m.scenery, selected);
+                subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
+            }
+            if !audit.finish(mode, stats.batches, stats.rejected, stats.selected, stats.triangles) {
+                stats.batches = 0;
+                stats.rejected = u32::MAX;
             }
         } else {
+            if let Some(mode) = requested219 {
+                self.experiment218.rejected = u32::MAX;
+                geometry::v219::Frame::default().finish(mode, 0, u32::MAX, 0, 0);
+            }
             for m in &self.city {
                 e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
                 subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
@@ -1455,8 +1602,9 @@ impl Scene {
         }
         if v3_tap {
             let observed = geometry::v219::v3_end();
+            let calls=super::v3::end_calls();
             if let Some(probe) = self.v3_probe.as_mut() {
-                probe.check_visit(observed.as_deref());
+                probe.check_visit(observed.as_deref(),calls.as_deref());
             }
         }
         // V219 city end
@@ -1508,8 +1656,13 @@ impl Scene {
         }
         if let Some(gp) = &t.gp219 {
             let n = traffic.as_ref().map_or(0, |(_, n)| *n);
-            gp.ready.set(measured && gp.requested.get() && self.poses.len() as u64 == n
-                && gp.poses.take().is_some_and(|poses| poses == self.poses));
+            if measured && gp.requested.get() {
+                #[cfg(any(target_os = "ios", test))]
+                let mixed = eligible_night && self.night_town.is_some();
+                #[cfg(not(any(target_os = "ios", test)))]
+                let mixed = false;
+                gp.confirm(cmd, self.gp219_snapshot(&u, v, mixed), &self.poses, n, &u, direct);
+            }
         }
         if let Some((batch, n)) = traffic.filter(|_| night) {
             e.set_render_pipeline_state(&pipes.headlights);
@@ -2154,5 +2307,20 @@ pub(super) mod sea_proof {
             assert_eq!(r.lowest(Vec2::splat(f32::NAN), Vec2::ZERO), f32::NEG_INFINITY);
             assert!(r.lowest(Vec2::ZERO, Vec2::splat(5000.)) <= 50.);
         }
+    }
+}
+
+impl Scene {
+    pub(super) fn v3_city(&self)->&[Geometry]{ &self.city }
+    pub(super) fn v3_close(&mut self,why:&str) {
+        self.v3_active=false;
+        if let Some(mut probe)=self.v3_probe.take() {probe.fail(why);}
+        super::v3::abort(why);
+        if let Some((p,_))=self.rt.as_mut(){p.v3_depth=None; }
+        for p in self.daylight.iter_mut().chain(self.clear_dusk.iter_mut()) {
+            p.v3_depth=None; 
+        }
+        #[cfg(any(target_os = "ios", test))]
+        if let Some(p)=self.nocturnal.as_mut(){p.v3_depth=None; }
     }
 }

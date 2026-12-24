@@ -42,18 +42,27 @@ impl Control {
     pub(super) fn cancel(&self, reason: &'static str) {
         // Serialize with commit, including a BLAS build. No next command
         // can slip in after cancellation. Wait only for scheduling on suspend.
-        let last = {
-            let mut life = self.0.lock().unwrap_or_else(|p| p.into_inner());
-            if life.closed {
-                return;
-            }
-            life.stop.get_or_insert(reason);
-            life.pending.clone()
-        };
+        let mut life = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if life.closed {
+            return;
+        }
+        life.stop.get_or_insert(reason);
         if reason == "background" {
-            if let Some(cmd) = last {
+            // Do not retain a second command beyond worker retirement. The
+            // callback only sends a receipt, it never acquires this lock.
+            if let Some(cmd) = life.pending.as_ref() {
                 cmd.wait_until_scheduled()
             }
+        }
+    }
+    pub(super) fn drain_after_panic(&self) {
+        let pending = {
+            let mut life = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            life.closed = true;
+            life.pending.take()
+        };
+        if let Some(cmd) = pending {
+            cmd.wait_until_completed()
         }
     }
     pub(super) fn stopped(&self) -> Option<&'static str> {
@@ -114,16 +123,22 @@ impl Control {
         // Never inspect output until the completion handler has signalled.
         // Even on a missing callback, retain all resources until GPU retirement.
         let receipt = rx.recv_timeout(Duration::from_secs(30));
-        if receipt.is_err() {
-            cmd.wait_until_completed()
-        }
         let wall_ms = start.elapsed().as_secs_f64() * 1e3;
+        // The receipt can race the tail of the handler itself. Wait for it
+        // to return, even after a lost receipt, before releasing attachments.
+        cmd.wait_until_completed();
         let h1 = heat();
         self.0.lock().unwrap_or_else(|p| p.into_inner()).pending = None;
         let (start, end, status, code) =
             receipt.map_err(|_| "missing Metal completion callback")?;
         report.completed += 1;
         if status != MTLCommandBufferStatus::Completed as isize {
+            report.metal_error = Some((status, code, report.submitted));
+            if status == MTLCommandBufferStatus::Error as isize
+                && super::plan::background_abort(self.stopped(), code)
+            {
+                return Err("cancelled".into());
+            }
             return Err(format!(
                 "Metal status={status} code={code} command={}",
                 report.submitted
@@ -206,6 +221,7 @@ struct Gpu<'a> {
     pipes: HashMap<&'static str, Owned<ComputePipelineState>>,
     original: Option<Owned<AccelerationStructure>>,
     layers: Option<(Owned<AccelerationStructure>, Board)>,
+    alu_reference: Vec<Word>,
 }
 impl Gpu<'_> {
     fn build(&self, board: &Board, r: &mut Report) -> Result<Owned<AccelerationStructure>, String> {
@@ -326,7 +342,6 @@ impl Gpu<'_> {
             dst: None,
             src: None,
             tex: None,
-            alu: Vec::new(),
             rays: Vec::new(),
             last: None,
         };
@@ -345,20 +360,12 @@ impl Gpu<'_> {
                 let out =
                     unsafe { std::slice::from_raw_parts_mut(src.contents().cast::<Word>(), job.n) };
                 for (i, v) in out.iter_mut().enumerate() {
+                    if i % (1 << 16) == 0 {
+                        self.gate.check()?;
+                    }
                     *v = verify::source(i)
                 }
                 b.src = Some(src);
-                if job.kind == Kind::Alu {
-                    b.alu
-                        .try_reserve_exact(job.n)
-                        .map_err(|_| "CPU ALU reference allocation")?;
-                    for i in 0..job.n {
-                        if i % 4096 == 0 {
-                            self.gate.check()?
-                        }
-                        b.alu.push(verify::alu(i))
-                    }
-                }
             }
             Kind::Texlin | Kind::Texrand => {
                 let td = TextureDescriptor::new();
@@ -405,7 +412,6 @@ struct Buffers {
     dst: Option<Owned<Buffer>>,
     src: Option<Owned<Buffer>>,
     tex: Option<Owned<Texture>>,
-    alu: Vec<Word>,
     rays: Vec<[f32; 4]>,
     last: Option<String>,
 }
@@ -419,7 +425,7 @@ impl Buffers {
             verify::poison(self.job, out);
         }
     }
-    fn inspect(&mut self, grid: Option<&Board>, inject: bool) -> Check {
+    fn inspect(&mut self, alu: &[Word], grid: Option<&Board>, inject: bool) -> Check {
         let out = match &self.dst {
             None => &[][..],
             Some(dst) => unsafe {
@@ -429,7 +435,7 @@ impl Buffers {
         let mut check = verify::verify(
             self.job,
             out,
-            &self.alu,
+            alu,
             grid.map(|b| (self.rays.as_slice(), b)),
             inject,
         );
@@ -441,7 +447,7 @@ impl Buffers {
         }
         check
     }
-    fn inputs(&self) -> Result<(), String> {
+    fn inputs(&self, gate: &Control) -> Result<(), String> {
         // Recreate the seed independently, including for the 64 MiB working set.
         if let Some(src) = &self.src {
             if !self.rays.is_empty() {
@@ -455,18 +461,22 @@ impl Buffers {
                 let data = unsafe {
                     std::slice::from_raw_parts(src.contents().cast::<Word>(), self.job.n)
                 };
-                if data
-                    .iter()
-                    .enumerate()
-                    .any(|(i, v)| *v != verify::source(i))
-                {
-                    return Err("buffer input mutated".into());
+                for (page, chunk) in data.chunks(1 << 16).enumerate() {
+                    gate.check()?;
+                    if chunk
+                        .iter()
+                        .enumerate()
+                        .any(|(i, v)| *v != verify::source((page << 16) + i))
+                    {
+                        return Err("buffer input mutated".into());
+                    }
                 }
             }
         }
         if let Some(t) = &self.tex {
             let mut chunk = vec![[0u32; 4]; 1 << 16];
             for i in (0..self.job.n).step_by(chunk.len()) {
+                gate.check()?;
                 t.get_bytes(
                     chunk.as_mut_ptr().cast(),
                     16384,
@@ -504,6 +514,9 @@ impl Gpu<'_> {
         let first = job.label == "writes" && role == "sample" && ordinal == 0;
         let cancel = first && r.mode == Mode::Cancel;
         let stamp = self.gate.submit(cb, r, cancel)?;
+        if matches!(role, "warmup" | "reference_warmup") {
+            r.warmup_ms += stamp.wall_ms;
+        }
         let start = stamp.start;
         let end = stamp.end;
         let ms = (start.is_finite()
@@ -515,17 +528,23 @@ impl Gpu<'_> {
         let allocated = self.d.current_allocated_size();
         row.peak_bytes = row.peak_bytes.max(allocated);
         r.peak_bytes = r.peak_bytes.max(allocated);
-        row.drift |= stamp.h0 != stamp.h1 || stamp.h0 != row.thermal0;
+        row.thermal_drift |= stamp.h0 != stamp.h1 || stamp.h0 != row.thermal0;
         if self.gate.check().is_err() {
             r.samples.push(
                 json!({"block":row.test,"block_n":row.n,"test":job.label,"n":job.n,
                 "role":role,"ordinal":ordinal,"retired":true,"cancelled":true,"valid":false,
-                "start":start,"end":end,"thermal0":stamp.h0,"thermal1":stamp.h1}),
+                "gpu_start":start,"gpu_end":end,"gpu_ms":ms,"submit_us":stamp.submit_us,
+                "wall_ms":stamp.wall_ms,"thermal0":stamp.h0,"thermal1":stamp.h1,
+                "allocated":allocated,"loops":job.loops()}),
             );
             return Err("cancelled".into());
         }
         let inject = first && r.mode == Mode::Fail;
-        let check = b.inspect(self.layers.as_ref().map(|pair| &pair.1), inject);
+        let check = b.inspect(
+            &self.alu_reference,
+            self.layers.as_ref().map(|pair| &pair.1),
+            inject,
+        );
         r.injected |= inject;
         if !control {
             row.hits = check.hits;
@@ -576,10 +595,7 @@ impl Gpu<'_> {
             let mut b = self.prepare(job)?;
             row.peak_bytes = self.d.current_allocated_size();
             r.peak_bytes = r.peak_bytes.max(row.peak_bytes);
-            let start = Instant::now();
-            let warm = autoreleasepool(|| self.sample(&mut b, &mut row, r, "warmup", 0));
-            r.warmup_ms += milliseconds(start);
-            warm?;
+            autoreleasepool(|| self.sample(&mut b, &mut row, r, "warmup", 0))?;
             for (role, pair) in [("before", &mut before), ("after", &mut after)] {
                 for i in 0..3 {
                     if let Some(ms) =
@@ -602,13 +618,14 @@ impl Gpu<'_> {
                 }
             }
             self.gate.check()?;
-            b.inputs()?;
+            b.inputs(self.gate)?;
             if job.measured() && job.kind != Kind::Empty && times.len() != job.repeats(r.mode) {
                 return Err("missing timed samples".into());
             }
             Ok(())
         })();
-        row.summarize(&times, &before, &after);
+        let stopped = self.gate.stopped().is_some();
+        row.summarize(&times, &before, &after, stopped);
         if let Err(e) = &outcome {
             if e != "cancelled" {
                 row.errors = row.errors.max(1)
@@ -645,6 +662,7 @@ fn execute(
         pipes: HashMap::new(),
         original: None,
         layers: None,
+        alu_reference: Vec::new(),
     };
     let start = Instant::now();
     let compiled = autoreleasepool(|| gpu.compile(&jobs, r.rt));
@@ -659,18 +677,31 @@ fn execute(
             gpu.layers = Some((accel, board));
         }
     }
+    // Generate the same full-lane FMA oracle before any reference or sample.
+    // Keep just one copy, owned by this run and released with its queue.
+    if let Some(job) = jobs.iter().find(|job| job.kind == Kind::Alu) {
+        gpu.alu_reference
+            .try_reserve_exact(job.n)
+            .map_err(|_| "CPU ALU reference allocation")?;
+        for i in 0..job.n {
+            if i % 4096 == 0 {
+                gate.check()?;
+            }
+            gpu.alu_reference.push(verify::alu(i));
+        }
+    }
     let mut reference = gpu.prepare(REFERENCE)?;
     r.setup_ms = milliseconds(start);
     // Warm the independent writes reference before the first bracket.
     let mut initial = Row::new(REFERENCE);
-    let warm = Instant::now();
-    let outcome =
-        autoreleasepool(|| gpu.sample(&mut reference, &mut initial, r, "reference_warmup", 0));
-    r.warmup_ms += milliseconds(warm);
-    outcome?;
+    autoreleasepool(|| gpu.sample(&mut reference, &mut initial, r, "reference_warmup", 0))?;
     for job in jobs {
         gate.check()?;
         autoreleasepool(|| gpu.block(job, &mut reference, r))?;
+        if job.kind == Kind::Alu {
+            // Discard the CPU oracle before any larger memory working set.
+            gpu.alu_reference = Vec::new();
+        }
     }
     if !r.rt {
         return Err(format!("RT OFF: {}", r.rt_reason));
@@ -719,8 +750,7 @@ pub(super) fn run(req: &Request, gate: &Control, rt_enabled: bool) -> Report {
         r.peak_objects = ledger.peak.get();
         let stop = gate.close();
         r.finish(result, stop);
-        eprintln!("Duo meter retired run={} created={} live={} submitted={} completed={} initial_bytes={} peak_bytes={} retired_bytes={}",
-            r.run,r.created,r.live,r.submitted,r.completed,r.initial_bytes,r.peak_bytes,r.retired_bytes);
+        r.log_retired();
         if req.automatic {
             r.export()
         }

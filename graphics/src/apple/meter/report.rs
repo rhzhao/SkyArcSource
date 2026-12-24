@@ -1,4 +1,4 @@
-//! Export exactly one independent record per run. checks.json is the commit marker.
+//! Publish one complete directory per run with an exclusive Darwin rename.
 use super::plan::{drift, stats, Job, Mode, Request};
 use super::platform;
 pub use super::platform::heat;
@@ -23,6 +23,10 @@ pub struct Row {
     pub thermal1: isize,
     pub peak_bytes: u64,
     pub drift: bool,
+    pub thermal_drift: bool,
+    pub control_drift: bool,
+    pub control_skipped: bool,
+    pub drift_incomplete: bool,
     pub checks: usize,
     pub control_before_ms: Option<f64>,
     pub control_after_ms: Option<f64>,
@@ -44,19 +48,27 @@ impl Row {
             thermal1: h,
             peak_bytes: 0,
             drift: false,
+            thermal_drift: false,
+            control_drift: false,
+            control_skipped: false,
+            drift_incomplete: true,
             checks: 0,
             control_before_ms: None,
             control_after_ms: None,
             missed_timestamps: 0,
         }
     }
-    pub fn summarize(&mut self, times: &[f64], before: &[f64], after: &[f64]) {
+    pub fn summarize(&mut self, times: &[f64], before: &[f64], after: &[f64], cancelled: bool) {
         self.thermal1 = heat();
         self.valid = times.len();
         (self.gpu_median_ms, self.gpu_p95_ms) = stats(times);
         self.control_before_ms = stats(before).0;
         self.control_after_ms = stats(after).0;
-        self.drift |= self.thermal0 != self.thermal1 || drift(before, after);
+        self.thermal_drift |= self.thermal0 != self.thermal1;
+        self.drift_incomplete = before.len() != 3 || after.len() != 3;
+        self.control_skipped = cancelled || self.drift_incomplete;
+        self.control_drift = !self.control_skipped && drift(before, after);
+        self.drift = self.thermal_drift || self.control_drift;
     }
 }
 
@@ -73,8 +85,15 @@ pub struct Report {
     pub rt_reason: String,
     pub library_sha256: &'static str,
     pub app_libraries: Value,
+    pub seal_before: String,
+    pub seal_after: String,
+    pub metadata_stable: bool,
+    pub metal_error: Option<(isize, isize, u64)>,
+    pub retirement_unknown: bool,
     pub thermal0: isize,
     pub thermal1: isize,
+    pub footprint_before: Option<u64>,
+    pub footprint_after: Option<u64>,
     pub initial_bytes: u64,
     pub peak_bytes: u64,
     pub retired_bytes: u64,
@@ -111,8 +130,15 @@ impl Report {
             library_sha256: super::SHAS[0],
             app_libraries: serde_json::from_str(&super::super::lab218::meta_json())
                 .unwrap_or(Value::Null),
+            seal_before: super::super::lab218::seal(),
+            seal_after: String::new(),
+            metadata_stable: false,
+            metal_error: None,
+            retirement_unknown: false,
             thermal0,
             thermal1: thermal0,
+            footprint_before: platform::footprint(),
+            footprint_after: None,
             initial_bytes: 0,
             peak_bytes: 0,
             retired_bytes: 0,
@@ -138,14 +164,66 @@ impl Report {
     pub fn drift(&self) -> bool {
         self.thermal0 != self.thermal1 || self.tests.iter().any(|r| r.drift)
     }
+    fn drift_reasons(&self) -> Vec<String> {
+        let mut reasons = vec![];
+        if self.thermal0 != self.thermal1 {
+            reasons.push("thermal:run".into());
+        }
+        for r in &self.tests {
+            if r.thermal_drift {
+                reasons.push(format!("thermal:{}:{}", r.test, r.n));
+            }
+            if r.control_drift {
+                reasons.push(format!("writes:{}:{}", r.test, r.n));
+            }
+        }
+        reasons
+    }
+    pub fn retired(&self) -> bool {
+        !self.retirement_unknown && self.live == 0 && self.submitted == self.completed
+    }
+    pub fn recovery_safe(&self) -> bool {
+        self.expected()
+            && self.retired()
+            && self.submitted > 0
+            && self.rt
+            && self.metal_error.is_none()
+            && self.metadata_stable
+            && self.seal_before == self.seal_after
+            && self.app_libraries["requested"] == "A"
+            && self.app_libraries["actual"] == "A"
+            && self.app_libraries["partial"] == ""
+    }
+    pub fn log_retired(&self) {
+        eprintln!("Duo meter retired run={} created={} live={} submitted={} completed={} initial_bytes={} peak_bytes={} retired_bytes={} confirmed={} seal_before={} seal_after={} stable={} metal_error={:?}",
+            self.run,self.created,self.live,self.submitted,self.completed,self.initial_bytes,self.peak_bytes,self.retired_bytes,
+            self.retired(),self.seal_before,self.seal_after,self.metadata_stable,self.metal_error);
+    }
     pub fn finish(&mut self, result: Result<(), String>, stop: Option<&'static str>) {
+        self.status = "failed";
+        self.footprint_after = platform::footprint();
         self.thermal1 = heat();
-        let failure = result.err().filter(|r| r != "cancelled");
-        if self.live != 0 {
+        self.seal_after = super::super::lab218::seal();
+        self.metadata_stable = !self.seal_before.is_empty()
+            && self.seal_before == self.seal_after
+            && self.app_libraries["seal"] == self.seal_before
+            && self.app_libraries["resources"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+            && serde_json::from_str::<Value>(&super::super::lab218::meta_json())
+                .is_ok_and(|after| after == self.app_libraries);
+        let failure = result.err().filter(|r| r != "cancelled" || stop.is_none());
+        if self.retirement_unknown {
+            self.reason = "worker panic: retirement unconfirmed".into();
+            self.errors += 1;
+        } else if self.live != 0 {
             self.reason = "meter resource leak".into();
             self.errors += 1;
         } else if self.completed != self.submitted {
             self.reason = "callback count mismatch".into();
+            self.errors += 1;
+        } else if self.submitted > 0 && !self.metadata_stable {
+            self.reason = "invalid or changed app library / resource snapshot".into();
             self.errors += 1;
         } else if let Some(e) = failure {
             self.reason = e;
@@ -156,6 +234,7 @@ impl Report {
         } else if self.errors != 0
             || !self.rt
             || self.valid() == 0
+            || self.tests.iter().any(|r| r.drift_incomplete)
             || self.injected
             || self.build.is_empty()
             || self.model == "unknown"
@@ -212,8 +291,12 @@ impl Report {
             path.parent()
                 .ok_or_else(|| io::Error::other("missing parent"))?,
         )?;
-        // Reserve once. Never merge an existing export, even when the label matches.
-        fs::create_dir(&path)?;
+        if path.try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "meter run exists",
+            ));
+        }
         let mut csv=String::from("run,mode,test,n,loops,valid,gpu_median_ms,gpu_p95_ms,hits,errors,thermal0,thermal1,peak_bytes,cancelled,drift,checks,control_before_ms,control_after_ms,missed_timestamps\n");
         let ms = |x: Option<f64>| x.map(|v| format!("{v:.9}")).unwrap_or_default();
         for r in &self.tests {
@@ -251,6 +334,8 @@ impl Report {
             ("thermal1", json!(self.thermal1)),
             ("peak_bytes", json!(self.peak_bytes)),
             ("initial_bytes", json!(self.initial_bytes)),
+            ("phys_footprint_before", json!(self.footprint_before)),
+            ("phys_footprint_after", json!(self.footprint_after)) ,
             ("retired_bytes", json!(self.retired_bytes)),
             (
                 "memory_scope",
@@ -258,6 +343,7 @@ impl Report {
             ),
             ("compile_ms", json!(self.compile_ms)),
             ("warmup_ms", json!(self.warmup_ms)),
+            ("warmup_scope", json!("reference_warmup + warmup commit-to-callback wall time, no CPU poison or inspection")),
             ("setup_ms", json!(self.setup_ms)),
             ("rt", json!(self.rt)),
             ("rt_reason", json!(self.rt_reason)),
@@ -271,7 +357,27 @@ impl Report {
         checks["errors"] = json!(self.errors);
         checks["valid"] = json!(self.valid());
         checks["drift"] = json!(self.drift());
-        checks["drift_rule"]=json!("thermal change, incomplete pair or |after-before| > max(0.05 ms, 20% of before). No FPS adjustment");
+        checks["drift_rule"]=json!("thermal change or complete 3+3 pair with |after-before| > max(0.05 ms, 20% of before). No FPS adjustment");
+        checks["drift_reasons"] = json!(self.drift_reasons());
+        checks["drift_incomplete"] =
+            json!(self.tests.is_empty() || self.tests.iter().any(|r| r.drift_incomplete));
+        checks["retired"] = json!(self.retired());
+        checks["recovery_seal"] = json!({
+            "seal":[self.seal_before,self.seal_after],
+            "thermal":[self.thermal0,self.thermal1],
+            "metal_allocated_bytes":[self.initial_bytes,self.retired_bytes],
+            "process_phys_footprint_bytes":[self.footprint_before,self.footprint_after],
+            "submitted":self.submitted,"completed":self.completed,"live":self.live,
+            "retired":self.retired(),"metadata_stable":self.metadata_stable
+        });
+        checks["live"] = json!(self.live);
+        checks["seal_before"] = json!(self.seal_before);
+        checks["seal_after"] = json!(self.seal_after);
+        checks["metadata_stable"] = json!(self.metadata_stable);
+        checks["recovery_safe"] = json!(self.recovery_safe());
+        checks["metal_error"] = json!(self
+            .metal_error
+            .map(|(status, code, command)| json!({"status":status,"code":code,"command":command})));
         checks["resources"] = json!({"created":self.created,"live":self.live,"peak":self.peak_objects,
             "scope":"Rust owned queue, library, PSOs, buffers, textures and BLAS"});
         checks["submitted"] = json!(self.submitted);
@@ -279,10 +385,11 @@ impl Report {
         checks["injected"] = json!(self.injected);
         checks["tests"] = json!(self.tests);
         checks["samples"] = json!(self.samples);
-        publish(&path, "meter.csv", csv.as_bytes())?;
-        publish(&path, "device.json", &serde_json::to_vec_pretty(&device)?)?;
-        publish(&path, "checks.json", &serde_json::to_vec_pretty(&checks)?)?;
-        Ok(())
+        stage(&path, |dir| {
+            publish(dir, "meter.csv", csv.as_bytes())?;
+            publish(dir, "device.json", &serde_json::to_vec_pretty(&device)?)?;
+            publish(dir, "checks.json", &serde_json::to_vec_pretty(&checks)?)
+        })
     }
 }
 pub fn directory(run: &str) -> io::Result<PathBuf> {
@@ -292,14 +399,56 @@ pub fn directory(run: &str) -> io::Result<PathBuf> {
             .join(run),
     )
 }
+fn stage(path: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+    use std::{
+        ffi::CString,
+        os::unix::ffi::OsStrExt,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    // Same APFS parent, unique private staging name. Never reopen or remove a
+    // directory belonging to an older run, even after an interrupted process.
+    let dir = loop {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".i1-{}-{id}", std::process::id()));
+        match fs::create_dir(&candidate) {
+            Ok(()) => break candidate,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = write(&dir).and_then(|()| {
+        extern "C" {
+            fn renamex_np(
+                from: *const std::ffi::c_char,
+                to: *const std::ffi::c_char,
+                flags: u32,
+            ) -> i32;
+        }
+        const RENAME_EXCL: u32 = 0x00000004; // Darwin sys/stdio.h, iOS 10+
+        let from = CString::new(dir.as_os_str().as_bytes())?;
+        let to = CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: both C strings are owned, NUL terminated and live across
+        // this call. EXCL atomically rejects an existing directory or symlink.
+        if unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    });
+    if result.is_err() {
+        for name in ["meter.csv", "device.json", "checks.json"] {
+            let _ = fs::remove_file(dir.join(name));
+        }
+        let _ = fs::remove_dir(&dir);
+    }
+    result
+}
 fn publish(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
-    let tmp = dir.join(format!(".{name}.partial"));
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&tmp)?;
+        .open(dir.join(name))?;
     file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(tmp, dir.join(name))
+    file.sync_all()
 }

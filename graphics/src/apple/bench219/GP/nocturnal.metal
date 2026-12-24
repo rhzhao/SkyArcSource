@@ -4490,6 +4490,8 @@ metal::float3 night_scene(
     metal::float3 sky = {};
     float k_8 = metal::rint(s_20.paint.w);
     gp.bits |= 1u << 23u;
+    if (s_20.part == 1.0f && n_26.y < 0.7f) gp.bits |= 100u;
+    if (s_20.part == 8.0f) gp.bits |= 108u;
     if (s_20.part == 3.5f && (k_8 == 32.f || k_8 == 37.f || k_8 == 63.f ||
         k_8 == 49.f || k_8 == 59.f ||
         (k_8 >= 1.f && k_8 <= 5.f && metal::abs(n_26.y) < 0.58f))) gp.bits |= uint(k_8);
@@ -7088,6 +7090,7 @@ fragment air_fsOutput air_fs(
 , constant _mslBufferSizes& _buffer_sizes [[buffer(20)]]
 ) {
     GP219 gp = {};
+    gp.bits = 122u;
     const Surface s_2 = { clip_9, varyings_13.p, varyings_13.n, varyings_13.paint, varyings_13.local, varyings_13.part, varyings_13.occlusion };
     float sunMask = 1.0;
     float vis = 0.0;
@@ -9026,6 +9029,7 @@ fragment deck_fsOutput deck_fs(
 , constant _mslBufferSizes& _buffer_sizes [[buffer(20)]]
 ) {
     GP219 gp = {};
+    gp.bits = 121u;
     const Surface s_12 = { clip_21, varyings_39.p, varyings_39.n, varyings_39.paint, varyings_39.local, varyings_39.part, varyings_39.occlusion };
     float reach = 0.0;
     metal::float3 c_4 = {};
@@ -9494,6 +9498,7 @@ fragment skin_fsOutput skin_fs(
 , constant _mslBufferSizes& _buffer_sizes [[buffer(20)]]
 ) {
     GP219 gp = {};
+    gp.bits = 122u;
     const Surface s_15 = { clip_25, varyings_47.p, varyings_47.n, varyings_47.paint, varyings_47.local, varyings_47.part, varyings_47.occlusion };
     float sunMask_1 = 1.0;
     float vis_2 = 0.0;

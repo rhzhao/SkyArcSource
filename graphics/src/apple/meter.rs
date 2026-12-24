@@ -95,10 +95,51 @@ struct Task {
     recovery_blocked: std::cell::Cell<bool>,
     gate: Arc<Control>,
     worker: Option<JoinHandle<Report>>,
+    resolved: bool,
+}
+impl Task {
+    // Called on paths without a report from the worker. A panic cannot be
+    // certified as zero submissions, even after draining a retained command.
+    fn terminal(&self, error: &str, stop: Option<&'static str>, panic: bool) -> Report {
+        if panic {
+            self.gate.drain_after_panic();
+        }
+        let mut r = Report::new(&self.req);
+        r.gpu = if panic {
+            "worker interrupted"
+        } else {
+            "not started"
+        }
+        .into();
+        r.retirement_unknown = panic;
+        r.finish(Err(error.into()), stop);
+        r.log_retired();
+        if self.req.automatic {
+            r.export()
+        }
+        r
+    }
+    fn join(&mut self) -> Report {
+        match self.worker.take().expect("meter handle").join() {
+            Ok(r) => r,
+            Err(_) => self.terminal("worker panic", None, true),
+        }
+    }
 }
 impl Drop for Task {
     fn drop(&mut self) {
-        self.gate.cancel("closed")
+        if self.resolved {
+            return;
+        }
+        self.gate.cancel("closed");
+        // Host::exiting drains the display queue only. Never detach a worker
+        // still consuming its private command, or still publishing an export.
+        let r = if self.worker.is_some() {
+            self.join()
+        } else {
+            self.terminal("cancelled", self.gate.stopped(), false)
+        };
+        r.log();
     }
 }
 
@@ -121,6 +162,7 @@ impl Panel {
             recovery_blocked: std::cell::Cell::new(false),
             gate: Arc::default(),
             worker: None,
+            resolved: false,
         });
     }
     fn view(&self) -> Page {
@@ -311,63 +353,68 @@ impl Client {
             }
             return false;
         };
-        let result = if let Some(worker) = t.worker.as_ref() {
+        let report = if let Some(worker) = t.worker.as_ref() {
             if !worker.is_finished() {
                 return true;
             }
-            t.worker
-                .take()
-                .expect("finished meter")
-                .join()
-                .map_err(|_| "worker panic".to_string())
+            t.join()
         } else if let Some(reason) = t.gate.stopped() {
-            // A stop during scene loading must not wait for or start a GPU job.
-            let mut r = Report::new(&t.req);
-            r.gpu = "not started".into();
-            r.finish(Err("cancelled".into()), Some(reason));
-            if t.req.automatic {
-                r.export()
-            }
-            Ok(r)
+            t.terminal("cancelled", Some(reason), false)
         } else if self.gpu.failed {
-            Err("scene unavailable".to_string())
+            t.terminal("scene unavailable", None, false)
         } else {
-            if self.dirty || self.redraw || !self.gpu.ready() {
+            // Let the existing static-scene pump consume all terrain jobs.
+            // Do not introduce another advance or force a preview frame.
+            if self.dirty || self.redraw || !self.gpu.ready() || self.gpu.meter_streaming() {
                 return false;
             }
-            // Menu only. Retire its last draw once before isolating the meter.
             self.gpu.drain();
-            let rt = self.rt && self.ui.quality != 0;
-            let gate = t.gate.clone();
-            let req = t.req.clone();
-            match std::thread::Builder::new()
-                .name("SkyArc GPU meter".into())
-                .spawn(move || worker::run(&req, &gate, rt))
-            {
-                Ok(handle) => {
-                    t.worker = Some(handle);
-                    return true;
+            if self.gpu.poll() {
+                self.dirty = true;
+                return false;
+            }
+            let rt = self.gpu.supports_rt() && self.rt && self.ui.quality != 0;
+            eprintln!(
+                "Duo meter isolated run={} streaming=false main_drained=true rt={rt}",
+                t.req.run
+            );
+            if !rt && t.req.recovery.is_some() {
+                t.terminal("RT OFF: recovery unavailable", None, false)
+            } else {
+                let gate = t.gate.clone();
+                let req = t.req.clone();
+                match std::thread::Builder::new()
+                    .name("SkyArc GPU meter".into())
+                    .spawn(move || worker::run(&req, &gate, rt))
+                {
+                    Ok(handle) => {
+                        t.worker = Some(handle);
+                        return true;
+                    }
+                    Err(e) => t.terminal(&e.to_string(), None, false),
                 }
-                Err(e) => Err(e.to_string()),
             }
         };
-        let report = result.unwrap_or_else(|e| {
-            let mut r = Report::new(&t.req);
-            r.finish(Err(e), None);
-            if t.req.automatic {
-                r.export()
-            }
-            r
-        });
+        t.resolved = true;
         report.log();
-        let recovery = if !t.recovery_blocked.get()
+        let recovery = if t.req.recovery.is_some()
+            && !t.recovery_blocked.get()
             && report.saved
-            && report.expected()
-            && report.live == 0
-            && report.submitted == report.completed
+            && report.recovery_safe()
+            && self.active
+            && self.rt
+            && self.ui.quality != 0
+            && self.gpu.supports_rt()
+            && !self.gpu.meter_streaming()
+            && super::lab218::seal() == report.seal_after
         {
             t.req.recovery.take()
         } else {
+            if t.req.recovery.is_some() {
+                eprintln!("Duo meter recovery blocked run={} saved={} safe={} stop={} rt={} seal_match={}",
+                    report.run, report.saved, report.recovery_safe(), t.recovery_blocked.get(),
+                    self.gpu.supports_rt(), super::lab218::seal() == report.seal_after);
+            }
             None
         };
         m.task = None;
@@ -379,6 +426,7 @@ impl Client {
             .unwrap_or(0);
         m.report = Some(report);
         if let Some(args) = recovery {
+            eprintln!("{}", super::lab218::summary());
             if let Some(trial) = trial::Trial::new(&args) {
                 self.meter = None;
                 self.meter_refresh();

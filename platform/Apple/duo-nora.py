@@ -87,12 +87,16 @@ ARMS = ('A','VS','VO','V','G','GS','FS','F','F2','GP')
 SIZES = {1:(1536,1081,2853,2007), 2:(2853,2007,2853,2007)}
 BUNDLE = 'org.skyarc.flightlab'
 # Official 218 A1 generated Metal sources. V arms use the same shaders.
+LIBS = ('apple','hardware','daylight','clear_dusk','nocturnal','night')
 BASE = {
+    0:'37769e22b637b0afe00be6566babfbceb13417b427143fa99725c21021a989dd',
+    4:'89ba634a6c14d253b61ef9b0f741c11b5828fc7e208fcf968ce16961d1956896',
+    5:'231dfbd80d4627b0b204a730088411a581a7ce90c60ddecf2734d841c0dd6ce6',
     1:'20a0a8c643175b3644bca7d691c5c75bcd8a0a041e8ea80da849f91fe2e7f6d9',
     2:'390d1659a8f578c7ccb524aaf35a5ff3ec726028457f7ba1777967c6130d124d',
     3:'ddbc937ce4bf473ee8b5971ea0df4bdcb5b11adc4db4e1cc13719227d1892877',
 }
-WINDOWS = {'port':618, 'dome':860, 'lake':1430, 'east':1630, 'crest':1780}
+WINDOWS = {'port':618, 'dome':860, 'lake':1430, 'east':1630, 'crest':1780, 'exit':1960}
 # t, p, v, a, roll, pitch, pan. Independent check of the 218 Hermite route.
 KNOTS = [
     (-2, (-825,534,-2490), (149,-18,-23), (3,-1,0), 0,14,0),
@@ -229,6 +233,61 @@ def segment(rows):
                 planar_frames=sum(int(r['planar']) for r in rows))
 
 
+def generation(lab):
+    # C03 seal, exact field order including unloaded placeholders.
+    fields=[lab['requested'],lab['actual']]
+    for key in LIBS:
+        fields.extend(lab['libs'][key][k] for k in ('origin','sha256','note'))
+    fields.append(lab['resources'])
+    h=0xcbf29ce484222325
+    for v in fields:
+        for b in v.encode()+bytes([255]):
+            h=((h^b)*0x100000001b3)&0xffffffffffffffff
+    return f'{h:016x}'
+
+
+def check_libraries(lab,arm,library,modern):
+    origin='A' if arm in ('A','VS','VO','V') else arm
+    require(set(lab['libs'])==set(LIBS),'Incomplete library record')
+    missing=[]
+    for i,key in enumerate(LIBS):
+        item=lab['libs'][key]
+        src,sha,note=(item[k] for k in ('origin','sha256','note'))
+        require(item['id']==i and type(item['loaded']) is bool,'Bad library id or flag')
+        if not item['loaded']:
+            require(i not in (0,library) and (src,sha,note)==('-','',''),'Bad unloaded library')
+            continue
+        require(re.fullmatch('[a-f0-9]{64}',sha),'Invalid SHA')
+        if note:
+            require(i not in (0,library) and note=='missing' and origin!='A' and
+                    src=='A' and sha==BASE[i], 'Disallowed library fallback')
+            missing.append(key)
+        else:
+            require(src==('A' if i==0 else origin),'Mixed library origin')
+            if src=='A':
+                require(sha==BASE[i],'A shader differs from frozen 218')
+            elif i==library:
+                require(sha!=BASE[i], 'Candidate is an unchanged A shader')
+    require(lab['actual']==arm+('*' if missing else ''),'Arm summary inconsistent')
+    if modern or missing:
+        require(lab['partial']==('missing' if missing else '') and lab['seal']==generation(lab),
+                'Unverified partial selection or stale library record')
+    return origin,lab['libs'][LIBS[library]]['sha256']
+
+
+def check_handoff(meta,app):
+    h=app['meter_handoff']
+    require(meta['arm']=='A' and meta['mode']=='nora' and h['run']+'-nora'==app['run']
+            and h['build']==app['build'] and h['app_libraries']==app['lab']
+            and h['seal_before']==h['seal_after']==app['lab']['seal']
+            and h['retired'] is True and h['recovery_safe'] is True and h['live']==0
+            and 0<h['submitted']==h['completed'],'Unsafe or stale meter handoff')
+    require((h['mode'] in ('quick','full') and h['status']=='passed' and h['errors']==0)
+            or (h['mode']=='cancel' and h['status']=='cancelled' and h['reason']=='auto-cancel')
+            or (h['mode']=='fail' and h['status']=='failed' and h['injected'] is True and h['errors']==1),
+            'Unexpected recovery outcome')
+
+
 def check_identity(meta, app):
     mode,p,q,arm = (meta[k] for k in ('mode','period','quality','arm'))
     require(mode in MODES and type(p) is int and p in (0,1) and type(q) is int and q in SIZES and
@@ -243,25 +302,26 @@ def check_identity(meta, app):
             and all(app[k]==meta[k] for k in ('run','mode','quality','period')), 'App/run mismatch')
     require(0 < app['end_footprint_bytes'] <= app['process_peak_bytes'], 'Invalid process footprint')
     lab = app['lab']
-    require(lab['schema']==1 and lab['actual']==arm==lab['requested'] and
+    require(lab['schema']==1 and arm==lab['requested'] and
             re.fullmatch('[0-9a-f]{16}',lab['resources']), 'Arm fallback or missing resource stamp')
     caps = lab['rt']
     require(all(k+'=true' in caps.split() for k in ('apple9','rt','rt_render','requested','active'))
             and 'name="'+app['gpu']+'"' in caps, 'Hardware render RT not confirmed')
     library = 1 if q==2 else 2+p
-    selected = lab['libs'][('','hardware','daylight','clear_dusk')[library]]
-    origin = 'A' if arm in ('A','VS','VO','V') else arm
-    sha = selected['sha256']
-    require(selected['id']==library and selected['loaded'] is True and selected['origin']==origin
-            and selected['note']=='' and re.fullmatch('[0-9a-f]{64}',sha), 'Wrong compiled library')
-    if origin=='A':
-        require(sha==BASE[library], 'A shader differs from frozen 218')
+    modern=meta['build']>=220
+    origin,sha=check_libraries(lab,arm,library,modern)
+    if modern:
+        require(app['interrupted'] is False and app['end_battery_state'] in range(4)
+                and app['end_thermal'] in range(4) and app['end_low_power']==0,
+                'Interrupted run or missing end reading')
+        if app['recovery']:
+            check_handoff(meta,app)
     require(lab['post']=='799513c3f15bac4a84bc4945ab5ab2f2aa2b573e6ee055007841c4dfada2e1e9'
             and lab['libs']['apple']['sha256']=='37769e22b637b0afe00be6566babfbceb13417b427143fa99725c21021a989dd',
             'Base raster or post changed')
     for k,v in [('library_sha256',sha),('resources',lab['resources'])]:
         require(meta.get(k) in (None,v), f'Unexpected {k}')
-    return dict(arm=arm, requested=arm, actual=arm, library=str(library), library_origin=origin,
+    return dict(arm=arm, requested=arm, actual=lab['actual'], library=str(library), library_origin=origin,
                 library_sha256=sha, resources=lab['resources'])
 
 
@@ -356,6 +416,9 @@ def validate(run_dir, **expected):
     require(rows and float(rows[0]['t'])<=.2, 'Missing entry')
     battery = sorted({int(r['battery_state']) for r in flight})
     heat = sorted({int(r['thermal']) for r in flight})
+    if meta['build']>=220:
+        battery=sorted(set(battery+[app['end_battery_state']]))
+        heat=sorted(set(heat+[app['end_thermal']]))
     result = dict(build=meta['build'], run=meta['run'], mode=mode, period=p, quality=q,
                   size=SIZES[q], libs=[int(frozen['library'])], rows=len(flight),
                   device=app['model'], os=app['os'], gpu=app['gpu'], rt_caps=app['lab']['rt'],
@@ -375,9 +438,20 @@ def validate(run_dir, **expected):
         result['transition'] = summarize([r for r in rows if SHOTS[2]/30<=float(r['t'])<=SHOTS[3]/30])
         result['segments'] = {key:segment([r for r in rows if lo<=float(r['t'])<hi])
                               for key,lo,hi in [('entry',0,.2),('upto500ms',.2,.5),('steady',.5,21),
-                                                ('old_town',7.37,9.6),('full',0,21)]}
+                                                ('old_town',7.37,9.6),('port_to_dome',6.18,9.6),
+                                                ('exit',19.6,20.6),('full',0,21)]}
         result['segments']['first60'] = segment(rows[:60])
         result['windows'] = {k:window(rows,t) for k,t in WINDOWS.items()}
+        for name,lo,hi in [('old_town',7.37,9.6),('port_to_dome',6.18,9.6),('exit',19.6,20.6)]:
+            part=[r for r in rows if lo<=float(r['t'])<hi]
+            result['segments'][name]['display']=summarize(part) if len(part)>=3 else None
+        town=result['segments']['old_town']['display']
+        worst=result['all']['worst_second']
+        require(town and worst, 'Insufficient city or one-second coverage')
+        city=[Decimal(r['present_s']) for r in rows if 7.37<=float(r['t'])<9.6]
+        rate=Decimal(len(city)-1)/(city[-1]-city[0])
+        result['targets']={k:dict(value=float(v),target=t,delta=float(v-t),missed_runs=int(v<t))
+            for k,v,t in [('old_town_fps',rate,45),('worst_second_frames',worst['frames'],30)]}
         issues = []
         if len(heat)!=1: issues.append('thermal change')
         if len(battery)!=1 or 0 in battery: issues.append('unknown or changed power')

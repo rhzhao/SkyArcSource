@@ -378,6 +378,12 @@ impl Renderer {
             no_fx: false,
         })
     }
+    pub(super) fn abort_v3(&mut self,why:&str) {
+        if super::v3::launched() {
+            if let Some(scene)=self.scene.as_mut(){scene.v3_close(why);}
+            else {super::v3::abort(why);}
+        }
+    }
     pub fn foreground(&mut self, active: bool) {
         self.gate.set_active(active);
         if !active {
@@ -443,6 +449,10 @@ impl Renderer {
     }
     pub fn pump(&mut self) -> bool {
         self.scene.as_mut().is_some_and(|scene| scene.pump(&self.d))
+    }
+    #[cfg(target_os = "ios")]
+    pub(super) fn meter_streaming(&self) -> bool {
+        self.scene.as_ref().is_some_and(|scene| scene.streaming())
     }
     pub fn ready(&self) -> bool {
         self.scene.is_some()
@@ -533,9 +543,12 @@ impl Renderer {
             scene.mist_test = trial.as_ref().map(|t| t.mist_test).unwrap_or_default();
             scene.full_mirror = trial.as_ref().is_some_and(|t| t.full_mirror);
             if let Some(gp) = &s.targets.gp219 {
-                gp.request(trial.as_ref().is_some_and(|t| t.wants_gp219()));
+                gp.request(cmd, trial.as_ref().is_some_and(|t| t.wants_gp219()));
             }
-            scene.v3_active = scene.v3_probe.is_some() && trial.as_ref().is_some_and(|t| t.diagnostic);
+            scene.v3_active = super::v3::requested() && trial.as_ref().is_some_and(|t| t.diagnostic);
+            if scene.v3_active && scene.v3_probe.is_none() {
+                scene.v3_probe = super::v3::Probe::open(&self.d).map(Box::new);
+            }
             scene.encode(
                 &self.d,
                 cmd,
@@ -571,10 +584,8 @@ impl Renderer {
             if let Some(scene) = &mut self.scene {
                 scene.cancel_uploads(cmd);
                 if scene.v3_active {
-                    if let Some(mut probe) = scene.v3_probe.take() {
-                        probe.fail("drawable canceled before submission");
-                        if let Some(t) = trial.as_mut() { t.interrupt(); }
-                    }
+                    scene.v3_close("drawable canceled before submission");
+                    if let Some(t) = trial.as_mut() { t.interrupt(); }
                 }
                 scene.invalidate_shadows();
             }
@@ -621,23 +632,34 @@ impl Renderer {
             t.submitting(&self.submitted);
         }
         cmd.commit();
+        // I2-220 postcommit
+        if let Some(t) = trial.as_mut() {
+            t.committed219();
+        }
         // Track only committed work; a frame dropped for lack of a drawable
         // never reaches the GPU and must not pin the HUD texture.
         self.ui.used_by(cmd);
         if let Some(t) = trial.as_mut().filter(|t| t.diagnostic) {
             t.diagnostic_finished(cmd);
             // V3-219: include the very last submitted frame. No extra waits.
-            if let Some(scene) = &mut self.scene {
-                if let Some(probe) = scene.v3_probe.as_mut() {
-                    if let Err(why) = probe.finish(cmd, scene.experiment218) {
-                        probe.fail(&why);
+            if super::v3::launched() {
+                if let Some(scene) = &mut self.scene {
+                    if let Some(mut probe) = scene.v3_probe.take() {
+                        if let Err(why) = probe.finish(cmd, scene.experiment218, scene.v3_city()) {
+                            probe.fail(&why);
+                            scene.v3_close(&why);
+                            t.interrupt();
+                        } else if probe.sealed() {
+                            scene.v3_close("sealed");
+                        } else {
+                            scene.v3_probe=Some(probe);
+                        }
+                    } else {
+                        scene.v3_close("missing probe or interrupted setup");
                         t.interrupt();
-                        scene.v3_probe = None;
-                    } else if probe.sealed() {
-                        scene.v3_probe = None;
                     }
-                } else if super::v3::requested() {
-                    // Explicit request but setup failed. No partial collection.
+                } else {
+                    super::v3::abort("missing scene");
                     t.interrupt();
                 }
             }

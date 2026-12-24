@@ -100,6 +100,7 @@ impl TraceBuilder {
 }
 
 pub(super) struct Trace {
+    pub(super) gp219_stamp: Option<Box<serde_json::Value>>,
     rays: Rays,
     terrain: Rays,
     surfaces: Buffer,
@@ -110,6 +111,7 @@ pub(super) struct Trace {
 }
 
 struct Vehicle {
+    gp219_input: [u32; 2],
     rays: Rays,
     paint: Buffer,
 }
@@ -179,7 +181,10 @@ impl Vehicle {
         store.surfaces.rotate_right(18);
         let paint = super::render::buffer(d, bytemuck::cast_slice(&store.surfaces))
             .ok_or("vehicle material allocation")?;
-        Ok(Self { rays, paint })
+        let gp219_input = if super::gp219::active() {
+            [super::gp219::crc(&store.points), super::gp219::crc(&store.surfaces)]
+        } else { [0; 2] };
+        Ok(Self { rays, paint, gp219_input })
     }
 }
 
@@ -528,6 +533,17 @@ impl TraceBuilder {
         }
         // Build the largest AS before any other structures are resident.
         // Each input class is consumed in the original primitive order.
+        let gp219_stamp = super::gp219::active().then(|| {
+            use super::gp219::crc;
+            // The indexed desktop path uses the survey vertices (land in the
+            // image stamp). Mobile uses the final expanded position array.
+            let city = self.classes.iter().map(|c| (c.len(), crc(&c.points), crc(&c.surfaces)))
+                .collect::<Vec<_>>();
+            serde_json::json!({
+                "generation": super::gp219::generation(),
+                "city": city, "terrain": [count as u64, crc(&self.terrain) as u64, crc(&self.indices) as u64],
+            })
+        });
         let points = concatenate(
             d,
             total * 3,
@@ -556,7 +572,12 @@ impl TraceBuilder {
             .map(|proxy| Vehicle::new(d, q, gate, proxy))
             .collect::<Result<Vec<_>, _>>()?;
         let drone = Vehicle::new(d, q, gate, drone)?;
+        let gp219_stamp = gp219_stamp.map(|mut stamp| {
+            stamp["vehicle"] = serde_json::json!(jets[0].gp219_input);
+            Box::new(stamp)
+        });
         Ok(Trace {
+            gp219_stamp,
             rays,
             terrain,
             surfaces,
