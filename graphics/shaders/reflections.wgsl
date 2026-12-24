@@ -130,6 +130,8 @@ fn relief_hit(p:vec3f,r:vec3f,best:Bounce,water:bool)->Bounce{
 }
 
 fn scene_ray(p:vec3f,r:vec3f,fp:f32,dist:f32,water:bool)->Bounce{
+ if (u32(g.canopy_origin.w)&32768u)!=0u{return Bounce(12600.,vec3f(0.),0.);}
+
  var hit=Bounce(12600.,vec3f(0.),0.);
  let reach=mix(500.,1100.,1.-smoothstep(650.,2450.,dist));
  // Clip to the nearest dynamic object before traversing the city and terrain.

@@ -1,10 +1,10 @@
 #[cfg(all(test, not(any(target_os = "ios", target_os = "visionos")), not(feature = "survey143")))]
 mod benchmark;
+#[cfg(test)] mod real239;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
 mod crowns;
 mod flight_rays;
-mod pages;
 mod stream;
 mod surf;
 mod traffic;
@@ -365,6 +365,7 @@ impl MirrorPipelines {
                 pass.set_pipeline(if dry { &self.opaque } else { &self.clipped });
                 mode = Some(dry);
             }
+            if real239::IN_MIRROR.get(){real239::MIRROR.set(real239::MIRROR.get()+ix.len() as u64);}
             pass.draw_indexed(ix, 0, 0..1);
         });
     }
@@ -593,6 +594,7 @@ impl SceneBindings {
     }
 }
 pub struct Renderer {
+    review_view:std::cell::Cell<Option<(Vec3,Mat4)>>,
     pub(crate) post: crate::post::Post,
     #[cfg(all(target_os = "ios", target_abi = "sim"))]
     pub(crate) world_triangles: std::cell::Cell<u64>,
@@ -854,13 +856,6 @@ impl Renderer {
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Arc daylight"),
             source: w::ShaderSource::Wgsl(scene_source()),
-        });
-        // The night renderer, shared with twilight, keeps the scene module.
-        let city_pages = (!night_only).then(|| {
-            d.create_shader_module(w::ShaderModuleDescriptor {
-                label: Some("City pages"),
-                source: w::ShaderSource::Wgsl(pages::source(&scene_source()).into()),
-            })
         });
         let (msaa, depth) = targets(gpu, size, samples);
         let shadow = view(&attachment(
@@ -1160,10 +1155,7 @@ impl Renderer {
                         compilation_options: Default::default(),
                     },
                     fragment: (!fs.is_empty()).then_some(w::FragmentState {
-                        module: match &city_pages {
-                            Some(module) if pages::has(fs) => module,
-                            _ => &shader,
-                        },
+                        module: &shader,
                         entry_point: Some(fs),
                         targets: if shade { &[] } else { &targets },
                         compilation_options: Default::default(),
@@ -1207,14 +1199,9 @@ impl Renderer {
             }
         };
         let city_pipes = |vs: &str, depth_vs: &str, layout: &[w::VertexBufferLayout]| {
-            let [plain, clipped] = if vs == "facade_vs" && !night_only {
-                pages::ENTRIES
-            } else {
-                ["land_fs", "mirror_land_fs"]
-            };
-            let main = pipe(vs, plain, layout, false);
+            let main = pipe(vs, "land_fs", layout, false);
             CityPipelines {
-                mirror: mirrors(vs, plain, clipped, layout, &main),
+                mirror: mirrors(vs, "land_fs", "mirror_land_fs", layout, &main),
                 depth: pipe(depth_vs, "", layout, false),
                 main,
             }
@@ -1223,9 +1210,7 @@ impl Renderer {
         // concurrently on first open. Leave the frame loop single-threaded.
         let (clouds, reflected, land_pipe, city_pipelines, deck_pipe, sea_pipe) =
             std::thread::scope(|scope| {
-                let land = scope.spawn(|| {
-                    pipe("land_vs", if night_only { "land_fs" } else { pages::GROUND }, &packed, false)
-                });
+                let land = scope.spawn(|| pipe("land_vs", "land_fs", &packed, false));
                 let town = scope.spawn(|| city_pipes("settlement_vs", "district_vs", &survey));
                 let facades = scope.spawn(|| city_pipes("facade_vs", "facade_depth_vs", &facade));
                 let water = scope.spawn(|| {
@@ -1270,6 +1255,7 @@ impl Renderer {
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
         let plume_pipe = pipe("plume_vs", "plume_fs", &[], true);
         Self {
+            review_view:std::cell::Cell::new(None),
             post: crate::post::Post::new(gpu, size),
                     #[cfg(all(target_os = "ios", target_abi = "sim"))]
             world_triangles: std::cell::Cell::new(0),
@@ -1521,6 +1507,7 @@ impl Renderer {
             let rotation=glam::Quat::from_rotation_y(-settings.orbit)*glam::Quat::from_rotation_x(settings.look);
             (Vec3::ZERO,Mat4::perspective_infinite_reverse_rh(settings.map_fov,aspect,0.15)*Mat4::from_quat(rotation.conjugate()))
         };
+        let (eye,vp)=self.review_view.get().unwrap_or((eye,vp));
         let preview = map && !settings.fx;
         let rays_requested = session.is_none_or(|v| v.rays);
         #[cfg(test)]
@@ -1533,12 +1520,15 @@ impl Renderer {
         let district_shadows = !rays;
         // Freeze tile residency across a stereo pair and any companion display.
         let (focus, drift) = s.streaming_focus(settings.camera, eye);
+        let stream239=std::time::Instant::now();
         if advance_terrain {
             self.terrain.borrow_mut().advance(&gpu.device, &self.land.tiles, focus, drift, false);
         }
         let terrain = self.terrain.borrow();
         let night = settings.time_of_day == TimeOfDay::Night;
         let direct = settings.time_of_day.direct_sun();
+        real239::STREAM.set(stream239.elapsed().as_secs_f64()*1e3);
+        let crown239=std::time::Instant::now();
         let crown_origin = if !direct || quality == SceneQuality::Economy {
             glam::Vec2::ZERO
         } else {
@@ -1550,6 +1540,7 @@ impl Renderer {
                 &self.crowns,
             )
         };
+        real239::CROWN.set(crown239.elapsed().as_secs_f64()*1e3);
         // Frustum side planes in local coordinates. Off-axis lenses and
         // mirrored cameras have different planes, even with a shared pose.
         let planes = |m: Mat4| {
@@ -1579,7 +1570,7 @@ impl Renderer {
         let main_planes = planes(vp);
         // The normal non-RT fallback draws a second scene out to 1.9 km.
         // Economy uses the analytic water shading without a mirror pass.
-        let mirror_mix = quality.mirror(settings.time_of_day, s.p.y + eye.y);
+        let mirror_mix = if real239::CHOICE.get() & 4 !=0 {0.}else{quality.mirror(settings.time_of_day, s.p.y + eye.y)};
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
         let mirror_mix = if std::env::args().any(|a| a == "--profile-simulator")
             && std::env::args().any(|a| a == "--skip-mirror")
@@ -1686,7 +1677,7 @@ impl Renderer {
             district: district.to_cols_array(),
             eye: eye.extend(s.time).to_array(),
             origin: s.p.extend(0.).to_array(),
-            canopy_origin: [crown_origin.x, crown_origin.y, u8::from(map) as f32, look.bits() as f32],
+            canopy_origin: [crown_origin.x, crown_origin.y, u8::from(map) as f32, look.bits() as f32+(real239::CHOICE.get()*1024) as f32],
             sun: sun.extend(look.intensity).to_array(),
             controls: s.act,
             flap: [s.flap[0], s.flap[1], s.wheel[0], u8::from(quad) as f32],
@@ -1892,17 +1883,20 @@ impl Renderer {
             r.set_bind_group(0, &vehicle.mirror_frame, &[]);
             r.set_bind_group(1, &self.shadow_group, &[]);
             r.set_pipeline(&self.reflected[0]);
+            real239::IN_MIRROR.set(true);
             let reflection_planes = planes(vp * reflect);
             if !rays && reflection_planes.iter().all(|a| a.w >= -15.) {
                 if proxy_end > 0 { proxy.draw(&mut r, 0..proxy_end); }
             }
             for page in &self.places {
+                if real239::CHOICE.get() & 1 !=0{continue}
                 page.bind(&mut r);
                 self.city[page.facade as usize].mirror.draw(
                     &mut r, &page.scenery, &page.above_water.scenery,
                     |t| in_view(&reflection_planes, t) && near_enough(t, 0.18),
                 );
             }
+            real239::IN_MIRROR.set(false);
             self.land.bind(&mut r);
             for (tiles, flags) in [
                 (&self.land.scenery, &self.land.above_water.scenery),
@@ -1971,6 +1965,7 @@ impl Renderer {
         // distant glazing and trim on the first settled frame (also for picking).
         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
         for page in &self.places {
+            if real239::CHOICE.get() & 2 !=0{continue}
             p.set_pipeline(&self.city[page.facade as usize].main);
             page.bind(&mut p);
             runs(
@@ -1983,6 +1978,7 @@ impl Renderer {
             );
         }
 
+        real239::MAIN.set(submitted);
         if let Some(traffic) = &self.traffic {
             submitted += traffic.draw(&mut p, &gpu.queue, s.p + eye, s.time, &main_planes, cutoff);
         }
@@ -2129,7 +2125,6 @@ impl Renderer {
 fn shaders_are_valid_even_without_a_gpu() {
     for src in [
         scene_source().as_ref(),
-        pages::source(&scene_source()).as_str(),
         include_str!("../shaders/post.wgsl"),
         include_str!("../shaders/hud.wgsl"),
     ] {

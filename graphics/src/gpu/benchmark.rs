@@ -36,7 +36,7 @@ fn pose(id: u8) -> (Vec3, f32, f32) {
     )
 }
 
-fn save(gpu: &Gpu, target: &w::Texture, path: &Path) {
+pub(super) fn save(gpu: &Gpu, target: &w::Texture, path: &Path) {
     let size = target.size();
     let bytes = u64::from(size.width * size.height * 4);
     let buf = gpu.device.create_buffer(&w::BufferDescriptor {

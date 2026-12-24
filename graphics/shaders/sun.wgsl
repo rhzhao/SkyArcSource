@@ -104,6 +104,8 @@ const TOWN_END:f32=6500.;
 const DETAIL_FADE:f32=2360.;
 const DETAIL_END:f32=3300.;
 fn town_sun(p:vec3f,dist:f32)->f32{
+ if (u32(g.canopy_origin.w)&8192u)!=0u{return 1.;}
+
  if no_direct_sun(){return 1.;}
  // All callers use scene rays. Economy and preview use district_shadow directly.
  if dist>TOWN_END || any(abs(p.xz)>=vec2f(24576.)){return 1.;}
@@ -131,6 +133,8 @@ fn crown_sun(p:vec3f,dist:f32)->f32{
 }
 fn street_in_leaf_pass()->bool{return false;}
 fn canopy_visibility(p:vec3f,dist:f32,owner:vec3f)->f32{
+ if (u32(g.canopy_origin.w)&16384u)!=0u{return 1.;}
+
  if no_direct_sun() || g.optics.x<0. {return 1.;}
  if dist>=CROWN_END || p.y>1450. || g.origin.w>.5 {return 1.;}
  let sun=g.sun.xyz;
