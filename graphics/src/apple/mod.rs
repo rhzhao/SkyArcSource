@@ -11,6 +11,9 @@ mod instruments;
 mod mirror_crop;
 mod notes;
 mod lab218;
+// DYN219 (C03 R4dynB, diagnostic only)
+mod dyn219;
+mod dyn219_evidence;
 mod gp219;
 mod pipeline;
 mod ray;
@@ -305,6 +308,7 @@ impl Client {
         };
         let trial = trial::Trial::new(&args);
         lab218::init(&args, trial.is_some());
+        dyn219::init(&args, trial.is_some()); // DYN219 (C03 R4dynB, diagnostic only)
         let trial=if v3::init(&args,trial.is_some()){trial}else{None};
         let drone = trial.is_none() && args.iter().any(|s| s == "--drone");
         let arc49 = cfg!(any()) && !drone && trial.as_ref().map_or_else(
@@ -1092,6 +1096,7 @@ impl Client {
             };
             if !t.advance(s, now) {
                 if t.finished(now) {
+                    dyn219::seal("trial finished"); // DYN219 (C03 R4dynB, diagnostic only)
                     self.gpu.abort_v3("trial ended before seal"); self.trial = None;
                     self.action(Action::Home);
                 }

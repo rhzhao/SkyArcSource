@@ -539,6 +539,7 @@ impl TraceBuilder {
             ));
         }
         let levels = self.classes.each_ref().map(Store::len);
+        super::dyn219::blas(&self.classes.each_ref().map(|c| (&c.points[..], &c.surfaces[..])), &self.terrain, &self.indices); // DYN219 (C03 R4dynB, diagnostic only)
         if total == 0 {
             return Err("trace: no static triangles".into());
         }

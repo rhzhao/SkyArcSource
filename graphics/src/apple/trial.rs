@@ -190,6 +190,9 @@ impl Trial {
         {
             order.retain(|i| i + 1 == n);
         }
+        if let Some(o) = super::dyn219::photo_order(args, mode, LEGS.len(), |i| route::at(i, LEGS[i].photo).p.to_array()) { // DYN219 (C03 R4dynB, diagnostic only)
+            order = o;
+        }
         if nora.is_some() { order = vec![0]; }
         if order.is_empty() {
             return None;
@@ -213,11 +216,16 @@ impl Trial {
             }
             label
         };
+        let dyn219 = super::dyn219::photos_requested(args, mode); // DYN219 (C03 R4dynB, diagnostic only)
+        if dyn219 && arg("--run") != Some(label) {
+            eprintln!("Duo save error --dynamic219 needs an explicit valid --run");
+            return None;
+        }
         let path = PathBuf::from(std::env::var_os("HOME")?)
             .join("Documents/SkyTrials")
             .join(label);
         // Never let a failed or late capture reuse another run's files.
-        if gp219 || nora.is_some() {
+        if gp219 || nora.is_some() || dyn219 { // DYN219 (C03 R4dynB, diagnostic only) exclusive run directory
             if let Err(e) = fs::create_dir_all(path.parent()?).and_then(|_|fs::create_dir(&path)) {
                 eprintln!("Duo save error Nora directory: {e}");
                 return None;
@@ -280,6 +288,9 @@ impl Trial {
     }
     pub fn camera(&self, sample: &crate::session::Sample, aspect: f32) -> (glam::Vec3, glam::Mat4, u8) {
         use glam::{Mat4, Vec2, Vec3};
+        if let Some(c) = super::dyn219::camera(self.cursor, sample.p, aspect) { // DYN219 (C03 R4dynB, diagnostic only)
+            return c;
+        }
         if self.nora.is_some() {
             let (eye, vp) = nora::camera(self.pose, aspect);
             return (eye, vp, 0);
@@ -391,7 +402,8 @@ impl Trial {
                 self.epoch = Some(now - Duration::from_secs_f32(t - l.seconds));
                 continue;
             }
-            let id = route::number(self.period as usize, i);
+            let id = super::dyn219::shot_id(self.cursor) // DYN219 (C03 R4dynB, diagnostic only): ids 01..06
+                .unwrap_or_else(|| route::number(self.period as usize, i));
             if self.airframe {
                 // Real Arcade snapshots. Never reuse the 56 survey trajectories
                 // or their IDs for an aircraft inspection or its cold repeat.
@@ -495,6 +507,8 @@ impl Trial {
             );
             b.end_encoding();
             self.picture = Some(read);
+            super::dyn219::photo_frame(self.cursor, self.frames.len(), &v.vp, v.eye, v.pose.p, v.camera, // DYN219 (C03 R4dynB, diagnostic only)
+                v.period, v.quality, v.rays, fx, self.sample218.library);
         }
         let stamp = Arc::new(Mutex::new(Stamp::default()));
         let shown = stamp.clone();
@@ -623,7 +637,8 @@ impl Trial {
         }
         // The first render may differ from an identical, settled replay. Keep
         // the cold sample (including its callback) outside the numbered set.
-        let cold = self.nora.is_none() && self.cursor == 0 && self.cold_photo.is_none();
+        let cold = self.nora.is_none() && self.cursor == 0 && self.cold_photo.is_none()
+            && !super::dyn219::on(); // DYN219 (C03 R4dynB, diagnostic only) DYN shots skip the cold re-shoot
         let dir = if cold {
             let dir = self.path.join("warmup");
             fs::create_dir_all(&dir)?;
@@ -638,6 +653,8 @@ impl Trial {
             motion_path(i)
         } else if self.nora.is_some() {
             dir.join(format!("Nora-{:02}.png",self.id))
+        } else if let Some(p) = super::dyn219::photo_path(&dir, self.cursor)? { // DYN219 (C03 R4dynB, diagnostic only)
+            p
         } else {
             dir.join(format!("{:02}.png",self.id))
         };
@@ -654,6 +671,7 @@ impl Trial {
         writer.write_image_data(&bytes)?;
         writer.finish()?;
         buffer219.flush()?;
+        super::dyn219::photo_written(self.cursor, &dest); // DYN219 (C03 R4dynB, diagnostic only)
         if let Some(i) = motion.filter(|i| nora::PHOTOS.contains(i)) {
             // The numbered PNG is final. Copy encoded bytes, never the texture again.
             fs::copy(&dest, motion_path(i))?;

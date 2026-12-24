@@ -511,6 +511,7 @@ impl Scene {
     pub fn build(d: &DeviceRef, q: &CommandQueueRef, gate: Gate) -> Result<Self, String> {
         let start = Instant::now();
         super::lab218::mark("scene_build_start", "");
+        super::dyn219::begin_build(); // DYN219 (C03 R4dynB, diagnostic only)
         super::lab218::digest_begin();
         let bake = Bake::Survey;
         let can_trace = super::lab218::log_rt(d, ray::support(d));
@@ -518,12 +519,14 @@ impl Scene {
         let mut city = world::map_settlements(true, bake, Some(127));
         let mut pages = vec![];
         world::kovik::districts(&mut city, |m| {
+            super::dyn219::page(&m); // DYN219 (C03 R4dynB, diagnostic only)
             super::lab218::digest_mesh(1, &m);
             if let Some(b) = builder.as_mut() {
                 b.add(&m, false)
             }
             pages.push(Geometry::district(d, m));
         });
+        super::dyn219::after_districts(); // DYN219 (C03 R4dynB, diagnostic only)
         let mut pages = pages.into_iter().collect::<Result<Vec<_>, _>>()?;
         if let Some(b) = builder.as_mut() {
             b.add(&city, false)
@@ -533,6 +536,7 @@ impl Scene {
             gp219_world[0] = super::gp219::crc(&city.lights);
             gp219_world[1] = super::gp219::crc(&city.street_trees);
         }
+        super::dyn219::city(&city); // DYN219 (C03 R4dynB, diagnostic only)
         let beacons = buffer(d, bytemuck::cast_slice(&city.lights));
         let avenues = buffer(d, bytemuck::cast_slice(&city.street_trees));
         super::lab218::digest_mesh(2, &city);
@@ -540,6 +544,7 @@ impl Scene {
         let block_count = blocks.len();
         pages.insert(0, Geometry::upload(d, city)?);
         let (terrain, heights) = world::terrain_for(bake);
+        super::dyn219::terrain(&terrain); // DYN219 (C03 R4dynB, diagnostic only)
         super::lab218::digest_mesh(3, &terrain);
         if let Some(b) = builder.as_mut() {
             b.add(&terrain, true);
@@ -602,6 +607,7 @@ impl Scene {
             gp219_world[3] = super::gp219::crc(&ridge);
             gp219_world[4] = super::gp219::crc(&blocks);
         }
+        super::dyn219::blocks(&blocks); // DYN219 (C03 R4dynB, diagnostic only)
         let inputs = Inputs::new(d, heights, &ridge, &blocks)?;
         drop(blocks);
         drop(ridge);
@@ -710,6 +716,7 @@ impl Scene {
             land.len / 3,
             start.elapsed()
         );
+        super::dyn219::built(rt.as_ref().map(|(_, t)| t.triangles() as u64)); // DYN219 (C03 R4dynB, diagnostic only)
         // 219 (C03): frozen scene resource fingerprint, read back by trials.
         super::lab218::freeze_resources([
             pages.len() as u64,
@@ -1224,6 +1231,7 @@ impl Scene {
             e.end_encoding();
         }
         let cell = ([(focus.x / 192.).round(), (focus.z / 192.).round()], time);
+        let dyn219_drawn = super::dyn219::on() && hardware.is_none() && direct && self.cell != Some(cell); // DYN219 (C03 R4dynB, diagnostic only)
         if hardware.is_none() && direct && self.cell != Some(cell) {
             let e = pass("District depth", None, Some(&self.district));
             e.set_depth_stencil_state(&self.shade);
@@ -1259,6 +1267,7 @@ impl Scene {
                 }
             }
             if self.leaves.as_ref() != Some(&key) {
+                super::dyn219::foliage_drawn(); // DYN219 (C03 R4dynB, diagnostic only)
                 let e = pass("Foliage sunlight", None, Some(&self.foliage));
                 e.set_depth_stencil_state(&self.shade);
                 send(e, &u);
@@ -1301,6 +1310,10 @@ impl Scene {
             && sea.peek().is_some()
             && self.proof218.as_ref().is_some_and(|r|r.hidden(v.vp, eye, absolute, cutoff));
         self.planar_encoded = u.atmosphere[3] > 0. && sea.peek().is_some() && !self.experiment218.hidden_sea;
+        if super::dyn219::on() { // DYN219 (C03 R4dynB, diagnostic only)
+            super::dyn219::frame_state(bytemuck::cast_slice(std::slice::from_ref(&u)), self.planar_encoded,
+                hardware.is_some(), direct, self.cell == Some(cell), dyn219_drawn, self.leaves.is_some(), !map && direct);
+        }
         if self.planar_encoded {
             let rev = u.mirror();
             let sides = planes(Mat4::from_cols_array(&rev.vp));
@@ -1773,6 +1786,10 @@ impl Scene {
                 let mixed = false;
                 gp.confirm(cmd, self.gp219_snapshot(&u, v, mixed), &self.poses, n, &u, direct);
             }
+        }
+        if super::dyn219::on() { // DYN219 (C03 R4dynB, diagnostic only) the exact tests of the three draw branches below
+            super::dyn219::lights(traffic.as_ref().filter(|_| night).map(|(_, n)| *n as u64),
+                self.avenues.as_ref().map(|a| a.length() / 44), self.beacons.as_ref().map(|b| b.length() / 16));
         }
         if let Some((batch, n)) = traffic.filter(|_| night) {
             e.set_render_pipeline_state(&pipes.headlights);
