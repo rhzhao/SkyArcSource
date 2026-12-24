@@ -1,0 +1,169 @@
+//! The same route samples, vehicle order and offsets as the Web authoring scene.
+//! Positions are a pure function of the replay clock, including pause and seek.
+use glam::{Quat, Vec3};
+use std::sync::OnceLock;
+const DATA: &[u8] = include_bytes!("../assets/traffic.bin");
+pub struct Car {
+    route: usize,
+    offset: f32,
+    speed: f32,
+    lane: f32,
+    pub tint: [f32; 3],
+}
+pub struct Model {
+    pub batch: u32,
+    pub total: u32,
+    pub cars: Vec<Car>,
+    pub vertices: &'static [u8],
+    pub triangles: &'static [u8],
+}
+pub struct Fleet {
+    pub(crate) roads: Vec<Vec<Vec3>>,
+    pub models: Vec<Model>,
+    pub count: usize,
+}
+struct Cursor(&'static [u8]);
+impl Cursor {
+    fn take(&mut self, n: usize) -> &'static [u8] {
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        head
+    }
+    fn word(&mut self) -> u32 {
+        u32::from_le_bytes(self.take(4).try_into().unwrap())
+    }
+    fn real(&mut self) -> f32 {
+        f32::from_bits(self.word())
+    }
+    fn vec(&mut self) -> [f32; 3] {
+        [self.real(), self.real(), self.real()]
+    }
+}
+pub fn fleet() -> &'static Fleet {
+    static F: OnceLock<Fleet> = OnceLock::new();
+    F.get_or_init(|| {
+        let mut src = Cursor(DATA);
+        assert_eq!(src.word(), 0x31524143);
+        let (nr, nm, count) = (src.word(), src.word(), src.word() as usize);
+        let mut roads: Vec<Vec<Vec3>> = (0..nr)
+            .map(|_| (0..src.word()).map(|_| Vec3::from(src.vec())).collect())
+            .collect();
+        // Keep the two approach streets up to the next surviving junction.
+        // Divert vehicles from the three closed links onto the perimeter.
+        roads[17].truncate(80);
+        roads[26].drain(..45);
+        for id in [113, 114, 134] {
+            roads[id].clear();
+        }
+        let models: Vec<_> = (0..nm)
+            .map(|_| {
+                let (batch, total, moving) = (src.word(), src.word(), src.word());
+                let (v, i) = (src.word() as usize, src.word() as usize);
+                let vertices = src.take(v * 40);
+                let triangles = src.take(i * 4);
+                let cars = (0..moving)
+                    .map(|_| Car {
+                        route: match src.word() {
+                            113 => 10,
+                            114 => 8,
+                            134 => 12,
+                            id => id as usize,
+                        },
+                        offset: src.real(),
+                        speed: src.real(),
+                        lane: src.real(),
+                        tint: src.vec(),
+                    })
+                    .collect();
+                Model {
+                    batch,
+                    total,
+                    cars,
+                    vertices,
+                    triangles,
+                }
+            })
+            .collect();
+        assert!(src.0.is_empty());
+        assert_eq!(count, models.iter().map(|m| m.cars.len()).sum::<usize>());
+        Fleet {
+            roads,
+            models,
+            count,
+        }
+    })
+}
+impl Fleet {
+    // Each open road is a two-lane loop with semicircular ends. Smooth the
+    // tangent across sample boundaries so the lane offset never snaps sideways.
+    pub fn pose(&self, car: &Car, time: f32) -> (Vec3, Quat) {
+        use std::f32::consts::PI;
+        let path = &self.roads[car.route];
+        let end = path.len() - 1;
+        let length = end as f32;
+        let half = length + PI * 0.5;
+        let d = (car.offset + time * car.speed).rem_euclid(half * 2.);
+        let (leg, sign) = if d < half { (d, 1.) } else { (d - half, -1.) };
+        let t = if sign > 0. {
+            leg.min(length)
+        } else {
+            (length - leg).max(0.)
+        };
+        let j = (t as usize).min(end - 1);
+        let f = t - j as f32;
+        let dir =
+            |k: usize| (path[(k + 1).min(end)] - path[k.saturating_sub(1)]).normalize_or_zero();
+        let tangent = dir(j).lerp(dir(j + 1), f) * sign;
+        let forward = Vec3::new(tangent.x, 0., tangent.z).normalize_or_zero();
+        let turn = (leg - length).max(0.) * 2.;
+        let (sin, cos) = turn.sin_cos();
+        let offset = car.lane * (sin * forward + cos * forward.cross(Vec3::Y));
+        let pivot = path[j].lerp(path[j + 1], f) + offset;
+        let yaw = forward.x.atan2(forward.z) + turn;
+        let pitch = -tangent.y.atan2(tangent.x.hypot(tangent.z)) * cos;
+        (
+            pivot,
+            Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch),
+        )
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn vehicles_follow_the_clock_and_close_their_loops() {
+        let f = fleet();
+        assert_eq!(f.models.len(), 12);
+        assert!([113, 114, 134].into_iter().all(|i| f.roads[i].is_empty()));
+        assert!(f.roads[17].iter().all(|v| v.x < 2280.));
+        assert!(f.roads[26].iter().all(|v| v.z < -3430.));
+        assert_eq!(f.count, 1123);
+        assert_eq!(
+            f.models.iter().map(|m| m.total as usize).sum::<usize>() - f.count,
+            659
+        );
+        for m in &f.models {
+            for c in &m.cars {
+                let path = &f.roads[c.route];
+                assert!(path.len() > 1 && c.speed > 0.);
+                let period = (2. * (path.len() - 1) as f32 + std::f32::consts::PI) / c.speed;
+                let (p, q) = f.pose(c, 0.);
+                assert_eq!((p, q), f.pose(c, 0.));
+                assert!(p.distance(f.pose(c, period).0) < 0.02);
+                assert!(p.distance(f.pose(c, 1.).0) > 0.35);
+                for t in [
+                    0.,
+                    7.916667,
+                    12.,
+                    24.,
+                    30.,
+                    (path.len() as f32 - 1. - c.offset) / c.speed,
+                ] {
+                    let (a, b) = f.pose(c, t);
+                    assert!(a.is_finite() && b.is_normalized());
+                    assert!(a.distance(f.pose(c, t + 1. / 120.).0) < 1.);
+                }
+            }
+        }
+    }
+}
