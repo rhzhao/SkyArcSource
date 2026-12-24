@@ -1,4 +1,6 @@
 mod quad;
+#[cfg(feature="dev")]
+mod sortie;
 use glam::{Mat4, Quat, Vec3};
 use sky_replay::Scenario;
 use sky_sim::{clock::StepClock, End, Event, Flight, Frame, PilotInput, Profile};
@@ -107,6 +109,8 @@ fn surface_animation_has_full_authority_and_bounded_mix() {
 pub struct Session {
     #[cfg(feature="dev")]
     pub battle: Option<sky_battle::Battle>,
+    #[cfg(feature="dev")]
+    sortie: Option<sortie::Sortie>,
     quad: Option<quad::Quad>,
     visual_stick: [[f32; 2]; 2],
     chase: [Quat; 2],
@@ -144,6 +148,7 @@ impl Session {
     }
     #[cfg(feature="dev")]
     pub fn exit_battle(&mut self) {
+        self.sortie=None;
         self.battle = None;
         self.flight.set_aerodynamics(sky_sim::Aerodynamics::default());
     }
@@ -199,6 +204,8 @@ impl Session {
         let mut s = Self {
             #[cfg(feature="dev")]
             battle: None,
+            #[cfg(feature="dev")]
+            sortie: None,
             quad,
             weather: 0,
             rays: true,
@@ -329,6 +336,8 @@ impl Session {
         }
     }
     pub fn tick(&mut self, input: PilotInput) {
+        #[cfg(feature="dev")]
+        if self.sortie.is_some() {self.sortie_tick();return;}
         self.step_frame(input, |_| {});
     }
     // Only the opt-in flight survey overrides the rendered trajectory. Run
@@ -374,7 +383,11 @@ impl Session {
             b.snap.player().status != sky_battle::Status::Flying);
         #[cfg(not(feature="dev"))]
         let wreck = false;
-        let mut f = if wreck {
+        #[cfg(feature="dev")]
+        let guided=self.sortie.is_some() && index>=sortie::HANDOFF;
+        #[cfg(not(feature="dev"))]
+        let guided=false;
+        let mut f = if wreck || guided {
             let mut frame = *self.cur();
             frame.tick += 1;
             frame
@@ -469,6 +482,13 @@ impl Session {
         }
     }
     pub fn seek(&mut self, tick: u32) {
+        #[cfg(feature="dev")]
+        if self.sortie.is_some(){
+            if tick<self.cur().tick{self.start_sortie()}
+            while self.cur().tick<tick && self.sortie_active() {self.tick(Default::default())}
+            self.blend=1.;
+            return
+        }
         if self.is_quad() { return; }
         if self.cur().tick > tick {
             self.reload(Self::for_jet(self.demo, false, self.profile(), self.is_arc49()))
@@ -510,6 +530,8 @@ impl Session {
         let [previous, current] = self.visual_stick;
         let stick = std::array::from_fn(|i| previous[i] + t * (current[i]-previous[i]));
         Sample {
+            #[cfg(feature="dev")]
+            director:self.sortie.as_ref().and_then(|s|s.camera(self,p)),
             quad: self.is_quad(),
             arc49: self.is_arc49(),
             chase: self.chase[0].slerp(self.chase[1], t).normalize(),
@@ -529,6 +551,8 @@ impl Session {
 
 #[derive(Clone, Copy)]
 pub struct Sample {
+    #[cfg(feature="dev")]
+    director:Option<(Vec3,Vec3,f32)>,
     pub arc49: bool,
     quad: bool,
     track: Quat,
@@ -583,10 +607,12 @@ impl Sample {
     }
 
     pub(crate) fn map(p:Vec3,time:f32)->Self{
-        Self{p,time,quad:false,arc49:false,track:Quat::IDENTITY,chase:Quat::IDENTITY,q:Quat::IDENTITY,v:Vec3::ZERO,tail:[0.;2],flap:[0.;2],act:[0.;4],power:[0.;4],wheel:[0.;4]}
+        Self{#[cfg(feature="dev")] director:None,p,time,quad:false,arc49:false,track:Quat::IDENTITY,chase:Quat::IDENTITY,q:Quat::IDENTITY,v:Vec3::ZERO,tail:[0.;2],flap:[0.;2],act:[0.;4],power:[0.;4],wheel:[0.;4]}
     }
     // A fixed lookout must not lose its forest as the aircraft flies away.
     pub(crate) fn streaming_focus(&self, camera: u8, eye: Vec3) -> (Vec3, Vec3) {
+        #[cfg(feature="dev")]
+        if let Some((pos,_,_))=self.director {return (pos,Vec3::ZERO)}
         if camera >= 8 {
             (self.p + eye, Vec3::ZERO)
         } else {
@@ -597,6 +623,12 @@ impl Sample {
         self.camera_at(view, orbit, 0., aspect)
     }
     pub fn camera_at(&self, view: u8, orbit: f32, elevation: f32, aspect: f32) -> (Vec3, Mat4) {
+        #[cfg(feature="dev")]
+        if let Some((pos,aim,fov))=self.director{
+            let eye=pos-self.p;
+            let view=Mat4::look_at_rh(eye,aim-self.p,Vec3::Y);
+            return (eye, Mat4::perspective_infinite_reverse_rh(fov.to_radians(),aspect,0.55)*view)
+        }
         if self.quad { return self.quad_camera(view,orbit,elevation,aspect); }
         // Survey the exact streamed scene with the same depth, shaders and weather.
         let station = match view {
