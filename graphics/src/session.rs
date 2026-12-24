@@ -142,6 +142,18 @@ impl Session {
             p:point(f),q:attitude(f),v:velocity(f)
         }));
     }
+    #[cfg(feature="dev")]
+    pub fn exit_battle(&mut self) {
+        self.battle = None;
+        self.flight.set_aerodynamics(sky_sim::Aerodynamics::default());
+    }
+    fn watching_crash(&self) -> bool {
+        #[cfg(feature="dev")]
+        if self.battle.as_ref().is_some_and(|b| b.snap.player().status == sky_battle::Status::Gone) {
+            return self.live && self.cur().end != End::Outside;
+        }
+        false
+    }
     pub fn new(demo: usize, live: bool) -> Self {
         Self::with_profile(
             demo,
@@ -374,6 +386,9 @@ impl Session {
         if let Some(battle) = self.battle.as_mut() {
             use sky_battle::{Pose, Status};
             let pose = Pose {p: point(&f), q: attitude(&f), v: velocity(&f)};
+            if !wreck && matches!(f.end, End::HardLanding | End::Ground | End::Water) {
+                battle.player_crash(pose, f.end == End::Water);
+            }
             battle.step(pose, Vec3::from(self.flight.wind()), sky_battle::DT);
             let me = battle.snap.player();
             if me.status != Status::Flying {
@@ -387,10 +402,15 @@ impl Session {
                 f.extra[0] = 0.;
                 f.extra[6] = v.length() as f64;
                 f.extra[7] = (p.y - sky_world::query(p.x,p.z)) as f64;
-                f.extra[8] = q.to_euler(glam::EulerRot::YXZ).2 as f64;
+                // Do not keep the load or vapour inputs from the last piloted frame.
+                f.state[16] = v.length() / (1.4 * 287.05 * (288.15 - 0.0065 * p.y.clamp(0., 11000.))).sqrt();
+                f.state[17] = 0.;
+                f.side_g = 0.;
+                f.extra[8] = -(q.to_euler(glam::EulerRot::YXZ).2 as f64);
                 f.extra[9] = front.y.clamp(-1.,1.).asin() as f64;
                 f.extra[10] = front.x.atan2(-front.z) as f64;
                 f.end = if me.status == Status::Falling { End::Flying }
+                    else if f.end != End::Flying { f.end }
                     else if p.x.abs().max(p.z.abs()) > sky_world::HALF_EXTENT as f32 { End::Outside }
                     else if sky_world::relief::surface(p.x as f64,p.z as f64) <
                         sky_world::water(p.x as f64,p.z as f64) { End::Water } else { End::Ground };
@@ -429,7 +449,7 @@ impl Session {
         let delta = self.clock.advance(elapsed);
         self.blend = delta.blend;
         for _ in 0..delta.steps {
-            if self.finished() {
+            if self.finished() && !self.watching_crash() {
                 if self.live || self.stop_at_end {
                     self.paused = true;
                     self.blend = 1.;
@@ -443,7 +463,7 @@ impl Session {
                 self.tick(input)
             }
         }
-        if self.stop_at_end && self.finished() {
+        if self.stop_at_end && self.finished() && !self.watching_crash() {
             self.blend = 1.;
             self.paused = true;
         }
@@ -955,6 +975,51 @@ mod tests {
             assert_eq!(s.cur().tick, 1);
             assert_eq!(s.cur().channels(), reference.frames[0].channels());
         }
+    }
+    #[cfg(feature="dev")]
+    #[test]
+    fn battle_crash_does_not_stop_the_other_aircraft() {
+        use sky_battle::{Status,EventKind,PLAYER};
+        let mut s = Session::new(6, true);
+        s.start_battle();
+        s.battle.as_mut().unwrap().ai_enabled = false;
+        // Replay a flight integrator's water contact at the session boundary.
+        s.step_frame(Default::default(), |f| {
+            f.end = End::Water;
+            f.state[1] = 0.;
+        });
+        let before = s.battle.as_ref().unwrap().snap.plane(2).unwrap().pose.p;
+        for _ in 0..180 {
+            s.update(Duration::from_nanos(16_666_667), Default::default());
+        }
+        let snap = &s.battle.as_ref().unwrap().snap;
+        assert!(s.crashed() && s.finished() && !s.paused);
+        assert!(snap.time >= 3. && snap.plane(2).unwrap().pose.p.distance(before)>100.);
+        assert_eq!(snap.player().status,Status::Gone);
+        for kind in [EventKind::Impact,EventKind::Explosion] {
+            assert_eq!(snap.events.iter().filter(|e|e.target==PLAYER && e.kind==kind).count(),1);
+        }
+        assert!(snap.fires.is_empty());
+    }
+    #[cfg(feature="dev")]
+    #[test]
+    fn battle_landing_and_departure() {
+        let mut s=Session::with_profile(2,true,Profile::Arcade);
+        s.start_battle();
+        s.battle.as_mut().unwrap().ai_enabled=false;
+        land(&mut s);
+        for _ in 0..180 { s.tick(Default::default()); }
+        assert!(s.parked() && !s.finished());
+        s.throttle_target=Some(1.2);
+        for _ in 0..120*40 {
+            let f=s.cur();
+            let pull=f.extra[6]>85. && f.extra[9]<0.14;
+            s.tick(PilotInput{keys:[i8::from(pull),0,0],..Default::default()});
+            assert!(!s.finished());
+            if s.cur().extra[7]>30. { break; }
+        }
+        assert!(!s.parked() && s.cur().extra[7]>30.);
+        assert_eq!(s.battle.as_ref().unwrap().snap.player().status,sky_battle::Status::Flying);
     }
     fn land(s: &mut Session) {
         for i in 0..120 * 60 {

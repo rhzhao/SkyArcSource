@@ -180,6 +180,17 @@ impl Battle {
         }
         if self.tick % 12 == 0 || changed {
             self.sense()
+        } else {
+            // Between sweeps, coast only the last measured contacts.
+            for (pilot, me) in self.pilots.iter_mut().zip(&self.snap.planes) {
+                for t in &mut pilot.scope.tracks {
+                    t.p += t.v * dt;
+                    t.range = t.p.distance(me.pose.p);
+                }
+                if me.id == PLAYER {
+                    self.scope = pilot.scope.clone();
+                }
+            }
         }
         let orders = self.orders(dt);
         air::advance(&mut self.snap.planes, &orders, now, dt);
@@ -356,38 +367,78 @@ impl Battle {
             if outside {
                 continue;
             }
-            let event = Event {
-                kind: EventKind::Impact,
-                p: pose.p,
-                v: pose.v,
-                source: w.owner,
-                target: w.owner,
-                building,
-                weapon: Kind::Ground,
-                time: self.snap.time,
-                part: w.part,
-                energy: if main { 1. } else { 0.28 },
-            };
-            if building != 0 {
-                self.snap.events.push(Event {
-                    kind: EventKind::BuildingHit,
-                    ..event
-                });
-            }
-            self.snap.events.push(event);
-            self.snap.events.push(Event {
-                kind: EventKind::Explosion,
-                ..event
-            });
-            let (x, z) = (pose.p.x as f64, pose.p.z as f64);
-            if building != 0 || sky_world::relief::surface(x, z) >= sky_world::water(x, z) - 0.01 {
-                self.fire(
-                    event,
-                    if main { 90. } else { 25. },
-                    if main { 9. } else { 3. },
-                );
-            }
+            self.impact(w.owner, w.part, pose, building, false);
         }
         self.wrecks = active;
+    }
+    /// Flight can register a hard landing before the weapons simulation
+    /// has seen any hits. Never allow both integrators to own the same wreck.
+    pub fn player_crash(&mut self, pose: Pose, water: bool) {
+        let Some(me) = self
+            .snap
+            .planes
+            .iter_mut()
+            .find(|p| p.id == PLAYER && p.status == Status::Flying)
+        else {
+            return;
+        };
+        me.pose = Pose {
+            v: Vec3::ZERO,
+            ..pose
+        };
+        me.hp = 0.;
+        me.status = Status::Gone;
+        me.radar = false;
+        me.locked = None;
+        self.input = Command::default();
+        self.snap.events.push(Event {
+            kind: EventKind::Destroyed,
+            p: pose.p,
+            v: pose.v,
+            source: PLAYER,
+            target: PLAYER,
+            weapon: Kind::Ground,
+            time: self.snap.time,
+            energy: 1.,
+            ..Default::default()
+        });
+        self.impact(PLAYER, Part::Body, pose, 0, water);
+        self.sense();
+    }
+    fn impact(&mut self, owner: Id, part: Part, pose: Pose, building: BuildingId, water: bool) {
+        let main = part == Part::Body;
+        let event = Event {
+            kind: EventKind::Impact,
+            p: pose.p,
+            v: pose.v,
+            source: owner,
+            target: owner,
+            building,
+            weapon: Kind::Ground,
+            time: self.snap.time,
+            part,
+            energy: if main { 1. } else { 0.28 },
+        };
+        if building != 0 {
+            self.snap.events.push(Event {
+                kind: EventKind::BuildingHit,
+                ..event
+            });
+        }
+        self.snap.events.push(event);
+        self.snap.events.push(Event {
+            kind: EventKind::Explosion,
+            ..event
+        });
+        let (x, z) = (pose.p.x as f64, pose.p.z as f64);
+        if !water
+            && (building != 0 || sky_world::relief::surface(x, z) >= sky_world::water(x, z) - 0.01)
+        {
+            self.fire(
+                event,
+                if main { 90. } else { 25. },
+                if main { 9. } else { 3. },
+            );
+        }
     }
 }

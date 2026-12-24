@@ -271,7 +271,7 @@ impl Game {
                             false,
                         ));
                     }
-                    self.s.battle = None;
+                    self.s.exit_battle();
                     // Nothing held for the fight may carry on afterwards.
                     self.keys.remove(&Enter);
                 }
