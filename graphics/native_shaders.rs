@@ -339,25 +339,15 @@ pub(super) fn generate() {
     println!("cargo:rerun-if-changed=src/apple/intersection.metal");
     let dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     for (name, rt) in [("apple", false), ("hardware", true)] {
-        let original = compile(&scene(rt), rt);
-        fs::write(dir.join(format!("{name}.metal")), &original).unwrap();
-        if rt {
-            // Same Naga body and RT calls. Only whole-component reads are fixed.
-            // Keep the original library (including its vertex functions) intact.
-            let mut city = original.replacen("using metal::uint;", r#"using metal::uint;
-constant float skySunGain [[function_constant(0)]];
-constant float skyLookBits [[function_constant(1)]];
-constant float skyReflected [[function_constant(2)]];"#,1);
-            for (uniform, value) in [
-                ("sun.w", "skySunGain"), ("canopy_origin.w", "skyLookBits"),
-                ("origin.w", "skyReflected"), ("optics.x", "1.0f"), ("optics.y", "1.0f"),
-            ] {
-                let from = format!(" = g.{uniform};");
-                assert!(city.contains(&from),"missing {from}");
-                city = city.replace(&from,&format!(" = {value};"));
-            }
-            fs::write(dir.join("city.metal"), city).unwrap();
-        }
+        fs::write(dir.join(format!("{name}.metal")), compile(&scene(rt), rt)).unwrap();
     }
+    let mut lab = scene(true);
+    let tree = section(&lab, "@fragment fn tree_fs(", "let rgb=leaf.rgb/leaf.a;").to_owned();
+    lab.push_str("\n@fragment fn flat_fs(s:Surface)->@location(0) vec4f {return vec4f(s.paint.xyz,1.); }\n");
+    for name in ["mask_fs","treeflat_fs"] {
+        lab.push_str(&tree.replace("tree_fs(", &format!("{name}(")));
+        lab.push_str("return leaf;}\n");
+    }
+    fs::write(dir.join("probe.metal"), compile(&lab,true)).unwrap();
     fs::write(dir.join("post.metal"), compile(&shader("post"), false)).unwrap();
 }

@@ -77,7 +77,6 @@ pub(super) struct Geometry {
     pub scenery: Vec<Tile>,
     pub above_water: MirrorFlags,
     pub facade: bool,
-    pub frustum: Option<super::frustum::Frustum>,
 }
 impl Geometry {
     pub fn upload(d: &DeviceRef, m: Mesh) -> Result<Self, String> {
@@ -88,7 +87,6 @@ impl Geometry {
         Self::page(d, m, compact)
     }
     fn page(d: &DeviceRef, m: Mesh, facade: bool) -> Result<Self, String> {
-        let frustum=facade.then(||super::frustum::Frustum::new(&m));
         let count = m.vertices.len();
         let above_water = MirrorFlags::new(&m, facade);
         let v = if facade {
@@ -116,7 +114,6 @@ impl Geometry {
             tiles: m.tiles,
             scenery: m.scenery,
             above_water,
-            frustum,
             facade,
         })
     }
@@ -209,7 +206,7 @@ pub(super) struct Stream {
 impl Stream {
     pub fn new(bake: world::lighting::Bake) -> Self {
         let (request, rx) = sync_channel(5);
-        let (tx, complete) = sync_channel(6);
+        let (tx, complete) = sync_channel(2);
         let worker = std::thread::Builder::new()
             .name("skyarc-terrain".into())
             .spawn(move || {
@@ -308,7 +305,7 @@ impl Stream {
         });
         let mut rejected = HashSet::new();
         // At most two uploads per frame. Settling waits for every queued job.
-        let takes = if settle {self.jobs.len()} else if std::env::args().any(|a|a=="--burst") {6} else {2};
+        let takes = if settle { self.jobs.len() } else { 2 };
         for _ in 0..takes {
             let tile = if settle {
                 self.complete.recv().map_err(|_| TryRecvError::Disconnected)

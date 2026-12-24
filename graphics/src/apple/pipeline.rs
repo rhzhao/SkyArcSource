@@ -76,12 +76,6 @@ fn descriptors(vs: &str) -> Option<&VertexDescriptorRef> {
     Some(desc)
 }
 fn make(d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool) -> Result<Pipe, String> {
-    make_pair(d,lib,vs,fs,alpha,lib,None)
-}
-pub(super) fn specialized(d:&DeviceRef,base:&LibraryRef,fragment:&LibraryRef,vs:&str,fs:&str,values:FunctionConstantValues)->Result<Pipe,String>{
-    make_pair(d,base,vs,fs,false,fragment,Some(values))
-}
-fn make_pair(d:&DeviceRef,lib:&LibraryRef,vs:&str,fs:&str,alpha:bool,fragment:&LibraryRef,values:Option<FunctionConstantValues>)->Result<Pipe,String>{
     let p = RenderPipelineDescriptor::new();
     p.set_label(&format!("{vs} + {fs}"));
     p.set_vertex_function(Some(&*lib.get_function(vs, None)?));
@@ -90,7 +84,7 @@ fn make_pair(d:&DeviceRef,lib:&LibraryRef,vs:&str,fs:&str,alpha:bool,fragment:&L
         p.set_depth_attachment_pixel_format(DEPTH);
     }
     if !fs.is_empty() {
-        p.set_fragment_function(Some(&*fragment.get_function(fs, values)?));
+        p.set_fragment_function(Some(&*lib.get_function(fs, None)?));
     }
     if !fs.is_empty() && !matches!(fs, "leaf_fs" | "solar_depth") {
         let a = p.color_attachments().object_at(0).unwrap();
@@ -99,6 +93,7 @@ fn make_pair(d:&DeviceRef,lib:&LibraryRef,vs:&str,fs:&str,alpha:bool,fragment:&L
         } else {
             COLOR
         });
+        if fs=="mask_fs" { a.set_write_mask(MTLColorWriteMask::empty()); }
         if alpha {
             use MTLBlendFactor::*;
             a.set_blending_enabled(true);
@@ -126,6 +121,14 @@ pub(super) fn compose(d: &DeviceRef) -> Result<Pipe, String> {
     make(d, &l, "compose_vs", "compose_fs", false)
 }
 pub(super) struct Programs {
+    pub mask: Pipe,
+    pub treeflat: Pipe,
+    pub cityflat: Pipe,
+    pub townflat: Pipe,
+    pub landflat: Pipe,
+    pub ridgeflat: Pipe,
+    pub seaflat: Pipe,
+
     pub air: Pipe,
     pub skin: Pipe,
     pub covered: Pipe,
@@ -180,11 +183,20 @@ impl Programs {
     fn compile(d: &DeviceRef, rt: bool, src: &str) -> Result<Self, String> {
         let opt = CompileOptions::new();
         let shader = d.new_library_with_source(src, &opt)?;
+        let probe=d.new_library_with_source(include_str!(concat!(env!("OUT_DIR"),"/probe.metal")),&opt)?;
+        let lab=|vs,fs|make(d,&probe,vs,fs,false);
         let post =
             d.new_library_with_source(include_str!(concat!(env!("OUT_DIR"), "/post.metal")), &opt)?;
         let pipe = |vs, fs| make(d, &shader, vs, fs, false);
         let alpha = |vs, fs| make(d, &shader, vs, fs, true);
         Ok(Self {
+            mask:lab("grove_vs","mask_fs")?,
+            treeflat:lab("grove_vs","treeflat_fs")?,
+            cityflat:lab("facade_vs","flat_fs")?,
+            townflat:lab("settlement_vs","flat_fs")?,
+            landflat:lab("land_vs","flat_fs")?,
+            ridgeflat:lab("ridge_vs","flat_fs")?,
+            seaflat:lab("sea_vs","flat_fs")?,
             air: pipe("air_vs", "air_fs")?,
             skin: pipe("air_vs", "skin_fs")?,
             covered: pipe("covered_vs", "covered_fs")?,
