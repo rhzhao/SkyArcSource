@@ -24,6 +24,8 @@ BUNDLE = "org.skyarc.flightlab"
 
 def expected(mode, period=None, shot=None):
     ids = range(1, 57)
+    if mode == 'shock':
+        ids = range(14, 57, 14)
     if mode == 'city':
         ids = [n for n in ids if (n - 1) % 14 in (5, 6)]
     return [f'{n:02d}' for n in ids
@@ -99,6 +101,8 @@ def record(device, output, run, opts):
     args = ['xcrun', 'devicectl', 'device', 'process', 'launch', '--device', device,
             '--terminate-existing', '--console', '--timeout', '1200', BUNDLE, '--',
             '--quality', '1', '--duo', opts.mode, '--run', run]
+    if opts.mist_test:
+        args += ['--mist-test', opts.mist_test]
     for name in ('period', 'shot'):
         if getattr(opts, name) is not None:
             args += ['--only-' + name, str(getattr(opts, name))]
@@ -136,7 +140,8 @@ def record(device, output, run, opts):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('mode', choices=['timing', 'city', 'photos', 'stages'])
+    ap.add_argument('--mist-test', choices=['direct', 'clear'])
+    ap.add_argument('mode', choices=['timing', 'city', 'photos', 'stages', 'shock'])
     ap.add_argument('--period', type=int, choices=range(4))
     ap.add_argument('--shot', type=int, choices=range(1, 57), metavar='1..56')
     how = ap.add_mutually_exclusive_group(required=True)
@@ -152,12 +157,12 @@ def main():
     installer = runpy.run_path(str(ROOT / 'install-duo.py'))
     device, _ = installer['duo']()
     build = int(installer['device_build'](device) or 0)
-    if build < (167 if opts.mode == 'stages' else 166):
+    if build < (170 if opts.mode == 'shock' or opts.mist_test else 167 if opts.mode == 'stages' else 166):
         ap.error('The installed app lacks this test mode')
     run = f'{opts.mode}-{build}-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S-') + secrets.token_hex(3)
     output = opts.output.resolve() / run
     output.mkdir(parents=True, exist_ok=False)
-    (output / 'run.json').write_text(json.dumps(dict(build=build, mode=opts.mode, ids=ids, run=run)))
+    (output / 'run.json').write_text(json.dumps(dict(build=build, mode=opts.mode, ids=ids, run=run, mist_test=opts.mist_test)))
     print('Saving', output, flush=True)
     record(device, output, run, opts)
     print('Validated rows', validate(output / 'data', opts.mode, ids))

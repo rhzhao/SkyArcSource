@@ -11,22 +11,41 @@ fn condensate(p:vec3f)->f32 {
  if pulse.x+pulse.y<=.005 && (x<=.72 || x>8.30 || chord< -.13 || chord>1.31) {
     return 0.;
  }
+ // The octave weights bound |vapor| by (.61+.32+.18)/2 = .555.
+ // Test the supports BEFORE the dependent noise reads and the angular lobes.
+ // Keep the box, lattice, jitter, accumulated positions and fragment depth.
+ let wing=sat(g.aero.x);
+ let top=select(-1.,1.,g.engine.w>=0.);
+ let base=(p.y-(.39-.59*u))*top;
+ let wingHere=wing>.006 && x>1.03 && x<8.21 && chord> -.35 && chord<.632+.57*wing
+             && base> -.59-.81*wing && base<.89+2.12*wing;
+ let yy=p.y+(z-1.)*clamp(g.aero.y,-.28,.28);
+ let slip=clamp(g.aero.z,-.14,.14);
+ let r=length(vec2f(p.x-z*slip,yy*1.18));
+ let plume=z-4.5-3.*pulse.z;
+ let shock=pulse.x+pulse.y>.005;
+ let wake=shock && pulse.y>0. && plume> -2.01 && plume<6.01 &&
+          abs(r-5.14-.38*plume-.83*pulse.z)<3.47;
+ // The angle term in front lies between .94*r and 1.32*r, and
+ // |lobe| <= .64. The remaining offsets depend only on the frame.
+ let advance=1.55*pulse.z-.68*pulse.x+.38*sin(t*9.+pulse.w);
+ let pad=.64*(.48+pulse.z)+.555*(1.58+2.48*pulse.z);
+ let dz=z+2.94-advance;
+ let cone=shock && pulse.x>0. && z<11.61 && r>.67 && r<10.40 &&
+          dz>.94*r-pad-.22 && dz<1.32*r+pad+3.53;
+ if !wingHere && !wake && !cone {return 0.;}
  let a=vec3f(p.xy,z-t*10.);
  let ripple=noise3(a*.53+pulse.w);
  let grit=noise3(a*1.39+ripple);
  let curl=noise3(a*3.81+grit);
  let vapor=(ripple-.5)*.61+(grit-.5)*.32+(curl-.5)*.18;
  var d=0.;
- if pulse.x+pulse.y>.005{
+ if wake || cone {
     // The lip sweeps aft, conforms to the broad lifting body, then peels
     // away in uneven lobes. Avoid a permanent solid cone at high Mach.
-    let yy=p.y+(z-1.)*clamp(g.aero.y,-.28,.28);
     let theta=atan2(yy,p.x+.00001);
-    let slip=clamp(g.aero.z,-.14,.14);
-    let r=length(vec2f(p.x-z*slip,yy*1.18));
     let sweep=abs(cos(theta));
     let lobe=.41*cos(theta*3.+pulse.w+t*3.)+.23*sin(theta*7.-t*3.2);
-    let advance=1.55*pulse.z-.68*pulse.x+.38*sin(t*9.+pulse.w);
     let front=-2.94+advance+r*(1.32-.38*sq(sweep))+lobe*(.48+pulse.z);
     let delta=z-front+vapor*(1.58+2.48*pulse.z);
     let rim=1.-smoothstep(5.6,8.36,r+vapor*2.5+lobe);
@@ -35,17 +54,14 @@ fn condensate(p:vec3f)->f32 {
     let cut=smoothstep(-.26,.085,vapor+.132-pulse.z*(.4+.19*sin(6.*theta+z)));
     let cap=1.-smoothstep(7.4,11.6,z);
     d+=pulse.x*hole*rim*inner*cut*cap*(.48+vapor*.93);
-    let plume=z-4.5-3.*pulse.z;
     let shell=abs(r-5.14-.38*plume-.83*pulse.z-1.6*vapor-lobe);
     d+=pulse.y*smoothstep(-2.,1.,plume)*(1.-smoothstep(1.,6.,plume))*(1.-smoothstep(.14,1.93,shell))*smoothstep(-.035,.29,vapor)*.35;
  }
- if g.aero.x>.006{
+ if wingHere{
 
     // Two shoulder arches open into short, swept fans. The lateral
     // displacement separates left and right without moving the solid wing.
-    let wing=sat(g.aero.x);
     let side=select(-1.,1.,p.x>0.);
-    let top=select(-1.,1.,g.engine.w>=0.);
     let phase=side*1.73+z*1.29-t*5.7;
     let skew=side*clamp(g.aero.z*1.4+g.controls.y*.17,-.26,.26);
     let q=chord+.035*sin(phase)+vapor*.17;
@@ -55,7 +71,6 @@ fn condensate(p:vec3f)->f32 {
     let dx=x-(2.12+1.55*rise+.38*q+skew);
     let arch=exp(-.43*dx*dx);
     let thickness=.14+(.33+.57*arch)*wing;
-    let base=(p.y-(.39-.59*u))*top;
     let lift=.146+.09*wing+rise*wing*(.29+.84*arch);
     let center=lift+vapor*(.21+.69*rise)+.092*sin(phase)*rise;
     let falloff=1.-smoothstep(.057,thickness,abs(base-center));

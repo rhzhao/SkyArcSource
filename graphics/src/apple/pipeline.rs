@@ -79,7 +79,7 @@ fn make(d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool) -> Res
     p.set_label(&format!("{vs} + {fs}"));
     p.set_vertex_function(Some(&*lib.get_function(vs, None)?));
     p.set_vertex_descriptor(descriptors(vs));
-    if !matches!(fs, "cloud_fs" | "fs" | "compose_fs") {
+    if !matches!(fs, "cloud_fs" | "shock_fs" | "fs" | "compose_fs") {
         p.set_depth_attachment_pixel_format(DEPTH);
     }
     if !fs.is_empty() {
@@ -87,7 +87,11 @@ fn make(d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool) -> Res
     }
     if !fs.is_empty() && !matches!(fs, "leaf_fs" | "solar_depth") {
         let a = p.color_attachments().object_at(0).unwrap();
-        a.set_pixel_format(if fs == "cloud_fs" { CLOUD } else { COLOR });
+        a.set_pixel_format(if matches!(fs, "cloud_fs" | "shock_fs") {
+            CLOUD
+        } else {
+            COLOR
+        });
         if alpha {
             use MTLBlendFactor::*;
             a.set_blending_enabled(true);
@@ -116,6 +120,7 @@ pub(super) fn compose(d: &DeviceRef) -> Result<Pipe, String> {
 }
 pub(super) struct Programs {
     pub air: Pipe,
+    pub skin: Pipe,
     pub canopy: Pipe,
     pub rotor: Pipe,
     pub deck: Pipe,
@@ -136,6 +141,7 @@ pub(super) struct Programs {
     pub mirror_land: Pipe,
     pub mirror_ridge: Pipe,
     pub cloud: Pipe,
+    pub shock: Pipe,
     pub sky: Pipe,
     pub beacon: Pipe,
     pub plume: Pipe,
@@ -162,6 +168,7 @@ impl Programs {
         let alpha = |vs, fs| make(d, &shader, vs, fs, true);
         Ok(Self {
             air: pipe("air_vs", "air_fs")?,
+            skin: pipe("air_vs", "skin_fs")?,
             canopy: alpha("air_vs", "canopy_fs")?,
             rotor: alpha("air_vs", "rotor_fs")?,
             deck: pipe("deck_vs", "deck_fs")?,
@@ -182,6 +189,7 @@ impl Programs {
             mirror_land: pipe("settlement_vs", "mirror_land_fs")?,
             mirror_ridge: pipe("ridge_vs", "mirror_ridge_fs")?,
             cloud: pipe("sky_vs", "cloud_fs")?,
+            shock: pipe("sky_vs", "shock_fs")?,
             sky: pipe("sky_vs", "sky_fs")?,
             beacon: alpha("obstruction_vs", "obstruction_fs")?,
             plume: alpha("plume_vs", "plume_fs")?,

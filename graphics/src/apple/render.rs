@@ -525,6 +525,7 @@ impl Renderer {
         if let Some(scene) = &mut self.scene {
             v.rays &= !self.disable_rt;
             let before = std::time::Instant::now();
+            scene.mist_test = trial.as_ref().map(|t| t.mist_test).unwrap_or_default();
             scene.encode(
                 &self.d,
                 cmd,

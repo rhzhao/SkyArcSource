@@ -451,3 +451,89 @@ fn moving_camera() {
         }
     });
 }
+
+/// Flight poses from the phone, at the exact same internal resolution. A
+/// readback frame is never included in the median of the timed samples.
+#[test]
+#[ignore = "serial Metal comparison with the Duo flight route"]
+fn duo_pulse() {
+    use super::route;
+    use std::io::Write;
+    let dir = std::path::PathBuf::from(std::env::var("SKYARC_DUO_REVIEW").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut out = std::fs::File::create(dir.join("profile.csv")).unwrap();
+    writeln!(out, "id,ms,wing,strength,shed,breakup,gpu_ms").unwrap();
+    objc::rc::autoreleasepool(|| {
+        let d = Device::system_default().unwrap();
+        let q = d.new_command_queue();
+        let mut scene = Scene::build(&d, &q, Default::default()).unwrap();
+        assert!(scene.supports_rt());
+        scene.mist_test = match std::env::var("SKYARC_MIST_TEST").as_deref() {
+            Ok("direct") => super::scene::MistTest::Direct,
+            Ok("clear") => super::scene::MistTest::Clear,
+            _ => super::scene::MistTest::Normal,
+        };
+        let t = Targets::new(&d, [1536, 1081]).unwrap();
+        let cases = std::env::var("SKYARC_DUO_VIEWS").unwrap_or_else(|_| "14,42".into());
+        for id in cases.split(',').map(|x| x.parse::<usize>().unwrap()) {
+            let leg = (id - 1) % 14;
+            let mut flight = Session::new(10, true);
+            let samples: Vec<f32> = if leg == 13 {
+                vec![
+                    7.55, 7.8, 7.85, 7.96, 8.07, 8.2, 8.33, 8.55, 8.73, 8.86, 9.1,
+                ]
+            } else {
+                vec![route::LEGS[leg].photo]
+            };
+            for local in samples {
+                route::fly(&mut flight, leg, local);
+                let (eye, vp) = route::at(leg, local).camera(1536. / 1081.);
+                let v = View {
+                    eye,
+                    vp,
+                    pose: flight.sample(),
+                    camera: 0,
+                    period: ((id - 1) / 14) as u8,
+                    quality: 1,
+                    preview: false,
+                    map: false,
+                    rays: true,
+                };
+                let ms = (local * 1000.).round() as u32;
+                let mut times = Vec::new();
+                for i in 0..=6 {
+                    objc::rc::autoreleasepool(|| {
+                        let cmd = q.new_command_buffer();
+                        scene.encode(&d, cmd, &t, &v, Some(&flight), true);
+                        let read =
+                            (i == 0).then(|| SampledFrame::take(&d, cmd, &t, &dir, id as u32, ms));
+                        cmd.commit();
+                        cmd.wait_until_completed();
+                        assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+                        if let Some(image) = read {
+                            image.save()
+                        } else {
+                            unsafe {
+                                let start: f64 = msg_send![cmd, GPUStartTime];
+                                let stop: f64 = msg_send![cmd, GPUEndTime];
+                                times.push((stop - start) * 1e3);
+                            }
+                        }
+                    });
+                }
+                let fog = flight.mist.back().unwrap();
+                times.sort_by(f64::total_cmp);
+                writeln!(
+                    out,
+                    "{id:02},{ms},{:.4},{:.4},{:.4},{:.4},{:.4}",
+                    fog.wing,
+                    fog.strength,
+                    fog.shed,
+                    fog.breakup,
+                    (times[2] + times[3]) * 0.5
+                )
+                .unwrap();
+            }
+        }
+    });
+}

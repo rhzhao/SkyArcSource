@@ -178,6 +178,27 @@ impl Pose {
         (eye, proj * glam::Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y))
     }
 }
+/// Shared by the physical device and the offline Metal reference.
+pub fn fly(s: &mut crate::session::Session, i: usize, t: f32) {
+    let time = t + start(i);
+    let ticks = 2 + ((time + 2.) * 120.).round() as u32;
+    s.scripted(ticks, |f| {
+        let clock = (f.tick - 2) as f32 / 120. - 2.;
+        let (k, local) = if i < 5 {
+            let k = (0..5).rev().find(|&k| start(k) <= clock).unwrap_or(0);
+            (k, clock - start(k))
+        } else {
+            (i, clock)
+        };
+        let p = at(k, local);
+        f.state[..3].copy_from_slice(&p.p.to_array());
+        f.state[3..6].copy_from_slice(&p.v.to_array());
+        f.state[9..13].copy_from_slice(&p.q.to_array());
+        f.state[16] = p.mach();
+        f.extra[6] = p.v.length() as f64;
+        f.extra[7] = p.agl() as f64;
+    });
+}
 #[test]
 fn route_clearance() {
     for (i, l) in LEGS.iter().enumerate() {

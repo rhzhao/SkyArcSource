@@ -44,6 +44,7 @@ impl LeafKey {
     }
 }
 pub(super) struct Scene {
+    pub(super) mist_test: MistTest,
     leaves: Option<LeafKey>,
     raster: Programs,
     rt: Option<(Programs, Trace)>,
@@ -76,12 +77,20 @@ pub(super) struct Scene {
     district: Texture,
     cell: Option<([f32; 2], TimeOfDay)>,
 }
+#[derive(Default, Clone, Copy, PartialEq)]
+pub(super) enum MistTest {
+    #[default]
+    Normal,
+    Direct,
+    Clear,
+}
 pub(super) struct Targets {
     image: Texture,
     depth: Texture,
     mirror: Texture,
     mirror_depth: Texture,
     cloud: Texture,
+    shock: Option<Texture>,
     pub color: Texture,
     pub size: [u32; 2],
 }
@@ -107,6 +116,7 @@ impl Targets {
             mirror: texture(d, mirror, COLOR, false)?,
             mirror_depth: texture(d, mirror, DEPTH, false)?,
             cloud: texture(d, weather, CLOUD, false)?,
+            shock: texture(d, size.map(|n| n.div_ceil(2)), CLOUD, false),
             color: texture(d, size, COLOR, false)?,
             size,
         })
@@ -209,6 +219,14 @@ fn depth(d: &DeviceRef, write: bool, reverse: bool) -> DepthStencilState {
     d.new_depth_stencil_state(&z)
 }
 
+fn skin(d: &DeviceRef, m: world::Mesh) -> Result<Geometry, String> {
+    // All interpolated material IDs must stay below the daytime
+    // navigation-light cutout. The cockpit uses air_fs separately.
+    if m.vertices.iter().any(|v| !(v.paint[3] < 9.75)) {
+        return Err("Unexpected cutout material in opaque fuselage".into());
+    }
+    Geometry::upload(d, m)
+}
 impl Scene {
     pub fn build(d: &DeviceRef, q: &CommandQueueRef, gate: Gate) -> Result<Self, String> {
         let start = Instant::now();
@@ -323,6 +341,7 @@ impl Scene {
             start.elapsed()
         );
         Ok(Self {
+            mist_test: MistTest::Normal,
             raster,
             rt,
             inputs,
@@ -333,8 +352,8 @@ impl Scene {
             settle_at: None,
             avenues,
             beacons,
-            jet: Geometry::upload(d, world::aircraft())?,
-            mid: Geometry::upload(
+            jet: skin(d, world::aircraft())?,
+            mid: skin(
                 d,
                 world::decode(include_bytes!("../../assets/arc09-lod1.mesh")),
             )?,
@@ -395,6 +414,7 @@ impl Scene {
             (6, &targets.cloud),
             (7, &self.district),
             (9, &self.foliage),
+            (10, targets.shock.as_ref().unwrap_or(&targets.cloud)),
         ] {
             e.set_fragment_texture(slot, Some(t));
         }
@@ -502,6 +522,10 @@ impl Scene {
         };
         let mut u = frame::make(v.vp, eye, &s, session, t.size, time, quality, v.camera);
         u.page = [7.3, 0., 0., 1.];
+        if self.mist_test == MistTest::Clear {
+            u.aero[0] = 0.;
+            u.pulse = [0.; 4];
+        }
         u.canopy_origin[0] = self.block_count as f32;
         let clip = planes(v.vp);
         let cutoff = if u.atmosphere[0] > 0. {
@@ -525,6 +549,21 @@ impl Scene {
         } else {
             proxy.cut
         };
+        // Separate the rapidly changing shock volume from the opaque
+        // pass. Use the direct path for wings and allocation failure.
+        // The w flag is set only after foliage bookkeeping (xyz is its origin).
+        let shock = t.shock.as_ref().filter(|_| {
+            self.mist_test == MistTest::Normal
+                && u.pulse[0] + u.pulse[1] > 0.005
+                && u.pulse[0].max(u.pulse[1]).max(u.aero[0]) > 0.007
+        });
+        if let Some(layer) = shock {
+            let e = pass(cmd, "Condensation", Some(layer), None);
+            send(e, &u);
+            self.inputs.bind(e);
+            triangle(e, &pipes.shock, 3);
+            e.end_encoding();
+        }
         let e = pass(cmd, "Cloud volume", Some(&t.cloud), None);
         send(e, &u);
         self.inputs.bind(e);
@@ -681,10 +720,12 @@ impl Scene {
             if quad {
                 proxy.draw(e, 0..end)
             } else {
+                e.set_render_pipeline_state(&pipes.skin);
                 body.draw(e, 0..body.glass_start);
                 if s.act[3] > 0.01 {
                     body.draw(e, body.cut..body.len)
                 }
+                e.set_render_pipeline_state(&pipes.air);
                 self.outfit.draw(e, 0..self.outfit.len);
             }
         }
@@ -794,6 +835,10 @@ impl Scene {
                     width: w.into(),
                     height: h.into(),
                 });
+                if shock.is_some() {
+                    u.leaf_center[3] = 1.;
+                    send(e, &u);
+                }
                 triangle(e, &pipes.mist, 3);
                 e.set_scissor_rect(MTLScissorRect {
                     x: 0,

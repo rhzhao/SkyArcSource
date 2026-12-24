@@ -97,6 +97,29 @@ fn scene(rt: bool) -> String {
         source.push_str(&shader(name));
     }
     source.push_str(&shader("facade"));
+    source.push_str(include_str!("src/apple/condensation.wgsl"));
+    let mist_entry = "@fragment fn mist_fs(input:Quad)->MistPixel{";
+    assert!(source.contains(mist_entry));
+    source = source.replace(
+        mist_entry,
+        &format!("{mist_entry} if g.leaf_center.w>.5 {{return shock_pixel(input);}}"),
+    );
+    // Only in the cockpit or when drawing exterior accessories can a
+    // fragment discard. Leave those on air_fs. For opaque skins this lets
+    // the tiler reject hidden surfaces before evaluating the 3D mist.
+    let skin = section(
+        &source,
+        "@fragment fn air_fs(",
+        "// Draw the outside canopy",
+    );
+    let trim = section(
+        skin,
+        "if !at_night() && (abs(s.paint.w-10.)",
+        "return tonemap(color);",
+    );
+    let solid = skin.replace(trim, "").replace("fn air_fs(", "fn skin_fs(");
+    assert!(!solid.contains("discard"));
+    source.push_str(&solid);
     // All three fixed sun positions are available to water vertices.
     let water = section(&source, "fn water_shadow(", "// Short crests").to_owned();
     source = source.replace(
@@ -209,6 +232,7 @@ fn compile(source: &str, rt: bool) -> String {
                         "district_depth",
                         "reflected",
                         "leafDepth",
+                        "shock_layer",
                     ]
                     .iter()
                     .position(|&s| s == name)
@@ -296,6 +320,7 @@ fn compile(source: &str, rt: bool) -> String {
 }
 pub(super) fn generate() {
     println!("cargo:rerun-if-changed=src/apple/lighting.wgsl");
+    println!("cargo:rerun-if-changed=src/apple/condensation.wgsl");
     println!("cargo:rerun-if-changed=src/apple/intersection.metal");
     let dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     for (name, rt) in [("apple", false), ("hardware", true)] {

@@ -29,6 +29,7 @@ struct Row {
 pub(super) struct Trial {
     pub photos: bool,
     pub diagnostic: bool,
+    pub mist_test: super::scene::MistTest,
     initialized: bool,
     repeat: usize,
     path: PathBuf,
@@ -59,7 +60,10 @@ impl Trial {
                 .map(|p| p[1].as_str())
         };
         let mode = arg("--duo")?;
-        if !matches!(mode, "photos" | "timing" | "stages" | "city" | "check") {
+        if !matches!(
+            mode,
+            "photos" | "timing" | "stages" | "city" | "check" | "shock"
+        ) {
             return None;
         }
         let photos = mode == "photos";
@@ -67,6 +71,7 @@ impl Trial {
             .filter(|i| match mode {
                 "city" => matches!(i % LEGS.len(), 5 | 6),
                 "check" => *i == 0,
+                "shock" => (i + 1) % LEGS.len() == 0,
                 _ => true,
             })
             .collect();
@@ -103,6 +108,11 @@ impl Trial {
         Some(Self {
             photos,
             diagnostic: mode == "stages",
+            mist_test: match arg("--mist-test") {
+                Some("clear") => super::scene::MistTest::Clear,
+                Some("direct") => super::scene::MistTest::Direct,
+                _ => super::scene::MistTest::Normal,
+            },
             repeat: 0,
             initialized: false,
             order,
@@ -169,27 +179,7 @@ impl Trial {
                     l.name, self.period, self.thermal.0
                 );
             }
-            let time = t + route::start(i);
-            let ticks = 2 + ((time + 2.) * 120.).round() as u32;
-            s.scripted(ticks, |f| {
-                let clock = (f.tick - 2) as f32 / 120. - 2.;
-                let (k, local) = if i < 5 {
-                    let k = (0..5)
-                        .rev()
-                        .find(|&k| route::start(k) <= clock)
-                        .unwrap_or(0);
-                    (k, clock - route::start(k))
-                } else {
-                    (i, clock)
-                };
-                let p = route::at(k, local);
-                f.state[..3].copy_from_slice(&p.p.to_array());
-                f.state[3..6].copy_from_slice(&p.v.to_array());
-                f.state[9..13].copy_from_slice(&p.q.to_array());
-                f.state[16] = p.mach();
-                f.extra[6] = p.v.length() as f64;
-                f.extra[7] = p.agl() as f64;
-            });
+            route::fly(s, i, t);
             self.pose = route::at(i, t);
             self.local = t;
             if self
