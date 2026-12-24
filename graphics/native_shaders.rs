@@ -554,8 +554,8 @@ pub(super) fn generate() {
                 let mut day = period_library(compile(&source240(&source, split, bound), true), false);
                 let mut label = format!("// pick240 {}\n", tag.to_uppercase());
                 if tag == "d" {
-                    day = helper243(&day, "H");
-                    label = "// pick240 D helper243=H\n".into();
+                    day = helper243(&day, "N");
+                    label = "// pick240 D helper243=N\n".into();
                 }
                 fs::write(dir.join(format!("daylight_{tag}.metal")), format!("{label}{day}")).unwrap();
                 let clear = clear_dusk240(&day);
