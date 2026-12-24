@@ -339,19 +339,20 @@ pub(super) fn generate() {
     println!("cargo:rerun-if-changed=src/apple/intersection.metal");
     let dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     for (name, rt) in [("apple", false), ("hardware", true)] {
-        fs::write(dir.join(format!("{name}.metal")), compile(&scene(rt), rt)).unwrap();
+        let source = scene(rt);
+        fs::write(dir.join(format!("{name}.metal")), compile(&source, rt)).unwrap();
+        if rt {
+            // Build from the same hardware source. The runtime guard mirrors this
+            // exact predicate, so a change to the WGSL must be reviewed here.
+            let predicate = "fn at_night()->bool {return g.sun.w==0.;}";
+            assert_eq!(
+                source.matches(predicate).count(),
+                1,
+                "night predicate changed"
+            );
+            let night = source.replace(predicate, "fn at_night()->bool {return true;}");
+            fs::write(dir.join("night.metal"), compile(&night, true)).unwrap();
+        }
     }
-    let mut w=scene(true);
-    let is_night="fn at_night()->bool {return g.sun.w==0.;}";
-    assert_eq!(w.matches(is_night).count(),1);
-    let night=w.replace(is_night,"fn at_night()->bool {return true;}");
-    fs::write(dir.join("night.metal"), compile(&night,true)).unwrap();
-    let marker="if at_night(){return tonemap(fog(night_scene(s,p,n,footprint),s.p));}";
-    assert_eq!(w.matches(marker).count(),1);
-    let first=w.find(marker).unwrap();
-    let end=first+w[first..].find("\n}").unwrap();
-    assert!(w[first..end].contains("let runway_q="));
-    w.replace_range(first..end,"return tonemap(fog(night_scene(s,p,n,footprint),s.p));");
-    fs::write(dir.join("local.metal"), compile(&w,true)).unwrap();
     fs::write(dir.join("post.metal"), compile(&shader("post"), false)).unwrap();
 }

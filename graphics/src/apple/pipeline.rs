@@ -171,7 +171,16 @@ impl Programs {
         Self::compile(d, true, src)
     }
 
-    pub(super) fn compile(d: &DeviceRef, rt: bool, src: &str) -> Result<Self, String> {
+    // Only the mixed town draw in the main pass passed the mobile image
+    // and presentation checks. Do not specialize the facade or mirror here.
+    #[cfg(any(target_os = "ios", test))]
+    pub(super) fn night_town(d: &DeviceRef) -> Result<Pipe, String> {
+        let source = include_str!(concat!(env!("OUT_DIR"), "/night.metal"));
+        let shader = d.new_library_with_source(source, &CompileOptions::new())?;
+        make(d, &shader, "settlement_vs", "land_fs", false)
+    }
+
+    fn compile(d: &DeviceRef, rt: bool, src: &str) -> Result<Self, String> {
         let opt = CompileOptions::new();
         let shader = d.new_library_with_source(src, &opt)?;
         let post =
@@ -224,6 +233,7 @@ fn apple_pipelines() {
         Programs::new(&d, false).unwrap();
         if super::ray::supported(&d) {
             Programs::new(&d, true).unwrap();
+            Programs::night_town(&d).unwrap();
         }
     });
 }
@@ -232,14 +242,18 @@ fn apple_pipelines() {
 fn native_programs_never_trace_in_software() {
     let hardware = include_str!(concat!(env!("OUT_DIR"), "/hardware.metal"));
     let raster = include_str!(concat!(env!("OUT_DIR"), "/apple.metal"));
-    assert_eq!(hardware.matches("tracer.intersect(").count(), 5);
-    assert_eq!(hardware.matches("accept_any_intersection(true)").count(), 2);
-    for name in ["nativeScene", "nativeRelief", "nativeVehicle"] {
-        assert!(hardware.contains(&format!("primitive_acceleration_structure {name}")));
-        assert!(!raster.contains(name));
+    let night = include_str!(concat!(env!("OUT_DIR"), "/night.metal"));
+    assert_ne!(hardware, night);
+    for source in [hardware, night] {
+        assert_eq!(source.matches("tracer.intersect(").count(), 5);
+        assert_eq!(source.matches("accept_any_intersection(true)").count(), 2);
+        for name in ["nativeScene", "nativeRelief", "nativeVehicle"] {
+            assert!(source.contains(&format!("primitive_acceleration_structure {name}")));
+            assert!(!raster.contains(name));
+        }
     }
     assert!(!raster.contains("metal_raytracing"));
-    for source in [hardware, raster] {
+    for source in [hardware, night, raster] {
         assert!(!source.contains("flight_hit(") && !source.contains("relief_hit("));
     }
 }

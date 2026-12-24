@@ -22,6 +22,53 @@ use std::{ops::Range, time::Instant};
 type Encoder = RenderCommandEncoderRef;
 const TRI: MTLPrimitiveType = MTLPrimitiveType::Triangle;
 
+// The caller has already excluded preview, disabled RT and missing hardware.
+// Check the actual frame too, in case future weather uses continuous sunlight.
+#[cfg(any(target_os = "ios", test))]
+fn use_night_town(
+    time: TimeOfDay,
+    quality: u8,
+    flight: bool,
+    hardware: bool,
+    frame: &Uniforms,
+) -> bool {
+    time == TimeOfDay::Night
+        && quality == 1
+        && flight
+        && hardware
+        && frame.sun[3] == 0.
+        && frame.optics[..2] == [1., 1.]
+        && frame.origin[3] == 0.
+}
+
+#[test]
+fn night_town_requires_a_matching_main_flight_frame() {
+    use bytemuck::Zeroable;
+    let mut frame = Uniforms::zeroed();
+    frame.optics[..2].fill(1.);
+    let night = TimeOfDay::Night;
+    assert!(use_night_town(night, 1, true, true, &frame));
+    for period in [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset] {
+        assert!(!use_night_town(period, 1, true, true, &frame));
+    }
+    for (quality, flight, rt) in [
+        (0, true, true),
+        (2, true, true),
+        (1, false, true),
+        (1, true, false),
+    ] {
+        assert!(!use_night_town(night, quality, flight, rt, &frame));
+    }
+    for i in 0..2 {
+        frame.optics[i] = 0.;
+        assert!(!use_night_town(night, 1, true, true, &frame));
+        frame.optics[i] = 1.;
+    }
+    assert!(!use_night_town(night, 1, true, true, &frame.mirror()));
+    frame.sun[3] = f32::EPSILON;
+    assert!(!use_night_town(night, 1, true, true, &frame));
+}
+
 struct Cars {
     v: Buffer,
     i: Buffer,
@@ -44,7 +91,6 @@ impl LeafKey {
     }
 }
 pub(super) struct Scene {
-    pub(super) urban_arm: u8,
     pub(super) mist_test: MistTest,
     pub(super) full_mirror: bool,
     cover: super::mirror_crop::Cover,
@@ -52,9 +98,9 @@ pub(super) struct Scene {
     leaves: Option<LeafKey>,
     raster: Programs,
     rt: Option<(Programs, Trace)>,
+    #[cfg(target_os = "ios")]
+    night_town: Option<RenderPipelineState>,
     inputs: Inputs,
-    nocturnal: Programs,
-    local: Programs,
     block_count: usize,
     city: Vec<Geometry>,
     land: Geometry,
@@ -345,6 +391,21 @@ impl Scene {
             .map_err(|reason| eprintln!("SkyArc A1 RT OFF • {reason}"))
             .ok()
             .flatten();
+        // This runs on the scene loader. Never compile during a period switch.
+        #[cfg(target_os = "ios")]
+        let night_town = rt.as_ref().and_then(|_| {
+            let started = Instant::now();
+            match Programs::night_town(d) {
+                Ok(pipe) => {
+                    eprintln!("SkyArc night town ready in {:?}", started.elapsed());
+                    Some(pipe)
+                }
+                Err(error) => {
+                    eprintln!("SkyArc night town using regular RT pipeline: {error}");
+                    None
+                }
+            }
+        });
         let sampler = SamplerDescriptor::new();
         sampler.set_min_filter(MTLSamplerMinMagFilter::Linear);
         sampler.set_mag_filter(MTLSamplerMinMagFilter::Linear);
@@ -356,15 +417,15 @@ impl Scene {
             start.elapsed()
         );
         Ok(Self {
-            urban_arm:b'A', mist_test: MistTest::Normal,
+            mist_test: MistTest::Normal,
             full_mirror: false,
             cover: super::mirror_crop::Cover::new(heights),
             rects: Vec::new(),
             raster,
             rt,
+            #[cfg(target_os = "ios")]
+            night_town,
             inputs,
-            nocturnal:Programs::compile(d,true,include_str!(concat!(env!("OUT_DIR"),"/night.metal")))?,
-            local:Programs::compile(d,true,include_str!(concat!(env!("OUT_DIR"),"/local.metal")))?,
             block_count,
             city: pages,
             land,
@@ -547,10 +608,6 @@ impl Scene {
             u.pulse = [0.; 4];
         }
         u.canopy_origin[0] = self.block_count as f32;
-        let arm=self.urban_arm;
-        if arm!=b'A' { assert!(night && u.sun[3]==0. && hardware.is_some() && !map && v.quality==1 && u.optics[0]==1.); }
-        let choose=|mask:&[u8]| if mask.contains(&arm) {&self.nocturnal} else {pipes};
-        let surface=|mask:&[u8]| if b"LR".contains(&arm) {&self.local} else {choose(mask)};
         let clip = planes(v.vp);
         let cutoff = if u.atmosphere[0] > 0. {
             u.atmosphere[0] * 1.35
@@ -720,9 +777,7 @@ impl Scene {
                 proxy.draw(e, 0..end);
             }
 
-            let mirror=if arm==b'R' {&self.local} else {choose(b"M")};
             for m in &self.city {
-                let pipes=mirror;
                 let (opaque, clipped) = if m.facade {
                     (&pipes.facade, &pipes.facade_mirror)
                 } else {
@@ -748,8 +803,8 @@ impl Scene {
                     e,
                     tiles,
                     flags,
-                    &choose(b"M").ridge,
-                    &choose(b"M").mirror_ridge,
+                    &pipes.ridge,
+                    &pipes.mirror_ridge,
                     |t| visible(&sides, t),
                 );
             }
@@ -803,8 +858,15 @@ impl Scene {
         } else {
             1.
         };
+        let town = &pipes.town;
+        #[cfg(target_os = "ios")]
+        let town = if use_night_town(time, v.quality, !map && !v.map, hardware.is_some(), &u) {
+            self.night_town.as_ref().unwrap_or(town)
+        } else {
+            town
+        };
         for m in &self.city {
-            e.set_render_pipeline_state(if m.facade { &surface(b"BFJW").facade } else { &surface(b"BTJW").town });
+            e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
             subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
         }
         let traffic = if map {
@@ -824,7 +886,7 @@ impl Scene {
                 cutoff,
             )
         };
-        e.set_render_pipeline_state(&choose(b"DJ").ridge);
+        e.set_render_pipeline_state(&pipes.ridge);
         subset(&self.land, e, &self.land.scenery, |t| visible(&clip, t));
         let mut fine = Vec::with_capacity(geometry::SLOTS);
         subset(&self.land, e, &self.land.tiles, |t| {
@@ -839,11 +901,11 @@ impl Scene {
             }
             true
         });
-        e.set_render_pipeline_state(&surface(b"DGJW").land);
+        e.set_render_pipeline_state(&pipes.land);
         for (_, m) in &fine {
             m.draw(e, 0..m.cut);
         }
-        e.set_render_pipeline_state(&choose(b"K").sea);
+        e.set_render_pipeline_state(&pipes.sea);
         for i in sea {
             e.draw_indexed_primitives(
                 TRI,
@@ -860,7 +922,7 @@ impl Scene {
             e.draw_primitives_instanced(TRI, 0, 30, n);
             e.set_depth_stencil_state(&self.opaque);
         }
-        e.set_render_pipeline_state(&choose(b"HJ").grove);
+        e.set_render_pipeline_state(&pipes.grove);
         if let Some(a) = &self.avenues {
             e.set_vertex_buffer(0, Some(a), 0);
             e.draw_primitives_instanced(TRI, 0, 24, a.length() / 44);
