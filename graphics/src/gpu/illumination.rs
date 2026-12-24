@@ -607,7 +607,10 @@ mod tests {
             time: 5.,
             ..Snapshot::default()
         };
-        let p = Vec3::new(-9000., 900., 9000.);
+        // The hill itself is about 1440 m high here.
+        let mut p = Vec3::new(-9000., 0., 9000.);
+        p.y = floor(p) + 900.;
+        assert!(p.y > floor(p) + 6., "not in the air");
         s.events.push(Event {
             kind: EventKind::Explosion,
             p,
@@ -627,9 +630,14 @@ mod tests {
         s.wind = Vec3::Z * 10.;
         assert!((select(&s, p)[0].p.z - p.z - 5.).abs() < 0.1);
         // A bomb brings its own speed into the ground. Its fire stays there.
-        s.events[0].p.y = floor(p) + 1.;
+        p.y = floor(p) + 1.;
+        assert!(p.y < floor(p) + 6., "not on the ground");
+        s.events[0].p = p;
         let q = select(&s, p)[0].p;
-        assert!(q.x == p.x && q.z == p.z);
+        assert!(
+            q.x == p.x && q.z == p.z && (q.y - p.y - 5.25).abs() < 0.1,
+            "{q}"
+        );
     }
 
     #[test]
