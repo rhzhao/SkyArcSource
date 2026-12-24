@@ -38,7 +38,7 @@ p=dict(CFBundleExecutable='SkyArc',CFBundleIdentifier='org.skyarc.flightlab',CFB
     MinimumOSVersion='2.0' if xr else '17.0',LSRequiresIPhoneOS=True,UILaunchScreen={},
     UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=xr))
 if not xr:
-    p.update(CFBundleShortVersionString='0.10.8',CFBundleVersion='153',UISupportedInterfaceOrientations=['UIInterfaceOrientationLandscapeRight','UIInterfaceOrientationLandscapeLeft'],
+    p.update(CFBundleShortVersionString='0.10.9',CFBundleVersion='154',UISupportedInterfaceOrientations=['UIInterfaceOrientationLandscapeRight','UIInterfaceOrientationLandscapeLeft'],
              UIStatusBarHidden=True,UIRequiresFullScreen=True)
 with open(app+'/Info.plist','wb') as f: plistlib.dump(p,f)
 PY

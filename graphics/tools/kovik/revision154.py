@@ -41,6 +41,15 @@ def lodge(f,bays,levels,style,hotel=False):
     # Each bay has recessed glazing between returns and a balcony on the view side.
     w,d=bays*4.2,17
     y=plinth(f,w+7,46 if hotel else 25)
+    # Grounded arrival court and private garden borders.
+    for side in (-1,1):
+        f.box(side*(w/2+1.7),0,y,1.8,37 if hotel else 20,.42,'5c744a',50)
+        for j in (-8,7):
+            u,v=f.xy(side*(w/2+1.7),j)
+            f.drum(side*(w/2+1.7),j,y+.42,.65,.25,stone)
+            m.tree(u,v,6.5)
+            tree=m.trees[-1]
+            m.trees[-1]=(u,y+.2,v,*tree[3:])
     colour=[white,'eee9df','faf9f3',wood][style]
     trim=[steel,'987356','578582','593e32'][style]
     f.box(0,0,y,w,d,4.5,glass,32)
@@ -98,7 +107,7 @@ def port():
             m.beam(p.p(-15*r,15*r,25-18.12*r),p.p(15*r,15*r,25-18.12*r),.16,.16,'10191c',33,0)
     berth=P['berths'][2]
     q=docks.berth_frame(m,G(berth))
-    docks.quay(q,G(berth).length,False)
+    # Reuse the existing quay wall and fenders in district 01.
     g=G(berth['ship'])
     docks.liner(docks.Frame(m,*basis(g)[:2],q.a),g)
     f=q.offset(41,129)
@@ -119,6 +128,7 @@ def port():
     f.box(17,0,y+4,8,34,.6,white)
     drape(m,LineString([f.xy(18,0),F.xy(189,742),F.xy(205,745)]).buffer(3),stone,46,.4)
     q.box(-35,283,1,70,3,.45,wood)
+    m.beam(q.p(4,283,6.2),q.p(-13,283,1.55),2.8,.34,wood,33,0)
     for i in range(4):
         q.box(-16-i*14,273,1,1.5,18,.45,wood)
         boat(q.offset(-21-i*14,272),False,i)
@@ -151,8 +161,25 @@ def resort():
     street([(-300,-1920),(-190,-1929),(-40,-1935),(120,-1950),(334,-1910)])
     street([(-183,-1990),(-250,-2014)])
     street([(-183,-1990),(-103,-2011)])
+    street([(-94,-2110),(-77,-2052),(-103,-2011)],8)
     from shapely.ops import nearest_points
     ways=sh.union_all(roads)
+    for i,g in enumerate(lots):
+        x,z=g.centroid.coords[0]
+        a=[.87]*3+[pi,pi+.38,pi-.38]
+        f=docks.Frame(m,x,z,a[i])
+        start=f.xy(0,-(12.5 if i<3 else 23))
+        end=nearest_points(Point(start),ways)[1].coords[0]
+        m.beam(lift(start,m.base(Polygon(rect(x,z,(8+i)*4.2+7 if i<3 else 49,25 if i<3 else 46,a[i])))+.03),lift(end,m.ground(*end)+.18),4,.24,stone,48,0)
+    rng_trees=random.Random(152)
+    # Small planted courts between the coastal lodges.
+    for path in roads[1:]:
+        for t in range(7,int(path.length),15):
+            v=path.interpolate(t)
+            for side in [-1,1]:
+                x,z=v.x+side*7,v.y+side*7
+                if ways.distance(Point(x,z))>5.8 and all(g.distance(Point(x,z))>3 for g in lots):
+                    m.tree(x,z,5+rng_trees.random()*4)
     rng=random.Random(53)
     for path in roads[2:5]:
         for s in range(30,int(path.length),43):
@@ -192,11 +219,16 @@ def resort():
         f=docks.Frame(m,x,z,-pi/2)
         lodge(f,11+i,h,i,True)
         assert zone(58).contains(Point(x,z))
-        street([(1420,z),(x-13,z)],6)
+        street([(x-23,z),(x-34,z),(x-34,z+45),(1549,z+45)],6)
     # The island's seated bronze is built from intersecting tapered anatomical volumes.
     x,z=points[54][0]
     f=docks.Frame(m,x,z,.63)
     y=plinth(f,14,14)
+    for i in range(3):
+        f.box(0,0,y+i*.28,12-i*1.2,12-i*1.2,.28,'85847d')
+    for j in [-1,1]:
+        shape_base=f.xy(j*5,5)
+        m.lamp(*shape_base,y)
     f.drum(0,0,y,5,1.4,'646564',4.6,0,24)
     f.box(0,-1,y+1.4,5.3,4,5.4,'79746e')
     def shape(a,b,r,s):
@@ -241,7 +273,20 @@ def cape():
     grade.tofile(dest/'cape.f32')
     clear.append(area)
     f=docks.Frame(m,2190,3580)
-    street([(2462,3520),(2365,3520),(2274,3580),(2190,3580)],9)
+    # Loop and maintenance bays keep the shoreline free.
+    street([(2274,3580),(2290,3492),(2190,3477),(2104,3510),(2090,3610),(2170,3670),(2264,3650),(2274,3580)],6)
+    for x,z,w,d in [(2240,3511,45,18),(2180,3500,53,17),(2162,3648,38,12)]:
+        unit=docks.Frame(m,x,z)
+        base=plinth(unit,w+7,d+6)
+        unit.box(0,0,base,w,d,6,'abb7b8',shell=True)
+        unit.box(0,0,base+6,w+1,d+1,.65,white)
+        for u in range(-w//2+3,w//2,6):
+            unit.box(u,0,base+3.4,5,d+.2,1.7,glass,32)
+            unit.box(u,0,base+6.65,2.7,d-2,.32,steel)
+    for x,z in [(2116,3584),(2117,3562),(2121,3540)]:
+        m.cyl(x,z,11,8,9,white,33,n=24)
+        m.cyl(x,z,19.6,8.1,.45,'b84435',33,n=24)
+    street([(2515,3520),(2365,3520),(2274,3580),(2250,3580)],9)
     y=plinth(f,121,111,'aaa8a0')
     f.drum(0,0,y,27,1.3,'515965',lod=0,n=32)
     f.drum(0,0,y+1.3,11,4,steel,lod=0)
@@ -277,6 +322,7 @@ if __name__=='__main__':
     port()
     resort()
     cape()
+    # Do not put streetlights inside existing roofs or the new platforms.
     network150.finish(m)
     # Four metre clearing raster keeps the original forest between properties.
     x,z=np.meshgrid(np.arange(-800,800,4),np.arange(-2400,-800,4))

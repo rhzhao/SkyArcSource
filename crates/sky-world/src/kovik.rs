@@ -21,6 +21,12 @@ pub fn zone(x: f64, z: f64) -> bool {
 }
 #[inline]
 pub fn height(x: f64, z: f64) -> Option<f64> {
+    if ENABLED && (1904. ..2528.).contains(&x) && (3216. ..3968.).contains(&z) {
+        const CAPE: &[u8; 39 * 47 * 4] = include_bytes!("../../../graphics/assets/atlas154/cape.f32");
+        let i = ((z as usize - 3216) / 16 * 39 + (x as usize - 1904) / 16) * 4;
+        let y = f32::from_le_bytes(CAPE[i..i+4].try_into().unwrap());
+        return y.is_finite().then_some(y as f64);
+    }
     if !zone(x, z) {
         return None;
     }
@@ -48,6 +54,13 @@ pub fn stage(x: f64, z: f64) -> Option<f64> {
     } else {
         get(i + 1, j + 1) * (u + v - 1.) + b * (1. - v) + c * (1. - u)
     })
+}
+#[cfg(all(test, not(feature = "survey143")))]
+#[test]
+fn cape_grade_reaches_the_contact_mesh() {
+    assert!((crate::relief::surface(2192., 3584.) - 12.).abs() < 0.1);
+    assert!(crate::relief::surface(1856., 3584.) < 0.);
+    assert!(crate::relief::surface(2368., 3520.) > 0.);
 }
 #[cfg(all(test, not(feature = "survey143")))]
 #[test]

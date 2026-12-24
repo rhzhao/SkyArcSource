@@ -41,7 +41,7 @@
 
   struct NoteBook: Codable {
     var format = "SkyArc.MapNotes/1"
-    var map = "Kovik-fused-152"
+    var map = "Kovik-fused-154"
     var coordinateSystem =
       "SkyArc world metres, +X east, +Y elevation, +Z south. Camera angles in degrees, yaw clockwise from north. Area points form a closed ring. Line points are ordered and open. Missing camera lens defaults to 1x."
     var nextID = 1
@@ -102,7 +102,7 @@
         if FileManager.default.fileExists(atPath: file.path) {
           let b = try JSONDecoder().decode(NoteBook.self, from: Data(contentsOf: file))
           guard b.format == book.format,
-            b.map == book.map || ["Kovik-fused-146", "Kovik-fused-147", "Kovik-fused-148", "Kovik-fused-150"].contains(b.map),
+            b.map == book.map || ["Kovik-fused-146", "Kovik-fused-147", "Kovik-fused-148", "Kovik-fused-150", "Kovik-fused-152"].contains(b.map),
             b.annotations.allSatisfy({
               $0.id > 0 && $0.id < b.nextID && $0.points.count >= $0.kind.minimum
             }),

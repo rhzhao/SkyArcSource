@@ -506,7 +506,7 @@ pub(crate) fn districts(m: &mut Mesh, mut emit: impl FnMut(Mesh)) {
             )
         };
     }
-    let layers: [(&[u8], &[u8]); 7] = [
+    let layers: [(&[u8], &[u8]); 8] = [
         district!("atlas150", "01"),
         district!("atlas150", "02"),
         district!("atlas152", "03"),
@@ -514,6 +514,7 @@ pub(crate) fn districts(m: &mut Mesh, mut emit: impl FnMut(Mesh)) {
         district!("atlas150", "05"),
         district!("atlas152", "06"),
         district!("atlas150", "07"),
+        district!("atlas154", "08"),
     ];
     for (bytes, lights) in layers {
         append_city(m, true, bytes, Some(&mut emit));

@@ -1466,7 +1466,7 @@ dependencies = [
 
 [[package]]
 name = "sky-arc"
-version = "0.10.8"
+version = "0.10.9"
 dependencies = [
  "bytemuck",
  "flate2",

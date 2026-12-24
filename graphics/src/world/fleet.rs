@@ -65,7 +65,17 @@ impl Mesh {
             );
         }
         self.exhibit(RESCUE, [660., 24.10, 6070.], 0.);
-        if self.atlas.is_none() {self.exhibit(WING, [660., 24.10, 6190.], 0.);}
+        if self.atlas.is_some() {
+            for z in [5135., 5163.] {
+                self.exhibit(RESCUE, [638., 24.10, z], -1.35);
+            }
+            // Open freight hall faces west. Keep the noses just inside the sill.
+            for z in [5449., 5491.] {
+                self.exhibit(WING, [1332., 24.10, z], std::f32::consts::FRAC_PI_2);
+            }
+        } else {
+            self.exhibit(WING, [660., 24.10, 6190.], 0.);
+        }
     }
 }
 
