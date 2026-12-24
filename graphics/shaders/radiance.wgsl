@@ -83,7 +83,10 @@ fn land_radiance(albedo:vec3f,p:vec3f,n:vec3f,dist:f32,sunlit:f32,part:f32,trans
  let beam=incidence*visibility;
  let diffuse=sunColor()*((1.38+.87*lowSun+.59*dusk)*beam);
  ambient*=late_fill();
- ambient*=1.-dusk*(.51-.42*smoothstep(0.,.37,beam));
+ // Without a direct beam the old dusk curve treats even skylit
+ // horizontal surfaces as deep solar shadow. Keep contact and AO below.
+ let dusk_loss=select(.51-.42*smoothstep(0.,.37,beam),.10,nosun);
+ ambient*=1.-dusk*dusk_loss;
  ambient*=1.-.26*(1.-sat(visibility))*(.46+.54*up);
  var lit=albedo*(max(ambient,vec3f(.036))+diffuse);
  if wet>0. && up>.58 && dist<850. {

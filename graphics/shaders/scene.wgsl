@@ -169,7 +169,7 @@ fn hills(s:Surface)->vec4f{
     cloud=1.-.52*smoothstep(.42,.72,noise((p.xz+g.sun.xz*(2600.-p.y)/max(.02,g.sun.y))*.0005));
  }
  let dusk=twilight();
- let lit=rock*(1.-s.paint.w*.2)*(sunColor()*(direct*(1.19+.64*dusk)*cloud)+late_fill()*vec3f(.184,.225,.266)*(.67+.33*n.y)*(1.-dusk*(.51-.31*direct)));
+ let lit=rock*(1.-s.paint.w*.2)*(sunColor()*(direct*(1.19+.64*dusk)*cloud)+late_fill()*vec3f(.184,.225,.266)*(.67+.33*n.y)*(1.-dusk*select(.51-.31*direct,.24,nosun)));
  return tonemap(fog(lit,s.p));
 }
 @fragment fn ridge_fs(s:Surface)->@location(0) vec4f{return hills(s);}

@@ -574,7 +574,7 @@ fn shader_cycle() {
     ids.dedup();
     let variants = env::var("SKYARC_CANDIDATES").unwrap();
     assert!(!variants.is_empty());
-    if counters {
+    if mode != "time" {
         assert_eq!(
             variants.len(),
             1,
@@ -621,8 +621,8 @@ fn shader_cycle() {
                 continue;
             }
             for candidate in variants.chars() {
-                assert!("ADZBNTVRWUIOPFXSK78CGHJLMEQY".contains(candidate));
-                let name = if false {
+                assert!("ANTCBHXZY".contains(candidate));
+                let name = if "NT".contains(candidate) {
                     format!("{candidate}{period}")
                 } else {
                     candidate.to_string()
@@ -691,12 +691,10 @@ fn shader_cycle() {
                             };
                             for (slot, &use_other) in order.iter().enumerate() {
                                 let tag = if use_other { candidate } else { 'A' };
-                                scene.isolation = tag as u8;
-                                scene.invalidate_shadows();
                                 if let Some(o) = other.as_mut().filter(|_| use_other) {
                                     scene.swap_experiment(o);
                                 }
-                                let warm: usize = 3;
+                                let warm: usize = if frames == 1 { 0 } else { 3 };
                                 for idx in 0..(warm + frames) {
                                     objc::rc::autoreleasepool(|| {
                                         let now = Instant::now();
@@ -711,7 +709,7 @@ fn shader_cycle() {
                                         );
                                         let cpu = now.elapsed().as_secs_f64() * 1e3;
                                         assert!(!scene.streaming(), "unsettled terrain at {id}");
-                                        let read = (frames == 1 && idx == warm).then(|| {
+                                        let read = (frames == 1).then(|| {
                                             SampledFrame::take(
                                                 &d,
                                                 cmd,
@@ -758,3 +756,5 @@ fn shader_cycle() {
         }
     });
 }
+
+include!("review_conditions.rs");

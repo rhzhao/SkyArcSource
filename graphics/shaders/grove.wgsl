@@ -111,7 +111,7 @@ fn grove_occlusion(c:vec4f,p:vec3f)->f32{
         let fillSky=vec3f(.174,.225,.272)*(.76+.24*sat(n.y))+.051;
         let tint=smoothstep(.69,.92,k)*smoothstep(.41,.76,h);
         let colour=mix(pigment,pigment*vec3f(1.42,1.06,.77),tint);
-        let ambient=late_fill()*fillSky*(1.-twilight()*.55);
+        let ambient=late_fill()*fillSky*(1.-twilight()*.12);
         return tonemap(fog(colour*ambient*(.73+.41*h),s.p));
     }
     let incidence=dot(n,g.sun.xyz);

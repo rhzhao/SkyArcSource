@@ -40,6 +40,47 @@ extern "C" {}
 
 type Id = *mut Object;
 
+/// Keep the two existing Build 158 defaults in the app's own domain.
+/// Menu changes update only the preference the player actually touched.
+#[cfg(target_os = "ios")]
+pub(super) fn control_default(hand: bool, change: Option<bool>) -> bool {
+    use objc::runtime::{BOOL, NO};
+    let name = if hand {
+        c"skyarc.floatingLeftStick"
+    } else {
+        c"skyarc.largeControls"
+    };
+    // SAFETY: synchronous Foundation calls on the UI thread. Neither
+    // autoreleased object escapes this scope.
+    autoreleasepool(|| unsafe {
+        let defaults: Id = msg_send![class!(NSUserDefaults), standardUserDefaults];
+        let key: Id = msg_send![class!(NSString), stringWithUTF8String: name.as_ptr()];
+        if let Some(value) = change {
+            let flag: BOOL = if value { YES } else { NO };
+            let _: () = msg_send![defaults, setBool: flag forKey: key];
+            return value;
+        }
+        let current: BOOL = msg_send![defaults, boolForKey: key];
+        current != NO
+    })
+}
+
+/// Report one transition onto the dry-thrust stop, matching the old slider.
+#[cfg(target_os = "ios")]
+pub(super) fn throttle_click() {
+    if let Some(generator) = objc::runtime::Class::get("UISelectionFeedbackGenerator") {
+        // SAFETY: called from winit pointer delivery on the UIKit main thread.
+        // +new returns an owned generator. Release immediately after use.
+        unsafe {
+            let g: Id = msg_send![generator, new];
+            if !g.is_null() {
+                let _: () = msg_send![g, selectionChanged];
+                let _: () = msg_send![g, release];
+            }
+        }
+    }
+}
+
 const FRAME: Duration = Duration::from_nanos(16_666_667);
 
 const DOWN: u8 = 0;
@@ -92,6 +133,8 @@ struct Stage {
     view: Id,
     layer: MetalLayer,
     placed: (Rect, f64),
+    #[cfg(target_os = "ios")]
+    region_check: Instant,
 }
 
 impl Stage {
@@ -120,6 +163,8 @@ impl Stage {
             view,
             layer,
             placed: Default::default(),
+            #[cfg(target_os = "ios")]
+            region_check: Instant::now(),
         };
         stage.fit();
         stage
@@ -144,6 +189,63 @@ impl Stage {
             }
         }
         (bounds.w as f32, bounds.h as f32, scale as f32)
+    }
+
+    /// The view owns all returned UIKit objects. Convert them immediately
+    /// to plain coordinates before dispatching to the Rust HUD painter.
+    #[cfg(target_os = "ios")]
+    fn flight_regions(&self) -> super::FlightRegions {
+        // SAFETY: queried on the UI thread, in the frame's autorelease pool.
+        // On the 64-bit SDK, UIEdgeInsets is four CGFloats in T,L,B,R order.
+        #[repr(C)]
+        struct Insets {
+            top: f64,
+            left: f64,
+            bottom: f64,
+            right: f64,
+        }
+        unsafe {
+            let safe: Insets = msg_send![self.view, safeAreaInsets];
+            let mut out = super::FlightRegions {
+                top: safe.top as f32,
+                bottom: safe.bottom as f32,
+                left: safe.left as f32,
+                right: safe.right as f32,
+                ..Default::default()
+            };
+            // iOS 27.1+. Older systems still expose standard safe areas.
+            let Some(kinds) = objc::runtime::Class::get("UIViewReservedRegionKind") else {
+                return out;
+            };
+            let available: objc::runtime::BOOL =
+                msg_send![self.view, respondsToSelector: sel!(reservedRegionsOfKind:)];
+            if available != YES {
+                return out;
+            }
+            let cover: Id = msg_send![kinds, occlusionRegionKind];
+            let fold: Id = msg_send![kinds, divisionRegionKind];
+            for kind in [cover, fold] {
+                if kind.is_null() {
+                    continue;
+                }
+                let regions: Id = msg_send![self.view, reservedRegionsOfKind: kind];
+                let count: usize = msg_send![regions, count];
+                for i in 0..count {
+                    let region: Id = msg_send![regions, objectAtIndex: i];
+                    let r: Rect = msg_send![region, frame];
+                    let bounds = [r.x as f32, r.y as f32, r.w as f32, r.h as f32];
+                    if !bounds.iter().all(|x| x.is_finite()) || r.w < 0. || r.h < 0. {
+                        continue;
+                    }
+                    if kind == fold {
+                        out.divider = Some(bounds);
+                        break;
+                    }
+                    out.occlusions.push(bounds);
+                }
+            }
+            out
+        }
     }
 
     /// winit 0.30 creates a window without a scene, which UIKit leaves off
@@ -356,6 +458,25 @@ impl Host {
         };
         let (w, h, scale) = stage.fit();
         if w >= 1. && h >= 1. {
+            #[cfg(target_os = "ios")]
+            if c.ui.mode == 2
+                && c.trial.is_none()
+                && (c.ui.regions.is_none()
+                    || c.size.x != w
+                    || c.size.y != h
+                    || Instant::now() >= stage.region_check)
+            {
+                stage.region_check = Instant::now() + Duration::from_millis(250);
+                let next = stage.flight_regions();
+                if c.ui.regions.as_ref() != Some(&next) {
+                    c.release_controls();
+                    c.hits.clear();
+                    #[cfg(target_abi = "sim")]
+                    eprintln!("SkyArc simulator flight safe area {next:?}");
+                    c.ui.regions = Some(next);
+                    c.dirty = true;
+                }
+            }
             c.tick(w, h, scale);
         }
     }

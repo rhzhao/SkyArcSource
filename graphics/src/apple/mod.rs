@@ -12,6 +12,9 @@ mod mirror_crop;
 mod notes;
 mod pipeline;
 mod ray;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "../../../bench/render020/proxy/metal/probe.rs"]
+mod proxy_metal_check;
 pub(crate) mod render;
 #[cfg(all(test, target_os = "macos"))]
 mod review;
@@ -62,7 +65,7 @@ enum Action {
     RT,
     // Build 158 flight screen.
     /// Open a flyout page (0 closes): 1 scenes, 2 settings, 3 quality,
-    /// 4 ray tracing, 5 touch layout.
+    /// 4 weather and reflections, 5 touch layout, 6 visibility.
     Flyout(u8),
     /// Flyout background; swallows taps and scrolls.
     Panel,
@@ -75,7 +78,6 @@ enum Action {
     Track,
     Recenter,
     SetQuality(u8),
-    Scene(bool),
     Hand,
     Large,
     /// Floating stick surface; diameter in points.
@@ -84,6 +86,23 @@ enum Action {
     Rudder,
     /// Drone stick, left or right.
     Quad(bool),
+    /// 158 「天气与反射」: 0 clear, 1 sea mist, 2 gusts.
+    Weather(u8),
+    /// 158 「能见度」: 0 follows weather, 1 16 km, 2 8 km, 3 3.5 km.
+    Visibility(u8),
+    /// 158 route menu (`deck.choose`): preset 1–20 = `DEMOS` index + 1.
+    /// Jets start the original recording; the drone flies that scene.
+    Route(u8),
+    /// 从头播放: the current scene's original recording from the start.
+    Replay,
+    /// 「回放」 button: take over the replay (158 `deck.action(8)`).
+    Takeover,
+    /// 地面观景机位: a station of the current replay, 31 back to tracking.
+    Station(u8),
+    /// 仪表特写: cockpit view framed on the instrument panel.
+    Instruments,
+    /// Cockpit panel page: 0 chart range, 1 flight data, 2 tanks, 3 dimmer.
+    Mfd(u8),
 }
 struct Hit {
     x: f32,
@@ -92,15 +111,58 @@ struct Hit {
     h: f32,
     action: Action,
 }
+/// Logical UIKit coordinates. The game and all hit regions use this same space.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct FlightRegions {
+    top: f32,
+    bottom: f32,
+    left: f32,
+    right: f32,
+    occlusions: Vec<[f32; 4]>,
+    divider: Option<[f32; 4]>,
+}
+
+impl Ui {
+    // Match the six data sources in Build 158's ArcInfo. In particular
+    // surface() is the seabed in a fjord, not the drone's AGL reference.
+    fn flight_values(&mut self, f: &sky_sim::Frame) {
+        self.mps = f.extra[6] as f32;
+        self.agl = f.extra[7] as f32;
+        self.climb = f.state[4];
+        self.mach = f.state[16];
+        self.gear = f.extra[12] > 0.5;
+        self.gear_pos = f.state[13];
+        self.throttle = (f.extra[0] * 100.).round() as i32;
+        // 158 strip on the cold-start lesson: spool time and N1.
+        self.tick = f.tick;
+        self.power = f.state[48];
+    }
+}
+
+#[test]
+fn legacy_instruments_use_same_simulation_tick() {
+    let mut ui = Ui::default();
+    let q = Session::quadcopter(0);
+    ui.flight_values(q.cur());
+    assert!((ui.agl - 55.).abs() < 0.01);
+    assert_eq!(ui.mps, 0.);
+    let jet = Session::new(15, true);
+    ui.flight_values(jet.cur());
+    assert_eq!(ui.agl, jet.cur().extra[7] as f32);
+    assert_eq!(ui.mach, jet.cur().state[16]);
+    assert_eq!(ui.gear, jet.cur().extra[12] > 0.5);
+}
+
 #[derive(Clone, Default)]
 struct Ui {
+    regions: Option<FlightRegions>,
     mode: u8,
     period: u8,
     quality: u8,
     rt: bool,
     fps: u32,
-    alt: i32,
-    /// Ground speed (m/s), Mach, vertical speed and height above terrain.
+
+    /// Ground speed (m/s), Mach, vertical speed and height above land or water.
     mps: f32,
     mach: f32,
     climb: f32,
@@ -127,6 +189,9 @@ struct Ui {
     large: bool,
     /// 0 ARCADE+, 1 SIM, 2 WEB.
     handle: u8,
+    /// Mirrors `Session::weather` and `Session::visibility` for the menu.
+    weather: u8,
+    range: u8,
     finished: bool,
     /// Live control feedback: stick anchor and knob offset, drone knobs,
     /// lever while held, rudder and brake.
@@ -135,6 +200,19 @@ struct Ui {
     lever: Option<f32>,
     yaw: f32,
     braking: bool,
+    /// 158 `data.preset`: current scene, `DEMOS` index + 1; 0 before flight.
+    route: u8,
+    /// The session is flown by hand (`Session::live`); false while the
+    /// original recording replays. Drones are always live.
+    live: bool,
+    /// The flight was started from the route menu: restarting it replays
+    /// the recording. Flights from 开始飞行 / 进入飞行 restart live.
+    replay: bool,
+    tick: u32,
+    /// N1 (%) for the cold-start strip.
+    power: f32,
+    /// Cockpit screens and dimmer, mirrored from `Session::panel`.
+    panel: crate::panel::Panel,
 }
 struct Touch {
     start: Vec2,
@@ -146,6 +224,35 @@ struct Touch {
     /// Menu taps fire on release without a drag, so the list can scroll.
     deferred: bool,
 }
+// FingerTrack in 158 owned an axis until the original contact was
+// released or cancelled. The HUD and the simulation must see one owner.
+fn same_axis(a: Option<Action>, b: Option<Action>) -> bool {
+    use Action::*;
+    match (a, b) {
+        (Some(Stick(_)), Some(Stick(_)))
+        | (Some(Lever), Some(Lever))
+        | (Some(Rudder), Some(Rudder)) => true,
+        (Some(Quad(left)), Some(Quad(other))) => left == other,
+        _ => false,
+    }
+}
+
+#[test]
+fn first_finger_owns_its_axis() {
+    use Action::*;
+    let axes = [Stick(148), Lever, Rudder, Quad(true), Quad(false)];
+    for a in axes {
+        for b in axes {
+            assert_eq!(same_axis(Some(a), Some(b)), a == b);
+        }
+        assert!(!same_axis(Some(a), None));
+        assert!(!same_axis(Some(a), Some(Brake)));
+    }
+    // Resizing an active stick must not let another touch take over.
+    assert!(same_axis(Some(Stick(148)), Some(Stick(178))));
+    assert!(!same_axis(None, None)); // two-finger map zoom
+}
+
 struct Client {
     gpu: Renderer,
     ui: Ui,
@@ -220,6 +327,11 @@ impl Client {
             preview: None,
             toast: None,
         };
+        #[cfg(target_os = "ios")]
+        if c.trial.is_none() && !c.verify {
+            c.ui.left = host::control_default(true, None);
+            c.ui.large = host::control_default(false, None);
+        }
         if args.iter().any(|s| s == "--map") {
             c.action(Action::Map)
         }
@@ -242,8 +354,7 @@ impl Client {
                 t.interrupt();
             }
             self.keys.clear();
-            self.touch.clear();
-            self.points.clear();
+            self.release_controls();
         }
     }
     fn message(&mut self, s: String) {
@@ -264,31 +375,67 @@ impl Client {
                 self.ui.flyout = 0;
                 self.ui.clean = false;
                 self.ui.tool = 0;
+                self.ui.weather = 0;
+                self.ui.range = 0;
+                self.ui.route = 0;
+                self.ui.live = false;
+                self.ui.replay = false;
+                self.ui.panel = Default::default();
                 self.preview = None;
                 self.ui.message.clear();
             }
             Aircraft => self.ui.drone = !self.ui.drone,
             Cold => self.ui.cold = !self.ui.cold,
+            // A restart replays a route-menu flight (158 `deck.choose`).
+            Reset if self.ui.replay && self.session.is_some() => self.action(Replay),
+            Replay => {
+                let id = self.session.as_ref().map_or(self.ui.route.max(1), |s| s.demo as u8 + 1);
+                self.action(Route(id))
+            }
             Fly | Start | Reset => {
-                self.release_controls();
-                self.ui.flyout = 0;
-                self.ui.finished = false;
-                let id = if self.ui.cold { 15 } else { 0 };
-                self.session = Some(if self.ui.drone {
-                    Session::quadcopter(id)
-                } else {
-                    Session::new(id, true)
-                });
-                self.ui.mode = 2;
-                self.frames = 0;
-                self.last_fps = Instant::now();
-                self.ui.fps = 0;
-                self.ui.paused = false;
+                // 开始飞行 and 进入飞行 keep direct, live flight from 掠海 or
+                // 冷启动. 重新开始 restarts the scene being flown.
+                let id = match (a, &self.session) {
+                    (Reset, Some(s)) => s.demo,
+                    _ if self.ui.cold => 15,
+                    _ => 0,
+                };
+                self.enter(scene_session(id, self.ui.drone, false));
+                self.ui.replay = false;
                 self.ui.view = if self.ui.drone { 1 } else { 0 };
-                self.orbit = Vec2::ZERO;
-                self.last = Instant::now();
-                self.preview = None;
-                self.ui.message.clear();
+            }
+            Route(id) => {
+                let n = usize::from(id.clamp(1, crate::session::DEMOS.len() as u8)) - 1;
+                let drone = self.ui.drone;
+                self.enter(scene_session(n, drone, true));
+                self.ui.replay = !drone;
+                let (view, orbit) = route_view(n, drone, self.ui.view);
+                self.ui.view = view;
+                self.orbit = orbit;
+            }
+            Takeover => {
+                if let Some(s) = self.session.as_mut() {
+                    take_over(s);
+                    self.ui.live = s.live || s.is_quad();
+                }
+            }
+            Station(id) => {
+                if let Some(view) = self.session.as_ref().and_then(|s| station_view(s, id)) {
+                    self.ui.view = view;
+                    self.orbit = Vec2::ZERO;
+                }
+            }
+            Instruments => {
+                if !self.ui.drone && self.session.is_some() {
+                    self.ui.view = 7;
+                    self.orbit = Vec2::new(0., -0.37);
+                }
+            }
+            Mfd(id) => {
+                if let Some(s) = self.session.as_mut().filter(|s| !s.is_quad()) {
+                    s.panel.select(id);
+                    self.ui.panel = s.panel;
+                }
             }
             Period(p) => {
                 self.ui.period = p;
@@ -317,9 +464,19 @@ impl Client {
                 self.orbit = Vec2::ZERO
             }
             Recenter => self.orbit = Vec2::ZERO,
-            Scene(cold) => {
-                self.ui.cold = cold;
-                self.action(Reset)
+            Weather(level) => {
+                // Flight wind and gusts, condensation and the per-frame
+                // cloud, fog and water uniforms all read this one value.
+                if let Some(s) = self.session.as_mut() {
+                    s.set_weather(level);
+                    self.ui.weather = s.weather;
+                }
+            }
+            Visibility(range) => {
+                if let Some(s) = self.session.as_mut() {
+                    s.visibility = range.min(3);
+                    self.ui.range = s.visibility;
+                }
             }
             Hand | Large => {
                 self.release_controls();
@@ -327,6 +484,13 @@ impl Client {
                     self.ui.left = !self.ui.left
                 } else {
                     self.ui.large = !self.ui.large
+                }
+                #[cfg(target_os = "ios")]
+                if self.trial.is_none() && !self.verify {
+                    host::control_default(
+                        a == Hand,
+                        Some(if a == Hand { self.ui.left } else { self.ui.large }),
+                    );
                 }
             }
             RT => {
@@ -355,6 +519,8 @@ impl Client {
                     (true, v) => (v + 1) % 2,
                     (false, 3) => 7,
                     (false, 7) => 0,
+                    // From a ground station, as 158 key 1: into the cockpit.
+                    (false, v) if v >= 8 => 7,
                     (_, v) => v + 1,
                 };
                 self.orbit = Vec2::ZERO;
@@ -379,6 +545,57 @@ impl Client {
             }
             _ => {}
         }
+    }
+    /// Shared start of every flight: release controls, close menus, keep
+    /// weather and visibility across restarts.
+    fn enter(&mut self, next: Session) {
+        self.release_controls();
+        self.ui.flyout = 0;
+        self.ui.finished = false;
+        restart(&mut self.session, next);
+        if let Some(s) = &self.session {
+            self.ui.weather = s.weather;
+            self.ui.range = s.visibility;
+            self.ui.route = s.demo as u8 + 1;
+            self.ui.live = s.live || s.is_quad();
+            self.ui.panel = s.panel;
+        }
+        self.ui.mode = 2;
+        self.frames = 0;
+        self.last_fps = Instant::now();
+        self.ui.fps = 0;
+        self.ui.paused = false;
+        self.orbit = Vec2::ZERO;
+        self.last = Instant::now();
+        self.preview = None;
+        self.ui.message.clear();
+    }
+    /// A held flight control takes over the replay, as 158 `deck.stick`,
+    /// the rudder, brake and lever did with `action(8)`.
+    fn take_control(&mut self) {
+        if let Some(s) = self.session.as_mut() {
+            if take_over(s) {
+                self.ui.live = true;
+                self.dirty = true;
+            }
+        }
+    }
+    /// 158 `deck.tap` in the cockpit: MFD pages, dimmer and gear knob.
+    fn cockpit_tap(&mut self, p: Vec2) -> bool {
+        if self.ui.mode != 2 || self.ui.drone || self.ui.view != 7 || self.ui.flyout != 0 {
+            return false;
+        }
+        let size = self.size.max(Vec2::ONE);
+        let Some(s) = self.session.as_mut() else {
+            return false;
+        };
+        if !cockpit_tap(s, self.orbit, p / size, size.x / size.y) {
+            return false;
+        }
+        self.ui.panel = s.panel;
+        self.ui.live = s.live || s.is_quad();
+        self.dirty = true;
+        true
     }
     fn motion(&mut self) {
         self.preview = Some(Instant::now());
@@ -445,6 +662,10 @@ impl Client {
                 .find(|r| x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h)
                 .map(|h| (h.action, [h.x, h.y, h.w, h.h]));
             let a = hit.map(|h| h.0);
+            // Ignored fingers cannot move or release another finger's axis.
+            if self.ui.mode == 2 && self.touch.values().any(|t| same_axis(t.action, a)) {
+                return;
+            }
             if self.ui.mode == 1 && a.is_none() {
                 if let Some((_, _, label)) = self
                     .ui
@@ -511,6 +732,10 @@ impl Client {
         if action.is_some() {
             if phase >= 2 {
                 self.touch.remove(&id);
+                // 158 kept deliberate taps on the MFDs under the stick zone.
+                if phase == 2 && !dragged && matches!(action, Some(Action::Stick(_))) {
+                    self.cockpit_tap(p);
+                }
                 self.settle();
             } else {
                 self.drive(id);
@@ -518,11 +743,7 @@ impl Client {
             return;
         }
         // Drag on open sky looks around (FlightScreen "Look" area).
-        if phase == 1
-            && self.ui.mode == 2
-            && dragged
-            && !(cfg!(target_os = "macos") && id == 2)
-        {
+        if phase == 1 && self.ui.mode == 2 && dragged && !(cfg!(target_os = "macos") && id == 2) {
             let turn = if self.ui.view == 1 {
                 std::f32::consts::TAU
             } else {
@@ -574,6 +795,9 @@ impl Client {
         }
         if phase >= 2 {
             self.touch.remove(&id);
+            if phase == 2 && self.ui.mode == 2 && !dragged {
+                self.cockpit_tap(p);
+            }
             if phase == 2 && self.ui.mode == 1 && !self.points.is_empty() && other.is_none() {
                 let pts = std::mem::take(&mut self.points);
                 self.notes
@@ -596,6 +820,10 @@ impl Client {
                 let d = f32::from(d);
                 let (x, y) = ui::stick_response(p.x - start.x, p.y - start.y, d);
                 self.ui.stick = Some([start.x, start.y, x * d * 0.31, y * d * 0.31]);
+                // A tap inside the dead zone stays a tap (cockpit screens).
+                if (x, y) != (0., 0.) {
+                    self.take_control();
+                }
             }
             Some(Action::Quad(left)) => {
                 let (x, y) = ui::stick_response(p.x - rx - rw * 0.5, p.y - ry - rh * 0.5, rw);
@@ -603,14 +831,27 @@ impl Client {
             }
             Some(Action::Lever) => {
                 let v = ui::power_response(p.y - ry, rh);
+                #[cfg(target_os = "ios")]
+                if enters_detent(self.ui.lever, v) {
+                    host::throttle_click();
+                }
                 self.ui.lever = Some(v);
+                self.take_control();
                 if let Some(s) = self.session.as_mut().filter(|s| !s.is_quad()) {
                     // Released lever holds its setting.
                     s.throttle_target = Some(f64::from(v));
                 }
             }
-            Some(Action::Rudder) => self.ui.yaw = ui::yaw_response(p.x - rx, rw),
-            Some(Action::Brake) => self.ui.braking = true,
+            Some(Action::Rudder) => {
+                self.ui.yaw = ui::yaw_response(p.x - rx, rw);
+                if self.ui.yaw != 0. {
+                    self.take_control();
+                }
+            }
+            Some(Action::Brake) => {
+                self.ui.braking = true;
+                self.take_control();
+            }
             _ => return,
         }
         // Flight repaints the HUD on a timer; paused flight does not.
@@ -679,11 +920,8 @@ impl Client {
                 Some(Action::Down | Action::ThrottleDown) if self.ui.drone => i.throttle_rate = -1.,
                 // Positive y pulls back, as on the 158 stick.
                 Some(Action::Stick(d)) => {
-                    let (x, y) = ui::stick_response(
-                        t.p.x - t.start.x,
-                        t.p.y - t.start.y,
-                        f32::from(d),
-                    );
+                    let (x, y) =
+                        ui::stick_response(t.p.x - t.start.x, t.p.y - t.start.y, f32::from(d));
                     i.axes[0] = y.into();
                     i.axes[1] = x.into()
                 }
@@ -837,6 +1075,12 @@ impl Client {
         }
         if let Some(s) = &mut self.session {
             if fly {
+                // Keyboard flying takes over a replay like the touch controls.
+                if self.trial.is_none()
+                    && (input.keys != [0; 3] || input.throttle_rate != 0. || input.wheel_brake)
+                {
+                    take_over(s);
+                }
                 if input.throttle_rate != 0. {
                     s.throttle_target = None;
                 }
@@ -848,6 +1092,16 @@ impl Client {
                     self.dirty = true;
                 }
             }
+            let live = s.live || s.is_quad();
+            if live != self.ui.live {
+                self.ui.live = live;
+                self.dirty = true;
+            }
+            // Ground stations belong to the replay (mobile.rs).
+            if live && self.ui.view >= 8 {
+                self.ui.view = 1;
+                self.dirty = true;
+            }
             let f = s.sample();
             let (eye, local) = camera::flight(&f, self.ui.view, self.orbit, w / h);
             let (eye, local) = self
@@ -858,17 +1112,11 @@ impl Client {
             v.vp = local;
             v.pose = f;
             v.camera = self.ui.view;
-            self.ui.alt = f.p.y.round() as i32;
-            self.ui.mps = f.v.length();
-            // ISA speed of sound up to the tropopause.
-            let kelvin = (288.15 - 0.0065 * f.p.y).max(216.65);
-            self.ui.mach = self.ui.mps / (1.4 * 287.05 * kelvin).sqrt();
-            self.ui.climb = f.v.y;
-            self.ui.agl =
-                f.p.y - sky_world::relief::surface(f64::from(f.p.x), f64::from(f.p.z)) as f32;
-            self.ui.gear = f.act[3] > 0.1;
-            self.ui.gear_pos = f.act[3];
-            self.ui.throttle = (s.cur().extra[0] * 100.) as i32;
+            self.ui.flight_values(s.cur());
+            self.ui.weather = s.weather;
+            self.ui.range = s.visibility;
+            self.ui.route = s.demo as u8 + 1;
+            self.ui.panel = s.panel;
             self.ui.handle = match s.profile() {
                 sky_sim::Profile::Arcade => 0,
                 sky_sim::Profile::Sim => 1,
@@ -958,6 +1206,237 @@ impl Client {
             self.frames += 1
         }
     }
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn enters_detent(previous: Option<f32>, next: f32) -> bool {
+    previous.is_some_and(|p| p != 1.0 && next == 1.0)
+}
+
+#[test]
+fn lever_feedback_requires_a_held_crossing() {
+    let detent = ui::power_response(20., 120.);
+    assert_eq!(detent, 1.);
+    assert!(!enters_detent(None, detent));
+    assert!(!enters_detent(Some(detent), detent));
+    assert!(!enters_detent(Some(detent), 0.9));
+    assert!(enters_detent(Some(0.9), detent));
+    assert!(enters_detent(Some(1.2), detent));
+}
+
+/// Replay, restart and scene changes keep weather and visibility, as
+/// `Session::reload` did on the 158 bridge. A new flight from the start
+/// menu keeps the clear, weather-driven default.
+fn restart(slot: &mut Option<Session>, next: Session) {
+    match slot {
+        Some(s) => s.reload(next),
+        None => *slot = Some(next),
+    }
+}
+
+/// 158 bridge: route-menu scenes start the original recording (`start_scene`,
+/// with the landing lesson in ARCADE+); 开始飞行 and 进入飞行 fly live from
+/// the start. The drone always flies its scene.
+fn scene_session(n: usize, drone: bool, replay: bool) -> Session {
+    if drone {
+        Session::quadcopter(n)
+    } else if !replay {
+        Session::new(n, true)
+    } else if n == 2 {
+        Session::with_profile(n, false, sky_sim::Profile::Arcade)
+    } else {
+        Session::new(n, false)
+    }
+}
+
+/// Camera after choosing a route, as mobile.rs `controls` for a preset.
+fn route_view(n: usize, drone: bool, view: u8) -> (u8, Vec2) {
+    if drone {
+        return (1, Vec2::ZERO);
+    }
+    let view = match n {
+        15 => 0,
+        11..=14 | 16..=19 => 1,
+        _ if view >= 8 => 1,
+        _ => view,
+    };
+    // 幕墙飞越 frames the west glass wall; the player can still orbit.
+    let orbit = if n == 19 { Vec2::new(-1.11, -0.065) } else { Vec2::ZERO };
+    (view, orbit)
+}
+
+/// Replay → hand flying in ARCADE+ (`Session::control(Event::None)`).
+fn take_over(s: &mut Session) -> bool {
+    if s.live || s.is_quad() {
+        return false;
+    }
+    s.control(sky_sim::Event::None);
+    true
+}
+
+/// mobile.rs station field: only during a replay, 31 returns to tracking.
+fn station_view(s: &Session, id: u8) -> Option<u8> {
+    if s.live || s.is_quad() {
+        return None;
+    }
+    if id == 31 {
+        return Some(1);
+    }
+    s.stations().contains(&id).then_some(id)
+}
+
+/// `Settings::tap` on the Apple client: the same seat ray and targets.
+fn cockpit_tap(s: &mut Session, orbit: Vec2, uv: Vec2, aspect: f32) -> bool {
+    if s.is_quad() {
+        return false;
+    }
+    let Some(ray) = camera::cockpit_ray(orbit, uv, aspect) else {
+        return false;
+    };
+    match crate::panel::cockpit_hit(Vec3::ZERO, ray) {
+        Some(4) if !s.finished() => s.toggle_gear(),
+        Some(id @ 0..=3) => s.panel.select(id),
+        _ => return false,
+    }
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn route_menu_replays_and_fly_stays_live() {
+    use crate::session::DEMOS;
+    use sky_sim::Profile;
+    // 开始飞行 / 进入飞行 / 重新开始 stay live, as before.
+    for id in [0, 15] {
+        let s = scene_session(id, false, false);
+        assert!(s.live && !s.is_quad() && s.demo == id);
+        assert_eq!(s.profile(), Session::new(id, true).profile());
+    }
+    // Every menu route (presets 1–20) replays its recording.
+    for n in 0..DEMOS.len() {
+        let s = scene_session(n, false, true);
+        assert!(!s.live && s.demo == n, "{n}");
+        assert_eq!(s.profile(), if n == 2 { Profile::Arcade } else { Profile::Legacy });
+    }
+    // The 158 drone routes fly live.
+    for id in ui::route_ids(true) {
+        let q = scene_session(usize::from(id) - 1, true, true);
+        assert!(q.is_quad() && q.live && q.demo + 1 == usize::from(id));
+    }
+    // Takeover once, then the handling button cycles as before.
+    let mut s = scene_session(13, false, true);
+    assert!(take_over(&mut s));
+    assert!(s.live && s.profile() == Profile::Arcade);
+    assert!(!take_over(&mut s));
+    let mut q = scene_session(0, true, true);
+    assert!(!take_over(&mut q));
+    // Weather and visibility survive a route change and its replay.
+    let mut slot = Some(scene_session(0, false, false));
+    slot.as_mut().unwrap().set_weather(1);
+    slot.as_mut().unwrap().visibility = 2;
+    for n in [13, 13, 0] {
+        restart(&mut slot, scene_session(n, false, true));
+        let s = slot.as_ref().unwrap();
+        assert_eq!((s.demo, s.weather, s.visibility), (n, 1, 2));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn route_cameras_and_stations() {
+    // mobile.rs preset cameras: cold start initial, scenic routes tracking.
+    assert_eq!(route_view(15, false, 7), (0, Vec2::ZERO));
+    assert_eq!(route_view(13, false, 0), (1, Vec2::ZERO));
+    assert_eq!(route_view(0, false, 7), (7, Vec2::ZERO));
+    assert_eq!(route_view(0, false, 9), (1, Vec2::ZERO));
+    assert_eq!(route_view(19, false, 0), (1, Vec2::new(-1.11, -0.065)));
+    assert_eq!(route_view(19, true, 7), (1, Vec2::ZERO));
+    // Every named 158 station exists for its scene, only during replay.
+    let mut named = 0;
+    for route in 1..=crate::session::DEMOS.len() as u8 {
+        let mut s = scene_session(usize::from(route) - 1, false, true);
+        for &(id, _) in ui::stations(route) {
+            assert_eq!(station_view(&s, id), Some(id), "route {route} station {id}");
+            named += 1;
+        }
+        assert_eq!(station_view(&s, 31), Some(1));
+        assert_eq!(station_view(&s, 7), None);
+        take_over(&mut s);
+        assert!(ui::stations(route).iter().all(|&(id, _)| station_view(&s, id).is_none()));
+    }
+    assert_eq!(named, 4 + 28 + 1 + 9 * 3 + 16);
+}
+
+#[cfg(test)]
+#[test]
+fn cockpit_screens_respond_to_taps() {
+    let aspect = 667. / 375.;
+    let orbit = Vec2::new(0., -0.37); // 仪表特写
+    let mut s = scene_session(0, false, true);
+    let at = |p: Vec3| camera::cockpit_uv(orbit, p, aspect);
+    let before = s.panel;
+    assert!(cockpit_tap(&mut s, orbit, at(Vec3::new(0., -0.297, -0.6125)), aspect));
+    assert_eq!(s.panel.data, !before.data);
+    assert!(cockpit_tap(&mut s, orbit, at(Vec3::new(0., -0.093, -0.6125)), aspect));
+    assert_eq!(s.panel.dim, !before.dim);
+    // Screen pages never take over the replay; open sky does nothing.
+    assert!(!s.live);
+    assert!(!cockpit_tap(&mut s, orbit, Vec2::new(0.5, 0.02), aspect));
+    // The gear knob does, like the 158 lever.
+    assert!(cockpit_tap(&mut s, orbit, at(Vec3::new(0., -0.409, -0.521)), aspect));
+    assert!(s.live);
+    // A reload keeps the cockpit pages (Session::reload contract).
+    let panel = s.panel;
+    let mut slot = Some(s);
+    restart(&mut slot, scene_session(0, false, true));
+    let s = slot.unwrap();
+    assert_eq!((s.panel.data, s.panel.dim), (panel.data, panel.dim));
+    // Drones have no cockpit.
+    let mut q = scene_session(0, true, true);
+    assert!(!cockpit_tap(&mut q, orbit, at(Vec3::new(0., -0.297, -0.6125)), aspect));
+}
+
+/// H11/H12 CPU check: menu weather and visibility reach the simulation and
+/// the frame inputs, and survive replay, restart and scene changes.
+#[cfg(test)]
+#[test]
+fn weather_and_visibility_follow_the_flight() {
+    let mut slot = None;
+    restart(&mut slot, Session::new(0, true));
+    let s = slot.as_mut().unwrap();
+    // The original default stays clear with weather-driven fog.
+    assert_eq!((s.weather, s.visibility, s.visibility_m()), (0, 0, 0.));
+    s.set_weather(1);
+    s.visibility = 3;
+    // Scene change (掠海 → 冷启动), then replay of the same scene.
+    for id in [15, 15, 0] {
+        restart(&mut slot, Session::new(id, true));
+        let s = slot.as_ref().unwrap();
+        assert_eq!(s.demo, id);
+        assert_eq!((s.weather, s.visibility_m()), (1, 3500.));
+    }
+    // The flight model sees the same level: gusts build up, then clear.
+    let s = slot.as_mut().unwrap();
+    // Sea run starts airborne; 1 s up and 1.25 s down stays in flight.
+    assert_eq!(s.demo, 0);
+    s.set_weather(2);
+    for _ in 0..120 {
+        s.tick(PilotInput::default());
+    }
+    assert_ne!(s.wind(), [0.; 3]);
+    s.set_weather(0);
+    for _ in 0..150 {
+        s.tick(PilotInput::default());
+    }
+    assert_eq!(s.wind(), [0.; 3]);
+    // Drone flights keep the setting across 返回起点 too.
+    let mut drone = None;
+    restart(&mut drone, Session::quadcopter(0));
+    drone.as_mut().unwrap().set_weather(2);
+    drone.as_mut().unwrap().visibility = 1;
+    restart(&mut drone, Session::quadcopter(0));
+    let d = drone.unwrap();
+    assert_eq!((d.weather, d.visibility_m()), (2, 16000.));
 }
 
 /// Exercise the iOS scene budget and cloud sample count in host GPU tests.

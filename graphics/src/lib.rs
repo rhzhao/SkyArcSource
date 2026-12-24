@@ -11,7 +11,7 @@ pub mod hud;
 #[cfg(any(target_os = "ios", target_os = "visionos"))]
 #[cfg(feature="dev")]
 mod mobile;
-#[cfg(feature="dev")]
+#[cfg(any(feature="dev", feature="apple-native"))]
 pub mod panel;
 #[cfg(feature="dev")]
 mod post;

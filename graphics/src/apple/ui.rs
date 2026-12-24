@@ -730,7 +730,128 @@ fn insets(w: f32, h: f32) -> (f32, f32, f32, f32) {
 // Display names only; index 2 is still TimeOfDay::Sunset.
 const PERIODS: [&str; 4] = ["白天", "黄昏", "暮光", "夜晚"];
 const QUALITY: [&str; 3] = ["节能", "均衡", "原生"];
+/// `climates` and `visibilityNames` in the 158 SkyArc.swift.
+const WEATHER: [&str; 3] = ["晴朗", "海雾", "阵风"];
+const RANGE: [&str; 4] = ["随天气", "16 公里", "8 公里", "3.5 公里"];
 const TOOLS: [&str; 4] = ["平移", "标点", "绘制", "区域"];
+
+/// 158 Departure.swift `routes`: preset (`DEMOS` index + 1), name, icon.
+const ROUTES: [(u8, &str, Glyph); 15] = [
+    (1, "掠海", Glyph::Waves),
+    (2, "跑道起飞", Glyph::Plane),
+    (3, "进近着陆", Glyph::Plane),
+    (14, "滨海城区", Glyph::Building),
+    (15, "南部海湾", Glyph::Waves),
+    (16, "冷启动", Glyph::Power),
+    (17, "林海", Glyph::Tree),
+    (18, "航站楼", Glyph::Plane),
+    (19, "高山湖", Glyph::Mountain),
+    (12, "跨音速", Glyph::Wind),
+    (13, "翼尖涡流", Glyph::Wind),
+    (5, "海岸线", Glyph::Map),
+    (11, "穿云", Glyph::Cloud(false)),
+    (20, "幕墙飞越", Glyph::Building),
+    (4, "爬升", Glyph::Plane),
+];
+/// 158 Departure.swift `quadRoutes`, in menu order.
+const QUAD_ROUTES: [(u8, &str, Glyph); 10] = [
+    (14, "中央公园", Glyph::Tree),
+    (1, "掠海", Glyph::Waves),
+    (16, "冷启动", Glyph::Power),
+    (15, "南部海湾", Glyph::Waves),
+    (2, "机场跑道", Glyph::Plane),
+    (18, "航站楼", Glyph::Plane),
+    (5, "海岸线", Glyph::Map),
+    (17, "林海", Glyph::Tree),
+    (19, "高山湖", Glyph::Mountain),
+    (11, "云层上空", Glyph::Cloud(false)),
+];
+/// Route rows of 飞行场景, 机场与山海 and 飞行演示 (158 `routeRows`).
+const SCENE_ROUTES: [u8; 4] = [14, 1, 15, 16];
+const AIRPORT_ROUTES: [u8; 6] = [2, 3, 18, 19, 17, 5];
+const DEMO_ROUTES: [u8; 5] = [4, 11, 12, 13, 20];
+
+/// Every scene the route menu offers for this aircraft, in menu order.
+pub(super) fn route_ids(drone: bool) -> Vec<u8> {
+    if drone {
+        QUAD_ROUTES.iter().map(|r| r.0).collect()
+    } else {
+        SCENE_ROUTES.iter().chain(&AIRPORT_ROUTES).chain(&DEMO_ROUTES).copied().collect()
+    }
+}
+
+fn route(drone: bool, id: u8) -> Option<(u8, &'static str, Glyph)> {
+    let list: &[(u8, &str, Glyph)] = if drone { &QUAD_ROUTES } else { &ROUTES };
+    list.iter().copied().find(|r| r.0 == id)
+}
+
+/// 158 `stations` (地面观景机位) by preset. Ids are `Session::stations`.
+pub(super) fn stations(route: u8) -> &'static [(u8, &'static str)] {
+    match route {
+        15 => &[(8, "南湾全景"), (11, "海岸丘陵"), (12, "群岛"), (20, "岩岸")],
+        14 => &[
+            (9, "中心城区全景"),
+            (15, "滨河大道"),
+            (30, "体育场"),
+            (32, "滨河摩天轮"),
+            (33, "大学回廊"),
+            (34, "植物温室"),
+            (35, "旧交易所"),
+            (36, "潟湖酒店"),
+            (37, "旧港钟楼"),
+            (38, "鱼市场"),
+            (39, "轮渡总站"),
+            (40, "潮汐大厅"),
+            (45, "山坡街巷"),
+            (49, "北岸木屋"),
+            (50, "林边公寓"),
+            (51, "北岸街区"),
+            (67, "街角店"),
+            (66, "购物广场"),
+            (70, "海湾远眺"),
+            (71, "中央公园"),
+            (74, "喷泉广场"),
+            (77, "入海口"),
+            (78, "坝顶公路"),
+            (79, "中心街区"),
+            (80, "东侧山脊"),
+            (82, "北岸海湾"),
+            (83, "环岛公路"),
+            (84, "度假海滩"),
+        ],
+        16 => &[(14, "跑道旁")],
+        2 | 3 | 18 => &[
+            (10, "廊桥"),
+            (13, "展机坪"),
+            (62, "填海机场"),
+            (63, "机库与油库"),
+            (68, "航站楼"),
+            (69, "登机口"),
+            (75, "海上进近灯桥"),
+            (76, "远眺双跑道"),
+            (81, "机场南山"),
+        ],
+        19 => &[
+            (18, "木屋"),
+            (19, "半岛全景"),
+            (21, "栈桥"),
+            (22, "缆车"),
+            (23, "索道"),
+            (24, "山顶站"),
+            (46, "峡谷河流"),
+            (47, "东部湖泊"),
+            (56, "双河全景"),
+            (55, "东湖飞瀑"),
+            (52, "雪线悬瀑"),
+            (54, "西湖跌水"),
+            (58, "东谷堰塞湖"),
+            (59, "西谷堰塞湖"),
+            (53, "双河汇流湖"),
+            (57, "西部山脊"),
+        ],
+        _ => &[],
+    }
+}
 
 fn status_line(c: &Canvas, s: &Ui, x: f32, cy: f32, al: Al) {
     let rt = if s.rt { "光追" } else { "光追 关" };
@@ -1089,7 +1210,7 @@ fn instrument(c: &Canvas, r: R, rad: f32) {
     );
 }
 
-/// `TouchLayout` without SwiftUI occlusion or fold regions.
+/// Same logical obstructions as TouchLayout in the 158 client.
 struct Layout {
     leading: f32,
     trailing: f32,
@@ -1103,24 +1224,70 @@ struct Layout {
     throttle: f32,
     pad_left: f32,
     pad_right: f32,
+    vertical: Option<(f32,f32)>,
+    horizontal: Option<(f32,f32)>,
+    stick_start: f32,
 }
 
 fn layout(s: &Ui, w: f32, h: f32) -> Layout {
-    let (l, t, r, b) = insets(w, h);
-    let side = if w >= 850.0 { 26.0 } else { 18.0 };
-    let (leading, trailing) = (l.max(side), r.max(side));
-    let top = t.max(9.0);
-    let bottom = b.max(if h > 500.0 { 17.0 } else { 9.0 });
+    let (l, t, r, b) = insets(w,h);
+    let side: f32 = if w >= 850.0 { 26.0 } else { 18.0 };
+    let mut leading=l.max(side);
+    let mut trailing=r.max(side);
+    let mut top=t.max(9.);
+    let mut bottom=b.max(if h>500. {17.} else {9.});
+    let (mut pad_left,mut pad_right)=(leading,trailing);
+    let (safe_top,safe_bottom) = s.regions.as_ref().map_or((0.,0.), |z| (z.top.max(0.),z.bottom.max(0.)));
+    let usable_h = (h-safe_top-safe_bottom).max(0.);
+    let third = safe_top+usable_h/3.;
+    let mut vertical=None;
+    let mut horizontal=None;
+    if let Some(z)=s.regions.as_ref() {
+        // The Duo cover can report an inset on the opposite side from its
+        // reserved camera rectangle. Prefer the view-space obstruction once
+        // available, but keep symmetric insets and cold-start hints intact.
+        let (mut left,mut right)=(z.left,z.right);
+        if (left>0.) != (right>0.) && z.divider.is_none() {
+            let inset=left.max(right);
+            let mut edge=[false;2];
+            for &[x,y,dx,dy] in &z.occlusions {
+                if dx>0. && dy>0. && y+dy>0. && y<h && (y<=1. || y+dy>=h-1.) {
+                    edge[0] |= x.abs()<=1. && (x+dx-inset).abs()<=1.;
+                    edge[1] |= (x+dx-w).abs()<=1. && (w-x-inset).abs()<=1.;
+                }
+            }
+            if edge==[true,false] { (left,right)=(inset,0.); }
+            if edge==[false,true] { (left,right)=(0.,inset); }
+        }
+        leading=side.max(left+6.);
+        trailing=side.max(right+6.);
+        // The 158 overlay extended only horizontally through the safe area.
+        top=z.top.max(0.)+9.;
+        bottom=safe_bottom+if usable_h>500. {17.} else {9.};
+        if let Some([x,y,dx,dy])=z.divider {
+            if dx>dy && y>0. && y+dy<h { horizontal=Some((y,y+dy)); }
+            if dx<=dy && x>0. && x+dx<w { vertical=Some((x,x+dx)); }
+        }
+        for &[x,y,dx,dy] in &z.occlusions {
+            if x+dx<=0. || x>=w || y+dy<=0. || y>=h {continue;}
+            if x < 0.2*w {leading=leading.max(x+dx+6.);}
+            else if x+dx > 0.8*w {trailing=trailing.max(w-x+6.);}
+            else if y<48. {top=top.max(y+dy+6.);}
+        }
+        pad_left=if right>0. {side.max(left)} else {side};
+        pad_right=side.max(right+6.);
+    }
     let available = w - leading - trailing;
-    let half = available * 0.5;
-    let room = h - bottom - (top + 52.0);
+    let half = vertical.map_or(available*0.5, |(x,end)| (x-leading).min(w-trailing-end)-6.);
+    let top_of_pads = (top+52.).max(horizontal.map_or(0.,|(_,y)| y+7.));
+    let room = h - bottom - top_of_pads;
     let large = s.large;
     // Rudder lives under the throttle. Reserve its row before stacking buttons.
     let desired = (if large { 178.0f32 } else { 148.0 })
         .min(w * if large { 0.215 } else { 0.164 })
-        .min((h * if large { 0.39 } else { 0.329 }).max(100.0));
+        .min((usable_h * if large { 0.39 } else { 0.329 }).max(100.0));
     let pads = (half - 2.0).min(desired).min(room).max(82.0);
-    let gear_beside = room < 273.0 || h < 382.0;
+    let gear_beside = room < 273.0 || usable_h < 382.0;
     let stack_power = room >= 382.0;
     let overhead = 54.0
         + if gear_beside {
@@ -1131,6 +1298,14 @@ fn layout(s: &Ui, w: f32, h: f32) -> Layout {
             108.0
         };
     let throttle = (pads * 0.93).max(94.0).min(room - overhead).max(64.0);
+    if let Some(z)=s.regions.as_ref() {
+        let start=third.min(h-bottom-throttle-overhead);
+        for &[x,y,dx,dy] in &z.occlusions {
+            if y+dy+7.<=start || y>=h || x+dx<=0. || x>=w {continue;}
+            if x<w*0.21 {pad_left=pad_left.max(x+dx+6.);}
+            if x+dx>w*0.79 {pad_right=pad_right.max(w-x+6.);}
+        }
+    }
     Layout {
         leading,
         trailing,
@@ -1142,19 +1317,22 @@ fn layout(s: &Ui, w: f32, h: f32) -> Layout {
         stack_power,
         pads,
         throttle,
-        pad_left: leading,
-        pad_right: trailing,
+        pad_left,
+        pad_right,
+        vertical,
+        horizontal,
+        stick_start:third,
     }
 }
 
 /// Fixed touch surface; the visual stick follows the thumb.
 fn stick_zone(lay: &Layout, w: f32, h: f32, left: bool) -> R {
     let half = w * 0.5;
-    let y = (lay.top + 56.0).max(h / 3.0);
+    let y = (lay.top + 56.0).max(lay.stick_start).max(lay.horizontal.map_or(0.,|(_,end)|end+7.));
     let (x, end) = if left {
-        (lay.pad_left, half)
+        (lay.pad_left, lay.vertical.map_or(half,|(x,_)|half.min(x-6.)))
     } else {
-        (half, w - lay.pad_right)
+        (lay.vertical.map_or(half,|(_,x)|half.max(x+6.)), w - lay.pad_right)
     };
     R::new(x, y, (end - x).max(1.0), (h - lay.bottom - y).max(1.0))
 }
@@ -1217,6 +1395,26 @@ enum Glyph {
     Magnify,
     Check,
     Power,
+    /// SF "sun.max".
+    Sun,
+    /// SF "cloud.sun" (false) or "cloud.fog" (true).
+    Cloud(bool),
+    /// SF "wind".
+    Wind,
+    /// SF "gauge" / "gauge.with.dots.needle.50percent".
+    Gauge,
+    /// SF "binoculars".
+    Binoculars,
+    /// SF "water.waves" / "sailboat".
+    Waves,
+    /// SF "building.2" / "building.columns".
+    Building,
+    /// SF "mountain.2".
+    Mountain,
+    /// SF "tree" / "leaf".
+    Tree,
+    /// SF "fuelpump".
+    Fuel,
 }
 
 fn arc(c: &Canvas, x: f32, y: f32, r: f32, a0: f32, a1: f32, col: Rgba, lw: f32) {
@@ -1408,6 +1606,120 @@ fn glyph(c: &Canvas, g: Glyph, x: f32, y: f32, s: f32, col: Rgba) {
             arc(c, x, y + s * 0.04, s * 0.32, -1.0, 4.14, col, lw);
             c.line(&[p(0.0, -0.44), p(0.0, -0.02)], col, lw);
         }
+        Glyph::Sun => {
+            c.circle(x, y, s * 0.17, None, Some((col, lw)));
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                c.line(
+                    &[
+                        p(0.29 * a.cos(), 0.29 * a.sin()),
+                        p(0.45 * a.cos(), 0.45 * a.sin()),
+                    ],
+                    col,
+                    lw,
+                );
+            }
+        }
+        Glyph::Cloud(fog) => {
+            use std::f32::consts::PI;
+            // y grows downwards: angles run clockwise from east.
+            let base = if fog { 0.02 } else { 0.18 };
+            if !fog {
+                // Sun peeking out behind the upper right of the cloud.
+                arc(c, x + s * 0.16, y - s * 0.12, s * 0.17, PI * 0.95, PI * 2.2, col, lw);
+            }
+            arc(c, x - s * 0.2, y + base - s * 0.12, s * 0.15, PI * 0.5, PI * 1.5, col, lw);
+            arc(c, x - s * 0.02, y + base - s * 0.2, s * 0.2, PI * 1.05, PI * 1.95, col, lw);
+            arc(c, x + s * 0.2, y + base - s * 0.12, s * 0.15, PI * 1.5, PI * 2.5, col, lw);
+            c.line(&[p(-0.2, base + 0.03), p(0.2, base + 0.03)], col, lw);
+            if fog {
+                c.line(&[p(-0.38, 0.2), p(0.3, 0.2)], col, lw);
+                c.line(&[p(-0.26, 0.38), p(0.38, 0.38)], col, lw);
+            }
+        }
+        Glyph::Wind => {
+            use std::f32::consts::PI;
+            for (v, len) in [(-0.22f32, 0.3f32), (0.0, 0.42), (0.22, 0.22)] {
+                c.line(&[p(-0.44, v), p(len - 0.1, v)], col, lw);
+            }
+            let r = s * 0.11;
+            arc(c, x + (0.3 - 0.1) * s, y - 0.22 * s - r, r, PI * 0.5, PI * 2.2, col, lw);
+            arc(c, x + (0.42 - 0.1) * s, y + r, r, PI * -0.2, PI * 1.5, col, lw);
+        }
+        Glyph::Gauge => {
+            use std::f32::consts::PI;
+            let (cx, cy) = p(0.0, 0.14);
+            arc(c, cx, cy, s * 0.4, PI, PI * 2.0, col, lw);
+            for a in [1.15f32, 1.5, 1.85] {
+                let a = a * PI;
+                c.circle(cx + s * 0.29 * a.cos(), cy + s * 0.29 * a.sin(), s * 0.04, Some(col), None);
+            }
+            c.line(&[(cx, cy), p(0.22, -0.12)], col, lw);
+            c.circle(cx, cy, s * 0.07, Some(col), None);
+        }
+        Glyph::Binoculars => {
+            for u in [-0.22f32, 0.22] {
+                let (cx, cy) = p(u, 0.16);
+                c.circle(cx, cy, s * 0.17, None, Some((col, lw)));
+                c.round(
+                    R::new(x + (u - 0.1) * s, y - 0.34 * s, s * 0.2, s * 0.36),
+                    s * 0.05,
+                    None,
+                    Some((col, lw * 0.8)),
+                );
+            }
+            c.line(&[p(-0.1, -0.06), p(0.1, -0.06)], col, lw);
+        }
+        Glyph::Waves => {
+            for v in [-0.16f32, 0.16] {
+                let pts: Vec<_> = (0..=16)
+                    .map(|i| {
+                        let u = i as f32 / 16.0 - 0.5;
+                        p(u * 0.92, v + 0.08 * (u * 13.0).sin())
+                    })
+                    .collect();
+                c.line(&pts, col, lw);
+            }
+        }
+        Glyph::Building => {
+            c.line(&[p(-0.4, 0.4), p(-0.4, -0.12), p(-0.06, -0.12), p(-0.06, 0.4)], col, lw);
+            c.line(&[p(-0.06, 0.4), p(-0.06, -0.4), p(0.36, -0.4), p(0.36, 0.4)], col, lw);
+            c.line(&[p(-0.46, 0.4), p(0.44, 0.4)], col, lw);
+            for (u, v) in [(0.08, -0.22), (0.22, -0.22), (0.08, 0.0), (0.22, 0.0), (-0.24, 0.08)] {
+                let (wx, wy) = p(u, v);
+                c.rect(R::new(wx - s * 0.04, wy - s * 0.04, s * 0.08, s * 0.08), col);
+            }
+        }
+        Glyph::Mountain => c.line(
+            &[
+                p(-0.46, 0.34),
+                p(-0.16, -0.18),
+                p(0.0, 0.06),
+                p(0.18, -0.36),
+                p(0.46, 0.34),
+                p(-0.46, 0.34),
+            ],
+            col,
+            lw,
+        ),
+        Glyph::Tree => {
+            c.line(
+                &[p(0.0, -0.42), p(0.3, 0.12), p(-0.3, 0.12), p(0.0, -0.42)],
+                col,
+                lw,
+            );
+            c.line(&[p(0.0, 0.12), p(0.0, 0.42)], col, lw);
+        }
+        Glyph::Fuel => {
+            c.round(
+                R::new(x - s * 0.36, y - s * 0.38, s * 0.42, s * 0.78),
+                s * 0.06,
+                None,
+                Some((col, lw)),
+            );
+            c.rect(R::new(x - s * 0.28, y - s * 0.28, s * 0.26, s * 0.18), col);
+            c.line(&[p(0.06, -0.1), p(0.3, -0.1), p(0.3, 0.3), p(0.4, 0.3), p(0.4, -0.22), p(0.28, -0.36)], col, lw * 0.8);
+        }
     }
 }
 
@@ -1475,7 +1787,10 @@ fn divider(c: &Canvas, x: f32, cy: f32) {
 }
 
 fn scene_name(s: &Ui) -> &'static str {
-    if s.drone {
+    // 158 `scene`: the route being flown or replayed.
+    if let Some((_, name, _)) = route(s.drone, s.route) {
+        name
+    } else if s.drone {
         "无人机"
     } else if s.cold {
         "冷启动"
@@ -1485,6 +1800,11 @@ fn scene_name(s: &Ui) -> &'static str {
 }
 
 fn viewpoint(s: &Ui) -> &'static str {
+    if !s.drone && s.view >= 8 {
+        if let Some(&(_, name)) = stations(s.route).iter().find(|p| p.0 == s.view) {
+            return name;
+        }
+    }
     match (s.drone, s.view) {
         (true, 0) => "云台",
         (true, _) | (false, 1) => "跟踪",
@@ -1516,7 +1836,10 @@ fn toolbar(c: &mut Canvas, s: &Ui, lay: &Layout) {
         } else {
             "飞行"
         };
-        let handle = if lay.slim {
+        // 158: 「回放」 takes over the recording; live flights cycle handling.
+        let handle = if !s.live {
+            "回放"
+        } else if lay.slim {
             "手动"
         } else {
             HANDLES[(s.handle as usize).min(2)]
@@ -1554,7 +1877,8 @@ fn toolbar(c: &mut Canvas, s: &Ui, lay: &Layout) {
             }
         } else {
             c.text(handle, Wt::Mono, TOOL * 0.295, x + 13.0, cy, Al::L, SEA);
-            c.hit(R::new(x, y, handle_w, TOOL), Action::Handle);
+            let act = if s.live { Action::Handle } else { Action::Takeover };
+            c.hit(R::new(x, y, handle_w, TOOL), act);
         }
         x += handle_w;
         let pr = R::new(x, y, TOOL, TOOL);
@@ -1567,21 +1891,26 @@ fn toolbar(c: &mut Canvas, s: &Ui, lay: &Layout) {
 
         // Right: camera, track/initial, recentre, monitor, settings.
         let seated = !s.drone && s.view == 7;
+        let station = !s.drone && s.view >= 8;
+        let compact = lay.compact && !s.drone;
         let cam_glyph = if s.drone {
             Glyph::Quad
         } else if seated {
             Glyph::Viewfinder
+        } else if station && !compact {
+            Glyph::Binoculars
         } else {
             Glyph::Plane
         };
-        let label = viewpoint(s);
+        let label = if station { "观景" } else { viewpoint(s) };
         let item_font = TOOL * 0.32;
         let cam_w = if lay.compact && !s.drone {
             TOOL
         } else {
             14.0 + 16.0 + 6.0 + c.measure(label, Wt::Bold, item_font) + 14.0
         };
-        let rotate = !lay.slim && !s.drone && !seated;
+        // 158: 仪表特写 in the cockpit, otherwise initial ↔ tracking.
+        let rotate = !lay.slim && !s.drone;
         let icons = rotate as u8 + !lay.compact as u8 + !lay.slim as u8 + 1;
         let right_w = cam_w + 1.0 + icons as f32 * TOOL;
         let right = R::new(eye_x - 10.0 - right_w, y, right_w, TOOL);
@@ -1598,7 +1927,12 @@ fn toolbar(c: &mut Canvas, s: &Ui, lay: &Layout) {
         divider(c, x, cy);
         x += 1.0;
         if rotate {
-            x = icon(c, x, y, Glyph::Rotate, WHITE, Action::Track).right();
+            x = if seated {
+                icon(c, x, y, Glyph::Gauge, WHITE, Action::Instruments)
+            } else {
+                icon(c, x, y, Glyph::Rotate, WHITE, Action::Track)
+            }
+            .right();
         }
         if !lay.compact {
             x = icon(c, x, y, Glyph::Scope, WHITE, Action::Recenter).right();
@@ -1622,27 +1956,56 @@ fn toolbar(c: &mut Canvas, s: &Ui, lay: &Layout) {
     c.hit(er, Action::Clean);
 }
 
+// The toolbar can fit before the centred telemetry clears the flyout.
+// Decide from the measured text width, including drone and wide values.
+fn strip_fits(s: &Ui, lay: &Layout, w: f32, width: f32) -> bool {
+    if let Some((edge,_)) = lay.vertical {
+        return !left_page(s.flyout) && lay.leading + width + 6. <= edge;
+    }
+    if s.flyout == 0 {
+        return true;
+    }
+    let panel = flyout_width(lay, w);
+    let side = if left_page(s.flyout) { lay.leading } else { lay.trailing };
+    (w - width) * 0.5 >= side + panel + 6.
+}
+
 fn strip(c: &Canvas, s: &Ui, lay: &Layout) {
-    let lead = if s.drone {
-        format!("↕ {:+.1} m/s", s.climb)
+    // 158 `strip`: climb, station name, cold-start spool or Mach first.
+    let mut power = false;
+    let mut parts = if s.drone {
+        vec![(format!("↕ {:+.1} m/s", s.climb), SEA)]
+    } else if s.view >= 8 {
+        vec![(viewpoint(s).to_string(), SEA)]
+    } else if s.route == 16 && s.tick <= 720 {
+        power = true;
+        vec![
+            (format!("起动  {:.1} s", s.tick as f32 / 120.), SEA),
+            (format!("N1 {:.0}%", s.power), WHITE),
+        ]
     } else {
-        format!("M {:.2}", s.mach)
+        vec![(format!("M {:.2}", s.mach), SEA)]
     };
-    let alt = if s.drone { s.agl } else { s.alt as f32 };
-    let parts = [
-        (lead, SEA),
-        (format!("{:.0} m/s", s.mps), WHITE),
-        (format!("{:.0} m", alt), WHITE),
-    ];
+    parts.push((format!("{:.0} m/s", s.mps), WHITE));
+    parts.push((format!("{:.0} m", s.agl), WHITE));
     let size = 13.0;
     let widths: Vec<f32> = parts
         .iter()
         .map(|(t, _)| c.measure(t, Wt::Mono, size))
         .collect();
-    let tw = widths.iter().sum::<f32>() + 8.0 * (parts.len() - 1) as f32;
-    let r = R::new(c.w * 0.5 - tw * 0.5 - 13.0, lay.top + TOOL + 7.0, tw + 26.0, 34.0);
+    let lead = if power { 13.0 + 8.0 } else { 0.0 };
+    let tw = lead + widths.iter().sum::<f32>() + 8.0 * (parts.len() - 1) as f32;
+    let x = if lay.vertical.is_some() {lay.leading} else {c.w*0.5-tw*0.5-13.};
+    let r = R::new(x, lay.top + TOOL + 7.0, tw + 26.0, 34.0);
+    if !strip_fits(s, lay, c.w, r.w) {
+        return;
+    }
     instrument(c, r, 17.0);
     let mut x = r.x + 13.0;
+    if power {
+        glyph(c, Glyph::Power, x + 6.5, r.cy(), 13.0, SEA);
+        x += lead;
+    }
     for ((t, col), tw) in parts.iter().zip(widths) {
         c.text(t, Wt::Mono, size, x, r.cy(), Al::L, *col);
         x += tw + 8.0;
@@ -1926,22 +2289,50 @@ fn page(title: &str, glyph: Glyph, value: &str, to: u8) -> Row {
     }
 }
 
+/// 158 `routeRows`: checked when it is the scene being flown.
+fn route_rows(s: &Ui, ids: &[u8]) -> Vec<Row> {
+    ids.iter()
+        .filter_map(|&id| route(s.drone, id))
+        .map(|(id, name, g)| check(name, g, s.route == id, Action::Route(id)))
+        .collect()
+}
+
+/// Route pages open on the left, under the scene button; the rest on the right.
+fn left_page(flyout: u8) -> bool {
+    matches!(flyout, 1 | 8 | 9)
+}
+
 /// Title, parent page and rows of a flyout page.
+/// Pages: 1 飞行场景, 2 飞行设置, 3 画质, 4 天气与反射, 5 触控布局,
+/// 6 能见度, 7 观景机位, 8 机场与山海, 9 飞行演示.
 fn pages(s: &Ui) -> (&'static str, Option<u8>, Vec<Row>) {
     use Action::*;
+    let seated = !s.drone && s.view == 7;
     match s.flyout {
         1 => {
             let mut rows = vec![Row::Periods];
             if s.drone {
                 rows.push(item("返回开始菜单", Glyph::House, Home));
-                rows.push(item("返回起点", Glyph::Replay, Reset));
+                rows.extend(route_rows(s, &route_ids(true)));
             } else {
-                rows.push(check("掠海", Glyph::Plane, !s.cold, Scene(false)));
-                rows.push(check("冷启动", Glyph::Power, s.cold, Scene(true)));
-                rows.push(item("从头播放", Glyph::Replay, Reset));
+                rows.extend(route_rows(s, &SCENE_ROUTES));
+                rows.push(page("机场与山海", Glyph::Mountain, "", 8));
+                rows.push(page("飞行演示", Glyph::Wind, "", 9));
+                rows.push(item("从头播放", Glyph::Replay, Replay));
                 rows.push(item("返回开始菜单", Glyph::House, Home));
             }
             ("飞行场景", None, rows)
+        }
+        8 => ("机场与山海", Some(1), route_rows(s, &AIRPORT_ROUTES)),
+        9 => ("飞行演示", Some(1), route_rows(s, &DEMO_ROUTES)),
+        7 => {
+            let mut rows = vec![item("返回跟踪视角", Glyph::Plane, Station(31))];
+            rows.extend(
+                stations(s.route)
+                    .iter()
+                    .map(|&(id, name)| check(name, Glyph::Binoculars, s.view == id, Station(id))),
+            );
+            ("观景机位", Some(2), rows)
         }
         3 => (
             "画质",
@@ -1958,7 +2349,14 @@ fn pages(s: &Ui) -> (&'static str, Option<u8>, Vec<Row>) {
                 .collect(),
         ),
         4 => {
-            let row = if s.quality == 0 {
+            // 158 `.weather`: three climates, then the scene ray toggle.
+            let mut rows: Vec<Row> = (0..3)
+                .map(|i| {
+                    let g = [Glyph::Sun, Glyph::Cloud(true), Glyph::Wind][i];
+                    check(WEATHER[i], g, s.weather as usize == i, Weather(i as u8))
+                })
+                .collect();
+            rows.push(if s.quality == 0 {
                 Row::Item {
                     title: "省电模式 · 光追已关闭".into(),
                     glyph: Glyph::Rays,
@@ -1967,13 +2365,32 @@ fn pages(s: &Ui) -> (&'static str, Option<u8>, Vec<Row>) {
                     page: None,
                     action: None,
                 }
-            } else if s.rt {
-                check("关闭场景光追与反射", Glyph::Rays, true, RT)
             } else {
-                check("开启场景光追与反射", Glyph::Rays, false, RT)
-            };
-            ("光追与反射", Some(2), vec![row])
+                Row::Item {
+                    title: "场景光追与反射".into(),
+                    glyph: Glyph::Rays,
+                    value: if s.rt { "已开启" } else { "已关闭" }.into(),
+                    checked: s.rt,
+                    page: None,
+                    action: Some(RT),
+                }
+            });
+            ("天气与反射", Some(2), rows)
         }
+        6 => (
+            "能见度",
+            Some(2),
+            (0..4)
+                .map(|i| {
+                    check(
+                        RANGE[i],
+                        Glyph::Eye(true),
+                        s.range as usize == i,
+                        Visibility(i as u8),
+                    )
+                })
+                .collect(),
+        ),
         5 => (
             "触控布局",
             Some(2),
@@ -2004,10 +2421,16 @@ fn pages(s: &Ui) -> (&'static str, Option<u8>, Vec<Row>) {
                     3,
                 ),
                 page(
-                    "光追与反射",
-                    Glyph::Rays,
-                    if s.rt { "开" } else { "关" },
+                    "天气与反射",
+                    Glyph::Cloud(false),
+                    WEATHER[(s.weather as usize).min(2)],
                     4,
+                ),
+                page(
+                    "能见度",
+                    Glyph::Cloud(true),
+                    RANGE[(s.range as usize).min(3)],
+                    6,
                 ),
             ];
             if s.drone {
@@ -2027,10 +2450,38 @@ fn pages(s: &Ui) -> (&'static str, Option<u8>, Vec<Row>) {
                     if s.left { "左手" } else { "右手" },
                     5,
                 ));
+                // Ground stations exist only while the recording replays.
+                if !s.live && !stations(s.route).is_empty() {
+                    rows.push(page("地面观景机位", Glyph::Binoculars, "", 7));
+                }
             }
             rows.push(item("三维地图与标注", Glyph::Map, Map));
             rows.push(item("回正视线", Glyph::Scope, Recenter));
+            if seated {
+                let p = s.panel;
+                rows.push(item("仪表特写", Glyph::Gauge, Instruments));
+                rows.push(item(
+                    ["航图 7 km", "航图 3 km", "航图 15 km"][(p.range as usize).min(2)],
+                    Glyph::Map,
+                    Mfd(0),
+                ));
+                rows.push(item(
+                    if p.data { "姿态仪" } else { "飞行数据" },
+                    Glyph::Gauge,
+                    Mfd(1),
+                ));
+                rows.push(item(
+                    if p.tanks { "发动机" } else { "油箱分布" },
+                    Glyph::Fuel,
+                    Mfd(2),
+                ));
+            }
             if !s.drone {
+                rows.push(item(
+                    if s.panel.dim { "仪表增亮" } else { "仪表调暗" },
+                    Glyph::Sun,
+                    Mfd(3),
+                ));
                 rows.push(item(
                     if s.view == 1 {
                         "初始视角"
@@ -2063,15 +2514,19 @@ fn row_height(r: &Row) -> f32 {
 }
 
 /// Panel frame, scroll viewport and content height.
+fn flyout_width(lay: &Layout, w: f32) -> f32 {
+    let avail=lay.vertical.map_or(w-lay.leading-lay.trailing,|(a,b)| (a-lay.leading).min(w-lay.trailing-b)-10.);
+    326f32.min(avail)
+}
+
 fn panel_frame(s: &Ui, lay: &Layout, w: f32, h: f32, rows: &[Row]) -> (R, R, f32) {
-    let spare = w - lay.leading - lay.trailing;
-    let width = 326f32.min(spare);
+    let width = flyout_width(lay, w);
     let top = lay.top + TOOL + 7.0;
-    let max_h = 136f32.max(568f32.min(h - top - lay.bottom));
+    let max_h = 136f32.max(568f32.min(lay.horizontal.map_or(h,|(a,_)|a) - top - lay.bottom));
     let content = rows.iter().map(row_height).sum::<f32>() + 5.0 * (rows.len().max(1) - 1) as f32;
     let chrome = 3.0 + TOOL + 7.0 + 11.0;
     let vh = content.min(max_h - chrome).max(0.0);
-    let x = if s.flyout == 1 {
+    let x = if left_page(s.flyout) {
         lay.leading
     } else {
         w - lay.trailing - width
@@ -2225,14 +2680,16 @@ fn flight(c: &mut Canvas, s: &Ui, _ins: (f32, f32, f32, f32)) {
             hand_controls(c, s, &lay);
         }
         let seated = !s.drone && s.view == 7;
-        if !seated && !((s.debug || s.flyout != 0) && lay.compact) {
+        if !seated && !(s.debug && lay.compact) {
             strip(c, s, &lay);
         }
         monitor(c, s, &lay);
         if s.finished {
             let lw = c.measure("重新开始", Wt::Bold, TOOL * 0.32);
             let rw = 14.0 + 16.0 + 6.0 + lw + 14.0;
-            let r = R::new(w * 0.5 - rw * 0.5, h * 0.5 - TOOL * 0.5, rw, TOOL);
+            let x=if lay.vertical.is_some() {lay.leading+6.} else {w*0.5-rw*0.5};
+            let y=if lay.vertical.is_some() || lay.horizontal.is_some() {lay.top+TOOL+52.} else {h*0.5-TOOL*0.5};
+            let r = R::new(x,y,rw,TOOL);
             instrument(c, r, 22.0);
             glyph(c, Glyph::Replay, r.x + 22.0, r.cy(), 16.0, WHITE);
             c.text("重新开始", Wt::Bold, TOOL * 0.32, r.x + 36.0, r.cy(), Al::L, WHITE);
@@ -2279,7 +2736,7 @@ fn apple_hit_regions() {
             ..Ui::default()
         });
     }
-    for flyout in 1..=5 {
+    for flyout in 1..=9 {
         for drone in [false, true] {
             states.push(Ui {
                 mode: 2,
@@ -2289,6 +2746,25 @@ fn apple_hit_regions() {
                 ..Ui::default()
             });
         }
+        // Replay of 滨海城区 from the cockpit: stations and panel rows.
+        states.push(Ui {
+            mode: 2,
+            flyout,
+            route: 14,
+            view: 7,
+            scroll: 40.0,
+            ..Ui::default()
+        });
+    }
+    // Live and replay toolbars, cockpit and a ground station.
+    for (live, view) in [(true, 7), (false, 7), (false, 30), (true, 1)] {
+        states.push(Ui {
+            mode: 2,
+            route: 14,
+            live,
+            view,
+            ..Ui::default()
+        });
     }
     states.push(Ui {
         mode: 2,
@@ -2340,6 +2816,55 @@ fn apple_hit_regions() {
 /// Numbers from TouchControls.swift (Build 158/159) for a landscape phone.
 #[cfg(test)]
 #[test]
+fn legacy_sensor_and_fold_layout() {
+    let mut s=Ui { mode:2, regions:Some(super::FlightRegions {
+        left: 84., right:0., top:0., bottom:34., occlusions:vec![[0.,0.,85.,48.]],
+        divider: Some([335.,0.,8.,466.]),
+    }), ..Ui::default() };
+    let l=layout(&s,678.,466.);
+    assert_eq!((l.leading,l.trailing,l.pad_left,l.pad_right),(91.,18.,18.,18.));
+    assert!(stick_zone(&l,678.,466.,true).right()<335.);
+    assert!(stick_zone(&l,678.,466.,false).x>343.);
+    assert!(flyout_width(&l,678.)+l.leading<335.);
+    assert_eq!((l.top, l.bottom, l.stack_power),(9.,43.,false));
+    assert!((stick_zone(&l,678.,466.,true).y - 144.).abs()<0.001);
+    for x in [300.,375.] {
+        s.regions.as_mut().unwrap().divider=Some([x,0.,8.,466.]);
+        let lay=layout(&s,678.,466.);
+        let left=stick_zone(&lay,678.,466.,true);
+        let right=stick_zone(&lay,678.,466.,false);
+        assert!(left.right()<=339. && right.x>=339.);
+        assert!(left.bottom()<=423. && right.bottom()<=423.);
+    }
+    s.regions=Some(super::FlightRegions {divider:Some([0.,330.,951.,9.]),
+        occlusions:vec![[900.,530.,51.,110.]], ..Default::default()});
+    let l=layout(&s,951.,669.);
+    assert_eq!((l.top,l.bottom,l.pad_right),(9.,17.,57.));
+    assert!(stick_zone(&l,951.,669.,true).y>339.);
+    assert!(panel_frame(&s,&l,951.,669.,&[]).0.bottom()<330.);
+}
+
+#[test]
+fn cover_camera_in_view_coordinates() {
+    let mut s=Ui { mode:2,regions:Some(super::FlightRegions{
+        right:84.,bottom:34.,..Default::default()
+    }), ..Ui::default() };
+    let positions=|u:&Ui| {
+        let l=layout(u,678.,466.);
+        (l.leading,l.trailing,l.pad_left,l.pad_right)
+    };
+    assert_eq!(positions(&s),(18.,90.,18.,90.)); // no sensor data yet
+    s.regions.as_mut().unwrap().occlusions=vec![[29.33,29.33,37.,37.],[0.,0.,84.,82.]];
+    assert_eq!(positions(&s),(90.,18.,18.,18.)); // actual Duo cover in landscape
+    s.regions.as_mut().unwrap().left=84.;
+    assert_eq!(positions(&s),(90.,90.,84.,90.)); // ordinary symmetric insets
+    let region=s.regions.as_mut().unwrap();
+    region.right=0.;
+    region.occlusions=vec![[594.,384.,84.,82.]];
+    assert_eq!(positions(&s),(18.,90.,18.,90.)); // opposite rotation
+}
+
+#[test]
 fn legacy_touch_layout() {
     let lay = layout(&Ui::default(), 667.0, 375.0);
     assert!(lay.compact && !lay.slim);
@@ -2372,6 +2897,340 @@ fn legacy_touch_layout() {
     assert_eq!(PERIODS, ["白天", "黄昏", "暮光", "夜晚"]);
 }
 
+/// 158 「天气与反射」 and 「能见度」 pages: same options, order and values;
+/// every live row is reachable and maps to a real action.
+#[cfg(test)]
+#[test]
+fn telemetry_flyout_clearance() {
+    for flyout in 0..=6 {
+        let s = Ui { mode: 2, flyout, ..Ui::default() };
+        for (w, h) in [(667., 375.), (720., 420.), (960., 676.), (1280., 800.)] {
+            let lay = layout(&s, w, h);
+            for width in [182., 246., 320.] {
+                let visible = strip_fits(&s, &lay, w, width);
+                if flyout == 0 || w >= 1280. {
+                    assert!(visible);
+                } else {
+                    let (r, _, _) = panel_frame(&s, &lay, w, h, &pages(&s).2);
+                    assert_eq!(visible, r.right() + 6. <= (w - width) * 0.5 ||
+                        (w + width) * 0.5 + 6. <= r.x);
+                    if w <= 720. { assert!(!visible); }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_weather_menu() {
+    let title = |r: &Row| match r {
+        Row::Item { title, .. } => title.clone(),
+        Row::Periods => "时段".into(),
+    };
+    for drone in [false, true] {
+        let s = Ui {
+            mode: 2,
+            flyout: 2,
+            drone,
+            weather: 1,
+            range: 3,
+            quality: 1,
+            rt: true,
+            ..Ui::default()
+        };
+        let (name, parent, rows) = pages(&s);
+        assert_eq!((name, parent), ("飞行设置", None));
+        let names: Vec<_> = rows.iter().map(title).collect();
+        assert_eq!(names[..4], ["时段", "画质", "天气与反射", "能见度"]);
+        for (row, to, shown) in [(&rows[2], 4, "海雾"), (&rows[3], 6, "3.5 公里")] {
+            let Row::Item { page, value, .. } = row else { panic!() };
+            assert_eq!((*page, value.as_str()), (Some(to), shown));
+        }
+        // Nothing in settings is a dead row.
+        assert!(rows.iter().all(|r| match r {
+            Row::Item { page, action, .. } => page.is_some() || action.is_some(),
+            Row::Periods => true,
+        }));
+    }
+    for (quality, rt) in [(1, true), (1, false), (0, false)] {
+        for weather in 0..3u8 {
+            let s = Ui { mode: 2, flyout: 4, weather, quality, rt, ..Ui::default() };
+            let (name, parent, rows) = pages(&s);
+            assert_eq!((name, parent), ("天气与反射", Some(2)));
+            assert_eq!(rows.len(), 4);
+            for (i, row) in rows[..3].iter().enumerate() {
+                let Row::Item { title, checked, action, .. } = row else { panic!() };
+                assert_eq!(title.as_str(), WEATHER[i]);
+                assert_eq!(*checked, i == weather as usize);
+                assert_eq!(*action, Some(Action::Weather(i as u8)));
+            }
+            let Row::Item { title, value, checked, action, .. } = &rows[3] else { panic!() };
+            let want = match (quality, rt) {
+                (0, _) => ("省电模式 · 光追已关闭", "", false, None),
+                (_, true) => ("场景光追与反射", "已开启", true, Some(Action::RT)),
+                _ => ("场景光追与反射", "已关闭", false, Some(Action::RT)),
+            };
+            assert_eq!((title.as_str(), value.as_str(), *checked, *action), want);
+        }
+    }
+    for range in 0..4u8 {
+        let s = Ui { mode: 2, flyout: 6, range, ..Ui::default() };
+        let (name, parent, rows) = pages(&s);
+        assert_eq!((name, parent), ("能见度", Some(2)));
+        assert_eq!(rows.len(), 4);
+        for (i, row) in rows.iter().enumerate() {
+            let Row::Item { title, checked, action, .. } = row else { panic!() };
+            assert_eq!(title.as_str(), RANGE[i]);
+            assert_eq!(*checked, i == range as usize);
+            assert_eq!(*action, Some(Action::Visibility(i as u8)));
+        }
+    }
+    // Every option is touchable, including the 720×420 minimum Mac window.
+    for (w, h) in [(667, 375), (720, 420), (1280, 800)] {
+        for (flyout, want) in [
+            (4, (0..3).map(Action::Weather).chain([Action::RT]).collect::<Vec<_>>()),
+            (6, (0..4).map(Action::Visibility).collect()),
+            (2, vec![Action::Flyout(4), Action::Flyout(6)]),
+        ] {
+            let s = Ui { mode: 2, flyout, quality: 1, rt: true, ..Ui::default() };
+            let (_, hits) = paint(&s, w, h, 1.);
+            for a in want {
+                assert!(hits.iter().any(|h| h.action == a), "{w}x{h} flyout {flyout}: {a:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn row_title(r: &Row) -> String {
+    match r {
+        Row::Item { title, .. } => title.clone(),
+        Row::Periods => "时段".into(),
+    }
+}
+
+/// Actions a page offers: header, periods, sub-pages and rows.
+#[cfg(test)]
+fn page_actions(s: &Ui) -> Vec<Action> {
+    let (_, parent, rows) = pages(s);
+    let mut want = vec![Action::Flyout(0)];
+    want.extend(parent.map(Action::Flyout));
+    for r in &rows {
+        match r {
+            Row::Periods => want.extend((0..4).map(Action::Period)),
+            Row::Item { page: Some(p), .. } => want.push(Action::Flyout(*p)),
+            Row::Item { action: Some(a), .. } => want.push(*a),
+            Row::Item { .. } => {}
+        }
+    }
+    want
+}
+
+/// 158 飞行场景, 机场与山海, 飞行演示, 观景机位 and the cockpit rows of 飞行设置.
+#[cfg(test)]
+#[test]
+fn legacy_route_menus() {
+    use Action::*;
+    let titles = |s: &Ui| pages(s).2.iter().map(row_title).collect::<Vec<_>>();
+    let s = Ui { mode: 2, flyout: 1, route: 1, ..Ui::default() };
+    assert_eq!(
+        titles(&s),
+        ["时段", "滨海城区", "掠海", "南部海湾", "冷启动", "机场与山海", "飞行演示", "从头播放", "返回开始菜单"]
+    );
+    let acts = page_actions(&s);
+    for a in [Route(14), Route(1), Route(15), Route(16), Flyout(8), Flyout(9), Replay, Home] {
+        assert!(acts.contains(&a), "{a:?}");
+    }
+    // Only the scene being flown is checked.
+    let checked: Vec<_> = pages(&s)
+        .2
+        .iter()
+        .filter_map(|r| match r {
+            Row::Item { checked: true, action, .. } => *action,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(checked, [Route(1)]);
+    let s8 = Ui { flyout: 8, ..s.clone() };
+    assert_eq!(pages(&s8).0, "机场与山海");
+    assert_eq!(pages(&s8).1, Some(1));
+    assert_eq!(titles(&s8), ["跑道起飞", "进近着陆", "航站楼", "高山湖", "林海", "海岸线"]);
+    let s9 = Ui { flyout: 9, ..s.clone() };
+    assert_eq!((pages(&s9).0, pages(&s9).1), ("飞行演示", Some(1)));
+    assert_eq!(titles(&s9), ["爬升", "穿云", "跨音速", "翼尖涡流", "幕墙飞越"]);
+    // All 15 jet scenes and 10 drone scenes are offered once.
+    let mut jets: Vec<_> = [1, 8, 9]
+        .into_iter()
+        .flat_map(|flyout| page_actions(&Ui { flyout, ..s.clone() }))
+        .filter_map(|a| match a { Route(id) => Some(id), _ => None })
+        .collect();
+    jets.sort();
+    let mut all: Vec<_> = ROUTES.iter().map(|r| r.0).collect();
+    all.sort();
+    assert_eq!(jets, all);
+    let d = Ui { mode: 2, flyout: 1, drone: true, live: true, route: 14, ..Ui::default() };
+    assert_eq!(
+        titles(&d),
+        ["时段", "返回开始菜单", "中央公园", "掠海", "冷启动", "南部海湾", "机场跑道", "航站楼", "海岸线", "林海", "高山湖", "云层上空"]
+    );
+    assert_eq!(route_ids(true).len(), 10);
+    assert_eq!(scene_name(&d), "中央公园");
+    assert_eq!(scene_name(&Ui { drone: true, ..Ui::default() }), "无人机");
+    assert_eq!(scene_name(&Ui { route: 16, ..Ui::default() }), "冷启动");
+
+    // 地面观景机位 only during a replay of a scene that has stations.
+    for (route, live, want) in [(15, false, true), (15, true, false), (1, false, false), (19, false, true)] {
+        let st = Ui { mode: 2, flyout: 2, route, live, ..Ui::default() };
+        assert_eq!(page_actions(&st).contains(&Flyout(7)), want, "{route} {live}");
+    }
+    let st = Ui { mode: 2, flyout: 7, route: 14, view: 30, ..Ui::default() };
+    let (name, parent, rows) = pages(&st);
+    assert_eq!((name, parent, rows.len()), ("观景机位", Some(2), 29));
+    assert_eq!(row_title(&rows[0]), "返回跟踪视角");
+    assert!(page_actions(&st).contains(&Station(31)));
+    assert_eq!(viewpoint(&st), "体育场");
+    assert!(matches!(&rows[3], Row::Item { checked: true, action: Some(Station(30)), .. }));
+
+    // Cockpit: 仪表特写, chart range, data, tanks and the dimmer.
+    let mut seat = Ui { mode: 2, flyout: 2, view: 7, live: true, ..Ui::default() };
+    let t = titles(&seat);
+    for want in ["仪表特写", "航图 7 km", "飞行数据", "油箱分布", "仪表调暗"] {
+        assert!(t.iter().any(|x| x == want), "{want}");
+    }
+    for a in [Instruments, Mfd(0), Mfd(1), Mfd(2), Mfd(3)] {
+        assert!(page_actions(&seat).contains(&a));
+    }
+    seat.panel.select(0);
+    seat.panel.select(1);
+    seat.panel.select(2);
+    seat.panel.select(3);
+    let t = titles(&seat);
+    for want in ["航图 3 km", "姿态仪", "发动机", "仪表增亮"] {
+        assert!(t.iter().any(|x| x == want), "{want}");
+    }
+    // Outside the cockpit only the dimmer stays; drones have none.
+    let out = Ui { view: 1, ..seat.clone() };
+    assert!(!page_actions(&out).contains(&Mfd(0)) && page_actions(&out).contains(&Mfd(3)));
+    let quad = Ui { drone: true, view: 7, ..seat.clone() };
+    assert!(!page_actions(&quad).iter().any(|a| matches!(a, Mfd(_) | Instruments)));
+}
+
+/// Every action of every menu page is touchable, scrolling where needed, on
+/// phones, the Duo inner screen with and without a fold, and the 720×420
+/// minimum Mac window. Rows stay inside the panel.
+#[cfg(test)]
+#[test]
+fn every_menu_row_is_reachable() {
+    let mut states = vec![];
+    for flyout in 1..=9u8 {
+        for (drone, live, route, view) in [
+            (false, false, 14, 7),
+            (false, true, 1, 0),
+            (false, false, 19, 30),
+            (false, false, 16, 1),
+            (true, true, 14, 1),
+        ] {
+            if drone && matches!(flyout, 5 | 7 | 8 | 9) {
+                continue; // not offered to the drone
+            }
+            states.push(Ui { mode: 2, flyout, drone, live, route, view, quality: 1, rt: true, ..Ui::default() });
+        }
+    }
+    let fold = |divider: [f32; 4]| super::FlightRegions {
+        left: 84.,
+        bottom: 34.,
+        occlusions: vec![[0., 0., 85., 48.]],
+        divider: Some(divider),
+        ..Default::default()
+    };
+    let sizes: [(usize, usize, Option<super::FlightRegions>); 8] = [
+        (667, 375, None),
+        (720, 420, None),
+        (678, 466, None),
+        (812, 375, None),
+        (951, 669, None),
+        (1280, 800, None),
+        (678, 466, Some(fold([335., 0., 8., 466.]))),
+        (951, 669, Some(super::FlightRegions {
+            divider: Some([0., 330., 951., 9.]),
+            ..Default::default()
+        })),
+    ];
+    for (w, h, regions) in sizes {
+        for base in &states {
+            let base = Ui { regions: regions.clone(), ..base.clone() };
+            let max = flyout_overflow(&base, w as f32, h as f32);
+            let lay = layout(&base, w as f32, h as f32);
+            let (pr, view, _) = panel_frame(&base, &lay, w as f32, h as f32, &pages(&base).2);
+            assert!(view.h >= 48.0, "{w}x{h} flyout {}: viewport {}", base.flyout, view.h);
+            assert!(pr.x >= 0. && pr.right() <= w as f32 && pr.bottom() <= h as f32);
+            let mut found = vec![];
+            let mut scroll = 0.0f32;
+            loop {
+                let s = Ui { scroll, ..base.clone() };
+                let (_, hits) = paint(&s, w, h, 1.);
+                for hit in &hits {
+                    let full = hit.w >= w as f32 * 0.9 && hit.h >= h as f32 * 0.9;
+                    if !full {
+                        assert!(
+                            hit.x >= pr.x - 0.01
+                                && hit.y >= pr.y - 0.01
+                                && hit.x + hit.w <= pr.right() + 0.01
+                                && hit.y + hit.h <= pr.bottom() + 0.01,
+                            "{w}x{h} flyout {}: {:?} outside the panel",
+                            base.flyout,
+                            hit.action
+                        );
+                    }
+                    found.push(hit.action);
+                }
+                if scroll >= max {
+                    break;
+                }
+                scroll = (scroll + 24.0).min(max);
+            }
+            for a in page_actions(&base) {
+                assert!(
+                    found.contains(&a),
+                    "{w}x{h} {:?} flyout {} drone {}: {a:?} unreachable",
+                    base.regions.as_ref().map(|r| r.divider),
+                    base.flyout,
+                    base.drone
+                );
+            }
+        }
+    }
+}
+
+/// 158 toolbar: 「回放」 takes over, live flights cycle handling; the cockpit
+/// shows 仪表特写 where the tracking toggle was.
+#[cfg(test)]
+#[test]
+fn replay_and_cockpit_toolbar() {
+    use Action::*;
+    for (w, h) in [(667, 375), (720, 420), (951, 669), (1280, 800)] {
+        for (drone, live, view) in [
+            (false, false, 0),
+            (false, true, 0),
+            (false, true, 7),
+            (false, false, 7),
+            (false, false, 30),
+            (true, true, 1),
+        ] {
+            let s = Ui { mode: 2, drone, live, view, route: 14, ..Ui::default() };
+            let (_, hits) = paint(&s, w, h, 1.);
+            let has = |a: Action| hits.iter().any(|h| h.action == a);
+            assert_eq!(has(Takeover), !drone && !live, "{w}x{h} {live}");
+            assert_eq!(has(Handle), !drone && live, "{w}x{h} {live}");
+            let slim = layout(&s, w as f32, h as f32).slim;
+            assert_eq!(has(Instruments), !drone && !slim && view == 7);
+            assert_eq!(has(Track), !drone && !slim && view != 7);
+            assert!(has(View) && has(Flyout(1)) && has(Flyout(2)));
+        }
+    }
+}
+
 /// Render the real touch overlay independently of MetalFX, with stable hit metadata.
 #[cfg(test)]
 #[test]
@@ -2380,15 +3239,30 @@ fn capture_legacy_hud() {
     use std::io::Write;
     let out = std::path::PathBuf::from(std::env::var_os("SKYARC_HUD_OUT").unwrap());
     std::fs::create_dir_all(&out).unwrap();
-    for i in 1..=10 {
+    // H11 天气与反射 (海雾), H12 能见度 (3.5 公里), H13 720×420 minimum
+    // Mac window with the settings menu open on the new rows.
+    // H14 飞行场景 (滨海城区 replay), H15 观景机位, H16 cockpit settings,
+    // H17 机场与山海, all at the 667×375 phone size like H01.
+    for i in 1..=17 {
         let (w,h,scale) = match i {
             8|9 => (2853,2007,3.),
             10 => (1280,800,1.),
+            13 => (1440,840,2.),
             _ => (1334,750,2.),
         };
-        let mut s = Ui{mode:2, quality:1, rt:true, alt:395, mps:208., mach:0.62, throttle:91,
-            left:i==2, large:i==2, drone:i==3, agl:34., paused:i==4, debug:i==4, fps:45, flyout:if i==5||i==6 {2} else {0},
-            loading:i==7,finished:i==9,..Ui::default()};
+        let mut s = Ui{mode:2, quality:1, rt:true, mps:208., mach:0.62, throttle:91,
+            left:i==2, large:i==2, drone:i==3, agl:if i==3 {34.} else {395.}, paused:i==4, debug:i==4, fps:45, flyout:if i==5||i==6 {2} else {0},
+            loading:i==7,finished:i==9,live:!matches!(i,14|15|17),..Ui::default()};
+        match i {
+            11 => { s.flyout=4; s.weather=1; }
+            12 => { s.flyout=6; s.range=3; }
+            13 => { s.flyout=2; s.weather=2; s.range=1; }
+            14 => { s.flyout=1; s.route=14; }
+            15 => { s.flyout=7; s.route=14; s.view=30; }
+            16 => { s.flyout=2; s.route=1; s.view=7; s.live=true; }
+            17 => { s.flyout=8; s.route=18; }
+            _ => {}
+        }
         if i==6 {s.scroll=flyout_overflow(&s,w as f32/scale,h as f32/scale);}
         let (mut img,hits)=paint(&s,w,h,scale);
         let mut file=std::fs::File::create(out.join(format!("H{i:02}.txt"))).unwrap();

@@ -2,7 +2,9 @@
 //! screen rectangle fails for narrow sea channels and for repeat-addressed
 //! water taps. Instead build a union of possible taps, then occlude its
 //! complement in reverse Z. Never crop or rescale the actual projection.
-use crate::world::{Tile, NODES, SPAN};
+use crate::world::{NODES, SPAN};
+#[cfg(test)]
+use crate::world::Tile;
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
 const W: usize = 64;
@@ -187,6 +189,7 @@ impl Cover {
 
 /// One bit per potentially sampled cell, in exactly the order used by
 /// `rectangles`. Returned by value so a skipped mask cannot reuse an old one.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct Rows {
     kept: [u64; H],
     dim: [u32; 2],
@@ -202,6 +205,7 @@ impl Rows {
 
     /// Use the *reflected* vertex uniforms. The mask itself was generated
     /// with the main camera, but it occludes draws made with the mirror VP.
+    #[cfg(test)]
     pub(super) fn project(self, vp: Mat4, origin: Vec3) -> Option<TileCull> {
         let z = vp.row(2);
         if self.kept.iter().all(|&r| r == u64::MAX)
@@ -234,6 +238,7 @@ impl Rows {
     }
 }
 
+#[cfg(test)]
 pub(super) struct TileCull {
     kept: [u64; H],
     vp: Mat4,
@@ -245,6 +250,7 @@ pub(super) struct TileCull {
     guard: Vec2,
 }
 
+#[cfg(test)]
 impl TileCull {
     /// Only for draws whose post-vertex-shader positions are enclosed by the
     /// source sphere (static facades and ridges, never animated settlements).

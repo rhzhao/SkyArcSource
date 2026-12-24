@@ -11,20 +11,7 @@ use std::{
     collections::{HashMap, HashSet},
     ops::Range,
     sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError, TrySendError},
-    time::Instant,
 };
-// TELEMETRY(render020-04): per-advance stream counters, diagnostic clone only.
-const T_TILES: usize = 0;
-const T_BYTES: usize = 1;
-const T_BUILD_US: usize = 2;
-const T_UPLOAD_US: usize = 3;
-const T_EVICT: usize = 4;
-const T_PENDING: usize = 5;
-// Crown overhang beyond the tile bound, metres. Conservative.
-const GROVE_MARGIN: f32 = 64.;
-fn micros(t: Instant) -> u64 {
-    t.elapsed().as_micros().min(u64::MAX as u128) as u64
-}
 
 pub(super) const SLOTS: usize = 168;
 pub(super) const DETAIL: f32 = 6400.;
@@ -76,166 +63,12 @@ fn pack<S, T: Pod>(
     Ok(dst)
 }
 
-
-// grove020: contiguous tree batches
-const GROVE_BATCH: u32 = 64;
-
-struct GroveBox {
-    center: Vec3,
-    extent: Vec3,
-}
-
-impl Geometry {
-    fn grove_bounds(&self) -> &[GroveBox] {
-        self.grove_boxes.get_or_init(|| {
-            let first = self.glass_start as usize;
-            let count = first + self.tail as usize;
-            let base = self.v.contents().cast::<Vertex>();
-            if base.is_null()
-                || !base.is_aligned()
-                || count as u64 * STRIDE != self.v.length()
-                || !self.tiles.is_empty()
-                || !self.scenery.is_empty()
-            {
-                return Box::default();
-            }
-            // SAFETY: streamed detail pages use store(&m.vertices) in a
-            // shared buffer, never a packed survey format. Vertex is Pod.
-            // Its size, alignment and full byte count are checked above.
-            // This Geometry owns the immutable buffer throughout this read.
-            let records = unsafe { std::slice::from_raw_parts(base, count) };
-            let chunks = records[first..].chunks(GROVE_BATCH as usize);
-            let mut bounds = Vec::with_capacity(chunks.len());
-            for chunk in chunks {
-                let mut lo = Vec3::splat(f32::INFINITY);
-                let mut hi = Vec3::splat(f32::NEG_INFINITY);
-                for v in chunk {
-                    let root = Vec3::from(v.p);
-                    let [height, radius, _] = v.n;
-                    if !root.is_finite() || !(0.0..=128.).contains(&height)
-                        || !(0.0..=128.).contains(&radius) || v.part != 2.
-                    {
-                        return Box::default();
-                    }
-                    // Rotated overhead square reaches sqrt(2)*r. The two
-                    // inclined boughs fit inside (.89 + .14)*r. Both shaders
-                    // keep Y between the root and the tip. Wind is per draw.
-                    let side = Vec3::new(1.5 * radius, 0., 1.5 * radius);
-                    lo = lo.min(root - side);
-                    hi = hi.max(root + side + Vec3::Y * height);
-                }
-                bounds.push(GroveBox {
-                    center: (lo + hi) * 0.5,
-                    // Two metres for world-coordinate rounding, raster edges
-                    // and differences in normalization of the sunlight axes.
-                    extent: (hi - lo) * 0.5 + Vec3::splat(2.),
-                });
-            }
-            bounds.into_boxed_slice()
-        })
-    }
-
-    fn grove_runs(
-        &self,
-        enc: &RenderCommandEncoderRef,
-        vertices: Range<u32>,
-        count: u32,
-        outside: impl Fn(&GroveBox) -> bool,
-    ) {
-        if count == 0 {
-            return;
-        }
-        let draw = |start: u32, end: u32| {
-            if start < end {
-                // Keep vertex_index unchanged. Neither shader reads
-                // instance_index, so the buffer offset selects the exact run.
-                let offset = u64::from(self.glass_start + start) * STRIDE;
-                enc.set_vertex_buffer(0, Some(&self.v), offset);
-                enc.draw_primitives_instanced(
-                    MTLPrimitiveType::Triangle,
-                    u64::from(vertices.start),
-                    vertices.len() as u64,
-                    u64::from(end - start),
-                );
-            }
-        };
-        let mut start = 0;
-        // Empty bounds (unsupported layout) leave the whole draw intact.
-        // A partial final batch uses the full box but only its original prefix.
-        for (i, b) in self.grove_bounds().iter().take(count.div_ceil(GROVE_BATCH) as usize).enumerate() {
-            if outside(b) {
-                let first = i as u32 * GROVE_BATCH;
-                draw(start, first);
-                start = first + GROVE_BATCH;
-            }
-        }
-        draw(start, count);
-    }
-
-    pub(super) fn grove_camera(
-        &self,
-        enc: &RenderCommandEncoderRef,
-        tile: &Tile,
-        eye: Vec3,
-        sides: &[glam::Vec4; 4],
-        origin: Vec3,
-        weather: f32,
-    ) {
-        let (vertices, instances) = world::grove::ranges(
-            self.tail, self.casters.clone(), tile.center - eye, tile.radius,
-        );
-        if instances.start != 0 || !origin.is_finite() || !weather.is_finite()
-            || sides.iter().any(|p| !p.is_finite())
-        {
-            return self.grove(enc, tile, eye);
-        }
-        // grove_vs: |wind| <= 1.37*(1+.66*|weather|), tip <= 1,
-        // flex <= .28*|wind| and its Z multiplier is at most .34.
-        let flex = 0.4 * (1. + 0.66 * weather.abs());
-        let swing = Vec3::new(flex, 0., flex * 0.35);
-        self.grove_runs(enc, vertices, instances.end, |b| {
-            let center = (b.center - origin).extend(1.);
-            let extent = b.extent + swing;
-            sides.iter().any(|p| p.dot(center) < -p.truncate().abs().dot(extent))
-        });
-    }
-
-    pub(super) fn grove_sun(
-        &self,
-        enc: &RenderCommandEncoderRef,
-        sun: Vec3,
-        center: [f32; 4],
-    ) {
-        let right = sun.cross(Vec3::Y);
-        let origin = Vec3::from_slice(&center);
-        if !origin.is_finite() || !(0.99..1.01).contains(&sun.length_squared())
-            || right.length_squared() < 1e-4
-        {
-            return self.shadow_grove(enc);
-        }
-        // Match leaf_space exactly, including its snapped world-space center.
-        // leaf_vs uses no camera-dependent thinning or wind. Offscreen trees
-        // can still shadow a receiver so never apply camera planes here.
-        let right = right.normalize();
-        let up = right.cross(sun);
-        self.grove_runs(enc, 0..12, self.tail, |b| {
-            let misses = |axis: Vec3, mid: f32, half: f32| {
-                (axis.dot(b.center) - mid).abs() > half + axis.abs().dot(b.extent)
-            };
-            misses(right, origin.x, 768.)
-                || misses(up, origin.y, 768.)
-                || misses(sun, origin.z, 2048.)
-        });
-    }
-}
-
 pub(super) struct Geometry {
     pub v: Buffer,
     i: Buffer,
     index_type: MTLIndexType,
     /// Records from `glass_start` to the end: the tree instances of a near tile.
     tail: u32,
-    grove_boxes: std::sync::OnceLock<Box<[GroveBox]>>,
     pub len: u32,
     pub cut: u32,
     pub glass_start: u32,
@@ -274,7 +107,6 @@ impl Geometry {
             i,
             index_type,
             tail: (count as u32).saturating_sub(m.glass_start),
-            grove_boxes: std::sync::OnceLock::new(),
             len: m.indices.len() as u32,
             cut: m.cut,
             glass_start: m.glass_start,
@@ -329,25 +161,6 @@ impl Geometry {
             instances.len() as u64,
         );
     }
-    /// Frustum-tested `grove`, in the caller's original order. `sides` are the
-    /// main-view planes from `planes(vp)`, `origin` the floating origin `s.p`.
-    #[allow(dead_code)]
-    pub fn grove_visible(
-        &self,
-        enc: &RenderCommandEncoderRef,
-        tile: &Tile,
-        eye: Vec3,
-        sides: &[glam::Vec4; 4],
-        origin: Vec3,
-    ) -> bool {
-        let c = (tile.center - origin).extend(1.);
-        let r = tile.radius + GROVE_MARGIN;
-        if !sides.iter().all(|s| s.dot(c) >= -r) {
-            return false;
-        }
-        self.grove(enc, tile, eye);
-        true
-    }
 }
 
 /// Budget charge of a streamed tile. Dev also keeps a 16 B sun-ray record per
@@ -379,18 +192,16 @@ fn plan(wanted: &mut Vec<(usize, f32)>, costs: &[Option<u64>; TILE_COUNT], mut b
 }
 
 pub(super) struct Stream {
-    pub upload_four:bool,
     bake: world::lighting::Bake,
     candidates: Vec<(usize, f32)>,
     request: SyncSender<usize>,
-    complete: Receiver<(usize, Mesh, u64)>,
+    complete: Receiver<(usize, Mesh)>,
     jobs: HashSet<usize>,
     stopped: bool,
     costs: [Option<u64>; TILE_COUNT],
     pub active: HashMap<usize, Geometry>,
     bytes: u64,
     limit: u64,
-    tele: [u64; 6],
 }
 impl Stream {
     pub fn new(bake: world::lighting::Bake) -> Self {
@@ -400,9 +211,7 @@ impl Stream {
             .name("skyarc-terrain".into())
             .spawn(move || {
                 while let Ok(id) = rx.recv() {
-                    let t = Instant::now();
-                    let m = world::detailed_map(id, bake, ATLAS);
-                    if tx.send((id, m, micros(t))).is_err() {
+                    if tx.send((id, world::detailed_map(id, bake, ATLAS))).is_err() {
                         break;
                     }
                 }
@@ -411,7 +220,6 @@ impl Stream {
             eprintln!("Terrain worker unavailable, using base survey: {e}");
         }
         Self {
-            upload_four:false,
             bake,
             candidates: Vec::with_capacity(SLOTS),
             request,
@@ -422,7 +230,6 @@ impl Stream {
             active: HashMap::new(),
             bytes: 0,
             limit: LIMIT,
-            tele: [0; 6],
         }
     }
     fn upload(&mut self, d: &DeviceRef, id: usize, m: Mesh) {
@@ -435,14 +242,9 @@ impl Stream {
         {
             return;
         }
-        let t = Instant::now();
-        let page = Geometry::upload(d, m);
-        self.tele[T_UPLOAD_US] += micros(t);
-        match page {
+        match Geometry::upload(d, m) {
             Ok(g) => {
                 self.bytes += size;
-                self.tele[T_TILES] += 1;
-                self.tele[T_BYTES] += g.v.length() + g.i.length();
                 self.active.insert(id, g);
             }
             // Out of memory: live within what is resident now. The next plan
@@ -456,7 +258,6 @@ impl Stream {
     /// Plan residency around `p` moving at `v`, and take finished tiles.
     /// `settle` returns only once every tile that fits the budget is resident.
     pub fn advance(&mut self, d: &DeviceRef, tiles: &[Tile], p: Vec3, v: Vec3, settle: bool) {
-        self.tele = [0; 6];
         if self.stopped {
             return;
         }
@@ -465,19 +266,6 @@ impl Stream {
         while settle && self.pending() {
             self.step(d, tiles, p, v, true);
         }
-        if !self.stopped {
-            let waiting = (self.candidates.iter())
-                .filter(|(id, _)| !self.active.contains_key(id) && !self.jobs.contains(id))
-                .count();
-            self.tele[T_PENDING] = (self.jobs.len() + waiting) as u64;
-        }
-    }
-    /// Counters of the last `advance`: tiles uploaded, GPU buffer bytes,
-    /// mesh build us (sync, plus async charged when taken), upload us,
-    /// evicted tiles, pending tiles. See bench/render020/phone/stream.py.
-    #[allow(dead_code)]
-    pub fn telemetry(&self) -> [u64; 6] {
-        self.tele
     }
     fn stop(&mut self) {
         eprintln!("Terrain worker disconnected, retaining the last tiles and base survey");
@@ -509,30 +297,27 @@ impl Stream {
         for &(id, _) in &wanted {
             keep[id] = true;
         }
-        let evict = &mut self.tele[T_EVICT];
         self.active.retain(|id, _| {
             if !keep[*id] {
                 self.bytes -= self.costs[*id].unwrap_or(0);
-                *evict += 1;
             }
             keep[*id]
         });
         let mut rejected = HashSet::new();
         // At most two uploads per frame. Settling waits for every queued job.
-        let takes = if settle { self.jobs.len() } else if self.upload_four {4} else {2};
+        let takes = if settle { self.jobs.len() } else { 2 };
         for _ in 0..takes {
             let tile = if settle {
                 self.complete.recv().map_err(|_| TryRecvError::Disconnected)
             } else {
                 self.complete.try_recv()
             };
-            let (id, m, built) = match tile {
+            let (id, m) = match tile {
                 Ok(tile) => tile,
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return self.stop(),
             };
             self.jobs.remove(&id);
-            self.tele[T_BUILD_US] += built;
             if keep[id] {
                 self.upload(d, id, m);
                 if !self.active.contains_key(&id) {
@@ -545,10 +330,7 @@ impl Stream {
                 continue;
             }
             if settle {
-                let t = Instant::now();
-                let m = world::detailed_map(id, self.bake, ATLAS);
-                self.tele[T_BUILD_US] += micros(t);
-                self.upload(d, id, m);
+                self.upload(d, id, world::detailed_map(id, self.bake, ATLAS));
             } else if !self.jobs.contains(&id) {
                 match self.request.try_send(id) {
                     Ok(()) => {}

@@ -83,6 +83,7 @@ fn use_night_town(
         && flight
         && hardware
         && frame.sun[3] == 0.
+        && Vec3::from_slice(&frame.sun) == time.sun()
         && frame.canopy_origin[3] == 0.
         && frame.optics[..2] == [1., 1.]
         && frame.origin[3] == 0.
@@ -94,6 +95,7 @@ fn night_town_requires_a_matching_main_flight_frame() {
     let mut frame = Uniforms::zeroed();
     frame.optics[..2].fill(1.);
     let night = TimeOfDay::Night;
+    frame.sun = night.sun().extend(0.).to_array();
     assert!(use_night_town(night, 1, true, true, &frame));
     for period in [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset] {
         assert!(!use_night_town(period, 1, true, true, &frame));
@@ -112,6 +114,12 @@ fn night_town_requires_a_matching_main_flight_frame() {
         frame.optics[i] = 1.;
     }
     assert!(!use_night_town(night, 1, true, true, &frame.mirror()));
+    frame.canopy_origin[3] = 23.;
+    assert!(!use_night_town(night, 1, true, true, &frame));
+    frame.canopy_origin[3] = 0.;
+    frame.sun[0] = -frame.sun[0];
+    assert!(!use_night_town(night, 1, true, true, &frame));
+    frame.sun = night.sun().extend(0.).to_array();
     frame.sun[3] = f32::EPSILON;
     assert!(!use_night_town(night, 1, true, true, &frame));
 }
@@ -125,7 +133,6 @@ struct Cars {
 // origin. Tile IDs fully determine their geometry for the life of a Scene.
 #[derive(PartialEq)]
 struct LeafKey {
-    isolation:u8,
     center: [f32; 4],
     specialized: bool,
     time: TimeOfDay,
@@ -140,8 +147,6 @@ impl LeafKey {
     }
 }
 pub(super) struct Scene {
-    pub(super) isolation:u8,
-    labs:std::collections::BTreeMap<u8,Programs>,
     pub(super) mist_test: MistTest,
     pub(super) full_mirror: bool,
     cover: super::mirror_crop::Cover,
@@ -150,6 +155,8 @@ pub(super) struct Scene {
     raster: Programs,
     rt: Option<(Programs, Trace)>,
     daylight: Option<Programs>,
+    #[cfg(any(target_os = "ios", test))]
+    nocturnal: Option<Programs>,
     #[cfg(any(target_os = "ios", test))]
     night_town: Option<RenderPipelineState>,
     inputs: Inputs,
@@ -339,6 +346,27 @@ impl Scene {
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn use_reference(&mut self) {
         self.daylight = None;
+        self.nocturnal = None;
+        self.night_town = None;
+        self.invalidate_shadows();
+    }
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn legacy_night(&mut self, d: &DeviceRef) {
+        // Keep D and the generic scene fixed while replaying the former
+        // iOS mixed-town path. In a live build these states are exclusive.
+        assert!(self.nocturnal.take().is_some() && self.night_town.is_none());
+        self.night_town = Some(Programs::night_town(d).unwrap());
+        self.invalidate_shadows();
+    }
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn swap_night_reference(
+        &mut self,
+        other: &mut (Option<Programs>, Option<RenderPipelineState>),
+    ) {
+        assert!(self.nocturnal.is_some() ^ self.night_town.is_some());
+        assert_ne!(self.nocturnal.is_some(), other.0.is_some());
+        std::mem::swap(&mut self.nocturnal, &mut other.0);
+        std::mem::swap(&mut self.night_town, &mut other.1);
         self.invalidate_shadows();
     }
     #[cfg(all(test, target_os = "macos"))]
@@ -450,52 +478,42 @@ impl Scene {
             .flatten();
         // This runs on the scene loader. Never compile during a period switch.
         #[cfg(any(target_os = "ios", test))]
-        let night_town = rt.as_ref().and_then(|_| {
-            let started = Instant::now();
-            match Programs::night_town(d) {
-                Ok(pipe) => {
-                    eprintln!("SkyArc night town ready in {:?}", started.elapsed());
-                    Some(pipe)
+        let (nocturnal, night_town) = if rt.is_some() && super::mobile_profile() {
+            let start = Instant::now();
+            let before = d.current_allocated_size();
+            objc::rc::autoreleasepool(|| match Programs::nocturnal(d) {
+                Ok(n) => {
+                    eprintln!("SkyArc night N ready in {:?} (+{} bytes)", start.elapsed(),
+                        d.current_allocated_size().saturating_sub(before));
+                    (Some(n), None)
                 }
-                Err(error) => {
-                    eprintln!("SkyArc night town using regular RT pipeline: {error}");
+                Err(e) => {
+                    eprintln!("SkyArc night N unavailable, using existing town path: {e}");
+                    let old = Programs::night_town(d).map_err(|error| {
+                        eprintln!("SkyArc night town using regular hardware RT: {error}");
+                    }).ok();
+                    (None, old)
+                }
+            })
+        } else {
+            (None, None)
+        };
+        let daylight = rt.as_ref().and_then(|_| {
+            let start = Instant::now();
+            let before = d.current_allocated_size();
+            let result = objc::rc::autoreleasepool(|| Programs::daylight(d));
+            match result {
+                Ok(library) => {
+                    eprintln!("SkyArc daylight D ready in {:?} (+{} bytes)", start.elapsed(),
+                        d.current_allocated_size().saturating_sub(before));
+                    Some(library)
+                }
+                Err(e) => {
+                    eprintln!("SkyArc daylight D using regular hardware RT: {e}");
                     None
                 }
             }
         });
-        let daylight = None;
-
-        let mut labs=std::collections::BTreeMap::new();
-        let args:Vec<_>=std::env::args().collect();
-        let selection=args.windows(2).find(|p|p[0]=="--isolate"||p[0]=="--flight-arm").map(|p|p[1].as_str()).unwrap_or("A");
-        for id in selection.bytes() {
-            if labs.contains_key(&id) {continue;}
-            let src=match id {
-                b'D' => include_str!("lab020/D.metal"),
-                b'Z' => include_str!("lab020/Z.metal"),
-                b'B' => include_str!("lab020/B.metal"),
-                b'N' => include_str!("lab020/N.metal"),
-                b'T' => include_str!("lab020/T.metal"),
-                b'V' => include_str!("lab020/V.metal"),
-                b'R' => include_str!("lab020/R.metal"),
-                b'W' => include_str!("lab020/W.metal"),
-                b'U' => include_str!("lab020/U.metal"),
-                b'I' => include_str!("lab020/I.metal"),
-                b'O' => include_str!("lab020/O.metal"),
-                b'P' => include_str!("lab020/P.metal"),
-                b'F' => include_str!("lab020/F.metal"),
-                b'X' => include_str!("lab020/X.metal"),
-                b'S' => include_str!("lab020/S.metal"),
-                b'K' => include_str!("lab020/K.metal"),
-                b'7' => include_str!("lab020/7.metal"),
-                b'8' => include_str!("lab020/8.metal"),
-                _ => continue,
-            };
-            let tic=Instant::now();
-            let item=objc::rc::autoreleasepool(|| Programs::compile(d,true,src))?;
-            eprintln!("SkyArc 020 pipeline={} GPU={} compile={:?} memory={}",id as char,d.name(),tic.elapsed(),d.current_allocated_size());
-            labs.insert(id,item);
-        }
         let sampler = SamplerDescriptor::new();
         sampler.set_min_filter(MTLSamplerMinMagFilter::Linear);
         sampler.set_mag_filter(MTLSamplerMinMagFilter::Linear);
@@ -507,7 +525,6 @@ impl Scene {
             start.elapsed()
         );
         Ok(Self {
-            isolation:b'A',labs,
             mist_test: MistTest::Normal,
             full_mirror: false,
             cover: super::mirror_crop::Cover::new(heights),
@@ -515,6 +532,8 @@ impl Scene {
             raster,
             rt,
             daylight,
+            #[cfg(any(target_os = "ios", test))]
+            nocturnal,
             #[cfg(any(target_os = "ios", test))]
             night_town,
             inputs,
@@ -564,7 +583,6 @@ impl Scene {
     }
     // While the camera is stationary, accept completed uploads without
     // submitting frames. Present once when the new terrain set has settled.
-    pub fn telemetry(&self) -> [u64;6] {self.stream.telemetry()}
     pub fn streaming(&self) -> bool {
         self.stream.pending()
     }
@@ -656,6 +674,12 @@ impl Scene {
         }
         Some((batch, poses.len() as u64))
     }
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn settle_only(&mut self, d: &DeviceRef, v: &View) {
+        let (p, drift) = v.pose.streaming_focus(v.camera, v.eye);
+        self.stream.advance(d, &self.land.tiles, p, drift, true);
+        assert!(!self.stream.pending());
+    }
     pub fn encode(
         &mut self,
         d: &DeviceRef,
@@ -678,7 +702,6 @@ impl Scene {
         let eye = v.eye;
         let absolute = s.p + eye;
         let (focus, drift) = s.streaming_focus(v.camera, eye);
-        self.stream.upload_four=self.isolation==b'Y';
         self.stream
             .advance(d, &self.land.tiles, focus, drift, settle);
         self.settle_at = self.stream.pending().then_some((focus, drift));
@@ -697,7 +720,6 @@ impl Scene {
             i8::from(hardware.is_some())
         };
         let mut u = frame::make(v.vp, eye, &s, session, t.size, time, quality, v.camera);
-        u.page = [7.3, 0., 0., 1.];
         if self.mist_test == MistTest::Clear {
             u.aero[0] = 0.;
             u.pulse = [0.; 4];
@@ -705,17 +727,12 @@ impl Scene {
         u.canopy_origin[0] = self.block_count as f32;
         let specialized = self.daylight.is_some() && use_daylight(time, v, !map, hardware.is_some(), &u);
         let pipes = self.daylight.as_ref().filter(|_| specialized).unwrap_or(pipes);
-
-        let arm=self.isolation;
-        if arm!=b'A' {
-            assert!(hardware.is_some() && !map && !v.map && !v.preview && v.quality==1 && u.optics[..2]==[1.,1.]);
-            if b"D78TPSK".contains(&arm) {assert!(v.period<2 && u.sun[3]>0. && u.canopy_origin[3]==0.);}
-            if b"BF".contains(&arm) {assert!(v.period==2 && u.sun[3]==0. && u.canopy_origin[3]==23.);}
-            if b"NXO".contains(&arm) {assert!(v.period==3 && u.sun[3]==0. && u.canopy_origin[3]==0.);}
-        }
-        if arm==b'Q' {u.aero[0]=0.;u.pulse=[0.;4];}
-        if arm==b'M' {u.atmosphere[3]=0.;}
-        let pipes=if b"DZBNTVRWUIOPFXSK78".contains(&arm) {&self.labs[&arm]} else {pipes};
+        // Select once for every encoder. A night frame never creates a
+        // foliage or district sunlight cache, so the daylight key stays valid.
+        #[cfg(any(target_os = "ios", test))]
+        let eligible_night = use_night_town(time, v.quality, !map && !v.map, hardware.is_some(), &u);
+        #[cfg(any(target_os = "ios", test))]
+        let pipes = self.nocturnal.as_ref().filter(|_| eligible_night).unwrap_or(pipes);
         let clip = planes(v.vp);
         let cutoff = if u.atmosphere[0] > 0. {
             u.atmosphere[0] * 1.35
@@ -816,7 +833,6 @@ impl Scene {
         }
         if direct && quality >= 0 {
             let mut key = LeafKey {
-                isolation:arm,
                 center: u.leaf_center,
                 specialized,
                 time,
@@ -829,7 +845,7 @@ impl Scene {
                     key.mark(tile.id);
                 }
             }
-            if arm==b'E' || self.leaves.as_ref() != Some(&key) {
+            if self.leaves.as_ref() != Some(&key) {
                 let e = pass(cmd, "Foliage sunlight", None, Some(&self.foliage));
                 e.set_depth_stencil_state(&self.shade);
                 send(e, &u);
@@ -841,13 +857,7 @@ impl Scene {
                 }
                 for tile in &self.land.tiles {
                     if key.contains(tile.id) {
-                        if self.isolation == b'H' {
-                            self.stream.active[&tile.id].grove_sun(
-                                e, Vec3::from_slice(&u.sun), u.leaf_center,
-                            );
-                        } else {
-                            self.stream.active[&tile.id].shadow_grove(e);
-                        }
+                        self.stream.active[&tile.id].shadow_grove(e);
                     }
                 }
                 e.end_encoding();
@@ -868,9 +878,8 @@ impl Scene {
             );
             self.bind(e, &rev, t);
             e.set_depth_stencil_state(&self.opaque);
-            let mut cull = None;
             if !self.full_mirror && !map && absolute.y >= 64. {
-                cull = self.cover.mask(
+                self.cover.mask(
                     v.vp,
                     eye,
                     absolute,
@@ -879,8 +888,7 @@ impl Scene {
                     mirror_size(t.size),
                     cutoff,
                     &mut self.rects,
-                ).project(Mat4::from_cols_array(&rev.vp), s.p);
-                if arm!=b'C' {cull=None;}
+                );
                 for group in self.rects.chunks(200) {
                     e.set_render_pipeline_state(&pipes.covered);
                     let bytes = bytemuck::cast_slice::<_, u8>(group);
@@ -908,8 +916,7 @@ impl Scene {
                     &m.above_water.scenery,
                     opaque,
                     clipped,
-                    |t| visible(&sides, t) && range(t, 0.18)
-                        && !(m.facade && cull.as_ref().is_some_and(|c| c.occludes(t))),
+                    |t| visible(&sides, t) && range(t, 0.18),
                 );
             }
 
@@ -924,7 +931,7 @@ impl Scene {
                     flags,
                     &pipes.ridge,
                     &pipes.mirror_ridge,
-                    |t| visible(&sides, t) && !cull.as_ref().is_some_and(|c| c.occludes(t)),
+                    |t| visible(&sides, t),
                 );
             }
             e.set_depth_stencil_state(&self.alpha);
@@ -979,12 +986,12 @@ impl Scene {
         };
         let town = &pipes.town;
         #[cfg(any(target_os = "ios", test))]
-        let town = if !b"NXO".contains(&arm) && use_night_town(time, v.quality, !map && !v.map, hardware.is_some(), &u) {
+        let town = if eligible_night {
             self.night_town.as_ref().unwrap_or(town)
         } else {
             town
         };
-        for m in self.city.iter().filter(|_| arm!=b'J') {
+        for m in &self.city {
             e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
             subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
         }
@@ -1041,20 +1048,14 @@ impl Scene {
             e.draw_primitives_instanced(TRI, 0, 30, n);
             e.set_depth_stencil_state(&self.opaque);
         }
-        if arm!=b'L' {
         e.set_render_pipeline_state(&pipes.grove);
         if let Some(a) = &self.avenues {
             e.set_vertex_buffer(0, Some(a), 0);
             e.draw_primitives_instanced(TRI, 0, 24, a.length() / 44);
         }
         for (tile, m) in fine {
-            // grove020: contiguous tree batches
-            if self.isolation == b'G' {
-                m.grove_camera(e, tile, absolute, &clip, s.p, u.climate[0]);
-            } else {
-                m.grove(e, tile, absolute);
-            }
-        }}
+            m.grove(e, tile, absolute);
+        }
         e.set_depth_stencil_state(&self.alpha);
         triangle(e, &pipes.sky, 3);
         if let Some(b) = &self.beacons {

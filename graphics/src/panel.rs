@@ -1,7 +1,10 @@
 //! The camera and the hit ray share the projection and seat transform.
+#[cfg(feature = "dev")]
 use crate::{gpu::Settings, session::Session};
-use glam::{Mat4, Vec3};
-#[derive(Clone, Copy, Default)]
+#[cfg(feature = "dev")]
+use glam::Mat4;
+use glam::Vec3;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Panel {
     pub range: u8,
     pub data: bool,
@@ -27,6 +30,7 @@ impl Panel {
         ]
     }
 }
+#[cfg(feature = "dev")]
 impl Settings {
     pub fn head(self) -> Mat4 {
         Mat4::from_rotation_y(-self.orbit) * Mat4::from_rotation_x(self.look - 0.081)
@@ -86,7 +90,7 @@ impl Settings {
 }
 /// Ray in seat space, metres. Both tracked pinches and desktop pointer
 /// events intersect the actual panel and the nearer gear knob.
-fn cockpit_hit(origin: Vec3, ray: Vec3) -> Option<u8> {
+pub(crate) fn cockpit_hit(origin: Vec3, ray: Vec3) -> Option<u8> {
     if !origin.is_finite() || !ray.is_finite() || ray.z >= -0.02 {
         return None;
     }
@@ -124,7 +128,7 @@ pub extern "C" fn arcvr_action(ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: 
         _ => 2, // Pause in empty space.
     }
 }
-#[cfg(test)]
+#[cfg(all(test, feature = "dev"))]
 mod tests {
     use super::*;
     #[test]

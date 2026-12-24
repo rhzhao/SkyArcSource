@@ -125,8 +125,7 @@ pub(super) fn make(
         _ => Default::default(),
     };
     Uniforms {
-        // Panel page settings are not part of the native frame yet.
-        page: [0.; 4],
+        page: session.map(|s| s.panel).unwrap_or_default().pack(),
         system: [f.state[16], f.state[50], f.state[53], f.state[54]],
         tanks: f.state[66..70].try_into().unwrap(),
         pulse: [mist.strength, mist.shed, mist.breakup, mist.phase],
@@ -288,7 +287,7 @@ mod tests {
                 assert_eq!(u.size, [800., 600., 0., 0.]);
                 assert_eq!(u.eye, [0., 0., 0., 3.5]);
                 assert_eq!(u.origin, [120., 400., -800., 0.]);
-                assert_eq!(u.page, [0.; 4]);
+                assert_eq!(u.page, [7.3, 0., 0., 1.]);
                 assert_eq!(u.pavement, sky_world::FIELD);
                 assert_eq!(u.parallel_field, sky_world::PARALLEL);
                 if quality == -1 || !time.direct_sun() {
@@ -353,6 +352,26 @@ mod tests {
         same.eye = u.eye;
         same.origin = u.origin;
         assert_eq!(same, u);
+    }
+
+    #[test]
+    fn panel_pages_survive_replay_and_reset_with_a_new_flight() {
+        let mut session = Session::new(0, true);
+        let build = |s: &Session| make(view(), Vec3::ZERO, &s.sample(), Some(s), [800, 600],
+                                       TimeOfDay::Dusk, 1, CABIN);
+        let first = build(&session);
+        assert_eq!(first.page, [7.3, 0., 0., 1.]);
+        for id in 0..4 {
+            session.panel.select(id);
+        }
+        let mut other = build(&session);
+        assert_eq!(other.page, [3., 1., 1., 0.39]);
+        assert_eq!(other.mirror().page, other.page);
+        other.page = first.page;
+        assert_eq!(first, other);
+        session.reload(Session::new(1, false));
+        assert_eq!(build(&session).page, [3., 1., 1., 0.39]);
+        assert_eq!(build(&Session::new(0, true)).page, first.page);
     }
 
     #[test]

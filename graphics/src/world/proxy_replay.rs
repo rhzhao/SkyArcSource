@@ -435,7 +435,7 @@ fn reused_id(r: &mut Registry, a: Object, s: Source<'_>, log: &mut dyn Write) ->
         assert!(removed.affected.contains(&(id, e, Reason::Removed)));
     }
     assert!(r
-        .publish(1, 0, |_, _| None)
+        .publish(1, 0, |_| None)
         .items
         .iter()
         .all(|it| it.object != id));
@@ -481,7 +481,7 @@ fn reused_id(r: &mut Registry, a: Object, s: Source<'_>, log: &mut dyn Write) ->
     assert!(changed.invalidated.contains(&id));
     assert_eq!(changed.region, Some(bounds.union(a.bounds)));
     let restoring = r.request(id).unwrap();
-    let pending = r.publish(2, 0, |_, _| None);
+    let pending = r.publish(2, 0, |_| None);
     let item = pending.items.iter().find(|it| it.object == id).unwrap();
     assert_eq!(item.revision, restoring.revision);
     assert!(item.proxy.is_none() && item.tiers.iter().all(|(_, t)| *t == Tier::Full));
@@ -575,7 +575,8 @@ fn kovik_proxy_replay() -> io::Result<()> {
                 let screen: Vec<_> = assets.iter().map(|a| cam.screen(a.object.bounds)).collect();
                 let probes = coverage(&cam, &assets, &screen);
                 let (rx, projection) = receiver_set(&screen);
-                let evidence = |id, e: Effect| {
+                let evidence = |key: Observation| {
+                    let (id, e) = (key.object, key.effect);
                     let j = index(id);
                     let a = &assets[j];
                     let s = screen[j];
@@ -584,10 +585,7 @@ fn kovik_proxy_replay() -> io::Result<()> {
                         return None;
                     }
                     Some(Evidence {
-                        object: id,
-                        view_id: view,
-                        effect: e,
-                        frame,
+                        key,
                         view: View::UpscaledFlight,
                         projection: if traced { projection } else { s.projection },
                         receivers: if traced {
@@ -622,8 +620,8 @@ fn kovik_proxy_replay() -> io::Result<()> {
                 let local = r.publish(frame, view, evidence);
                 // Independent view history. In the open world no material audit
                 // or complete offscreen receiver inventory has been approved.
-                let world = r.publish(frame, view + 1, |id, e| {
-                    let mut ev = evidence(id, e)?;
+                let world = r.publish(frame, view + 1, |key| {
+                    let mut ev = evidence(key)?;
                     ev.attribute_error_m = None;
                     ev.receivers.out_frustum_m = None;
                     Some(ev)

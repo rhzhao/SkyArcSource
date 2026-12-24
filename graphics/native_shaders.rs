@@ -334,10 +334,11 @@ fn compile(source: &str, rt: bool) -> String {
 
     out
 }
-// Apply the approved D substitution to the final MSL, as in Build 189.
+// Build 189 D and Build 191 N both specialize the two predicates in MSL.
+// The sun direction, sky, lamps, RT and material inputs remain frame data.
 // Keep every entry point, argument, hardware intersection and sampling site.
 // An emitter change that affects the function boundary must fail the build.
-fn daylight_library(mut msl: String) -> String {
+fn period_library(mut msl: String, night: bool) -> String {
     for name in ["at_night", "period_has"] {
         let marker = format!("\nbool {name}(\n");
         assert_eq!(msl.matches(&marker).count(), 1, "expected unique {name}");
@@ -347,7 +348,8 @@ fn daylight_library(mut msl: String) -> String {
         let body = &msl[start..end];
         assert!(body.contains("return ") && !body.contains('{') && !body.contains('}'));
         assert!(body.contains(if name == "at_night" { "g.sun.w" } else { "g.canopy_origin.w" }));
-        msl.replace_range(start..end, "    return false;");
+        let on = night && name == "at_night";
+        msl.replace_range(start..end, if on { "    return true;" } else { "    return false;" });
     }
     msl
 }
@@ -362,7 +364,8 @@ pub(super) fn generate() {
         let library = compile(&source, rt);
         fs::write(dir.join(format!("{name}.metal")), &library).unwrap();
         if rt {
-            fs::write(dir.join("daylight.metal"), daylight_library(library)).unwrap();
+            fs::write(dir.join("daylight.metal"), period_library(library.clone(), false)).unwrap();
+            fs::write(dir.join("nocturnal.metal"), period_library(library, true)).unwrap();
             // Build from the same hardware source. The runtime guard mirrors this
             // exact predicate, so a change to the WGSL must be reviewed here.
             let predicate = "fn at_night()->bool {return g.sun.w==0.&&!sunset();}";

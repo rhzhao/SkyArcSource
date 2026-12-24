@@ -937,12 +937,21 @@ pub struct Receivers {
     pub out_frustum_m: Option<f32>,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct Evidence {
+/// Recorded with the measurement. A previous frame or world snapshot
+/// must never acquire a current timestamp just because a job completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Observation {
     pub object: u64,
+    pub revision: u64,
+    pub change: u64,
     pub view_id: u64,
     pub effect: Effect,
     pub frame: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Evidence {
+    pub key: Observation,
     pub view: View,
     pub projection: Projection,
     pub receivers: Receivers,
@@ -981,12 +990,12 @@ struct Hyst {
 /// published snapshot; `proxy` is what the snapshot would draw.
 fn decide(h: &mut Hyst, e: &Evidence, revision: u64, proxy: Option<(&Proxy, u64)>, seam_locked: bool) -> Decision {
     if let Some((_, last)) = h.stamp {
-        if e.frame <= last {
+        if e.key.frame <= last {
             return FULL;
         }
     }
-    let continuous = h.stamp == e.frame.checked_sub(1).map(|f| (revision, f));
-    h.stamp = Some((revision, e.frame));
+    let continuous = h.stamp == e.key.frame.checked_sub(1).map(|f| (revision, f));
+    h.stamp = Some((revision, e.key.frame));
     if !continuous {
         *h = Hyst { stamp: h.stamp, ..Hyst::default() };
     }
@@ -996,7 +1005,7 @@ fn decide(h: &mut Hyst, e: &Evidence, revision: u64, proxy: Option<(&Proxy, u64)
         h.lowered = false;
         FULL
     };
-    if e.view != View::UpscaledFlight || e.protected || seam_locked || e.effect == Effect::Indirect {
+    if e.view != View::UpscaledFlight || e.protected || seam_locked || e.key.effect == Effect::Indirect {
         return reset(h);
     }
     if !(0.0..=1.0).contains(&e.uncovered)
@@ -1005,7 +1014,7 @@ fn decide(h: &mut Hyst, e: &Evidence, revision: u64, proxy: Option<(&Proxy, u64)
     {
         return reset(h);
     }
-    if !e.effect.traced() && e.hidden_proof == Some(e.frame) && (e.transmittance == 0. || e.uncovered == 0.) {
+    if !e.key.effect.traced() && e.hidden_proof == Some(e.key.frame) && (e.transmittance == 0. || e.uncovered == 0.) {
         h.lowered = false;
         h.safe = 0;
         h.covered = h.covered.saturating_add(1);
@@ -1020,12 +1029,12 @@ fn decide(h: &mut Hyst, e: &Evidence, revision: u64, proxy: Option<(&Proxy, u64)
     let Some((proxy, _)) = proxy.filter(|(_, r)| *r == revision) else {
         return reset(h);
     };
-    let near = match (e.effect.traced(), e.receivers.in_frustum_m, e.receivers.out_frustum_m) {
+    let near = match (e.key.effect.traced(), e.receivers.in_frustum_m, e.receivers.out_frustum_m) {
         (false, Some(a), _) => a,
-        (true, Some(a), Some(b)) => a.min(b),
+        (true, Some(a), Some(b)) if a.is_finite() && b.is_finite() => a.min(b),
         _ => return reset(h),
     };
-    let attr = if e.effect.traced() {
+    let attr = if e.key.effect.traced() {
         0.
     } else {
         match e.attribute_error_m {
@@ -1033,6 +1042,9 @@ fn decide(h: &mut Hyst, e: &Evidence, revision: u64, proxy: Option<(&Proxy, u64)
             _ => return reset(h),
         }
     };
+    if !(proxy.error_m >= 0.) {
+        return reset(h);
+    }
     let err = proxy.error_m + attr;
     let p = e.projection;
     if ![p.focal_in_px, p.focal_out_px, near, e.footprint_px].iter().all(|x| x.is_finite() && *x > 0.)
@@ -1041,11 +1053,11 @@ fn decide(h: &mut Hyst, e: &Evidence, revision: u64, proxy: Option<(&Proxy, u64)
     {
         return reset(h);
     }
-    let gain = if e.effect.traced() {
+    let gain = if e.key.effect.traced() {
         let Some(g) = e.projection_gain.filter(|x| x.is_finite() && *x >= 1.) else {
             return reset(h);
         };
-        if e.effect == Effect::Shadow {
+        if e.key.effect == Effect::Shadow {
             if !(e.sun_y > 0. && e.sun_y <= 1.) {
                 return reset(h);
             }
@@ -1156,6 +1168,9 @@ pub enum Change {
     Move { id: u64, bounds: Aabb },
     /// Geometry edited; new world bounds.
     Deform { id: u64, bounds: Aabb },
+    /// Opaque albedo only. Coverage and per-face boundaries are unchanged.
+    Tint(u64),
+    /// General material edits can change opacity, cutouts and surface groups.
     Material(u64),
     Sun([f32; 3]),
 }
@@ -1224,6 +1239,7 @@ pub struct Registry {
     objects: HashMap<u64, Entry>,
     removed: HashSet<u64>,
     sun: [f32; 3],
+    sun_revision: u64,
     reach: Reach,
     change: u64,
     snapshot: u64,
@@ -1235,6 +1251,8 @@ pub struct Registry {
 pub struct Snapshot {
     pub id: u64,
     pub change: u64,
+    pub sun: [f32; 3],
+    pub sun_revision: u64,
     pub items: Vec<Item>,
 }
 #[derive(Clone, Debug)]
@@ -1253,7 +1271,7 @@ impl Item {
 
 impl Registry {
     pub fn new(sun: [f32; 3], reach: Reach) -> Self {
-        Registry { objects: HashMap::new(), removed: HashSet::new(), sun, reach, change: 0, snapshot: 0 }
+        Registry { objects: HashMap::new(), removed: HashSet::new(), sun, sun_revision: 0, reach, change: 0, snapshot: 0 }
     }
     pub fn revision(&self, id: u64) -> Option<u64> {
         self.objects.get(&id).map(|e| e.revision)
@@ -1269,6 +1287,12 @@ impl Registry {
         let mut imp = Impact { change: self.change, ..Impact::default() };
         let r = self.reach;
         let sun = self.sun;
+        // A removal or a replacement must still invalidate its old seam.
+        let prev_group = match c {
+            Change::Remove(id) | Change::Add(Object { id, .. }) =>
+                self.objects.get(&id).and_then(|e| e.obj.seam_group),
+            _ => None,
+        };
         let (id, old, new): (Option<u64>, Option<Aabb>, Option<Aabb>) = match c {
             Change::Add(o) => {
                 self.removed.remove(&o.id);
@@ -1312,6 +1336,17 @@ impl Registry {
                 (Some(id), Some(old), Some(bounds))
             }
             Change::Material(id) => {
+                // A changed cutout can alter silhouettes and the underlying
+                // acceleration geometry, even when bounds themselves are fixed.
+                let Some(e) = self.objects.get_mut(&id) else { return imp };
+                imp.old_revision.insert(id, e.revision);
+                e.revision += 1;
+                e.proxy = None;
+                e.states.clear();
+                imp.invalidated.push(id);
+                (Some(id), Some(e.obj.bounds), Some(e.obj.bounds))
+            }
+            Change::Tint(id) => {
                 let Some(e) = self.objects.get_mut(&id) else { return imp };
                 imp.old_revision.insert(id, e.revision);
                 e.revision += 1;
@@ -1326,13 +1361,21 @@ impl Registry {
                     imp.affected.push((id, eff, Reason::Changed));
                 }
                 let b = e.obj.bounds;
-                self.neighbours(&mut imp, id, b, true);
+                imp.region = Some(b);
+                self.neighbours(&mut imp, id, b, true, None);
+                imp.affected.sort();
                 return imp;
             }
             Change::Sun(d) => {
                 self.sun = d;
+                self.sun_revision = self.change;
                 for (&id, e) in self.objects.iter_mut() {
-                    e.states.retain(|(_, eff), _| *eff != Effect::Shadow);
+                    // Geometry stays fixed, but reflected radiance changes even
+                    // for a ray that still hits the very same triangle.
+                    e.states.retain(|(_, eff), _| !eff.traced());
+                    if e.obj.reflective {
+                        imp.affected.push((id, Effect::Reflection, Reason::SunMoved));
+                    }
                     imp.affected.push((id, Effect::Shadow, Reason::SunMoved));
                     imp.affected.push((id, Effect::Indirect, Reason::SunMoved));
                     imp.reused.push((id, "proxy geometry", "sun-only change: geometry revision unchanged; shadow selection re-evaluated with new sun_y"));
@@ -1359,15 +1402,19 @@ impl Registry {
         };
         imp.region = swept;
         if let (Some(src), Some(_)) = (src, swept) {
-            if let Some(o) = old {
-                let vol = o.union(new.unwrap_or(o)).shadow(sun, r.floor_y, r.shadow_margin_m);
+            // A previous Sun transition already invalidated any old direct
+            // shadows. Never extrapolate a below-horizon shadow to infinity.
+            // Unknown/eccentric positive directions remain conservative.
+            let casts = !(sun[1] <= 0.);
+            if let Some(o) = old.filter(|_| casts) {
+                let vol = o.shadow(sun, r.floor_y, r.shadow_margin_m);
                 self.shadow_receivers(&mut imp, src, vol, Reason::InOldShadow(src));
             }
-            if let Some(n) = new {
-                let vol = old.unwrap_or(n).union(n).shadow(sun, r.floor_y, r.shadow_margin_m);
+            if let Some(n) = new.filter(|_| casts) {
+                let vol = n.shadow(sun, r.floor_y, r.shadow_margin_m);
                 self.shadow_receivers(&mut imp, src, vol, Reason::InNewShadow(src));
             }
-            self.neighbours(&mut imp, src, swept.unwrap(), false);
+            self.neighbours(&mut imp, src, swept.unwrap(), false, prev_group);
         }
         imp.affected.sort();
         imp.affected.dedup();
@@ -1375,20 +1422,35 @@ impl Registry {
     }
 
     fn shadow_receivers(&mut self, imp: &mut Impact, src: u64, vol: Aabb, why: Reason) {
+        // A reflected or bounced ray can hit a changed receiver even if the
+        // edited building is far beyond its range. Include a single diffuse
+        // bounce before a specular lookup. Test old and new cones separately.
+        let indirect = vol.grow(self.reach.indirect_m);
+        let reflected = indirect.grow(self.reach.reflection_m);
         for (&oid, e) in self.objects.iter_mut() {
-            if oid != src && vol.hits(&e.obj.bounds) {
+            if oid == src {
+                continue;
+            }
+            if vol.hits(&e.obj.bounds) {
                 imp.affected.push((oid, Effect::Shadow, why.clone()));
                 imp.affected.push((oid, Effect::Ray, why.clone()));
                 e.states.retain(|(_, eff), _| !eff.traced());
             }
+            if indirect.hits(&e.obj.bounds) {
+                imp.affected.push((oid, Effect::Indirect, why.clone()));
+            }
+            if e.obj.reflective && reflected.hits(&e.obj.bounds) {
+                imp.affected.push((oid, Effect::Reflection, why.clone()));
+                e.states.retain(|(_, eff), _| *eff != Effect::Reflection);
+            }
         }
     }
 
-    fn neighbours(&mut self, imp: &mut Impact, src: u64, region: Aabb, material_only: bool) {
+    fn neighbours(&mut self, imp: &mut Impact, src: u64, region: Aabb, material_only: bool, prev_group: Option<u64>) {
         let r = self.reach;
         let seam_of = self.objects.get(&src).and_then(|e| e.obj.seam_group);
         let ind = region.grow(r.indirect_m);
-        let refl = region.grow(r.reflection_m);
+        let refl = ind.grow(r.reflection_m);
         for (&oid, e) in self.objects.iter_mut() {
             if oid == src {
                 continue;
@@ -1400,7 +1462,11 @@ impl Registry {
             if ind.hits(&e.obj.bounds) {
                 imp.affected.push((oid, Effect::Indirect, Reason::IndirectNear(src)));
             }
-            if !material_only && seam_of.is_some() && e.obj.seam_group == seam_of && region.grow(1.).hits(&e.obj.bounds) {
+            let seam = e.obj.seam_group;
+            if !material_only && seam.is_some() && (seam == seam_of || seam == prev_group)
+                && region.grow(1.).hits(&e.obj.bounds)
+            {
+                e.states.clear();
                 imp.affected.push((oid, Effect::Visual, Reason::SeamNeighbour(src)));
             }
         }
@@ -1424,7 +1490,7 @@ impl Registry {
         let Some(e) = self.objects.get_mut(&t.object) else {
             return Landing::Stale { current: None };
         };
-        if e.revision != t.revision {
+        if e.revision != t.revision || e.proxy.is_some() {
             return Landing::Stale { current: Some(e.revision) };
         }
         match result {
@@ -1437,12 +1503,15 @@ impl Registry {
     }
 
     /// Decide every effect of every object against one snapshot.
-    /// `evidence(object, effect)` supplies this frame's measurements (None ⇒
+    /// `evidence(observation)` supplies this frame's measurements (None ⇒
     /// Full). Traced effects of one object are coupled: if any of Shadow,
     /// Ray, Reflection is Full, all three are Full, so shadow maps and the
     /// RT acceleration structure never disagree. Seam groups whose members
     /// are not all on proxies of their current revision stay Full.
-    pub fn publish(&mut self, frame: u64, view_id: u64, mut evidence: impl FnMut(u64, Effect) -> Option<Evidence>) -> Snapshot {
+    pub fn publish(
+        &mut self, frame: u64, view_id: u64,
+        mut evidence: impl FnMut(Observation) -> Option<Evidence>,
+    ) -> Snapshot {
         self.snapshot += 1;
         let mut seam_ok: HashMap<u64, bool> = HashMap::new();
         for e in self.objects.values() {
@@ -1462,25 +1531,34 @@ impl Registry {
             let mut tiers = Effect::SELECTABLE.map(|eff| (eff, Tier::Full));
             for (eff, tier) in tiers.iter_mut() {
                 let h = e.states.entry((view_id, *eff)).or_default();
-                let Some(ev) = evidence(id, *eff) else {
+                let key = Observation {
+                    object: id, revision: rev, change: self.change, view_id, effect: *eff, frame,
+                };
+                let Some(ev) = evidence(key).filter(|v| {
+                    v.key == key && (*eff != Effect::Shadow || v.sun_y == self.sun[1])
+                }) else {
                     *h = Hyst::default();
                     continue;
                 };
-                let ev = Evidence { object: id, effect: *eff, frame, view_id, ..ev };
                 *tier = decide(h, &ev, rev, proxy.as_ref().map(|(p, r)| (p.as_ref(), *r)), locked).tier;
             }
-            let traced_full = tiers.iter().any(|(eff, t)| eff.traced() && *t != Tier::Proxy);
-            if traced_full {
-                for (eff, t) in tiers.iter_mut() {
-                    if eff.traced() {
-                        *t = Tier::Full;
-                    }
+            // A below-horizon sun does not launch shadow rays. An inactive
+            // channel must not force the two remaining consumers back to Full.
+            let direction_ok = self.sun.iter().all(|x| x.is_finite())
+                && self.sun.iter().any(|v| *v != 0.) && self.sun[1].abs() <= 1.;
+            let traced_full = !direction_ok || tiers.iter().any(|(eff, t)| {
+                eff.traced() && (*eff != Effect::Shadow || self.sun[1] > 0.) && *t != Tier::Proxy
+            });
+            for (eff, t) in tiers.iter_mut() {
+                if eff.traced() {
+                    *t = if traced_full { Tier::Full } else { Tier::Proxy };
                 }
             }
             let any = tiers.iter().any(|x| x.1 == Tier::Proxy);
             items.push(Item { object: id, revision: rev, tiers, proxy: if any { proxy.map(|p| p.0) } else { None } });
         }
-        Snapshot { id: self.snapshot, change: self.change, items }
+        Snapshot { id: self.snapshot, change: self.change,
+            sun: self.sun, sun_revision: self.sun_revision, items }
     }
 }
 

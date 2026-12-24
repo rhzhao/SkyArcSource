@@ -119,10 +119,73 @@ pub(super) fn flight(
     aspect: f32,
 ) -> (Vec3, Mat4) {
     if view == 7 {
-        let head = Mat4::from_rotation_y(-orbit.x) * Mat4::from_rotation_x(orbit.y - 0.081);
-        if let Some(c) = sky_view::Eye::desktop(aspect).compose(s.q, head) {
+        if let Some(c) = sky_view::Eye::desktop(aspect).compose(s.q, head(orbit)) {
             return c;
         }
     }
     s.camera_at(view, orbit.x, orbit.y, aspect)
+}
+
+/// Seat-space head rotation of camera 7, as `Settings::head` in panel.rs:
+/// `orbit.x` turns left/right, `orbit.y` is the look pitch.
+pub(super) fn head(orbit: Vec2) -> Mat4 {
+    Mat4::from_rotation_y(-orbit.x) * Mat4::from_rotation_x(orbit.y - 0.081)
+}
+
+/// Seat-space ray through a point of the flight view, `uv` in 0–1 from the
+/// top left. Same projection and head as the cockpit camera above, so a tap
+/// lands on the MFD or gear knob that is actually drawn there (158 `deck.tap`
+/// → `Settings::tap`).
+pub(super) fn cockpit_ray(orbit: Vec2, uv: Vec2, aspect: f32) -> Option<Vec3> {
+    if !(0. ..=1.).contains(&uv.x)
+        || !(0. ..=1.).contains(&uv.y)
+        || !orbit.is_finite()
+        || !(aspect.is_finite() && aspect > 0.)
+    {
+        return None;
+    }
+    let proj = sky_view::Eye::desktop(aspect).projection;
+    Some(head(orbit).transform_vector3(Vec3::new(
+        (uv.x * 2. - 1.) / proj.x_axis.x,
+        (1. - uv.y * 2.) / proj.y_axis.y,
+        -1.,
+    )))
+}
+
+/// Screen position (0–1, top left) of a seat-space point, for tests.
+#[cfg(test)]
+pub(super) fn cockpit_uv(orbit: Vec2, target: Vec3, aspect: f32) -> Vec2 {
+    let p = sky_view::Eye::desktop(aspect).projection * head(orbit).inverse() * target.extend(1.);
+    Vec2::new(0.5 + 0.5 * p.x / p.w, 0.5 - 0.5 * p.y / p.w)
+}
+
+#[test]
+fn cockpit_ray_hits_the_drawn_screens() {
+    use crate::panel::cockpit_hit;
+    for aspect in [667. / 375., 720. / 420., 951. / 669., 1.3] {
+        for orbit in [Vec2::ZERO, Vec2::new(0.49, -0.28), Vec2::new(-0.49, -0.37)] {
+            // Three MFDs, the dimmer strip and the gear knob (panel.rs).
+            for (target, id) in [
+                (Vec3::new(-0.338, -0.297, -0.6125), 0),
+                (Vec3::new(0., -0.297, -0.6125), 1),
+                (Vec3::new(0.338, -0.297, -0.6125), 2),
+                (Vec3::new(0., -0.093, -0.6125), 3),
+                (Vec3::new(0., -0.409, -0.521), 4),
+            ] {
+                let uv = cockpit_uv(orbit, target, aspect);
+                if !(0. ..=1.).contains(&uv.x) || !(0. ..=1.).contains(&uv.y) {
+                    continue; // turned away from this screen
+                }
+                let ray = cockpit_ray(orbit, uv, aspect).unwrap();
+                assert_eq!(cockpit_hit(Vec3::ZERO, ray), Some(id), "{aspect} {orbit} {id}");
+            }
+        }
+        // Straight ahead is open sky; off-screen points are rejected.
+        let ray = cockpit_ray(Vec2::ZERO, Vec2::new(0.5, 0.2), aspect).unwrap();
+        assert_eq!(cockpit_hit(Vec3::ZERO, ray), None);
+        assert!(cockpit_ray(Vec2::ZERO, Vec2::new(1.2, 0.5), aspect).is_none());
+    }
+    // 仪表特写 (orbit 0, look −0.37) faces the centre MFD.
+    let uv = cockpit_uv(Vec2::new(0., -0.37), Vec3::new(0., -0.297, -0.6125), 667. / 375.);
+    assert!((0. ..=1.).contains(&uv.x) && (0. ..=1.).contains(&uv.y), "{uv}");
 }

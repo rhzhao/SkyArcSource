@@ -76,9 +76,6 @@ fn descriptors(vs: &str) -> Option<&VertexDescriptorRef> {
     Some(desc)
 }
 fn make(d: &DeviceRef, lib: &LibraryRef, vs: &str, fs: &str, alpha: bool) -> Result<Pipe, String> {
-    make_mixed(d,lib,lib,vs,fs,alpha)
-}
-fn make_mixed(d: &DeviceRef, lib: &LibraryRef, frag: &LibraryRef, vs: &str, fs: &str, alpha: bool) -> Result<Pipe, String> {
     let p = RenderPipelineDescriptor::new();
     p.set_label(&format!("{vs} + {fs}"));
     p.set_vertex_function(Some(&*lib.get_function(vs, None)?));
@@ -87,7 +84,7 @@ fn make_mixed(d: &DeviceRef, lib: &LibraryRef, frag: &LibraryRef, vs: &str, fs: 
         p.set_depth_attachment_pixel_format(DEPTH);
     }
     if !fs.is_empty() {
-        p.set_fragment_function(Some(&*frag.get_function(fs, None)?));
+        p.set_fragment_function(Some(&*lib.get_function(fs, None)?));
     }
     if !fs.is_empty() && !matches!(fs, "leaf_fs" | "solar_depth") {
         let a = p.color_attachments().object_at(0).unwrap();
@@ -178,8 +175,12 @@ impl Programs {
         Self::compile(d, true, include_str!(concat!(env!("OUT_DIR"), "/daylight.metal")))
     }
 
-    // Only the mixed town draw in the main pass passed the mobile image
-    // and presentation checks. Do not specialize the facade or mirror here.
+    #[cfg(any(target_os = "ios", test))]
+    pub(super) fn nocturnal(d: &DeviceRef) -> Result<Self, String> {
+        Self::compile(d, true, include_str!(concat!(env!("OUT_DIR"), "/nocturnal.metal")))
+    }
+
+    // Fall back to the former mixed town PSO if the full night library fails.
     #[cfg(any(target_os = "ios", test))]
     pub(super) fn night_town(d: &DeviceRef) -> Result<Pipe, String> {
         let source = include_str!(concat!(env!("OUT_DIR"), "/night.metal"));
@@ -187,15 +188,9 @@ impl Programs {
         make(d, &shader, "settlement_vs", "land_fs", false)
     }
 
-    pub(super) fn compile(d: &DeviceRef, rt: bool, src: &str) -> Result<Self, String> {
+    fn compile(d: &DeviceRef, rt: bool, src: &str) -> Result<Self, String> {
         let opt = CompileOptions::new();
         let shader = d.new_library_with_source(src, &opt)?;
-        if src.starts_with("// split_") {
-            let mut base=Self::new(d,true)?;
-            let orig=d.new_library_with_source(include_str!(concat!(env!("OUT_DIR"),"/hardware.metal")),&opt)?;
-            base.land=make_mixed(d,&orig,&shader,"land_vs","terrain_fs",false)?;
-            return Ok(base)
-        }
         let post =
             d.new_library_with_source(include_str!(concat!(env!("OUT_DIR"), "/post.metal")), &opt)?;
         let pipe = |vs, fs| make(d, &shader, vs, fs, false);
@@ -247,6 +242,7 @@ fn apple_pipelines() {
         if super::ray::supported(&d) {
             Programs::new(&d, true).unwrap();
             Programs::night_town(&d).unwrap();
+            Programs::nocturnal(&d).unwrap();
             Programs::daylight(&d).unwrap();
         }
     });
@@ -258,13 +254,19 @@ fn native_programs_never_trace_in_software() {
     let raster = include_str!(concat!(env!("OUT_DIR"), "/apple.metal"));
     let night = include_str!(concat!(env!("OUT_DIR"), "/night.metal"));
     let daylight = include_str!(concat!(env!("OUT_DIR"), "/daylight.metal"));
+    let nocturnal = include_str!(concat!(env!("OUT_DIR"), "/nocturnal.metal"));
+    assert_ne!(hardware, nocturnal);
+    assert_ne!(daylight, nocturnal);
     assert_ne!(hardware, daylight);
     assert_ne!(hardware, night);
     for name in ["at_night", "period_has"] {
+        let n = nocturnal.split_once(&format!("\nbool {name}(\n")).unwrap().1;
+        let code = n.split_once(") {\n").unwrap().1.split_once("\n}").unwrap().0.trim();
+        assert_eq!(code, if name == "at_night" { "return true;" } else { "return false;" });
         let function = daylight.split_once(&format!("\nbool {name}(\n")).unwrap().1;
         assert_eq!(function.split_once(") {\n").unwrap().1.split_once("\n}").unwrap().0.trim(), "return false;");
     }
-    for source in [hardware, daylight, night] {
+    for source in [hardware, daylight, nocturnal, night] {
         assert_eq!(source.matches("tracer.intersect(").count(), 5);
         assert_eq!(source.matches("accept_any_intersection(true)").count(), 2);
         for name in ["nativeScene", "nativeRelief", "nativeVehicle"] {
@@ -273,7 +275,7 @@ fn native_programs_never_trace_in_software() {
         }
     }
     assert!(!raster.contains("metal_raytracing"));
-    for source in [hardware, daylight, night, raster] {
+    for source in [hardware, daylight, nocturnal, night, raster] {
         assert!(!source.contains("flight_hit(") && !source.contains("relief_hit("));
     }
 }

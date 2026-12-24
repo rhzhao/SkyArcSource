@@ -123,6 +123,8 @@ pub struct Session {
     pub weather: u8,
     pub rays: bool,
     pub visibility: u8,
+    #[cfg(feature = "apple-native")]
+    pub panel: crate::panel::Panel,
     pub cloud_drift: [f32; 2],
     flight: Flight,
     scenario: Scenario,
@@ -166,6 +168,8 @@ impl Session {
             weather: 0,
             rays: true,
             visibility: 0,
+            #[cfg(feature = "apple-native")]
+            panel: Default::default(),
             cloud_drift: [0.; 2],
             pulse: Default::default(),
             mist: VecDeque::with_capacity(if drone { 0 } else { 304 }),
@@ -203,6 +207,10 @@ impl Session {
         other.set_weather(self.weather);
         other.rays = self.rays;
         other.visibility = self.visibility;
+        #[cfg(feature = "apple-native")]
+        {
+            other.panel = self.panel;
+        }
         *self = other;
     }
     pub fn stations(&self) -> &'static [u8] {
