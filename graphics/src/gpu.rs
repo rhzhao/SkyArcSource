@@ -5,6 +5,9 @@ mod benchmark;
 mod cloud_bench;
 mod crowns;
 mod flight_rays;
+mod pages;
+mod pages_plain;
+mod pages_trial;
 mod stream;
 mod surf;
 mod traffic;
@@ -646,7 +649,7 @@ pub struct Renderer {
     sky_pipe: w::RenderPipeline,
     air_pipe: w::RenderPipeline,
     land_pipe: w::RenderPipeline,
-    city: [CityPipelines; 2],
+    city: pages_trial::Slot,
     ridge_pipe: w::RenderPipeline,
     mirror_ridge: MirrorPipelines,
     trees: w::RenderPipeline,
@@ -1111,8 +1114,8 @@ impl Renderer {
                 attributes: &w::vertex_attr_array![3=>Float32x4,4=>Float32x4,5=>Float32x4],
             },
         ];
-        let make =
-            |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool, samples: u32| {
+        let make_with =
+            |front: &w::ShaderModule, vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool, samples: u32| {
                 let shade = fs.is_empty() || fs == "solar_depth";
                 let sky_volume = fs == "cloud_fs";
                 let targets = [Some(w::ColorTargetState {
@@ -1155,7 +1158,7 @@ impl Renderer {
                         compilation_options: Default::default(),
                     },
                     fragment: (!fs.is_empty()).then_some(w::FragmentState {
-                        module: &shader,
+                        module: front,
                         entry_point: Some(fs),
                         targets: if shade { &[] } else { &targets },
                         compilation_options: Default::default(),
@@ -1188,6 +1191,9 @@ impl Renderer {
                     cache: None,
                 })
             };
+        let make = |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool, samples: u32| {
+            make_with(&shader, vs, fs, buffers, alpha, samples)
+        };
         let pipe = |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool| {
             make(vs, fs, buffers, alpha, samples)
         };
@@ -1254,6 +1260,7 @@ impl Renderer {
         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
         let plume_pipe = pipe("plume_vs", "plume_fs", &[], true);
+        let city_pipelines = pages_trial::extend(d, samples, &make_with, &facade, city_pipelines);
         Self {
             review_view:std::cell::Cell::new(None),
             post: crate::post::Post::new(gpu, size),
