@@ -1,7 +1,7 @@
-//! Draws the shared batch of flight_fx and fire_fx in the main view and in
+//! Draws the shared projectile, fire and wildfire batch in the main view and in
 //! the water mirror. Smoke and glow use one premultiplied blend, so a single
 //! list sorted from far to near keeps fire inside its own smoke.
-use super::{battle_fx::Batch, fire_fx, flight_fx, Vec3};
+use super::{battle_fx::Batch, fire_fx, flight_fx, wild_fx, Vec3};
 use sky_battle::Snapshot;
 use std::cell::Cell;
 use wgpu::{self as w};
@@ -12,11 +12,12 @@ type Puff = [f32; 12];
 const GLOW: f32 = 1.;
 const STREAK: f32 = 2.;
 
-/// Both collectors read the same snapshot and append to the same batch.
+/// All collectors read the same snapshot and append to the same batch.
 pub(super) fn collect(snap: &Snapshot, eye: Vec3) -> Vec<Puff> {
     let mut batch = Batch::default();
     flight_fx::collect(snap, eye, &mut batch);
     fire_fx::collect(snap, eye, &mut batch);
+    wild_fx::collect(snap, eye, &mut batch);
     encode(&batch, eye)
 }
 

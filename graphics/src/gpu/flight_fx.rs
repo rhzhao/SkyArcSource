@@ -18,7 +18,7 @@ pub fn collect(s: &Snapshot, eye: Vec3, out: &mut Batch) {
             Kind::Gun => tracer(shot, core, out),
             Kind::Flare => flare(shot, s.wind, core, out),
             Kind::Radar | Kind::Infrared | Kind::Ground => missile(shot, s.wind, core, out),
-            Kind::Bomb => {} // Unpowered ordnance has no rocket plume.
+            Kind::Bomb => bomb(shot, out),
         }
     }
 
@@ -135,6 +135,35 @@ fn tracer(shot: &Projectile, core: f32, out: &mut Batch) {
     streak(out, tail.lerp(p, 0.25), p, core, hot, true);
     // The axial quad is edge-on when firing along the view direction.
     puff(out, p, core * 1.25, hot, true);
+}
+
+/// The finned casing follows the velocity vector, even in a vertical drop.
+/// These are opaque-coloured strokes only. Neither the live round nor a
+/// Bomb impact emits a motor, glow or wake.
+fn bomb(shot: &Projectile, out: &mut Batch) {
+    let dir = shot.v.normalize_or(Vec3::NEG_Y);
+    let right = dir.cross(Vec3::Y).normalize_or(Vec3::X);
+    let casing = Vec4::new(0.16, 0.19, 0.11, 1.);
+    let aft = shot.p - dir * 1.18;
+    streak(out, aft, shot.p + dir * 1.28, 0.48, casing, false);
+    for axis in [right, dir.cross(right)] {
+        streak(
+            out,
+            aft - axis * 0.47,
+            aft + axis * 0.47,
+            0.29,
+            casing,
+            false,
+        );
+    }
+    streak(
+        out,
+        shot.p + dir * 0.73,
+        shot.p + dir * 0.92,
+        0.52,
+        Vec4::new(0.78, 0.55, 0.12, 1.),
+        false,
+    );
 }
 
 fn missile(shot: &Projectile, wind: Vec3, core: f32, out: &mut Batch) {
@@ -395,6 +424,36 @@ mod tests {
         let mut batch = Batch::default();
         collect(s, Vec3::ZERO, &mut batch);
         batch
+    }
+
+    #[test]
+    fn gravity_bomb_has_a_body_but_no_motor_or_spent_wake() {
+        let p = Vec3::new(1160., 500., 6200.);
+        let mut s = Snapshot::default();
+        s.shots.push(Projectile {
+            kind: Kind::Bomb,
+            p,
+            v: Vec3::NEG_Y * 128.,
+            age: 1.,
+            trail_start: p + Vec3::Y * 100.,
+            ..Projectile::default()
+        });
+        let body = draw(&s);
+        assert!(body.sprites.is_empty() && !body.lines.is_empty());
+        assert!(body
+            .lines
+            .iter()
+            .all(|l| { !l.glow && l.a.distance(p) < 1.5 && l.b.distance(p) < 1.5 }));
+        let shot = s.shots.pop().unwrap();
+        s.events.push(Event {
+            kind: EventKind::Impact,
+            weapon: Kind::Bomb,
+            source: 1,
+            v: shot.v,
+            ..Event::default()
+        });
+        let spent = draw(&s);
+        assert!(spent.lines.is_empty() && spent.sprites.is_empty());
     }
 
     #[test]
