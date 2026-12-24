@@ -418,7 +418,7 @@ fn mist_crop(clip: Mat4, dim: [u32; 2], wing_only: bool) -> Option<[u32; 4]> {
 
 struct Geometry {
     facade: bool,
-    /// 远处简化后的索引区间，与 `scenery` 同序。
+    /// 远处可少画的索引区间，与 `scenery` 同序。
     far: far::Levels,
     above_water: MirrorFlags,
     stems: Vec<[f32; 4]>,
@@ -1964,7 +1964,7 @@ impl Renderer {
         for page in &self.places {
             p.set_pipeline(&self.city[page.facade as usize].main);
             page.bind(&mut p);
-            let far = page.far.select(&page.scenery, far::View::main(vp, eye, self.dim).as_ref(), s.p);
+            let far = page.far.select(&page.scenery, far::View::main(vp, eye, self.dim, detail_range).as_ref(), s.p);
             runs(
                 far.as_deref().unwrap_or(&page.scenery),
                 |t| in_view(&main_planes, t) && near_enough(t, detail_range),
