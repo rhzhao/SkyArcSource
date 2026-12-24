@@ -12,3 +12,7 @@ for i in range(3):
   raw=p['run_scene'](device,data,(name,preset,tick,None,['--hz60']+flag.split()))
   dest.write_text(raw)
   print(dest,raw.splitlines()[0:2],flush=True)
+for flag in ['transitions','jumps']:
+ dest=pathlib.Path(__file__).parent/f'{flag}.csv'
+ if not dest.exists():
+  dest.write_text(p['run_scene'](device,data,(flag,14 if flag=='jumps' else 1,821 if flag=='jumps' else 488,None,['--hz60','--stream-real-clock','--stream-'+flag])))
