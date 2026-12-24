@@ -1028,7 +1028,7 @@ impl Client {
         }
         let fly = self.session.is_some()
             && !self.ui.paused
-            && (self.active || self.tour.is_some())
+            && (self.active || self.tour.is_some() || self.trial.is_some())
             && self.gpu.ready();
         if !self.dirty && !self.redraw && !fly && !self.gpu.pump() {
             return;
@@ -1040,8 +1040,9 @@ impl Client {
             };
             if !t.advance(s, now) {
                 if t.finished(now) {
-                    self.trial = None;
-                    self.action(Action::Home);
+                    self.trial=None;
+                    self.gpu.drain();
+                    std::process::exit(0);
                 }
                 return;
             }

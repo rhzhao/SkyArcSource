@@ -316,8 +316,8 @@ unsafe fn front_scene() -> Id {
 fn attributes() -> WindowAttributes {
     use winit::dpi::LogicalSize;
     Window::default_attributes()
-        .with_title("SkyArc Apple")
-        .with_inner_size(LogicalSize::new(1280., 800.))
+        .with_title("SkyArc 211 · Mac GPU test")
+        .with_inner_size(LogicalSize::new(1024., 720.))
         .with_min_inner_size(LogicalSize::new(720., 420.))
 }
 
@@ -595,11 +595,11 @@ impl ApplicationHandler for Host {
                 self.next = Instant::now();
             }
             WindowEvent::Occluded(hidden) => {
-                self.hidden = hidden;
+                eprintln!("Mac occluded={hidden}"); self.hidden = hidden;
                 self.lifecycle();
             }
             WindowEvent::Focused(on) if cfg!(target_os = "macos") => {
-                self.focused = on;
+                eprintln!("Mac focused={on}"); self.focused = on;
                 self.lifecycle();
             }
             WindowEvent::Touch(t) => {

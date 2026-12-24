@@ -162,6 +162,14 @@ impl Programs {
         } else {
             include_str!(concat!(env!("OUT_DIR"), "/apple.metal"))
         };
+        if rt {
+            let arm=std::env::var("DISPLAY211").unwrap();
+            assert!(matches!(arm.as_str(),"AA"|"M03guard"));
+            let code=std::fs::read_to_string(format!("/Volumes/SkyArcStorage/Diagnostics/Materials211/proof/{arm}/hardware.metal")).unwrap();
+            if arm=="AA" {assert_eq!(code,src);}
+            eprintln!("Mac display material {arm} SEA={}",std::env::var("SKYARC_SEA_PROOF").unwrap());
+            return Self::compile(d,true,&code)
+        }
         Self::compile(d, rt, src)
     }
 

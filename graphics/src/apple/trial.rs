@@ -95,6 +95,10 @@ impl Trial {
         {
             order.retain(|i| i + 1 == n);
         }
+        if let Ok(ids)=std::env::var("IDS211") {
+            let ids=ids.split(',').map(|x|x.parse::<usize>().unwrap()).collect::<Vec<_>>();
+            order.retain(|x|ids.contains(&(x+1)));
+        }
         if order.is_empty() {
             return None;
         }
