@@ -36,12 +36,18 @@ def select_device(devices):
         props = item.get("properties", {})
         hw = props.get("hardware") or item.get("hardwareProperties", {})
         state = props.get("state") or item.get("deviceProperties", {})
-        if str(hw.get("reality", "")).lower() != "physical":
-            continue
-        if hw.get("productType") != "iPhone19,4" or hw.get("marketingName") not in (None, "iPhone Duo"):
-            continue
+        # A newly paired Duo can initially have no reality, then report
+        # "iPhone" as its marketing name. Verify the specific model code,
+        # not an editable device name or an inferred display name.
         link = props.get("connection") or item.get("connectionProperties", {})
-        if link.get("pairingState") not in (None, "paired"):
+        direct = (hw.get("platform") == "iOS" and hw.get("deviceType") == "iPhone"
+                  and hw.get("ecid") and link.get("pairingState") == "paired"
+                  and link.get("transportType") in ("localNetwork", "wired"))
+        if hw.get("reality") != "physical" and not (hw.get("reality") is None and direct):
+            continue
+        if hw.get("productType") != "iPhone19,4" or hw.get("marketingName") not in (None, "iPhone", "iPhone Duo"):
+            continue
+        if link.get("pairingState") not in (None, "paired") or link.get("transportType") == "sameMachine":
             continue
         if state.get("visibilityClass", item.get("visibilityClass")) in ("unavailable","hidden","simulators"):
             continue
@@ -150,13 +156,28 @@ def build(udid=None):
     print("iOS 开发版已通过签名校验。",flush=True)
 
 
+def launch_game(args):
+    # Do not print the complete devicectl invocation (contains a device ID).
+    process = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if process.returncode == 0:
+        return
+    log = (process.stdout or "").lower()
+    if "explicitly trusted" in log or "bserrorcodedescription = security" in log:
+        raise RuntimeError(
+            "iOS 拒绝启动。请在「设置 → 通用 → VPN 与设备管理 → 开发者 App」"
+            "核对 SkyArc 的开发者并按提示验证。若已信任，请重新核对签名和描述文件。")
+    if "locked" in log:
+        raise RuntimeError("请先解锁 Duo，再运行 --verify-installed。")
+    raise RuntimeError("Duo 启动 SkyArc 失败。请检查无线连接及手机提示。")
+
+
 def verify(device):
     flag=str(secrets.randbits(60))
     target=OUTPUT / ("test-"+flag+".txt")
     prefix=["xcrun","devicectl","device"]
     launch=prefix+["process","launch","--device",device,"--terminate-existing",BUNDLE]
     print("正在核对 121 帧飞行、仪表和操控。",flush=True)
-    subprocess.run(launch+["--","--verify","--id",flag],check=True)
+    launch_game(launch+["--","--verify","--id",flag])
     deadline=time.monotonic()+80
     try:
         while time.monotonic()<deadline:
@@ -178,7 +199,7 @@ def verify(device):
         raise RuntimeError("已请求运行，但没有收到完整的真机日志。请检查手机上是否有待确认的开发者提示。")
     finally:
         target.unlink(missing_ok=True)
-        subprocess.run(launch,check=True)
+        launch_game(launch)
 
 
 def main():
@@ -186,6 +207,8 @@ def main():
     opts=parser.add_mutually_exclusive_group()
     opts.add_argument("--prepare",action="store_true")
     opts.add_argument("--check",action="store_true")
+    opts.add_argument("--verify-installed", action="store_true",
+                      help="运行已安装的 SkyArc 并检查真机回放，无需重装")
     opts.add_argument("--wait", type=int, default=0, metavar="SECONDS",
                       help="等待无线配对完成后，向唯一一台 Duo 安装并测试")
     args=parser.parse_args()
@@ -199,10 +222,11 @@ def main():
     print("已识别 iPhone Duo 真机。",flush=True)
     if args.check:
         return
-    build(udid)
-    if duo()!=(device,udid):
-        raise RuntimeError("设备发生变化，未安装。")
-    subprocess.run(["xcrun","devicectl","device","install","app","--device",device,APP],check=True)
+    if not args.verify_installed:
+        build(udid)
+        if duo()!=(device,udid):
+            raise RuntimeError("设备发生变化，未安装。")
+        subprocess.run(["xcrun","devicectl","device","install","app","--device",device,APP],check=True)
     verify(device)
     print("已重新打开 SkyArc，可以触控试飞。")
 

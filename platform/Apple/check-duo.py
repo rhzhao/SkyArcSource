@@ -32,6 +32,20 @@ def exercise_wifi():
     wait = module["wait_for_duo"]
     network = sample("iPhone19,4", "iPhone Duo")
     network["properties"]["connection"] = dict(transportType="localNetwork", pairingState="paired")
+    # Xcode 27.2 reports a sparse device on discovery, then generic "iPhone".
+    sparse = sample("iPhone19,4", None, None)
+    sparse["properties"]["hardware"].update(platform="iOS", deviceType="iPhone", ecid=1)
+    sparse["properties"]["connection"] = network["properties"]["connection"]
+    assert select([sparse, sim, air]) == ("connection", "sample-id")
+    generic = sample("iPhone19,4", "iPhone")
+    generic["properties"]["connection"] = network["properties"]["connection"]
+    assert select([generic, sim, air]) == ("connection", "sample-id")
+    missing = sample("iPhone19,4", None, None)
+    missing["properties"]["connection"] = network["properties"]["connection"]
+    simulator = sample("iPhone19,4", "iPhone", "simulated")
+    simulator["properties"]["hardware"].update(platform="iOS", deviceType="iPhone", ecid=1)
+    simulator["properties"]["connection"] = network["properties"]["connection"]
+    assert select([network, simulator, missing, sample("iPhone18,4","iPhone")]) == ("connection", "sample-id")
     pending = sample("iPhone19,4", "iPhone Duo")
     pending["properties"]["connection"] = dict(transportType="localNetwork", pairingState="unpaired")
     disabled = sample("iPhone19,4", "iPhone Duo")
@@ -92,3 +106,21 @@ def exercise_driver(results):
 for screen in ("outer", "inner"):
     exercise_driver(here.parents[1] / "reports" / "duo" / (screen + ".csv"))
 print("PASS • mocked device launches and read-back with both 121-frame simulator recordings")
+
+
+def exercise_first_launch():
+    check = runpy.run_path(str(here / "install-duo.py"))["verify"]
+    for reason, hint in (("BSErrorCodeDescription = Security", "VPN 与设备管理"),
+                         ("Device locked", "解锁"), ("Connection failed", "连接")):
+        failed = subprocess.CompletedProcess([], 1, stdout=reason)
+        with contextlib.redirect_stdout(io.StringIO()), patch("subprocess.run", return_value=failed) as run:
+            try:
+                check("mock-duo")
+                raise AssertionError("Launch failure was ignored")
+            except RuntimeError as error:
+                assert hint in str(error) and "mock-duo" not in str(error)
+            run.assert_called_once()
+
+
+exercise_first_launch()
+print("PASS • trust, lock and connection errors stop before telemetry or relaunch")
