@@ -1,6 +1,6 @@
 """Build the offline Three.js study from exported survey posts and the renderer's light table."""
 from pathlib import Path
-import base64, csv, json, math, re, sys
+import base64, csv, json, math, sys
 import numpy as np
 from scipy.ndimage import gaussian_filter, shift
 
@@ -8,20 +8,15 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 CACHE = Path(sys.argv[1])
 THREE = Path(sys.argv[2])
-SOURCE = (ROOT / "graphics/src/world/lighting/period.rs").read_text()
-
 def encode(binary):
     return base64.b64encode(binary).decode('ascii')
 
-def config(period):
-    section = SOURCE.split(f'TimeOfDay::{period} => Look {{')[1].split('}')[0]
-    def value(name):
-        return re.search(rf"\b{name}: (\w+(?:\.\d*)?),", section)[1]
-    key = value('sun')
-    sun = [float(n) for n in re.search(rf'const {key}: .*? = \[(.*?)\]',SOURCE)[1].split(',')]
-    return {'sun':sun,'intensity':float(value('intensity')),'waves':value('strong_waves')=='true',
-            'spray':value('coast_spray')=='true','water':value('lit_water')=='true','sky':float(value('purple_sky'))}
-looks = list(map(config,['Day','Dusk','Sunset','Night']))
+with (HERE.parent/'looks.csv').open() as f:
+    table=list(csv.DictReader(f))
+assert [row["time"] for row in table]==["day","dusk","sunset","night"]
+looks=[dict(sun=[float(row["sun_"+a]) for a in "xyz"],intensity=float(row["intensity"]),
+            sky=int(row['purple_sky']),waves=int(row['strong_waves']),spray=int(row['coast_spray']),
+            water=int(row['lit_water'])) for row in table]
 g,w = [np.fromfile(CACHE/name,'<f4').reshape((3073,3073)) for name in ['grid','water']]
 top = np.maximum(g,w)
 def area(row,col,n,k):
@@ -45,7 +40,7 @@ def area(row,col,n,k):
         occlusion.append(encode((255*gaussian_filter(np.minimum(block,1),.6)).round().astype('u1').tobytes()))
     return dict(n=n,x=(col-1536)*.016,z=(row-1536)*.016,step=k*.016,
                 H=encode(raw.tobytes()),occ=occlusion)
-data=[area(0,0,256,12),area(1024,1248,256,4)]
+data=[area(0,0,256,12),area(1056,1200,256,4)]
 houses=[]
 with (ROOT/'reports/world150/inventory.csv').open(encoding='utf-8-sig') as f:
     for row in csv.DictReader(f):

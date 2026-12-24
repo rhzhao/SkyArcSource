@@ -93,6 +93,7 @@ enum Retired {
 }
 
 fn command_error(cmd: &metal::CommandBufferRef) -> isize {
+    use metal::foreign_types::ForeignTypeRef;
     use metal::objc::{msg_send, runtime::Object, sel, sel_impl};
     let raw = cmd.as_ptr().cast::<Object>();
     // SAFETY: `error` is a nullable NSError property of a live MTLCommandBuffer
@@ -140,6 +141,33 @@ fn retired(commands: &[metal::CommandBuffer]) -> Retired {
 }
 
 impl Atlas {
+    fn new(gpu: Gpu, size: [u32; 2]) -> Option<Self> {
+        let max = gpu.device.limits().max_texture_dimension_2d;
+        if !size_fits(size[0], size[1], max) {
+            return None;
+        }
+        let dead = Arc::new(AtomicBool::new(false));
+        // Without a handler wgpu panics on validation and out-of-memory
+        // errors. Record them instead; the next entry reports FATAL.
+        let flag = dead.clone();
+        gpu.device.on_uncaptured_error(Box::new(move |_| {
+            flag.store(true, Ordering::Release);
+        }));
+        let flag = dead.clone();
+        gpu.device.set_device_lost_callback(move |_, _| {
+            flag.store(true, Ordering::Release);
+        });
+        Some(Self {
+            gpu: Some(gpu),
+            active: None,
+            fx: None,
+            timer: timing::Timing::default(),
+            size,
+            dead,
+            cancelled: Cell::new(false),
+            submitted: Default::default(),
+        })
+    }
     /// Prunes finished submissions. Any error kills the instance, because
     /// lost uploads cannot be replayed. A background refusal is recorded as a
     /// cancellation so the host can reopen silently.
@@ -253,7 +281,6 @@ unsafe extern "C" fn atlas_open(
     if layer.is_null() || w == 0 || h == 0 {
         return std::ptr::null_mut();
     }
-    let dead = Arc::new(AtomicBool::new(false));
     let opened = catch_unwind(AssertUnwindSafe(|| {
         if !report.is_null() {
             // SAFETY: the caller borrows a NUL-terminated path for this call only.
@@ -261,33 +288,9 @@ unsafe extern "C" fn atlas_open(
                 install_panic_report(path.into());
             }
         }
-        let size = [w, h];
         // SAFETY: the Swift worker retains the layer until atlas_close.
-        let gpu = unsafe { Gpu::apple(layer, size) };
-        let max = gpu.device.limits().max_texture_dimension_2d;
-        if !size_fits(w, h, max) {
-            return None;
-        }
-        // Without a handler wgpu panics on validation and out-of-memory
-        // errors. Record them instead; the next entry reports FATAL.
-        let flag = dead.clone();
-        gpu.device.on_uncaptured_error(Box::new(move |_| {
-            flag.store(true, Ordering::Release);
-        }));
-        let flag = dead.clone();
-        gpu.device.set_device_lost_callback(move |_, _| {
-            flag.store(true, Ordering::Release);
-        });
-        Some(Box::into_raw(Box::new(Atlas {
-            gpu: Some(gpu),
-            active: None,
-            fx: None,
-            timer: timing::Timing::default(),
-            size,
-            dead: dead.clone(),
-            cancelled: Cell::new(false),
-            submitted: Default::default(),
-        })))
+        let gpu = unsafe { Gpu::apple(layer, [w, h]) };
+        Atlas::new(gpu, [w, h]).map(|atlas| Box::into_raw(Box::new(atlas)))
     }));
     match opened {
         Ok(Some(ptr)) => ptr,
@@ -478,12 +481,9 @@ unsafe extern "C" fn atlas_draw(
             fx,
         )
     });
-    // Any uncaptured error raised while encoding or submitting is fatal.
-    if dead.load(Ordering::Acquire) {
-        FATAL
-    } else {
-        status
-    }
+    // Any uncaptured error raised while encoding or submitting is fatal; a
+    // background refusal or an abandoned build is a cancellation.
+    a.outcome(status)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -513,18 +513,17 @@ fn draw(
         // The host view has no layout yet.
         return RETRY;
     }
+    let Some(gpu) = a.gpu.as_mut() else {
+        return FATAL;
+    };
     if !size_fits(
         size[0],
         size[1],
-        a.gpu.device.limits().max_texture_dimension_2d,
+        gpu.device.limits().max_texture_dimension_2d,
     ) {
-        a.dead.store(true, Ordering::Release);
+        a.fail(false);
         return FATAL;
     }
-    let Some(surface) = a.gpu.surface.clone() else {
-        a.dead.store(true, Ordering::Release);
-        return FATAL;
-    };
     let sun = [
         TimeOfDay::Day,
         TimeOfDay::Dusk,
@@ -540,11 +539,11 @@ fn draw(
         a.fx = None;
         // A previous MetalFX presentation may have resized the layer to the
         // screen even when the renderer dimensions haven't changed.
-        a.gpu.resize(size);
+        gpu.resize(size);
     }
     if size != a.size {
         if let Some((_, scene)) = &mut a.active {
-            scene.resize(&a.gpu, size);
+            scene.resize(gpu, size);
         }
         a.size = size;
     }
@@ -552,8 +551,9 @@ fn draw(
         if !gate.open() {
             return CANCELLED;
         }
+        // The previous world goes before the permit is requested.
         a.active = None;
-        a.gpu.device.poll(w::Maintain::Wait);
+        gpu.device.poll(w::Maintain::Wait);
         // Serializes this build with the flight world build. Held only for
         // the build itself, on this render queue, never across calls.
         let permit = crate::preparation::exclusive();
@@ -561,43 +561,56 @@ fn draw(
         if !gate.open() {
             return CANCELLED;
         }
-        let scene = Renderer::atlas(&a.gpu, size, sun);
+        let built = catch_unwind(AssertUnwindSafe(|| Renderer::atlas(gpu, size, sun)));
+        let faulted = a.dead.load(Ordering::Acquire);
+        match built {
+            Ok(scene) if !faulted && gate.open() => a.active = Some((sun, scene)),
+            built => {
+                // Abandoned or failed: the new world, its queued uploads and
+                // the device all go while the permit is still held.
+                let cancelled = built.is_ok() && !faulted;
+                drop(built);
+                a.retire(cancelled);
+                drop(permit);
+                return if cancelled { CANCELLED } else { FATAL };
+            }
+        }
         drop(permit);
-        if a.dead.load(Ordering::Acquire) {
-            return FATAL;
-        }
-        // Keep the finished renderer. Its initial uploads stay queued in
-        // wgpu and go out with the first foreground submission.
-        a.active = Some((sun, scene));
-        if !gate.open() {
-            return CANCELLED;
-        }
     }
+    let Some(gpu) = a.gpu.as_ref() else {
+        return FATAL;
+    };
     let Some((_, scene)) = &a.active else {
         return FATAL;
     };
-    let mut encoder = a.gpu.device.create_command_encoder(&Default::default());
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
     let mut present = None;
     let target = if upscale {
         let color = a.fx.get_or_insert_with(|| {
             crate::gpu::attachment(
-                &a.gpu.device,
+                &gpu.device,
                 size,
-                a.gpu.format,
+                gpu.format,
                 1,
                 w::TextureUsages::TEXTURE_BINDING,
             )
         });
         &*color
     } else {
+        let Some(surface) = gpu.surface.as_ref() else {
+            a.fail(false);
+            return FATAL;
+        };
         match surface.get_current_texture() {
             Ok(frame) => &present.insert(frame).texture,
             Err(error) => {
                 let status = surface_status(&error);
                 if status == RETRY {
-                    a.gpu.resize(size);
+                    if let Some(gpu) = a.gpu.as_mut() {
+                        gpu.resize(size);
+                    }
                 } else {
-                    a.dead.store(true, Ordering::Release);
+                    a.fail(false);
                 }
                 return status;
             }
@@ -613,12 +626,12 @@ fn draw(
         fx: !preview,
         ..Default::default()
     };
-    let pick = picks.is_some().then(|| PickFrame::new(&a.gpu, size));
+    let pick = picks.is_some().then(|| PickFrame::new(gpu, size));
     let view_depth = pick
         .as_ref()
         .map(|p| p.depth.create_view(&Default::default()));
     scene.draw_map(
-        &a.gpu,
+        gpu,
         &mut encoder,
         &view,
         Sample::map(Vec3::new(x, y, z), time),
@@ -636,35 +649,42 @@ fn draw(
     if !gate.open() {
         return CANCELLED;
     }
-    if let (true, Some(frame), Some(color)) = (upscale, fx, &a.fx) {
+    let mut handles = None;
+    if let (true, Some(color)) = (upscale, &a.fx) {
         // SAFETY: Swift submits on this same queue before it can resize,
         // release, or write the color texture on the next frame.
-        let handles = unsafe {
+        let raw = unsafe {
             (
                 color.as_hal::<Metal, _, _>(|t| t.map(|t| t.raw_handle().as_ptr().cast())),
                 encoder.as_hal_mut::<Metal, _, _>(|e| e.map(|e| e.skyarc_queue())),
             )
         };
-        let (Some(color), Some(queue)) = handles else {
-            a.dead.store(true, Ordering::Release);
+        let (Some(color), Some(queue)) = raw else {
+            a.fail(false);
             return FATAL;
         };
-        frame.color = color;
-        frame.queue = queue;
+        handles = Some((color, queue));
     }
     let cmd = encoder.finish();
     if !gate.open() {
         return CANCELLED;
     }
+    // Swift sees MetalFX handles only for a frame that is really submitted.
+    if let (Some(frame), Some((color, queue))) = (fx, handles) {
+        frame.color = color;
+        frame.queue = queue;
+    }
     a.timer.start(true);
     let submitted = w::hal::metal::flight_time::track_submission(|| {
-        a.gpu.queue.submit(Some(cmd));
+        gpu.queue.submit(Some(cmd));
     });
     a.timer.finish();
     if submitted.is_empty() {
-        a.dead.store(true, Ordering::Release);
+        a.fail(false);
         return FATAL;
     }
+    // This frame's own buffers decide whether a pick may be trusted.
+    let frame_commands = pick.as_ref().map(|_| submitted.clone());
     a.submitted.get_mut().extend(submitted);
     if !gate.open() {
         return CANCELLED;
@@ -675,12 +695,26 @@ fn draw(
     if a.dead.load(Ordering::Acquire) {
         return FATAL;
     }
-    if let (Some(p), Some(samples)) = (pick, picks) {
-        // Wait for the copy, then check real Metal status before accepting a hit.
-        let resolved = p.resolve(&a.gpu, samples);
-        if a.gpu_pending() || !resolved {
+    if let (Some(p), Some(samples), Some(commands)) = (pick, picks, frame_commands) {
+        // Resolve into a copy. Swift's buffer changes only for a pick whose
+        // copy really completed, never for zeros from a refused or failed
+        // frame that wgpu already counts as retired.
+        let mut resolved = samples.to_vec();
+        let mapped = p.resolve(gpu, &mut resolved);
+        let outcome = retired(&commands);
+        a.gpu_pending();
+        match outcome {
+            Retired::Refused => a.fail(true),
+            Retired::Failed => a.fail(false),
+            Retired::Clean | Retired::Busy => {}
+        }
+        if a.dead.load(Ordering::Acquire) {
+            return FATAL;
+        }
+        if !mapped || outcome != Retired::Clean {
             return PICK_FAILED;
         }
+        samples.copy_from_slice(&resolved);
     }
     DRAWN
 }
@@ -707,6 +741,7 @@ fn atlas_smoke() {
         let scene = Renderer::atlas(&gpu, size, time_of_day);
         let pick = PickFrame::new(&gpu, size);
         let depth = pick.depth.create_view(&Default::default());
+        let mut tracked = Vec::new();
         for read in [false, true] {
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             scene.draw_map(
@@ -724,15 +759,165 @@ fn atlas_smoke() {
             if read {
                 pick.copy(&mut encoder);
             }
-            gpu.queue.submit(Some(encoder.finish()));
+            let cmd = encoder.finish();
+            // Tracking must see the real Metal buffers of every submission,
+            // including the first one that carries the queued scene uploads.
+            let submitted = w::hal::metal::flight_time::track_submission(|| {
+                gpu.queue.submit(Some(cmd));
+            });
+            assert!(
+                !submitted.is_empty(),
+                "{time_of_day:?}: untracked submission"
+            );
+            tracked.extend(submitted);
         }
+        // Outside a scope nothing is captured, and scopes never leak.
+        assert!(w::hal::metal::flight_time::track_submission(|| ()).is_empty());
         let mut p = [0.5, 0.5, 0., 0.51, 0.5, 0., 0.49, 0.49, 0.];
         assert!(pick.resolve(&gpu, &mut p));
+        assert_eq!(retired(&tracked), Retired::Clean, "{time_of_day:?}");
         eprintln!("{time_of_day:?} lake: {p:?}");
         for q in p.chunks_exact(3) {
             assert!((q[2] - 1000.).abs() < 1.);
         }
     }
+    drop(target);
+    drop(gpu);
+    atlas_smoke_c_path(size);
+}
+
+// The exported draw path on a headless device: the offscreen MetalFX target
+// needs no surface. Covers cancellation inside the build permit, tracked
+// submissions, and a pick that is only accepted after Metal completed it.
+#[cfg(all(test, target_os = "macos"))]
+fn atlas_smoke_c_path(size: [u32; 2]) {
+    use std::sync::atomic::AtomicU32;
+    struct Script {
+        calls: AtomicU32,
+        // The gate closes on this call, 1-based. 0 keeps it open.
+        close_on: u32,
+    }
+    extern "C" fn scripted(context: *mut c_void) -> bool {
+        // SAFETY: the test keeps the script alive across atlas_draw.
+        let s = unsafe { &*context.cast::<Script>() };
+        let n = s.calls.fetch_add(1, Ordering::AcqRel) + 1;
+        s.close_on == 0 || n < s.close_on
+    }
+    let open = || {
+        let gpu = pollster::block_on(Gpu::open(None, size));
+        Box::into_raw(Box::new(Atlas::new(gpu, size).unwrap()))
+    };
+    let draw = |atlas: *mut Atlas, script: &Script, points: &mut [f32]| {
+        let mut frame = ArcFXFrame {
+            queue: std::ptr::null_mut(),
+            color: std::ptr::null_mut(),
+        };
+        let count = (points.len() / 3) as u32;
+        let status = unsafe {
+            atlas_draw(
+                atlas,
+                size[0],
+                size[1],
+                0,
+                2440.,
+                1019.6,
+                -3218.,
+                0.,
+                -std::f32::consts::FRAC_PI_2,
+                1.,
+                1.,
+                0,
+                if count == 0 {
+                    std::ptr::null_mut()
+                } else {
+                    points.as_mut_ptr()
+                },
+                count,
+                &mut frame,
+                Some(scripted),
+                (script as *const Script).cast_mut().cast(),
+            )
+        };
+        (status, frame)
+    };
+
+    // Gate calls while building: entry, before the old world goes, after the
+    // permit, after the build. Closing on the fourth abandons a finished world.
+    let atlas = open();
+    let script = Script {
+        calls: AtomicU32::new(0),
+        close_on: 4,
+    };
+    let (status, frame) = draw(atlas, &script, &mut []);
+    assert_eq!(status, CANCELLED);
+    assert!(frame.queue.is_null() && frame.color.is_null());
+    {
+        let a = unsafe { &*atlas };
+        assert!(
+            a.gpu.is_none() && a.active.is_none(),
+            "world kept after cancel"
+        );
+        assert!(a.cancelled.get() && a.dead.load(Ordering::Acquire));
+        assert_eq!(
+            unsafe { atlas_pending(atlas, 1, 0., 0., 0.) },
+            PENDING_FAILED
+        );
+    }
+    // A retired instance stays cancelled and never draws again.
+    let idle = Script {
+        calls: AtomicU32::new(0),
+        close_on: 0,
+    };
+    assert_eq!(draw(atlas, &idle, &mut []).0, CANCELLED);
+    assert_eq!(idle.calls.load(Ordering::Acquire), 0);
+    unsafe { atlas_close(atlas) };
+    // The permit was released, after the world.
+    drop(crate::preparation::exclusive());
+
+    // Closing on the third call: cancelled after the permit, before building.
+    let atlas = open();
+    let script = Script {
+        calls: AtomicU32::new(0),
+        close_on: 3,
+    };
+    assert_eq!(draw(atlas, &script, &mut []).0, CANCELLED);
+    assert!(unsafe { &*atlas }.active.is_none());
+    unsafe { atlas_close(atlas) };
+    drop(crate::preparation::exclusive());
+
+    // A full frame with a pick, through the tracked submission.
+    let atlas = open();
+    let mut p = [0.5, 0.5, 0., 0.51, 0.5, 0., 0.49, 0.49, 0.];
+    let (status, frame) = draw(atlas, &idle, &mut p);
+    assert_eq!(status, DRAWN);
+    assert!(!frame.queue.is_null() && !frame.color.is_null());
+    for q in p.chunks_exact(3) {
+        assert!((q[2] - 1000.).abs() < 1., "{p:?}");
+    }
+    {
+        let a = unsafe { &*atlas };
+        assert!(a.active.is_some() && !a.dead.load(Ordering::Acquire));
+        // The pick waited for completion; tracking drains without error.
+        a.gpu.as_ref().unwrap().device.poll(w::Maintain::Wait);
+        assert!(!a.gpu_pending());
+        assert!(!a.dead.load(Ordering::Acquire));
+    }
+    let pending = unsafe { atlas_pending(atlas, 0, 0., 0., 0.) };
+    assert_ne!(pending, PENDING_FAILED);
+    assert_eq!(pending & 2, 0, "GPU bit set after completion");
+    // Cancelled just before submission: the world is kept, nothing is
+    // submitted, and Swift's pick buffer is untouched.
+    let before = p;
+    let late = Script {
+        calls: AtomicU32::new(0),
+        close_on: 3,
+    };
+    let (status, frame) = draw(atlas, &late, &mut p);
+    assert_eq!(status, CANCELLED);
+    assert!(frame.queue.is_null() && frame.color.is_null());
+    assert_eq!(p, before);
+    assert!(unsafe { &*atlas }.submitted.borrow().is_empty());
+    unsafe { atlas_close(atlas) };
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -965,5 +1150,140 @@ mod boundary {
         assert_eq!(pick_len(std::ptr::null(), 4), None);
         assert_eq!(atlas_floor(f32::NAN, 0.), 0.);
         assert_eq!(atlas_floor(0., f32::INFINITY), 0.);
+    }
+
+    #[test]
+    fn metal_status_classification() {
+        use metal::{MTLCommandBufferError as E, MTLCommandBufferStatus as S};
+        let never = || -> isize { panic!("code read for a non-error status") };
+        assert_eq!(classify(S::Completed, never), Retired::Clean);
+        for busy in [S::NotEnqueued, S::Enqueued, S::Committed, S::Scheduled] {
+            assert_eq!(classify(busy, never), Retired::Busy);
+        }
+        assert_eq!(
+            classify(S::Error, || E::NotPermitted as isize),
+            Retired::Refused
+        );
+        for code in [
+            E::None,
+            E::Internal,
+            E::Timeout,
+            E::OutOfMemory,
+            E::InvalidResource,
+        ] {
+            assert_eq!(classify(S::Error, || code as isize), Retired::Failed);
+        }
+        use Retired::*;
+        assert_eq!(combine(Clean, Busy), Busy);
+        assert_eq!(combine(Refused, Busy), Refused);
+        assert_eq!(combine(Busy, Refused), Refused);
+        assert_eq!(combine(Refused, Failed), Failed);
+        assert_eq!(combine(Failed, Clean), Failed);
+        assert_eq!(retired(&[]), Clean);
+    }
+
+    fn retired_atlas() -> Atlas {
+        Atlas {
+            gpu: None,
+            active: None,
+            fx: None,
+            timer: timing::Timing::default(),
+            size: [64, 64],
+            dead: Arc::new(AtomicBool::new(false)),
+            cancelled: Cell::new(false),
+            submitted: Default::default(),
+        }
+    }
+
+    #[test]
+    fn cancellation_and_faults_report_distinct_codes() {
+        let mut a = retired_atlas();
+        assert_eq!(a.outcome(DRAWN), DRAWN);
+        a.retire(true);
+        assert_eq!(a.outcome(DRAWN), CANCELLED);
+        assert_eq!(a.outcome(FATAL), CANCELLED);
+        let mut b = retired_atlas();
+        b.retire(false);
+        assert_eq!(b.outcome(DRAWN), FATAL);
+        // A refusal after a fault still reports the instance as spent.
+        b.fail(true);
+        assert_eq!(b.outcome(DRAWN), CANCELLED);
+        let c = retired_atlas();
+        c.fail(false);
+        assert_eq!(c.outcome(PICK_FAILED), FATAL);
+    }
+
+    #[test]
+    fn a_retired_instance_fails_closed() {
+        for cancelled in [false, true] {
+            let mut a = retired_atlas();
+            a.retire(cancelled);
+            let ptr = Box::into_raw(Box::new(a));
+            let mut p = [0.5f32, 0.5, 7.];
+            let mut fx = ArcFXFrame {
+                queue: 1 as *mut c_void,
+                color: 1 as *mut c_void,
+            };
+            unsafe {
+                assert_eq!(atlas_pending(ptr, 1, 0., 0., 0.), PENDING_FAILED);
+                assert_eq!(atlas_gpu_us(ptr), 0);
+                let status = atlas_draw(
+                    ptr,
+                    64,
+                    64,
+                    0,
+                    0.,
+                    0.,
+                    0.,
+                    0.,
+                    0.,
+                    1.,
+                    0.,
+                    0,
+                    p.as_mut_ptr(),
+                    1,
+                    &mut fx,
+                    None,
+                    std::ptr::null_mut(),
+                );
+                assert_eq!(status, if cancelled { CANCELLED } else { FATAL });
+                atlas_close(ptr);
+            }
+            assert_eq!(p, [0.5, 0.5, 7.]);
+        }
+    }
+
+    #[test]
+    fn a_live_instance_without_a_device_fails_closed() {
+        // Not retired, but the device is gone: never a panic, never drawn.
+        let ptr = Box::into_raw(Box::new(retired_atlas()));
+        let mut fx = ArcFXFrame {
+            queue: std::ptr::null_mut(),
+            color: std::ptr::null_mut(),
+        };
+        unsafe {
+            assert_eq!(atlas_pending(ptr, 1, 0., 0., 0.), PENDING_FAILED);
+            let status = atlas_draw(
+                ptr,
+                64,
+                64,
+                0,
+                0.,
+                0.,
+                0.,
+                0.,
+                0.,
+                1.,
+                0.,
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut fx,
+                None,
+                std::ptr::null_mut(),
+            );
+            assert_eq!(status, FATAL);
+            atlas_close(ptr);
+        }
     }
 }
