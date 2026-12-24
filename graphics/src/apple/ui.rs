@@ -141,9 +141,9 @@ fn cfstr(s: &str) -> Ref {
 
 type Rgba = [f32; 4];
 const INK: Rgba = [1.0, 1.0, 1.0, 0.96];
-const DIM: Rgba = [1.0, 1.0, 1.0, 0.62];
-const FAINT: Rgba = [1.0, 1.0, 1.0, 0.38];
-const GLASS: Rgba = [0.05, 0.07, 0.10, 0.58];
+const DIM: Rgba = [1.0, 1.0, 1.0, 0.89];
+const FAINT: Rgba = [1.0, 1.0, 1.0, 0.78];
+const GLASS: Rgba = [0.05, 0.07, 0.10, 0.83];
 const GLASS_HI: Rgba = [0.09, 0.12, 0.16, 0.72];
 const LINE: Rgba = [1.0, 1.0, 1.0, 0.14];
 const ACCENT: Rgba = [0.43, 0.82, 1.0, 1.0];
@@ -224,6 +224,7 @@ struct Canvas {
     h: f32,
     k: f32,
     hits: Vec<Hit>,
+    fonts: std::cell::RefCell<std::collections::HashMap<(u8, u64), Ref>>,
 }
 
 impl Canvas {
@@ -240,9 +241,15 @@ impl Canvas {
     }
 
     fn round(&self, r: R, rad: f32, fill: Option<Rgba>, stroke: Option<(Rgba, f32)>) {
+        if !(r.w > 0. && r.h > 0.) {
+            return;
+        }
         let rad = rad.min(r.w * 0.5).min(r.h * 0.5).max(0.0) as f64;
         unsafe {
             let p = CGPathCreateWithRoundedRect(r.cg(), rad, rad, std::ptr::null());
+            if p.is_null() {
+                return;
+            }
             if let Some(f) = fill {
                 self.fill_color(f);
                 CGContextAddPath(self.c, p);
@@ -250,12 +257,16 @@ impl Canvas {
             }
             if let Some((s, w)) = stroke {
                 let inset = R::new(r.x + w * 0.5, r.y + w * 0.5, r.w - w, r.h - w);
-                let q = CGPathCreateWithRoundedRect(
-                    inset.cg(),
-                    (rad - w as f64 * 0.5).max(0.0),
-                    (rad - w as f64 * 0.5).max(0.0),
-                    std::ptr::null(),
-                );
+                if !(inset.w > 0. && inset.h > 0.) {
+                    CGPathRelease(p);
+                    return;
+                }
+                let irad = (rad - w as f64 * 0.5).clamp(0., inset.w.min(inset.h) as f64 * 0.5);
+                let q = CGPathCreateWithRoundedRect(inset.cg(), irad, irad, std::ptr::null());
+                if q.is_null() {
+                    CGPathRelease(p);
+                    return;
+                }
                 self.stroke_color(s, w);
                 CGContextAddPath(self.c, q);
                 CGContextStrokePath(self.c);
@@ -377,20 +388,30 @@ impl Canvas {
     fn line_for(&self, s: &str, wt: Wt, size: f32) -> Ref {
         let size = (size * self.k) as f64;
         unsafe {
-            let name = cfstr(match wt {
-                Wt::Light => "PingFangSC-Light",
-                Wt::Regular => "PingFangSC-Regular",
-                Wt::Medium => "PingFangSC-Medium",
-                Wt::Bold => "PingFangSC-Semibold",
-            });
-            let mut font = CTFontCreateWithName(name, size, std::ptr::null());
-            CFRelease(name);
+            let font = *self
+                .fonts
+                .borrow_mut()
+                .entry((wt as u8, size.to_bits()))
+                .or_insert_with(|| {
+                    let name = cfstr(match wt {
+                        Wt::Light => "PingFangSC-Light",
+                        Wt::Regular => "PingFangSC-Regular",
+                        Wt::Medium => "PingFangSC-Medium",
+                        Wt::Bold => "PingFangSC-Semibold",
+                    });
+                    let mut font = CTFontCreateWithName(name, size, std::ptr::null());
+                    CFRelease(name);
+                    if font.is_null() {
+                        font = CTFontCreateUIFontForLanguage(
+                            if wt == Wt::Bold { 3 } else { 2 },
+                            size,
+                            std::ptr::null(),
+                        );
+                    }
+                    font
+                });
             if font.is_null() {
-                font = CTFontCreateUIFontForLanguage(
-                    if wt == Wt::Bold { 3 } else { 2 },
-                    size,
-                    std::ptr::null(),
-                );
+                return std::ptr::null_mut();
             }
             let text = cfstr(s);
             let keys = [
@@ -411,9 +432,7 @@ impl Canvas {
             CFRelease(attr);
             CFRelease(dict);
             CFRelease(text);
-            if !font.is_null() {
-                CFRelease(font);
-            }
+
             line
         }
     }
@@ -424,6 +443,9 @@ impl Canvas {
         }
         unsafe {
             let l = self.line_for(s, wt, size);
+            if l.is_null() {
+                return 0.;
+            }
             let (mut a, mut d, mut g) = (0.0, 0.0, 0.0);
             let w = CTLineGetTypographicBounds(l, &mut a, &mut d, &mut g);
             CFRelease(l);
@@ -438,6 +460,9 @@ impl Canvas {
         }
         unsafe {
             let l = self.line_for(s, wt, size);
+            if l.is_null() {
+                return 0.;
+            }
             let (mut a, mut d, mut g) = (0.0, 0.0, 0.0);
             let w = CTLineGetTypographicBounds(l, &mut a, &mut d, &mut g) as f32;
             let x0 = match al {
@@ -656,6 +681,7 @@ pub(super) fn paint(s: &Ui, width: usize, height: usize, scale: f32) -> (Vec<u8>
             h,
             k,
             hits: Vec::new(),
+            fonts: Default::default(),
         };
         let ins = insets(w, h);
         match s.mode {
@@ -665,6 +691,11 @@ pub(super) fn paint(s: &Ui, width: usize, height: usize, scale: f32) -> (Vec<u8>
         }
         CGContextFlush(ctx);
         CGContextRelease(ctx);
+        for font in c.fonts.into_inner().into_values() {
+            if !font.is_null() {
+                CFRelease(font)
+            }
+        }
         (px, c.hits)
     }
 }
@@ -689,7 +720,7 @@ const TOOLS: [&str; 4] = ["平移", "标点", "绘制", "区域"];
 fn status_line(c: &Canvas, s: &Ui, x: f32, cy: f32, al: Al) {
     let rt = if s.rt { "光追" } else { "光追 关" };
     let q = QUALITY[(s.quality as usize).min(2)];
-    let text = if s.mode == 1 {
+    let text = if s.mode == 1 || s.fps == 0 {
         format!("{q}  ·  {rt}")
     } else {
         format!("{}  ·  {}  ·  {} FPS", q, rt, s.fps)
@@ -704,7 +735,7 @@ fn status_line(c: &Canvas, s: &Ui, x: f32, cy: f32, al: Al) {
     c.round(
         R::new(x0, cy - h * 0.5, tw + 20.0, h),
         h * 0.5,
-        Some([0.02, 0.03, 0.05, 0.38]),
+        Some([0.02, 0.03, 0.05, 0.78]),
         None,
     );
     c.text(&text, Wt::Regular, 11.0, x0 + 10.0, cy, Al::L, DIM);
@@ -718,7 +749,7 @@ fn menu(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
     c.gradient(
         (0.0, 0.0),
         (w * 0.62, 0.0),
-        &[(0.0, 0.62), (0.55, 0.30), (1.0, 0.0)],
+        &[(0.0, 0.79), (0.55, 0.37), (1.0, 0.0)],
     );
     c.gradient((0.0, h), (0.0, h * 0.68), &[(0.0, 0.45), (1.0, 0.0)]);
 
@@ -785,7 +816,7 @@ fn menu(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
 
     // Bottom-right: time of day + quality.
     let sh = 34.0 * k;
-    let segw = (44.0 * k * 4.0).min(w * 0.42);
+    let segw = (44.0 * k * 4.0 + 6.).min(w * 0.42);
     let sx = w - r - segw;
     let sy = h - b - sh;
     c.segments(
@@ -809,9 +840,18 @@ fn menu(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
     let _ = qr;
 
     // Top-right status.
-    c.hit(R::new(w - r - 160., t - 6., 160., 36.), Action::RT);
+    let badge = R::new(w - r - 158. * k, t - 5., 158. * k, 31.);
+    c.round(badge, 15., Some(GLASS), None);
+    c.hit(badge, Action::RT);
+    let r = r + 13.;
     let rt_col = if s.rt { GO } else { FAINT };
-    let rt = if s.rt { "硬件光追" } else { "光追 关" };
+    let rt = if s.rt {
+        "硬件光追"
+    } else if cfg!(target_abi = "sim") {
+        "模拟器 · 光追关"
+    } else {
+        "光追 关"
+    };
     let fw = c.text("METAL", Wt::Regular, 11.0, w - r, t + 10.0, Al::R, FAINT);
     c.circle(
         w - r - fw - 22.0 - c.measure(rt, Wt::Regular, 11.0),
@@ -902,6 +942,11 @@ fn map(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
 
     // Tools centred.
     let segw = (58.0 * k * 4.0).min(w * 0.4);
+    let y = if w * 0.5 - segw * 0.5 < r + 207. * k {
+        y + bh + 10.
+    } else {
+        y
+    };
     c.segments(
         R::new(w * 0.5 - segw * 0.5, y, segw, bh),
         &TOOLS,
@@ -911,6 +956,7 @@ fn map(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
     );
 
     // Edit actions on the right.
+    let y = t;
     let mut x = w - r;
     let ex = c.pill(
         x,
@@ -946,7 +992,7 @@ fn map(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
     );
 
     // Zoom column, right edge.
-    let zw = 40.0 * k;
+    let zw = 44.0 * k;
     let zr = R::new(w - r - zw, h * 0.5 - zw, zw, zw * 2.0);
     c.panel(zr, zw * 0.5);
     c.rect(R::new(zr.x + 8.0, zr.cy() - 0.5, zw - 16.0, 1.0), LINE);
@@ -1111,7 +1157,11 @@ fn flight(c: &mut Canvas, s: &Ui, (l, t, r, b): (f32, f32, f32, f32)) {
             icon_pause(c, x, y, 14.0 * k, INK)
         }
     });
-    status_line(c, s, pr.right() + 12.0, pr.cy(), Al::L);
+    if w * 0.5 > l + 315. * k {
+        status_line(c, s, pr.right() + 12.0, pr.cy(), Al::L);
+    } else {
+        status_line(c, s, l, pr.bottom() + 20., Al::L);
+    }
 
     // Top-right: map, view, reset.
     let mut x = w - r;
@@ -1315,4 +1365,32 @@ fn paused(c: &mut Canvas, _s: &Ui) {
         Style::Plain,
         Some(Action::Home),
     );
+}
+
+#[cfg(test)]
+#[test]
+fn apple_hit_regions() {
+    for (w, h) in [(667, 375), (678, 466), (720, 420), (812, 375), (1280, 800)] {
+        for mode in 0..=2 {
+            let state = Ui {
+                mode,
+                count: 20,
+                ..Ui::default()
+            };
+            let (px, hits) = paint(&state, w, h, 1.);
+            assert_eq!(px.len(), 4 * w * h);
+            for (i, a) in hits.iter().enumerate() {
+                for b in &hits[..i] {
+                    let x = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+                    let y = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+                    assert!(
+                        x < 0.01 || y < 0.01,
+                        "{w}x{h} mode {mode}: {:?} vs {:?}, overlap {x}, {y}",
+                        a.action,
+                        b.action
+                    );
+                }
+            }
+        }
+    }
 }

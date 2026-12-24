@@ -5,7 +5,7 @@ mod fx;
 mod host;
 mod notes;
 mod ray;
-mod render;
+pub(crate) mod render;
 mod ui;
 use crate::session::Session;
 use camera::Camera;
@@ -20,7 +20,7 @@ use std::{
 pub fn run() {
     host::run()
 }
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Action {
     Home,
     Fly,
@@ -101,6 +101,7 @@ struct Client {
     active: bool,
     rt: bool,
     verify: bool,
+    tour: Option<usize>,
     start: Instant,
     last: Instant,
     last_hud: Instant,
@@ -142,7 +143,8 @@ impl Client {
             redraw: true,
             active: true,
             rt: !args.iter().any(|s| s == "--rt-off"),
-            verify: args.iter().any(|s| s == "--verify"),
+            verify: args.iter().any(|s| s == "--verify" || s == "--verify-tour"),
+            tour: args.iter().any(|s| s == "--verify-tour").then_some(0),
             start: now,
             last: now,
             last_hud: now,
@@ -161,6 +163,11 @@ impl Client {
     }
     fn active(&mut self, on: bool) {
         self.active = on;
+        self.frames = 0;
+        self.last_fps = Instant::now();
+        if cfg!(target_os = "ios") {
+            self.gpu.foreground(on);
+        }
         self.last = Instant::now();
         self.dirty = true;
         if !on {
@@ -197,6 +204,9 @@ impl Client {
                     Session::new(id, true)
                 });
                 self.ui.mode = 2;
+                self.frames = 0;
+                self.last_fps = Instant::now();
+                self.ui.fps = 0;
                 self.ui.paused = false;
                 self.ui.view = if self.ui.drone { 1 } else { 0 };
                 self.orbit = Vec2::ZERO;
@@ -458,12 +468,17 @@ impl Client {
         if w < 1. || h < 1. {
             return;
         }
+        if cfg!(target_os = "ios") && !self.active {
+            return;
+        }
         let now = Instant::now();
         let dt = (now - self.last).min(Duration::from_millis(100));
         self.last = now;
         if self.gpu.poll() {
             self.dirty = true;
             self.ui.loading = !self.gpu.ready();
+            self.last_fps = now;
+            self.frames = 0;
             if self.gpu.failed {
                 self.message("场景初始化失败，请重新启动".into())
             }
@@ -485,7 +500,50 @@ impl Client {
             self.preview = None;
             self.dirty = true
         }
-        let fly = self.session.is_some() && !self.ui.paused && self.active && self.gpu.ready();
+        // One pass through the live presentation path. No annotation writes.
+        if let Some(i) = self.tour.filter(|_| self.gpu.ready() && !self.redraw) {
+            use Action::*;
+            let actions = [
+                Home,
+                Map,
+                Period(1),
+                Period(2),
+                Period(3),
+                Quality,
+                Quality,
+                Quality,
+                ZoomIn,
+                ZoomOut,
+                Period(0),
+                Start,
+                View,
+                Gear,
+                Pause,
+                Pause,
+                Home,
+                Aircraft,
+                Start,
+                View,
+                Home,
+                Aircraft,
+                Cold,
+                Start,
+                Home,
+                Cold,
+            ];
+            if let Some(&a) = actions.get(i) {
+                eprintln!("Apple tour {i} {a:?}");
+                self.action(a);
+                self.tour = Some(i + 1);
+            } else {
+                self.tour = None;
+                eprintln!("Apple tour complete");
+            }
+        }
+        let fly = self.session.is_some()
+            && !self.ui.paused
+            && (self.active || self.tour.is_some())
+            && self.gpu.ready();
         if !self.dirty && !self.redraw && !fly {
             return;
         }
@@ -493,6 +551,7 @@ impl Client {
         let out = [w, h].map(|x| (x * scale).round().clamp(1., 8192.) as u32);
         let elapsed = self.start.elapsed().as_secs_f32();
         let mut v = View {
+            rig: Default::default(),
             vp: self.cam.vp(self.size),
             eye: self.cam.eye,
             model: None,
@@ -518,12 +577,21 @@ impl Client {
                 if input.throttle_rate != 0. {
                     s.throttle_target = None;
                 }
-                s.update(dt, input)
+                s.update(dt, input);
+                if self.ui.paused != s.paused {
+                    self.ui.paused = s.paused;
+                    self.dirty = true;
+                }
             }
             let f = s.sample();
             let (eye, local) = f.camera_at(self.ui.view, self.orbit.x, self.orbit.y, w / h);
             v.eye = f.p + eye;
             v.vp = local * Mat4::from_translation(-f.p);
+            v.rig = [
+                f.act.into(),
+                [f.tail[0], f.tail[1], f.flap[0], f.flap[1]].into(),
+                f.wheel.into(),
+            ];
             v.gear = f.act[3] > 0.1;
             v.time = f.time;
             if !s.is_quad() || self.ui.view != 0 {

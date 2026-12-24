@@ -120,7 +120,10 @@ unsafe fn create(d: &DeviceRef, input: [u32; 2], output: [u32; 2]) -> Option<Sca
         if !os_supported() {
             return None;
         }
-        if dlopen(METALFX_PATH.as_ptr().cast(), RTLD_LAZY | RTLD_LOCAL).is_null() {
+        static LOADED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*LOADED
+            .get_or_init(|| !dlopen(METALFX_PATH.as_ptr().cast(), RTLD_LAZY | RTLD_LOCAL).is_null())
+        {
             return None;
         }
         let class = Class::get("MTLFXSpatialScalerDescriptor")?;
@@ -172,10 +175,10 @@ unsafe fn create(d: &DeviceRef, input: [u32; 2], output: [u32; 2]) -> Option<Sca
         td.set_mipmap_level_count(1);
         td.set_storage_mode(MTLStorageMode::Private);
         td.set_usage(out_usage | MTLTextureUsage::ShaderRead);
-        let texture = d.new_texture(&td);
-        if (texture.as_ptr() as *mut Object).is_null() {
+        if out_usage.contains(MTLTextureUsage::ShaderWrite) {
             return None;
         }
+        let texture = super::render::allocate_texture(d, &td)?;
         texture.set_label("MetalFX spatial output");
         Some(Scaler {
             scaler,

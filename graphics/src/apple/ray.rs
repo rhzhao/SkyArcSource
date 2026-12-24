@@ -8,7 +8,7 @@
 use foreign_types::ForeignType;
 use metal::{
     AccelerationStructure, AccelerationStructureGeometryDescriptor,
-    AccelerationStructureTriangleGeometryDescriptor, Array, CommandQueueRef, DeviceRef,
+    AccelerationStructureTriangleGeometryDescriptor, Array, Buffer, CommandQueueRef, DeviceRef,
     MTLAttributeFormat, MTLCommandBufferStatus, MTLGPUFamily, MTLResourceOptions,
     PrimitiveAccelerationStructureDescriptor, RenderCommandEncoderRef,
 };
@@ -125,15 +125,8 @@ fn build_inner(
     triangles: usize,
 ) -> Result<Rays, String> {
     let stride = std::mem::size_of::<[f32; 3]>() as u64; // packed_float3
-    let vertices = d.new_buffer_with_data(
-        points.as_ptr().cast(),
-        stride * points.len() as u64,
-        MTLResourceOptions::StorageModeShared,
-    );
-    if vertices.as_ptr().is_null() {
-        return Err("ray: vertex buffer allocation failed".into());
-    }
-
+    let vertices = super::render::buffer(d, bytemuck::cast_slice(points))
+        .ok_or("ray: vertex buffer allocation failed")?;
     let geometry = AccelerationStructureTriangleGeometryDescriptor::descriptor();
     geometry.set_vertex_buffer(Some(&vertices));
     geometry.set_vertex_buffer_offset(0);
@@ -154,18 +147,19 @@ fn build_inner(
         return Err("ray: Metal reported a zero-sized acceleration structure".into());
     }
     let full = new_structure(d, sizes.acceleration_structure_size)?;
-    let scratch = d.new_buffer(
+    let allocate = |size: u64, options: MTLResourceOptions| unsafe {
+        let raw: *mut Object = msg_send![d, newBufferWithLength:size options:options.bits()];
+        if raw.is_null() {
+            Err("ray: scratch allocation failed")
+        } else {
+            Ok(Buffer::from_ptr(raw.cast()))
+        }
+    };
+    let scratch = allocate(
         sizes.build_scratch_buffer_size.max(1),
         MTLResourceOptions::StorageModePrivate,
-    );
-    let compacted = d.new_buffer(
-        std::mem::size_of::<u32>() as u64,
-        MTLResourceOptions::StorageModeShared,
-    );
-    if scratch.as_ptr().is_null() || compacted.as_ptr().is_null() {
-        return Err("ray: scratch allocation failed".into());
-    }
-
+    )?;
+    let compacted = allocate(4, MTLResourceOptions::StorageModeShared)?;
     // Pass 1: build + query compacted size.
     let cb = q.new_command_buffer();
     cb.set_label("SkyArc ray build");
@@ -203,13 +197,13 @@ fn build_inner(
 }
 
 fn new_structure(d: &DeviceRef, size: u64) -> Result<AccelerationStructure, String> {
-    let s = d.new_acceleration_structure_with_size(size);
-    if s.as_ptr().is_null() {
+    let raw: *mut Object = unsafe { msg_send![d, newAccelerationStructureWithSize:size] };
+    if raw.is_null() {
         return Err(format!(
             "ray: acceleration structure allocation of {size} bytes failed"
         ));
     }
-    Ok(s)
+    Ok(unsafe { AccelerationStructure::from_ptr(raw.cast()) })
 }
 
 fn finished(cb: &metal::CommandBufferRef, stage: &str) -> Result<(), String> {

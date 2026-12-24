@@ -2,7 +2,7 @@
 //
 // Entry points:
 //   sky_vs / sky_fs     fullscreen triangle (vertex_id 0..2), reverse-Z depth 0
-//   world_vs / world_fs indexed world::Vertex stream at buffer(0), stride 44
+//   world_vs / world_fs indexed Packed stream at buffer(0), stride 24
 // Uniforms: Globals at buffer(1) for vertex and fragment stages.
 // Define SKY_RT=1 to compile world_fs with a primitive_acceleration_structure at
 // buffer(2): Metal ray-traced sun shadows and water reflections.
@@ -28,12 +28,13 @@ struct Globals {
     float4 sun;     // xyz to-sun (normalized), w intensity
     float4 params;  // x period 0 day 1 dusk 2 sunset 3 night, y kind, z quality, w 0
     float4 screen;  // xy target size
+    float4 controls, tail_flap, gear;
 };
 
 struct Vertex {
     packed_float3 p;
-    packed_float3 n;
-    packed_float4 paint;
+    char4 n;
+    uchar4 paint;
     float part;
 };
 
@@ -109,8 +110,10 @@ static Light make_light(constant Globals& g) {
     Light L;
     float ls = length(g.sun.xyz);
     L.sun = ls > 1e-5 ? g.sun.xyz / ls : float3(0, 1, 0);
-    float h = L.sun.y;
     float period = g.params.x;
+    // Night shares the dusk direction in Dev but has no direct sunlight.
+    if (period >= 2.5 || g.sun.w <= 1e-4) L.sun.y = -0.3;
+    float h = L.sun.y;
     L.time = g.eye.w;
     L.quality = int(clamp(g.params.z + 0.5, 0.0, 2.0));
 
@@ -181,7 +184,7 @@ static float cloud_den(float3 p, float t, float cov, int oct) {
     float2 q = p.xz * 0.00042 + float2(t * 0.0035, t * 0.0012);
     float b = fbm(q, oct);
     float h = saturate((p.y - CLOUD_LO) / (CLOUD_HI - CLOUD_LO));
-    float prof = smoothstep(0.0, 0.16, h) * smoothstep(1.0, 0.38, h);
+    float prof = smoothstep(0.0, 0.16, h) * (1.0 - smoothstep(0.38, 1.0, h));
     float d = (b - (1.0 - cov) - (1.0 - prof) * 0.28) * 3.2;
     return saturate(d);
 }
@@ -258,7 +261,7 @@ static float3 sky_full(float3 d, thread const Light& L, float3 eye, float jitter
             if (hs > 0.9962) {
                 float3 o = 0.2 + 0.6 * float3(hash13(cell + 7.1), hash13(cell + 3.3), hash13(cell + 1.7));
                 float r = length(fract(sd) - o);
-                float b = smoothstep(0.24, 0.0, r) * (0.35 + 0.65 * (hs - 0.9962) / 0.0038);
+                float b = (1.0 - smoothstep(0.0, 0.24, r)) * (0.35 + 0.65 * (hs - 0.9962) / 0.0038);
                 b *= 0.7 + 0.3 * sin(L.time * 2.7 + hs * 913.0);
                 float3 tint = mix(float3(0.75, 0.85, 1.0), float3(1.0, 0.86, 0.7), hash13(cell + 5.9));
                 c += tint * b * 0.32 * L.night * smoothstep(0.0, 0.18, y);
@@ -293,11 +296,14 @@ static float3 apply_fog(float3 c, float3 p, float3 eye, thread const Light& L) {
     float fe = exp(-ye / H);
     float fp = exp(-yp / H);
     float avg = abs(dy) > 0.5 ? H * (fe - fp) / dy : 0.5 * (fe + fp);
-    float dens = mix(mix(0.000065, 0.00009, L.set), 0.000045, L.day);
+    float dens = mix(mix(0.000065, 0.000068, L.set), 0.000045, L.day);
     float od = dist * (dens * avg + 0.000012);
     float f = 1.0 - exp(-od);
     float3 fd = normalize(float3(d.x, max(d.y, 0.0) * 0.35 + 0.015, d.z));
-    return mix(c, sky_base(fd, L), f);
+    // Downward views through a short air column should keep local contrast.
+    float horizon = smoothstep(-0.55, 0.06, d.y);
+    float3 veil = mix(L.skyAmb, sky_base(fd, L), mix(0.15, 1.0, horizon));
+    return mix(c, veil, f);
 }
 
 static float3 aces(float3 x) {
@@ -387,11 +393,8 @@ vertex SkyOut sky_vs(uint vid [[vertex_id]]) {
 
 fragment float4 sky_fs(SkyOut in [[stage_in]], constant Globals& g [[buffer(1)]]) {
     Light L = make_light(g);
-    float4 a1 = g.inv_vp * float4(in.ndc, 1.0, 1.0);  // near
-    float4 a0 = g.inv_vp * float4(in.ndc, 0.0, 1.0);  // far (may be at infinity)
-    float3 dir = a0.xyz * a1.w - a1.xyz * a0.w;
-    float sgn = (a0.w < 0.0 ? -1.0 : 1.0) * (a1.w < 0.0 ? -1.0 : 1.0);
-    float3 d = normalize(dir * sgn);
+    // Reverse-Z far clip w is zero. Its xyz gives a direction, not a point.
+    float3 d = normalize((g.inv_vp * float4(in.ndc, 0.0, 1.0)).xyz);
     float3 c = sky_full(d, L, g.eye.xyz, ign(in.pos.xy), true);
     return finish(c, in.pos.xy, L);
 }
@@ -406,14 +409,64 @@ struct WorldOut {
     float part [[flat]];
 };
 
+static float2 rotate2(float2 v, float a) {
+    return float2(cos(a)*v.x-sin(a)*v.y,sin(a)*v.x+cos(a)*v.y);
+}
+// Same hinges, actuator coordinates and wheel travel as the Dev mesh.
+static void articulate(thread float3 &p,thread float3 &n,float part,constant Globals& g){
+    float w=abs(p.x);
+    if(part>=20.0) return;
+    if(part==15.0){
+        float2 pivot=float2(-0.012,5.52);
+        float a=p.x>0.0?g.tail_flap.y:g.tail_flap.x;
+        p.yz=rotate2(p.yz-pivot,a)+pivot;n.yz=rotate2(n.yz,a);
+    }else if(part>=3.0 && part<9.0){
+        int i=(int(part)-3)/2;
+        float side=i==0?0.0:(i==1?-1.0:1.0);
+        float3 pivot=float3(side*1.7,-0.27,i==0?-5.13:1.02);
+        float fold=1.0-smoothstep(0.015,0.985,g.controls.w);
+        float stroke=g.gear[i]+0.213*fold*fold-(i==0?0.1:0.0);
+        float len=i==0?1.43:1.33;
+        p-=pivot;
+        if((int(part)-3)%2==1){
+            float a=-g.gear.w/(i==0?0.3:0.4);
+            p.yz=rotate2(p.yz+float2(len,0.0),a)+float2(stroke-len,0.0);
+            n.yz=rotate2(n.yz,a);
+        }else p.y*=1.0-stroke/len;
+        if(i==0){p.yz=rotate2(p.yz,1.74*fold);n.yz=rotate2(n.yz,1.74*fold);}
+        else{p.xy=rotate2(p.xy,-side*1.89*fold);n.xy=rotate2(n.xy,-side*1.89*fold);}
+        p+=pivot;p.y+=(i==0?0.204:0.087)*fold;
+    }else if(part==11.0 || part==12.0){
+        bool nose=part==12.0;
+        float2 pin=float2(sign(p.x)*(nose?0.399:0.655),nose?-0.59:-0.675);
+        float a=sign(p.x)*(nose?1.24:-0.834)*smoothstep(0.002,0.32,g.controls.w);
+        p.xy=rotate2(p.xy-pin,a)+pin;n.xy=rotate2(n.xy,a);
+    }else if(p.y>0.8 && w>1.68 && p.z>4.59+0.317*p.y){
+        float a=0.283*g.controls.z*smoothstep(0.8,1.14,p.y);
+        float2 hinge=float2(sign(p.x)*(1.415+0.521*p.y),4.59+0.317*p.y);
+        p.xz=rotate2(p.xz-hinge,a)+hinge;n.xz=rotate2(n.xz,a);
+    }else if(w>2.23 && abs(p.y)<0.4){
+        float edge=4.52-(w-1.33)*0.17;
+        float hinge=edge-(1.0-0.112*(w-1.3))*1.97;
+        if(p.z>hinge && p.z<=edge+0.15){
+            float droop=smoothstep(0.25,1.0,g.controls.w)*(1.0-smoothstep(4.8,6.6,w));
+            float command=p.x>0.?g.tail_flap.w:g.tail_flap.z;
+            float a=smoothstep(2.23,2.86,w)*clamp(command+0.113*droop*(1.0-saturate(abs(command)/0.4363323)),-0.4363323,0.4363323);
+            float2 pin=float2(-0.051*(w-4.5),hinge);
+            p.yz=rotate2(p.yz-pin,a)+pin;n.yz=rotate2(n.yz,a);
+        }
+    }
+}
+
 vertex WorldOut world_vs(uint vid [[vertex_id]],
                          const device Vertex* vb [[buffer(0)]],
                          constant Globals& g [[buffer(1)]]) {
     Vertex v = vb[vid];
     float3 p = float3(v.p);
-    float3 n = float3(v.n);
+    float3 n = float3(v.n.xyz) / 127.0;
     int kind = int(g.params.y + 0.5);
     if (kind == 3) {
+        if (g.screen.z < 0.5) articulate(p,n,v.part,g);
         p = (g.model * float4(p, 1.0)).xyz;
         n = (g.model * float4(n, 0.0)).xyz;
     } else if (kind == 2) {
@@ -427,7 +480,8 @@ vertex WorldOut world_vs(uint vid [[vertex_id]],
     o.wp = p;
     float ln = length(n);
     o.n = ln > 1e-6 ? n / ln : float3(0, 1, 0);
-    o.paint = float4(v.paint);
+    float3 rgb = float3(v.paint.xyz) / 255.0;
+    o.paint = float4(rgb * rgb, float(v.paint.w));
     o.part = v.part;
     return o;
 }
@@ -490,10 +544,11 @@ fragment float4 world_fs(WorldOut in [[stage_in]],
     // Sun visibility: clouds always, plus traced geometry shadows when available.
     float vis = cloud_shadow(p, L);
 #if SKY_RT
-    if (L.sun.y > 0.0 && vis > 0.02 && dot(N, L.sun) > 0.0) {
+    if (g.sun.w > 1e-4 && L.sun.y > 0.0 && vis > 0.02 && dot(N, L.sun) > 0.0) {
         float3 jd = float3(jit, ign(in.pos.yx + 13.0), fract(jit * 7.31)) - 0.5;
         float3 sd = normalize(L.sun + jd * 0.012);
         float bias = 0.08 + dist * 0.0004;
+        if (g.params.y == 0.0) bias += (1.0 - saturate(N.y)) * clamp(dist * 0.005, 2.0, 32.0);
         vis *= 1.0 - rt_occluded(p + N * bias, sd, 5000.0, accel);
     }
 #endif
@@ -539,8 +594,6 @@ fragment float4 world_fs(WorldOut in [[stage_in]],
         float slope = 1.0 - N.y;
         float rock = smoothstep(0.26, 0.5, slope + (n1 - 0.5) * 0.18);
         alb = mix(alb, float3(0.22, 0.205, 0.19) * (0.8 + 0.4 * n2), rock * 0.7);
-        float snow = smoothstep(950.0, 1250.0, p.y + n1 * 160.0) * smoothstep(0.35, 0.7, N.y);
-        alb = mix(alb, float3(0.85, 0.88, 0.92), snow);
         alb *= mix(0.72, 1.0, smoothstep(0.25, 2.2, p.y));
         // Micro relief from the noise gradient for close terrain.
         if (fade > 0.0) {
@@ -551,7 +604,7 @@ fragment float4 world_fs(WorldOut in [[stage_in]],
             N = normalize(N + float3(-gx, 0.0, -gz) * 0.35 * fade);
         }
         float ao = 0.75 + 0.25 * n1;
-        c = shade(alb, N, V, L, vis, mix(0.9, 0.45, snow), 0.03, ao);
+        c = shade(alb, N, V, L, vis, mix(0.9, 0.45, smoothstep(0.48, 0.76, alb.b)), 0.03, ao);
     } else if (kind == 1) {
         float3 T = normalize(float3(-N.z, 0.0, N.x) + float3(1e-5, 0.0, 0.0));
         float u = dot(p, T);
@@ -565,8 +618,8 @@ fragment float4 world_fs(WorldOut in [[stage_in]],
         float3 wall = shade(alb, N, V, L, vis, 0.75, 0.04, 0.9);
         c = wall;
         if (facade) {
-            float win = smoothstep(0.10, 0.16, f.x) * smoothstep(0.90, 0.84, f.x)
-                      * smoothstep(0.20, 0.27, f.y) * smoothstep(0.88, 0.82, f.y);
+            float win = smoothstep(0.10, 0.16, f.x) * (1.0 - smoothstep(0.84, 0.90, f.x))
+                      * smoothstep(0.20, 0.27, f.y) * (1.0 - smoothstep(0.82, 0.88, f.y));
             float far = smoothstep(0.15, 0.45, max(fw.x, fw.y));
             win = mix(win, 0.42, far);
             float seed = hash13(float3(cell, floor(dot(N.xz, float2(3.0, 7.0)))) + floor(p.xzx * 0.02));

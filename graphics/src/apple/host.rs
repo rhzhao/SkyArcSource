@@ -65,9 +65,10 @@ pub(super) fn text_input(on: bool) {
 
 /// Run the app. On iOS this never returns.
 pub(super) fn run() {
-    #[cfg(target_os="ios")] {
+    #[cfg(target_os = "ios")]
+    {
         use objc::{declare::ClassDecl, runtime::Protocol};
-        let mut scene=ClassDecl::new("SkyArcSceneDelegate",class!(NSObject)).unwrap();
+        let mut scene = ClassDecl::new("SkyArcSceneDelegate", class!(NSObject)).unwrap();
         scene.add_protocol(Protocol::get("UIWindowSceneDelegate").unwrap());
         scene.register();
     }
@@ -563,6 +564,9 @@ impl ApplicationHandler for Host {
         autoreleasepool(|| {
             self.running = false;
             self.lifecycle();
+            if let Some(c) = &mut self.client {
+                c.gpu.drain();
+            }
             self.client = None;
         })
     }

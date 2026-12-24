@@ -26,21 +26,14 @@ const CITY_CELL: f32 = 512.;
 const WATER_CELL: f32 = 1024.;
 // Scenery batches with a shorter draw reach than this are omitted.
 const MIN_REACH: f32 = 2600.;
-// Triangle budget for city, airport and scenery (kind 1).
-const CITY_TRIANGLES: usize = 2_750_000;
-// Connected city objects smaller than this (bounding diagonal, m) and
-// triangles whose edges are all shorter than MICRO_EDGE are left out.
-const MIN_OBJECT: f32 = 4.;
-const MICRO_EDGE: f32 = 0.5;
-// On objects at least SLIVER_OBJECT across, faces under SLIVER_AREA (m²).
-const SLIVER_OBJECT: f32 = 16.;
-const SLIVER_AREA: f32 = 0.3;
 // Relief (m) within a far tile that keeps it at 32 m spacing.
 const RUGGED: f32 = 320.;
 
 pub(crate) fn build(mut page: impl FnMut(&Mesh, u32), mut ray: impl FnMut([f32; 3])) {
     // 1. Land tiles, their tree pages and the coarse ray terrain, in parallel.
-    let threads = std::thread::available_parallelism().map_or(4, usize::from).clamp(2, 12);
+    let threads = std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .clamp(2, 12);
     let _ = sky_world::relief::grid();
     let mut tiles: Vec<(usize, Option<Mesh>, Option<Mesh>, Vec<[f32; 3]>)> =
         std::thread::scope(|s| {
@@ -81,6 +74,9 @@ pub(crate) fn build(mut page: impl FnMut(&Mesh, u32), mut ray: impl FnMut([f32; 
     }
     drop(west);
 
+    for m in forest {
+        page(&m, 2);
+    }
     // 3. The real city, airport and scenery, re-paged spatially.
     let mut city = super::map_settlements(true, Bake::Night, ATLAS);
     let mut pages = Pages::default();
@@ -94,13 +90,9 @@ pub(crate) fn build(mut page: impl FnMut(&Mesh, u32), mut ray: impl FnMut([f32; 
         gardens.stem(stem, 0.);
     }
     if let Some(m) = gardens.finish() {
-        forest.push(m);
+        page(&m, 2);
     }
     let candidates = pages.emit(&mut page);
-    for m in &forest {
-        page(m, 2);
-    }
-    drop(forest);
 
     // 4. Ray soup: all coarse terrain plus the largest building faces.
     let room = RAY_BUDGET.saturating_sub(soup.len() / 3);
@@ -130,7 +122,10 @@ fn focus(x0: f32, z0: f32, x1: f32, z1: f32) -> f32 {
     rect_gap(CITY, x0, z0, x1, z1).min(rect_gap(AIRFIELD, x0, z0, x1, z1))
 }
 fn origin(id: usize) -> (f32, f32) {
-    ((id % SIDE) as f32 * 1024. - SPAN, (id / SIDE) as f32 * 1024. - SPAN)
+    (
+        (id % SIDE) as f32 * 1024. - SPAN,
+        (id / SIDE) as f32 * 1024. - SPAN,
+    )
 }
 fn post(x: f32, z: f32) -> f32 {
     sky_world::relief::post(x.clamp(-SPAN, SPAN), z.clamp(-SPAN, SPAN))
@@ -239,7 +234,8 @@ fn woodland(x: f32, z: f32, y: f32, ny: f32, lake: f32) -> f32 {
     let moisture = (0.51 + copse).clamp(0., 1.);
     let upland = smooth(0., 1., (lake - 980.) / 284.);
     let line = (992. + 178. * moisture) * (1. - upland) + (1360. + wind * 21.) * upland;
-    let growth = smooth(0., 1., (line - y) / 141.) * (1. - 0.84 * smooth(0., 1., (grade - 0.41) * 1.27));
+    let growth =
+        smooth(0., 1., (line - y) / 141.) * (1. - 0.84 * smooth(0., 1., (grade - 0.41) * 1.27));
     let richness = smooth(0., 1., (moisture - 0.17) * 1.75);
     ((0.35 + 0.57 * richness) * growth * smooth(2., 12., y)).min(0.95)
 }
@@ -257,30 +253,57 @@ fn ground(p: Vec3, n: Vec3, step: f32) -> Vec3 {
     let lake = sky_world::water(x.into(), z.into()) as f32;
     let coarse = fbm(x * 0.0031, z * 0.0031, 1, 4);
     let v = fbm((x + y * 0.21) * 0.026, (z + y * 0.14) * 0.026, 7, 3);
-    let fine = if step <= 16. { noise(x * 0.09, z * 0.09, 13) } else { 0.5 };
+    let fine = if step <= 16. {
+        noise(x * 0.09, z * 0.09, 13)
+    } else {
+        0.5
+    };
     let strata = noise((x - z) * 0.02, (y + 0.037 * x + 0.17 * z) * 0.151, 19);
 
     // Lowland meadows, pasture and darker copses.
-    let fields = mix(Vec3::new(0.067, 0.133, 0.047), Vec3::new(0.30, 0.27, 0.12), coarse * coarse);
-    let mut c = mix(fields, Vec3::new(0.030, 0.072, 0.034), smooth(0.46, 0.66, v * 0.41 + coarse * 0.59));
+    let fields = mix(
+        Vec3::new(0.067, 0.133, 0.047),
+        Vec3::new(0.30, 0.27, 0.12),
+        coarse * coarse,
+    );
+    let mut c = mix(
+        fields,
+        Vec3::new(0.030, 0.072, 0.034),
+        smooth(0.46, 0.66, v * 0.41 + coarse * 0.59),
+    );
     c *= 0.82 + 0.3 * v + 0.12 * (fine - 0.5);
     // Forest floor under the canopy (the crowns are emitted as kind 2).
     let wood = woodland(x, z, y, n.y, lake);
-    c = mix(c, Vec3::new(0.016, 0.045, 0.024) * (0.7 + 0.6 * fine), wood * 0.9);
+    c = mix(
+        c,
+        Vec3::new(0.016, 0.045, 0.024) * (0.7 + 0.6 * fine),
+        wood * 0.9,
+    );
     // Alpine grass and scree above the tree line.
     let alp = smooth(1000., 1350., y + 140. * (coarse - 0.5));
     let tundra = mix(Vec3::new(0.13, 0.13, 0.065), Vec3::new(0.20, 0.18, 0.13), v);
     c = mix(c, tundra * (0.8 + 0.4 * fine), alp * (1. - wood));
     // Rock: steep faces everywhere, more readily at altitude.
     let high = smooth(1050., 1700., y);
-    let rock = smooth(0.24 - 0.10 * high, 0.52 - 0.14 * high, slope + 0.16 * (v - 0.5));
-    let stone = mix(Vec3::new(0.165, 0.152, 0.130), Vec3::new(0.085, 0.082, 0.080), strata)
-        * (0.72 + 0.5 * v + 0.2 * (fine - 0.5));
+    let rock = smooth(
+        0.24 - 0.10 * high,
+        0.52 - 0.14 * high,
+        slope + 0.16 * (v - 0.5),
+    );
+    let stone = mix(
+        Vec3::new(0.165, 0.152, 0.130),
+        Vec3::new(0.085, 0.082, 0.080),
+        strata,
+    ) * (0.72 + 0.5 * v + 0.2 * (fine - 0.5));
     c = mix(c, stone, rock);
     // Snowpack, thin on the steepest walls; blue shade in hollows.
     let snow = snow_cover(x, z, y) * (1. - smooth(0.42, 0.78, slope + 0.2 * (v - 0.5)));
     if snow > 0. {
-        let ice = mix(Vec3::new(0.41, 0.52, 0.64), Vec3::new(0.84, 0.87, 0.91), smooth(0.2, 0.75, v * 0.6 + fine * 0.4));
+        let ice = mix(
+            Vec3::new(0.41, 0.52, 0.64),
+            Vec3::new(0.84, 0.87, 0.91),
+            smooth(0.2, 0.75, v * 0.6 + fine * 0.4),
+        );
         c = mix(c, ice * (1. - 0.3 * slope), snow);
     }
     // Shores: sand on the sea beaches, gravel rims on the lakes, wet line.
@@ -293,18 +316,30 @@ fn ground(p: Vec3, n: Vec3, step: f32) -> Vec3 {
     } else {
         let h = y - lake;
         let rim = smooth(-1., 0.3, h) * (1. - smooth(0.75, 6.8, h + 2. * fine)) * 0.88;
-        let gravel = mix(Vec3::new(0.14, 0.127, 0.095), Vec3::new(0.30, 0.27, 0.205), fine);
+        let gravel = mix(
+            Vec3::new(0.14, 0.127, 0.095),
+            Vec3::new(0.30, 0.27, 0.205),
+            fine,
+        );
         c = mix(c, gravel, rim);
     }
     if y < lake - 0.3 || y < -0.3 {
         let depth = (lake.max(0.) - y).max(0.);
-        c = mix(Vec3::new(0.15, 0.135, 0.10), Vec3::new(0.05, 0.055, 0.05), smooth(0., 12., depth));
+        c = mix(
+            Vec3::new(0.15, 0.135, 0.10),
+            Vec3::new(0.05, 0.055, 0.05),
+            smooth(0., 12., depth),
+        );
     }
     // Kovik ground: paving, forecourts and small lawns.
     if urban(x, z) {
         let lawn = smooth(0.62, 0.72, noise(x / 38., z / 38., 29));
         let paved = Vec3::new(0.215, 0.205, 0.185) * (0.82 + 0.3 * fine);
-        c = mix(paved, Vec3::new(0.045, 0.095, 0.035) * (0.8 + 0.4 * fine), lawn * (1. - slope));
+        c = mix(
+            paved,
+            Vec3::new(0.045, 0.095, 0.035) * (0.8 + 0.4 * fine),
+            lawn * (1. - slope),
+        );
     }
     // Airfield: runways, taxiways and mown grass.
     if sky_world::airfield_reserve(x, z) {
@@ -388,7 +423,12 @@ fn land_tile(id: usize) -> Option<Mesh> {
             let d = h[(b + 2) * pad + a + 1];
             let nrm = Vec3::new(l - r, 2. * s, u - d).normalize();
             let p = Vec3::new(x0 + a as f32 * s, y, z0 + b as f32 * s);
-            m.vertices.push(Vertex { p: p.to_array(), n: nrm.to_array(), paint: paint(ground(p, nrm, s)), part: 0. });
+            m.vertices.push(Vertex {
+                p: p.to_array(),
+                n: nrm.to_array(),
+                paint: paint(ground(p, nrm, s)),
+                part: 0.,
+            });
         }
     }
     let mut live = vec![false; n * n];
@@ -459,7 +499,7 @@ fn ray_tile(id: usize) -> Vec<[f32; 3]> {
     let s = step as f32;
     let p = |a: usize, b: usize| {
         let (x, z) = (x0 + a as f32 * s, z0 + b as f32 * s);
-        [x, post(x, z), z]
+        [x, post(x, z) - s * 0.045, z]
     };
     let mut out = Vec::new();
     for b in 0..n {
@@ -545,7 +585,12 @@ impl Trees {
                 let a = angle + j as f32 * std::f32::consts::TAU / 3.;
                 let o = Vec3::new(a.cos(), 0., a.sin());
                 for p in [root - Vec3::Y * 0.4, top] {
-                    m.vertices.push(Vertex { p: (p + o * tw).to_array(), n: o.to_array(), paint: bark, part: 2. });
+                    m.vertices.push(Vertex {
+                        p: (p + o * tw).to_array(),
+                        n: o.to_array(),
+                        paint: bark,
+                        part: 2.,
+                    });
                 }
             }
             for j in 0..3u32 {
@@ -576,7 +621,12 @@ impl Trees {
             let p = root + Vec3::Y * belt + o * width;
             let nrm = ((p - centre).normalize() + Vec3::Y * 0.35).normalize();
             let shade = if conifer { low } else { base * 0.82 };
-            m.vertices.push(Vertex { p: p.to_array(), n: nrm.to_array(), paint: paint(shade), part: 2. });
+            m.vertices.push(Vertex {
+                p: p.to_array(),
+                n: nrm.to_array(),
+                paint: paint(shade),
+                part: 2.,
+            });
         }
         let s = sides as u32;
         for j in 0..s {
@@ -586,14 +636,24 @@ impl Trees {
         if conifer {
             // Close the cone towards the trunk, slightly inset.
             let c = m.vertices.len() as u32;
-            m.vertices.push(Vertex { p: (root + Vec3::Y * bottom).to_array(), n: [0., -1., 0.], paint: paint(low * 0.7), part: 2. });
+            m.vertices.push(Vertex {
+                p: (root + Vec3::Y * bottom).to_array(),
+                n: [0., -1., 0.],
+                paint: paint(low * 0.7),
+                part: 2.,
+            });
             for j in 0..s {
                 let (a, b) = (i + 1 + j, i + 1 + (j + 1) % s);
                 m.indices.extend([c, a, b]);
             }
         } else {
             let c = m.vertices.len() as u32;
-            m.vertices.push(Vertex { p: (root + Vec3::Y * bottom).to_array(), n: [0., -1., 0.], paint: paint(low), part: 2. });
+            m.vertices.push(Vertex {
+                p: (root + Vec3::Y * bottom).to_array(),
+                n: [0., -1., 0.],
+                paint: paint(low),
+                part: 2.,
+            });
             for j in 0..s {
                 let (a, b) = (i + 1 + j, i + 1 + (j + 1) % s);
                 m.indices.extend([c, a, b]);
@@ -607,14 +667,23 @@ impl Trees {
 
 fn tree_tile(id: usize) -> Option<Mesh> {
     let (x, z) = origin(id);
-    let mut land = Mesh { bake: Bake::Night, atlas: ATLAS, ..Default::default() };
+    let mut land = Mesh {
+        bake: Bake::Night,
+        atlas: ATLAS,
+        ..Default::default()
+    };
     let mut any = false;
     for a in 0..65 {
         for b in 0..65 {
             let (u, v) = (x + b as f32 * 16., z + a as f32 * 16.);
             let y = post(u, v);
             any |= y > 2.;
-            land.vertices.push(Vertex { p: [u, y, v], n: [0., 1., 0.], paint: [0.; 4], part: 0. });
+            land.vertices.push(Vertex {
+                p: [u, y, v],
+                n: [0., 1., 0.],
+                paint: [0.; 4],
+                part: 0.,
+            });
         }
     }
     if !any {
@@ -646,7 +715,10 @@ fn ride(mut v: Vertex) -> Vertex {
         2 => [-2690., 5280., 457., 480.],
         _ => [-855., 8490., -448., -475.],
     };
-    let centre = Vec2::new(farm[0] + i * farm[2] + j * 31., farm[1] + j * farm[3] - i * 79.);
+    let centre = Vec2::new(
+        farm[0] + i * farm[2] + j * 31.,
+        farm[1] + j * farm[3] - i * 79.,
+    );
     let a = hash(v.part) * 6.28;
     let xy = rotate(Vec2::new(v.p[0], v.p[1]), a);
     let pos = Vec3::new(xy.x, xy.y + 128., v.p[2] + 8.31);
@@ -662,7 +734,10 @@ fn is_ride(part: f32) -> bool {
 }
 fn ribbon(v: &Vertex) -> bool {
     let k = v.paint[3];
-    (24. ..=27.).contains(&k) && k.fract() == 0. && v.paint[2] > 0. && (v.paint[1].abs() - 0.5 * v.paint[2]).abs() < 1e-3
+    (24. ..=27.).contains(&k)
+        && k.fract() == 0.
+        && v.paint[2] > 0.
+        && (v.paint[1].abs() - 0.5 * v.paint[2]).abs() < 1e-3
 }
 // Resolve shader-side encodings to real linear RGB; keep the material id.
 fn finish_scenery(mut v: Vertex) -> Vertex {
@@ -704,8 +779,16 @@ fn finish_water(mut v: Vertex) -> Vertex {
     let shallow = Vec3::new(0.055, 0.085, 0.07);
     let deep = Vec3::new(0.008, 0.032, 0.045);
     let c = mix(shallow, deep, smooth(0.5, 14., depth));
-    let up = if v.n[1] < 0. { [-v.n[0], -v.n[1], -v.n[2]] } else { v.n };
-    v.n = if Vec3::from(up).is_finite() && Vec3::from(up).length_squared() > 0.5 { up } else { [0., 1., 0.] };
+    let up = if v.n[1] < 0. {
+        [-v.n[0], -v.n[1], -v.n[2]]
+    } else {
+        v.n
+    };
+    v.n = if Vec3::from(up).is_finite() && Vec3::from(up).length_squared() > 0.5 {
+        up
+    } else {
+        [0., 1., 0.]
+    };
     v.paint = paint(c);
     v.part = 7.;
     v
@@ -757,7 +840,11 @@ impl Pages {
             return;
         }
         let water = first.part == 7.;
-        let (kind, cell) = if water { (0, WATER_CELL) } else { (1, CITY_CELL) };
+        let (kind, cell) = if water {
+            (0, WATER_CELL)
+        } else {
+            (1, CITY_CELL)
+        };
         let mut corners = tri.map(|i| Vec3::from(src.vertices[i as usize].p));
         if is_ride(first.part) {
             corners = tri.map(|i| Vec3::from(ride(src.vertices[i as usize]).p));
@@ -771,7 +858,11 @@ impl Pages {
         }
         let face = face.normalize();
         let c = (corners[0] + corners[1] + corners[2]) / 3.;
-        let key = ((c.x / cell).floor() as i32, (c.z / cell).floor() as i32, kind);
+        let key = (
+            (c.x / cell).floor() as i32,
+            (c.z / cell).floor() as i32,
+            kind,
+        );
         let next = self.meshes.len();
         let slot = *self.slots.entry(key).or_insert(next);
         if slot == next {
@@ -785,65 +876,34 @@ impl Pages {
                 continue;
             }
             let v = src.vertices[i as usize];
-            let mut v = if water { finish_water(v) } else { finish_scenery(v) };
+            let mut v = if water {
+                finish_water(v)
+            } else {
+                finish_scenery(v)
+            };
             // Kovik faces carry a placeholder normal (the WGSL derives it
             // from screen derivatives). Use the true face normal instead.
             let n = Vec3::from(v.n);
-            if !water && (v.n == [0.6, -0.8, 0.] || !n.is_finite() || (n.length() - 1.).abs() > 0.02) {
+            if !water
+                && (v.n == [0.6, -0.8, 0.] || !n.is_finite() || (n.length() - 1.).abs() > 0.02)
+            {
                 v.n = face.to_array();
             }
             let at = m.vertices.len() as u32;
             m.vertices.push(v);
             m.indices.push(at);
-            if s == usize::MAX {
+            if s == usize::MAX
+                && (water || v.n == src.vertices[i as usize].n && v.n != [0.6, -0.8, 0.])
+            {
                 remap[i as usize] = (slot, at);
             }
         }
     }
     /// Emit all pages; returns (area, triangle) ray candidates from buildings.
-    /// City LOD: whole connected objects are kept largest first until the
-    /// triangle budget is met, so small fixtures drop out without holes.
     fn emit(self, page: &mut impl FnMut(&Mesh, u32)) -> Vec<(f32, [Vec3; 3])> {
-        let mut meshes = self.meshes;
-        let threads = std::thread::available_parallelism().map_or(4, usize::from).clamp(2, 12);
-        let per = meshes.len().div_ceil(threads).max(1);
-        // (triangle -> component, component extents) per page.
-        let parts: Vec<(Vec<u32>, Vec<(f32, u32)>)> = std::thread::scope(|s| {
-            let jobs: Vec<_> = meshes
-                .chunks(per)
-                .map(|chunk| s.spawn(move || chunk.iter().map(|(k, m)| objects(*k, m)).collect::<Vec<_>>()))
-                .collect();
-            jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
-        });
-        let mut sizes: Vec<(f32, u32)> = parts.iter().flat_map(|p| p.1.iter().copied()).collect();
-        sizes.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-        // Objects below MIN_OBJECT report size 0 and always drop out.
-        let mut cutoff = 0.;
-        let mut sum = 0usize;
-        for (size, tris) in sizes {
-            sum += tris as usize;
-            if size <= 0. || sum > CITY_TRIANGLES {
-                cutoff = size;
-                break;
-            }
-        }
         let mut rays = Vec::new();
-        for ((kind, m), (labels, comps)) in meshes.drain(..).zip(parts) {
-            if m.indices.is_empty() {
-                continue;
-            }
-            let m = if kind == 1 {
-                let mut keep = Mesh { vertices: m.vertices, ..Default::default() };
-                for (t, tri) in m.indices.chunks_exact(3).enumerate() {
-                    let l = labels[t];
-                    if l != u32::MAX && comps[l as usize].0 > cutoff {
-                        keep.indices.extend_from_slice(tri);
-                    }
-                }
-                keep
-            } else {
-                m
-            };
+        // Keep complete streets. The optional fine tier is filtered in absorb.
+        for (kind, m) in self.meshes {
             if m.indices.is_empty() {
                 continue;
             }
@@ -852,7 +912,7 @@ impl Pages {
                 for tri in m.indices.chunks_exact(3) {
                     let tri: [u32; 3] = tri.try_into().unwrap();
                     let v = tri.map(|i| m.vertices[i as usize]);
-                    if ribbon(&v[0]) || v[0].paint[3] == 28. {
+                    if (24. ..=28.).contains(&v[0].paint[3]) {
                         continue;
                     }
                     let p = v.map(|v| Vec3::from(v.p));
@@ -866,75 +926,6 @@ impl Pages {
         }
         rays
     }
-}
-
-// Connected objects by shared positions (1/64 m). Returns the component of
-// each triangle and, per component, (bounding diagonal, triangle count).
-// Land / water pages report no components and are always kept.
-fn objects(kind: u32, m: &Mesh) -> (Vec<u32>, Vec<(f32, u32)>) {
-    let tris = m.indices.len() / 3;
-    if kind != 1 {
-        return (vec![0; tris], vec![(f32::INFINITY, 0)]);
-    }
-    fn root(parent: &mut [u32], mut i: u32) -> u32 {
-        while parent[i as usize] != i {
-            let up = parent[parent[i as usize] as usize];
-            parent[i as usize] = up;
-            i = up;
-        }
-        i
-    }
-    let mut parent: Vec<u32> = (0..tris as u32).collect();
-    let mut owner: HashMap<[i32; 3], u32> = HashMap::with_capacity(m.vertices.len());
-    for (t, tri) in m.indices.chunks_exact(3).enumerate() {
-        for &i in tri {
-            let p = m.vertices[i as usize].p;
-            let key = p.map(|c| (c * 64.).round() as i32);
-            let other = *owner.entry(key).or_insert(t as u32);
-            let (a, b) = (root(&mut parent, t as u32), root(&mut parent, other));
-            if a != b {
-                parent[a.max(b) as usize] = a.min(b);
-            }
-        }
-    }
-    let corners = |t: usize| [0, 1, 2].map(|k| Vec3::from(m.vertices[m.indices[3 * t + k] as usize].p));
-    let mut label = vec![u32::MAX; tris];
-    let mut boxes: Vec<(Vec3, Vec3, u32)> = Vec::new();
-    let mut ids: HashMap<u32, u32> = HashMap::new();
-    for t in 0..tris {
-        let r = root(&mut parent, t as u32);
-        let id = *ids.entry(r).or_insert_with(|| {
-            boxes.push((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN), 0));
-            boxes.len() as u32 - 1
-        });
-        label[t] = id;
-        let b = &mut boxes[id as usize];
-        for q in corners(t) {
-            b.0 = b.0.min(q);
-            b.1 = b.1.max(q);
-        }
-    }
-    let size: Vec<f32> = boxes.iter().map(|(lo, hi, _)| (*hi - *lo).length()).collect();
-    for t in 0..tris {
-        let id = label[t] as usize;
-        let p = corners(t);
-        // Micro detail (all edges short) and, on large objects, sliver trim
-        // such as mullions and frames. They still link their object
-        // together but are not drawn.
-        let edge = (p[1] - p[0]).length_squared().max((p[2] - p[1]).length_squared()).max((p[0] - p[2]).length_squared());
-        let area = 0.5 * (p[1] - p[0]).cross(p[2] - p[0]).length();
-        if edge < MICRO_EDGE * MICRO_EDGE || (size[id] >= SLIVER_OBJECT && area < SLIVER_AREA) {
-            label[t] = u32::MAX;
-            continue;
-        }
-        boxes[id].2 += 1;
-    }
-    let comps: Vec<(f32, u32)> = boxes
-        .into_iter()
-        .zip(size)
-        .map(|((_, _, n), d)| (if d < MIN_OBJECT { 0. } else { d }, n))
-        .collect();
-    (label, comps)
 }
 
 #[cfg(test)]
@@ -960,19 +951,36 @@ mod tests {
                 assert!(m.indices.iter().all(|&i| (i as usize) < m.vertices.len()));
                 for tri in m.indices.chunks_exact(3) {
                     let v = [0, 1, 2].map(|k| m.vertices[tri[k] as usize]);
-                    if !v.iter().all(|v| v.p.iter().chain(&v.n).chain(&v.paint).all(|c| c.is_finite())) {
+                    if !v.iter().all(|v| {
+                        v.p.iter()
+                            .chain(&v.n)
+                            .chain(&v.paint)
+                            .all(|c| c.is_finite())
+                    }) {
                         bad += 1;
                         continue;
                     }
                     let c = v[0];
-                    let (x, z) = ((c.p[0] / super::SPAN + 1.) * 0.5, (c.p[2] / super::SPAN + 1.) * 0.5);
+                    let (x, z) = (
+                        (c.p[0] / super::SPAN + 1.) * 0.5,
+                        (c.p[2] / super::SPAN + 1.) * 0.5,
+                    );
                     if !(0. ..1.).contains(&x) || !(0. ..1.).contains(&z) {
                         continue;
                     }
                     let cell = &mut plan[(z * PX as f32) as usize * PX + (x * PX as f32) as usize];
                     if c.p[1] >= cell[3] || kind > 0 {
-                        let light = 0.35 + 0.65 * glam::Vec3::from(c.n).dot(glam::Vec3::new(0.4, 0.8, -0.3).normalize()).max(0.);
-                        *cell = [c.paint[0] * light, c.paint[1] * light, c.paint[2] * light, c.p[1]];
+                        let light = 0.35
+                            + 0.65
+                                * glam::Vec3::from(c.n)
+                                    .dot(glam::Vec3::new(0.4, 0.8, -0.3).normalize())
+                                    .max(0.);
+                        *cell = [
+                            c.paint[0] * light,
+                            c.paint[1] * light,
+                            c.paint[2] * light,
+                            c.p[1],
+                        ];
                     }
                 }
             },
@@ -981,18 +989,33 @@ mod tests {
         let elapsed = t.elapsed();
         let mut total = 0;
         for (k, (pages, v, i)) in stats.iter().enumerate() {
-            let bytes = v * 44 + i * 4;
+            let bytes = v * std::mem::size_of::<crate::apple::render::Packed>() + i * 4;
             total += bytes;
-            eprintln!("kind {k}: {pages} pages, {v} vertices, {} triangles, {:.1} MB", i / 3, bytes as f64 / 1e6);
+            eprintln!(
+                "kind {k}: {pages} pages, {v} vertices, {} triangles, {:.1} MB",
+                i / 3,
+                bytes as f64 / 1e6
+            );
         }
-        eprintln!("total {:.1} MB, ray triangles {}, {elapsed:?}", total as f64 / 1e6, rays / 3);
+        eprintln!(
+            "total {:.1} MB, ray triangles {}, {elapsed:?}",
+            total as f64 / 1e6,
+            rays / 3
+        );
         if let Some(path) = std::env::var_os("APPLE_MAP") {
             let srgb = |c: f32| (255. * c.clamp(0., 1.).powf(1. / 2.2)) as u8;
             let rgb: Vec<u8> = plan
                 .iter()
-                .flat_map(|c| if c[3] == 0. && c[0] == 0. { [8, 30, 48] } else { [srgb(c[0]), srgb(c[1]), srgb(c[2])] })
+                .flat_map(|c| {
+                    if c[3] == 0. && c[0] == 0. {
+                        [8, 30, 48]
+                    } else {
+                        [srgb(c[0]), srgb(c[1]), srgb(c[2])]
+                    }
+                })
                 .collect();
-            let mut e = png::Encoder::new(std::fs::File::create(path).unwrap(), PX as u32, PX as u32);
+            let mut e =
+                png::Encoder::new(std::fs::File::create(path).unwrap(), PX as u32, PX as u32);
             e.set_color(png::ColorType::Rgb);
             e.write_header().unwrap().write_image_data(&rgb).unwrap();
         }

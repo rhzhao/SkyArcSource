@@ -232,6 +232,9 @@ fn lens(value: f32) -> Option<f64> {
 
 impl Notes {
     pub(super) fn new() -> Self {
+        Self::load(support_folder())
+    }
+    fn load(folder: Option<PathBuf>) -> Self {
         let mut notes = Notes {
             book: Book::new(),
             file: None,
@@ -241,7 +244,7 @@ impl Notes {
             waiting: VecDeque::new(),
             messages: VecDeque::new(),
         };
-        let Some(folder) = support_folder() else {
+        let Some(folder) = folder else {
             notes.protected = true;
             notes.say("无法找到标注文件夹，请导出本次修改后再退出。");
             return notes;
@@ -313,6 +316,10 @@ impl Notes {
             return;
         }
         let id = self.book.next_id;
+        if id == usize::MAX {
+            self.say("标注编号已用尽，请先导出");
+            return;
+        }
         self.book.annotations.push(Note {
             id,
             kind,
@@ -516,7 +523,7 @@ impl Notes {
 }
 
 // ---------------------------------------------------------------------------
-// Objective-C runtime, without the objc crate (it is a macOS-only dependency).
+// Native dialogs use runtime calls and reference-counted completion blocks.
 
 /// `send!(receiver, "selector:", arg => Type, ...; ReturnType)`
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "visionos"))]
@@ -541,9 +548,6 @@ mod rt {
         fn objc_getClass(name: *const c_char) -> Id;
         fn sel_registerName(name: *const c_char) -> Sel;
         pub fn objc_msgSend();
-    }
-    extern "C" {
-        static _NSConcreteGlobalBlock: u8;
     }
 
     pub fn class(name: &str) -> Id {
@@ -573,77 +577,9 @@ mod rt {
         }
     }
 
-    #[repr(C)]
-    struct Descriptor {
-        reserved: usize,
-        size: usize,
-        signature: *const c_char,
-    }
-    unsafe impl Sync for Descriptor {}
-
-    /// A heap block marked global: Block_copy returns it as is and
-    /// Block_release ignores it. Each is leaked; a few dozen bytes per prompt.
-    #[repr(C)]
-    struct Block {
-        isa: *const u8,
-        flags: i32,
-        reserved: i32,
-        invoke: *const c_void,
-        descriptor: *const Descriptor,
-        call: Box<dyn Fn(usize)>,
-    }
-
-    const SIZE: usize = std::mem::size_of::<Block>();
-    static OBJECT: Descriptor = Descriptor {
-        reserved: 0,
-        size: SIZE,
-        signature: b"v16@?0@8\0".as_ptr() as *const c_char,
-    };
-    static INTEGER: Descriptor = Descriptor {
-        reserved: 0,
-        size: SIZE,
-        signature: b"v16@?0q8\0".as_ptr() as *const c_char,
-    };
-    static ACTIVITY: Descriptor = Descriptor {
-        reserved: 0,
-        size: SIZE,
-        signature: b"v40@?0@8B16@24@32\0".as_ptr() as *const c_char,
-    };
-
-    #[allow(dead_code)]
-    pub enum Shape {
-        /// `^(id)`
-        Object,
-        /// `^(NSInteger)`
-        Integer,
-        /// `^(NSString *, BOOL completed, NSArray *, NSError *)`, passes `completed`.
-        Activity,
-    }
-
-    unsafe extern "C" fn object(b: *mut Block, a: Id) {
-        unsafe { ((*b).call)(a as usize) }
-    }
-    unsafe extern "C" fn integer(b: *mut Block, a: isize) {
-        unsafe { ((*b).call)(a as usize) }
-    }
-    unsafe extern "C" fn activity(b: *mut Block, _: Id, done: u8, _: Id, _: Id) {
-        unsafe { ((*b).call)(done as usize) }
-    }
-
-    pub fn block(shape: Shape, call: impl Fn(usize) + 'static) -> Id {
-        let (invoke, descriptor): (*const c_void, &'static Descriptor) = match shape {
-            Shape::Object => (object as *const c_void, &OBJECT),
-            Shape::Integer => (integer as *const c_void, &INTEGER),
-            Shape::Activity => (activity as *const c_void, &ACTIVITY),
-        };
-        Box::into_raw(Box::new(Block {
-            isa: std::ptr::addr_of!(_NSConcreteGlobalBlock),
-            flags: (1 << 28) | (1 << 30), // BLOCK_IS_GLOBAL | BLOCK_HAS_SIGNATURE
-            reserved: 0,
-            invoke,
-            descriptor,
-            call: Box::new(call),
-        })) as Id
+    pub use block2::RcBlock;
+    pub fn ptr<F: ?Sized>(b: &RcBlock<F>) -> Id {
+        std::ptr::from_ref(&**b).cast_mut().cast()
     }
 }
 
@@ -741,7 +677,7 @@ mod ui {
             }
             // UIKit keeps the alert alive while its action handlers run.
             let a = alert as usize;
-            let save = block(Shape::Object, move |_| {
+            let save = RcBlock::new(move |_: Id| {
                 let fields: Id = send!(a as Id, "textFields"; Id);
                 let field: Id = send!(fields, "firstObject"; Id);
                 let text = if field.is_null() {
@@ -751,12 +687,12 @@ mod ui {
                 };
                 push(Event::Text(id, Some(text.unwrap_or_default())));
             });
-            let skip = block(Shape::Object, move |_| push(Event::Text(id, None)));
+            let skip = RcBlock::new(move |_: Id| push(Event::Text(id, None)));
             let action = class("UIAlertAction");
             let cancel: Id = send!(action, "actionWithTitle:style:handler:",
-                nsstring(dismiss) => Id, 1isize => isize, skip => Id; Id);
+                nsstring(dismiss) => Id, 1isize => isize, ptr(&skip) => Id; Id);
             let ok: Id = send!(action, "actionWithTitle:style:handler:",
-                nsstring(confirm) => Id, 0isize => isize, save => Id; Id);
+                nsstring(confirm) => Id, 0isize => isize, ptr(&save) => Id; Id);
             send!(alert, "addAction:", cancel => Id; ());
             send!(alert, "addAction:", ok => Id; ());
             send!(alert, "setPreferredAction:", ok => Id; ());
@@ -783,10 +719,10 @@ mod ui {
             if sheet.is_null() {
                 return false;
             }
-            let done = block(Shape::Activity, |completed| {
+            let done = RcBlock::new(|_: Id, completed: u8, _: Id, _: Id| {
                 push(Event::Export((completed != 0).then_some(Ok(()))))
             });
-            send!(sheet, "setCompletionWithItemsHandler:", done => Id; ());
+            send!(sheet, "setCompletionWithItemsHandler:", ptr(&done) => Id; ());
             let pop: Id = send!(sheet, "popoverPresentationController"; Id);
             if !pop.is_null() {
                 let view: Id = send!(vc, "view"; Id);
@@ -899,8 +835,8 @@ mod ui {
                 let response: isize = send!(alert, "runModal"; isize);
                 finish(response as usize);
             } else {
-                let handler = block(Shape::Integer, finish);
-                send!(alert, "beginSheetModalForWindow:completionHandler:", w => Id, handler => Id; ());
+                let handler = RcBlock::new(move |v: isize| finish(v as usize));
+                send!(alert, "beginSheetModalForWindow:completionHandler:", w => Id, ptr(&handler) => Id; ());
             }
             true
         }
@@ -942,8 +878,8 @@ mod ui {
                 let response: isize = send!(panel, "runModal"; isize);
                 finish(response as usize);
             } else {
-                let handler = block(Shape::Integer, finish);
-                send!(panel, "beginSheetModalForWindow:completionHandler:", w => Id, handler => Id; ());
+                let handler = RcBlock::new(move |v: isize| finish(v as usize));
+                send!(panel, "beginSheetModalForWindow:completionHandler:", w => Id, ptr(&handler) => Id; ());
             }
             true
         }
@@ -958,4 +894,35 @@ mod ui {
     pub fn export(_: &str, _: String) -> bool {
         false
     }
+}
+
+#[cfg(test)]
+#[test]
+fn native_notes_roundtrip() {
+    let folder = std::env::temp_dir().join(format!("skyapple-notes-{}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    let load = || Notes::load(Some(folder.clone()));
+    let mut n = load();
+    n.prompting = Some(1); // Keep dialogs off the test thread.
+    for k in 1..=3 {
+        n.add(k, (0..k).map(|i| [i as f32, 1., 2.]).collect(), [1.; 6], k);
+    }
+    n.waiting.clear();
+    push(Event::Text(1, Some("山脊".into())));
+    n.poll();
+    let mut n = load();
+    assert_eq!(n.book.annotations[0].text, "山脊");
+    assert_eq!(n.count(), 3);
+    assert_eq!(n.book.annotations[2].time_of_day, "夜间");
+    n.clear();
+    assert_eq!(load().count(), 0);
+    n.undo();
+    assert_eq!(load().count(), 3);
+    let file = folder.join("MapNotes.json");
+    std::fs::write(&file, "invalid").unwrap();
+    let mut bad = load();
+    assert!(bad.protected);
+    bad.save();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "invalid");
+    std::fs::remove_dir_all(folder).unwrap();
 }
