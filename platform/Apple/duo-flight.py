@@ -54,12 +54,14 @@ def stages(path, ids):
                              for x in zip(*data.values())), len(data)])
 
 
-def validate(path, mode, ids):
+def validate(path, mode, ids, mist=None, full_mirror=False):
     with (path / 'flight.csv').open() as f:
         rows = list(csv.DictReader(f))
     if list(dict.fromkeys(r['id'] for r in rows)) != ids:
         raise ValueError('Route incomplete or out of order')
     for r in rows:
+        if int(r.get('mist_test', 0)) != (None, 'direct', 'clear').index(mist) or int(r.get('full_mirror', 0)) != int(full_mirror):
+            raise ValueError('Diagnostic overrides do not match the requested run')
         if r['status'] != '4' or r['interrupted'] != '0':
             raise ValueError('Interrupted run or failed Metal command')
         if any(r[k] != '1' for k in ('quality', 'rt', 'fx')) or r['low_power'] != '0':
@@ -101,6 +103,8 @@ def record(device, output, run, opts):
     args = ['xcrun', 'devicectl', 'device', 'process', 'launch', '--device', device,
             '--terminate-existing', '--console', '--timeout', '1200', BUNDLE, '--',
             '--quality', '1', '--duo', opts.mode, '--run', run]
+    if opts.full_mirror:
+        args.append('--full-mirror')
     if opts.mist_test:
         args += ['--mist-test', opts.mist_test]
     for name in ('period', 'shot'):
@@ -140,6 +144,7 @@ def record(device, output, run, opts):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--full-mirror', action='store_true')
     ap.add_argument('--mist-test', choices=['direct', 'clear'])
     ap.add_argument('mode', choices=['timing', 'city', 'photos', 'stages', 'shock'])
     ap.add_argument('--period', type=int, choices=range(4))
@@ -152,20 +157,20 @@ def main():
     if not ids:
         ap.error('No shots match this selection')
     if opts.offline:
-        print('Validated rows', validate(opts.offline, opts.mode, ids))
+        print('Validated rows', validate(opts.offline, opts.mode, ids, opts.mist_test, opts.full_mirror))
         return
     installer = runpy.run_path(str(ROOT / 'install-duo.py'))
     device, _ = installer['duo']()
     build = int(installer['device_build'](device) or 0)
-    if build < (170 if opts.mode == 'shock' or opts.mist_test else 167 if opts.mode == 'stages' else 166):
+    if build < (171 if opts.mist_test or opts.full_mirror else 170 if opts.mode == 'shock' else 167 if opts.mode == 'stages' else 166):
         ap.error('The installed app lacks this test mode')
     run = f'{opts.mode}-{build}-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S-') + secrets.token_hex(3)
     output = opts.output.resolve() / run
     output.mkdir(parents=True, exist_ok=False)
-    (output / 'run.json').write_text(json.dumps(dict(build=build, mode=opts.mode, ids=ids, run=run, mist_test=opts.mist_test)))
+    (output / 'run.json').write_text(json.dumps(dict(build=build, mode=opts.mode, ids=ids, run=run, mist_test=opts.mist_test, full_mirror=opts.full_mirror)))
     print('Saving', output, flush=True)
     record(device, output, run, opts)
-    print('Validated rows', validate(output / 'data', opts.mode, ids))
+    print('Validated rows', validate(output / 'data', opts.mode, ids, opts.mist_test, opts.full_mirror))
 
 
 if __name__ == '__main__':

@@ -45,6 +45,9 @@ impl LeafKey {
 }
 pub(super) struct Scene {
     pub(super) mist_test: MistTest,
+    pub(super) full_mirror: bool,
+    cover: super::mirror_crop::Cover,
+    rects: Vec<[f32; 4]>,
     leaves: Option<LeafKey>,
     raster: Programs,
     rt: Option<(Programs, Trace)>,
@@ -78,6 +81,7 @@ pub(super) struct Scene {
     cell: Option<([f32; 2], TimeOfDay)>,
 }
 #[derive(Default, Clone, Copy, PartialEq)]
+#[repr(u8)]
 pub(super) enum MistTest {
     #[default]
     Normal,
@@ -222,7 +226,7 @@ fn depth(d: &DeviceRef, write: bool, reverse: bool) -> DepthStencilState {
 fn skin(d: &DeviceRef, m: world::Mesh) -> Result<Geometry, String> {
     // All interpolated material IDs must stay below the daytime
     // navigation-light cutout. The cockpit uses air_fs separately.
-    if m.vertices.iter().any(|v| !(v.paint[3] < 9.75)) {
+    if !m.vertices.iter().all(|v| v.paint[3] < 9.75) {
         return Err("Unexpected cutout material in opaque fuselage".into());
     }
     Geometry::upload(d, m)
@@ -342,6 +346,9 @@ impl Scene {
         );
         Ok(Self {
             mist_test: MistTest::Normal,
+            full_mirror: false,
+            cover: super::mirror_crop::Cover::new(heights),
+            rects: Vec::new(),
             raster,
             rt,
             inputs,
@@ -554,6 +561,8 @@ impl Scene {
         // The w flag is set only after foliage bookkeeping (xyz is its origin).
         let shock = t.shock.as_ref().filter(|_| {
             self.mist_test == MistTest::Normal
+                && u.aero[0] <= 0.006
+                && eye.length() >= 24.
                 && u.pulse[0] + u.pulse[1] > 0.005
                 && u.pulse[0].max(u.pulse[1]).max(u.aero[0]) > 0.007
         });
@@ -653,6 +662,24 @@ impl Scene {
             );
             self.bind(e, &rev, t);
             e.set_depth_stencil_state(&self.opaque);
+            if !self.full_mirror && !map && absolute.y >= 64. {
+                self.cover.mask(
+                    v.vp,
+                    eye,
+                    absolute,
+                    night,
+                    time.look().strong_waves,
+                    mirror_size(t.size),
+                    cutoff,
+                    &mut self.rects,
+                );
+                for group in self.rects.chunks(200) {
+                    e.set_render_pipeline_state(&pipes.covered);
+                    let bytes = bytemuck::cast_slice::<_, u8>(group);
+                    e.set_vertex_bytes(0, bytes.len() as u64, bytes.as_ptr().cast());
+                    e.draw_primitives_instanced(TRI, 0, 6, group.len() as u64);
+                }
+            }
             // In daylight the ray hit already supplies the articulated reflection.
             // Night still needs the planar pass for the navigation lights.
             if !map && (hardware.is_none() || night) && sides.iter().all(|p| p.w >= -15.) {
@@ -716,11 +743,17 @@ impl Scene {
             self.deck.draw(e, 0..self.deck.len);
             e.set_cull_mode(MTLCullMode::None);
         } else if aircraft {
-            e.set_render_pipeline_state(&pipes.air);
             if quad {
+                e.set_render_pipeline_state(&pipes.air);
                 proxy.draw(e, 0..end)
             } else {
-                e.set_render_pipeline_state(&pipes.skin);
+                // Preserve the original depth ties when no shock is visible.
+                let shock_visible = u.pulse[0].max(u.pulse[1]) > 0.007;
+                e.set_render_pipeline_state(if shock_visible {
+                    &pipes.skin
+                } else {
+                    &pipes.air
+                });
                 body.draw(e, 0..body.glass_start);
                 if s.act[3] > 0.01 {
                     body.draw(e, body.cut..body.len)

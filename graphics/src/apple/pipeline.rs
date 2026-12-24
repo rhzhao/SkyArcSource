@@ -28,6 +28,7 @@ fn descriptors(vs: &str) -> Option<&VertexDescriptorRef> {
         }
     };
     match vs {
+        "covered_vs" => stream(0, true, 16, &[(Float4, 0)]),
         "shadow_vs" | "air_vs" | "deck_vs" | "land_vs" | "grove_vs" | "leaf_vs" => stream(
             0,
             matches!(vs, "grove_vs" | "leaf_vs"),
@@ -121,6 +122,7 @@ pub(super) fn compose(d: &DeviceRef) -> Result<Pipe, String> {
 pub(super) struct Programs {
     pub air: Pipe,
     pub skin: Pipe,
+    pub covered: Pipe,
     pub canopy: Pipe,
     pub rotor: Pipe,
     pub deck: Pipe,
@@ -169,6 +171,7 @@ impl Programs {
         Ok(Self {
             air: pipe("air_vs", "air_fs")?,
             skin: pipe("air_vs", "skin_fs")?,
+            covered: pipe("covered_vs", "covered_fs")?,
             canopy: alpha("air_vs", "canopy_fs")?,
             rotor: alpha("air_vs", "rotor_fs")?,
             deck: pipe("deck_vs", "deck_fs")?,

@@ -23,10 +23,16 @@ fn shock_pixel(input:Quad)->MistPixel{
  let start=max(max(lo.x,lo.y),max(lo.z,0.));
  let end=min(min(hi.x,hi.y),min(hi.z,1e4));
  if start>=end {discard;}
- let pad=.5/vec2f(textureDimensions(shock_layer));
+ // Rays that leave the fog before reaching the nose used to accumulate
+ // it twice, once in air_fs and again through free space. Keep the blend
+ // behind the entire aircraft; air_fs already integrates the full segment.
+ let ext_a=(vec3f(-10.,-8.5,-10.6)-eye)*inv;
+ let extra=max(ext_a,b);
+ let depth_stop=min(min(extra.x,extra.y),min(extra.z,1e4));
+ let pad=.51/vec2f(textureDimensions(shock_layer));
  let uv=clamp(input.clip.xy/g.size.xy,pad,vec2f(1.)-pad);
  let c=textureSampleLevel(shock_layer,repeat_samp,uv,0.);
  if c.a<.002 {discard;}
- let clip=g.vp*vec4f(g.eye.xyz+rd*end,1.);
+ let clip=g.vp*vec4f(g.eye.xyz+rd*depth_stop,1.);
  return MistPixel(vec4f(c.rgb/c.a,c.a),sat(clip.z/clip.w));
 }

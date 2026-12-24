@@ -32,7 +32,7 @@ fn condensate(p:vec3f)->f32 {
  let pad=.64*(.48+pulse.z)+.555*(1.58+2.48*pulse.z);
  let dz=z+2.94-advance;
  let cone=shock && pulse.x>0. && z<11.61 && r>.67 && r<10.40 &&
-          dz>.94*r-pad-.22 && dz<1.32*r+pad+3.53;
+          dz>.94*r-pad-.22 && dz<1.32*r+pad+2.42;
  if !wingHere && !wake && !cone {return 0.;}
  let a=vec3f(p.xy,z-t*10.);
  let ripple=noise3(a*.53+pulse.w);
@@ -44,8 +44,9 @@ fn condensate(p:vec3f)->f32 {
     // The lip sweeps aft, conforms to the broad lifting body, then peels
     // away in uneven lobes. Avoid a permanent solid cone at high Mach.
     let theta=atan2(yy,p.x+.00001);
-    let sweep=abs(cos(theta));
     let lobe=.41*cos(theta*3.+pulse.w+t*3.)+.23*sin(theta*7.-t*3.2);
+    if cone {
+    let sweep=abs(cos(theta));
     let front=-2.94+advance+r*(1.32-.38*sq(sweep))+lobe*(.48+pulse.z);
     let delta=z-front+vapor*(1.58+2.48*pulse.z);
     let rim=1.-smoothstep(5.6,8.36,r+vapor*2.5+lobe);
@@ -54,8 +55,11 @@ fn condensate(p:vec3f)->f32 {
     let cut=smoothstep(-.26,.085,vapor+.132-pulse.z*(.4+.19*sin(6.*theta+z)));
     let cap=1.-smoothstep(7.4,11.6,z);
     d+=pulse.x*hole*rim*inner*cut*cap*(.48+vapor*.93);
+    }
+    if wake {
     let shell=abs(r-5.14-.38*plume-.83*pulse.z-1.6*vapor-lobe);
     d+=pulse.y*smoothstep(-2.,1.,plume)*(1.-smoothstep(1.,6.,plume))*(1.-smoothstep(.14,1.93,shell))*smoothstep(-.035,.29,vapor)*.35;
+    }
  }
  if wingHere{
 
@@ -105,21 +109,25 @@ fn mist_volume(rd:vec3f,stop:f32,px:vec2f)->MistPixel{
  var remain=1.;var col=vec3f(0.);
  let to_sun=(basis*vec4f(g.sun.xyz,0.)).xyz;
  let glare=pow(sat(dot(rd,g.sun.xyz)),5.);
+ let moist=1.+.127*g.climate.x;
+ let night=at_night();
+ let sun=sunColor();
  for (var i=0;i<steps;i++){
     let d=condensate(p);
     if d>.003{
        // Rim scatter follows the actual direction of the sun. Dense
        // pockets under a lifting surface dim before the thin outer strands.
 
+       let extinction=1.-exp(-d*dt*1.15*moist);
+       if !night {
        let face=dot(normalize(vec3f(p.xy,.34)),to_sun);
        let silhouette=smoothstep(.04,.31,d)*(1.-smoothstep(.32,.79,d));
-       let moist=1.+.127*g.climate.x;
-       let extinction=1.-exp(-d*dt*1.15*moist);
        let selfShade=select(0.,.105*sat(d)*sat(1.2-p.y*.53),wing_only);
        let light=sat(.36+p.y*.043+.42*glare+.197*(1.-d)+.162*face-selfShade);
-       let c=mix(vec3f(.261,.343,.46),vec3f(1.37,1.45,1.52)*sunColor(),light)
-           +sunColor()*(.24+.37*glare)*silhouette*sat(face);
+       let c=mix(vec3f(.261,.343,.46),vec3f(1.37,1.45,1.52)*sun,light)
+           +sun*(.24+.37*glare)*silhouette*sat(face);
        col+=c*remain*extinction;
+       }
        remain*=1.-extinction;
     }
     p+=dt*v;

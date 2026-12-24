@@ -29,6 +29,7 @@ struct Row {
 pub(super) struct Trial {
     pub photos: bool,
     pub diagnostic: bool,
+    pub full_mirror: bool,
     pub mist_test: super::scene::MistTest,
     initialized: bool,
     repeat: usize,
@@ -108,6 +109,7 @@ impl Trial {
         Some(Self {
             photos,
             diagnostic: mode == "stages",
+            full_mirror: args.iter().any(|a| a == "--full-mirror"),
             mist_test: match arg("--mist-test") {
                 Some("clear") => super::scene::MistTest::Clear,
                 Some("direct") => super::scene::MistTest::Direct,
@@ -346,16 +348,18 @@ impl Trial {
     }
     fn flush(&self) -> io::Result<()> {
         let mut out = io::BufWriter::new(fs::File::create(self.path.join("flight.csv"))?);
-        writeln!(out,"id,period,scene,city,t,x,y,z,speed,mach,bank,yaw,pitch,cpu_ms,hud_ms,encode_ms,drawable_ms,thermal,low_power,allocated_bytes,streaming,skips,quality,rt,fx,w,h,out_w,out_h,present_s,gpu_start_s,gpu_end_s,status,interrupted")?;
+        writeln!(out,"id,period,scene,city,t,x,y,z,speed,mach,bank,yaw,pitch,cpu_ms,hud_ms,encode_ms,drawable_ms,thermal,low_power,allocated_bytes,streaming,skips,quality,rt,fx,w,h,out_w,out_h,present_s,gpu_start_s,gpu_end_s,status,interrupted,mist_test,full_mirror")?;
         for r in &self.frames {
             let s = *r.stamp.lock().unwrap();
             let (a, b, code) = s.gpu.unwrap_or_default();
             writeln!(
                 out,
-                "{},{:.8},{a:.8},{b:.8},{code},{}",
+                "{},{:.8},{a:.8},{b:.8},{code},{},{},{}",
                 r.prefix,
                 s.present.unwrap_or(-1.),
-                self.interrupted as u8
+                self.interrupted as u8,
+                self.mist_test as u8,
+                self.full_mirror as u8
             )?;
         }
         out.flush()

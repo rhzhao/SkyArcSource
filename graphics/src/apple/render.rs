@@ -526,6 +526,7 @@ impl Renderer {
             v.rays &= !self.disable_rt;
             let before = std::time::Instant::now();
             scene.mist_test = trial.as_ref().map(|t| t.mist_test).unwrap_or_default();
+            scene.full_mirror = trial.as_ref().is_some_and(|t| t.full_mirror);
             scene.encode(
                 &self.d,
                 cmd,

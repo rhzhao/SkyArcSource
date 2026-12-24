@@ -468,6 +468,7 @@ fn duo_pulse() {
         let q = d.new_command_queue();
         let mut scene = Scene::build(&d, &q, Default::default()).unwrap();
         assert!(scene.supports_rt());
+        scene.full_mirror = std::env::var_os("SKYARC_FULL_MIRROR").is_some();
         scene.mist_test = match std::env::var("SKYARC_MIST_TEST").as_deref() {
             Ok("direct") => super::scene::MistTest::Direct,
             Ok("clear") => super::scene::MistTest::Clear,

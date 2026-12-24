@@ -26,7 +26,7 @@ const OLDER_MAPS: [&str; 5] = [
 const COORDINATES: &str = "SkyArc world metres, +X east, +Y elevation, +Z south. Camera angles in degrees, yaw clockwise from north. Area points form a closed ring. Line points are ordered and open. Missing camera lens defaults to 1x.";
 /// Same strings as `periodsOfDay` in Atlas.swift: day, dusk, sunset, night.
 const PERIODS: [&str; 4] = ["白天", "黄昏", "落日", "夜间"];
-const EXPORT_NAME: &str = "SkyArc-地图标注-Build170.json";
+const EXPORT_NAME: &str = "SkyArc-地图标注-Build171.json";
 const LIMIT: f32 = 24576.0;
 const MAX_POINTS: usize = 512;
 

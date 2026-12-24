@@ -8,6 +8,7 @@ mod geometry;
 mod host;
 mod inputs;
 mod instruments;
+mod mirror_crop;
 mod notes;
 mod pipeline;
 mod ray;

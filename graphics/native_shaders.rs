@@ -112,14 +112,29 @@ fn scene(rt: bool) -> String {
         "@fragment fn air_fs(",
         "// Draw the outside canopy",
     );
-    let trim = section(
-        skin,
-        "if !at_night() && (abs(s.paint.w-10.)",
-        "return tonemap(color);",
-    );
-    let solid = skin.replace(trim, "").replace("fn air_fs(", "fn skin_fs(");
+    let solid = skin
+        .lines()
+        .filter(|line| {
+            !(line
+                .trim_start()
+                .starts_with("if !at_night() && (abs(s.paint.w-10.)")
+                || line
+                    .trim_start()
+                    .starts_with("if g.seat.w>.5 && g.origin.w<.5 && (glass ||"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("fn air_fs(", "fn skin_fs(");
+    assert_eq!(skin.matches("discard;").count(), 2);
     assert!(!solid.contains("discard"));
     source.push_str(&solid);
+    source.push_str(r#"
+ @vertex fn covered_vs(@location(0) rect:vec4f, @builtin(vertex_index) i:u32)->@builtin(position) vec4f{
+    let p=select(rect.xy,rect.zw,corner(i)>vec2f(0.));
+    return vec4f(p,1.,1.);
+ }
+ @fragment fn covered_fs()->@location(0) vec4f{return vec4f(1.,0.,1.,1.);}
+ "#);
     // All three fixed sun positions are available to water vertices.
     let water = section(&source, "fn water_shadow(", "// Short crests").to_owned();
     source = source.replace(
