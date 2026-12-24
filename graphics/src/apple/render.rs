@@ -531,6 +531,7 @@ impl Renderer {
             let before = std::time::Instant::now();
             scene.mist_test = trial.as_ref().map(|t| t.mist_test).unwrap_or_default();
             scene.full_mirror = trial.as_ref().is_some_and(|t| t.full_mirror);
+            if trial.is_some() {super::rt240::clear();}
             scene.encode(
                 &self.d,
                 cmd,

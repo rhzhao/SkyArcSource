@@ -4,7 +4,6 @@ mod benchmark;
 mod cloud_bench;
 mod crowns;
 mod flight_rays;
-mod pages;
 mod stream;
 mod surf;
 mod traffic;
@@ -855,13 +854,6 @@ impl Renderer {
             label: Some("Arc daylight"),
             source: w::ShaderSource::Wgsl(scene_source()),
         });
-        // The night renderer, shared with twilight, keeps the scene module.
-        let city_pages = (!night_only).then(|| {
-            d.create_shader_module(w::ShaderModuleDescriptor {
-                label: Some("City pages"),
-                source: w::ShaderSource::Wgsl(pages::source(&scene_source()).into()),
-            })
-        });
         let (msaa, depth) = targets(gpu, size, samples);
         let shadow = view(&attachment(
             d,
@@ -1160,10 +1152,7 @@ impl Renderer {
                         compilation_options: Default::default(),
                     },
                     fragment: (!fs.is_empty()).then_some(w::FragmentState {
-                        module: match &city_pages {
-                            Some(module) if pages::ENTRIES.contains(&fs) => module,
-                            _ => &shader,
-                        },
+                        module: &shader,
                         entry_point: Some(fs),
                         targets: if shade { &[] } else { &targets },
                         compilation_options: Default::default(),
@@ -1207,14 +1196,9 @@ impl Renderer {
             }
         };
         let city_pipes = |vs: &str, depth_vs: &str, layout: &[w::VertexBufferLayout]| {
-            let [plain, clipped] = if vs == "facade_vs" && !night_only {
-                pages::ENTRIES
-            } else {
-                ["land_fs", "mirror_land_fs"]
-            };
-            let main = pipe(vs, plain, layout, false);
+            let main = pipe(vs, "land_fs", layout, false);
             CityPipelines {
-                mirror: mirrors(vs, plain, clipped, layout, &main),
+                mirror: mirrors(vs, "land_fs", "mirror_land_fs", layout, &main),
                 depth: pipe(depth_vs, "", layout, false),
                 main,
             }
@@ -2127,7 +2111,6 @@ impl Renderer {
 fn shaders_are_valid_even_without_a_gpu() {
     for src in [
         scene_source().as_ref(),
-        pages::source(&scene_source()).as_str(),
         include_str!("../shaders/post.wgsl"),
         include_str!("../shaders/hud.wgsl"),
     ] {

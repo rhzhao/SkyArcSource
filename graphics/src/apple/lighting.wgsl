@@ -64,7 +64,10 @@ struct LeafDepth { @builtin(position) position: vec4f, @location(0) uv:vec2f }
  // would double the early loss or the shadows without a plant. Taller tiers
  // stay visible beyond CROWN_END.
  let axis=normalize(cross(g.sun.xyz,vec3f(0.,1.,0.)));
- let hub=axis*g.leaf_center.x+cross(axis,g.sun.xyz)*g.leaf_center.y+g.sun.xyz*g.leaf_center.z;
+ var hub=axis*g.leaf_center.x+cross(axis,g.sun.xyz)*g.leaf_center.y+g.sun.xyz*g.leaf_center.z;
+ // Day flight steps the map by 120 m (leaf_hold.rs) yet keeps the 11 m bound.
+ // Only the caster uniforms then carry w=1 and that absolute point in eye.
+ if g.leaf_center.w>.5 {hub=g.eye.xyz;}
  if v.n.x<4. && distance(v.p,hub)>grove_reach(v.n.x,v.c.z) {
     return LeafDepth(vec4f(0.,0.,-1.,1.),vec2f(0.));
  }

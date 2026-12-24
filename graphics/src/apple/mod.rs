@@ -11,6 +11,7 @@ mod instruments;
 mod mirror_crop;
 mod notes;
 mod lab218;
+mod rt240;
 mod pipeline;
 mod ray;
 #[cfg(all(test, target_os = "macos"))]
@@ -298,6 +299,7 @@ impl Client {
                 .and_then(|a| a[1].parse::<u8>().ok())
         };
         let trial = trial::Trial::new(&args);
+        rt240::init(&args, trial.is_some());
         lab218::init(&args, trial.is_some());
         let drone = trial.is_none() && args.iter().any(|s| s == "--drone");
         let arc49 = cfg!(any()) && !drone && trial.as_ref().map_or_else(
@@ -1079,12 +1081,12 @@ impl Client {
         }
         if let Some(t) = self.trial.as_mut().filter(|_| self.gpu.ready()) {
             let Some(s) = self.session.as_mut() else {
-                self.trial = None;
+                rt240::stop(); self.trial = None;
                 return;
             };
             if !t.advance(s, now) {
                 if t.finished(now) {
-                    self.trial = None;
+                    rt240::stop(); self.trial = None;
                     self.action(Action::Home);
                 }
                 return;

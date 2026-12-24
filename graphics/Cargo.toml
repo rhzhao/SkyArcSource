@@ -1,12 +1,12 @@
 [package]
 name = "sky-arc"
-version = "0.10.40"
+version = "0.10.43"
 edition = "2021"
 publish = false
 
 [package.metadata.skyarc]
-dev_build = 235
-apple_build = 236
+dev_build = 239
+apple_build = 240
 
 [dependencies]
 serde_json={version="1", optional=true}

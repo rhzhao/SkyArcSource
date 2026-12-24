@@ -19,6 +19,10 @@ use glam::{Mat4, Vec3, Vec4};
 use metal::*;
 use std::{ops::Range, time::Instant};
 
+#[path = "leaf_hold.rs"]
+pub(super) mod leaf_hold;
+use leaf_hold::LeafHold;
+
 type Encoder = RenderCommandEncoderRef;
 const TRI: MTLPrimitiveType = MTLPrimitiveType::Triangle;
 
@@ -147,6 +151,8 @@ struct Cars {
 #[derive(PartialEq)]
 struct LeafKey {
     center: [f32; 4],
+    // Day flight thins low plants from here instead of the centre.
+    hub: Option<Vec3>,
     specialized: bool,
     clear: bool,
     time: TimeOfDay,
@@ -169,6 +175,10 @@ pub(super) struct Scene {
     cover: super::mirror_crop::Cover,
     rects: Vec<[f32; 4]>,
     leaves: Option<LeafKey>,
+    // Outlives `leaves`: a forced redraw must reproduce the same map.
+    // None after any frame that did not use it.
+    leaf_hold: Option<LeafHold>,
+    low_avenues: Option<[Vec3; 2]>,
     // Held only until the first draw. iOS uses its presentation queue.
     first_city: Option<CommandQueue>,
     raster: Programs,
@@ -517,6 +527,7 @@ impl Scene {
         }
         let beacons = buffer(d, bytemuck::cast_slice(&city.lights));
         let avenues = buffer(d, bytemuck::cast_slice(&city.street_trees));
+        let low_avenues = leaf_hold::low_bounds(&city.street_trees);
         let mut blocks = city.reflection_grid();
         let block_count = blocks.len();
         let vessels = std::mem::take(&mut city.vessels);
@@ -689,6 +700,8 @@ impl Scene {
             vessel_depth: texture(d, [vessel_side; 2], DEPTH, false).ok_or("vessel depth")?,
             cell: None,
             leaves: None,
+            leaf_hold: None,
+            low_avenues,
             first_city: Some(q.to_owned()),
         })
     }
@@ -751,7 +764,7 @@ impl Scene {
         let mut sizes = [self.block_count as u32 * 16, 0, 0];
         if let Some((_, accel)) = self.rt.as_ref().filter(|_| u.optics[0] > 0.5) {
             let quad = u.flap[3] > 0.5;
-            let arc49 = u.seat[2] < -5.0;
+            let arc49 = false;
             accel.bind_for(e, quad, arc49);
             sizes = accel.sizes_for(self.block_count, quad, arc49);
         }
@@ -939,6 +952,27 @@ impl Scene {
             // plus a filter margin fit in the light plane (60+1240+2 < 1536).
             u.leaf_center = frame::leaf_center(time.sun(), absolute, 120.);
         }
+        let hold = (super::rt240::shadow()
+            && time == TimeOfDay::Day
+            && direct
+            && quality >= 0
+            && !map
+            && !v.map
+            && Vec3::from_slice(&u.sun) == time.sun())
+            .then(|| {
+                LeafHold::follow(self.leaf_hold, time.sun(), absolute, |hub| {
+                    self.low_avenues
+                        .iter()
+                        .chain(self.stream.active.values().filter_map(|g| g.low.as_ref()))
+                        .all(|b| leaf_hold::unaffected(b, absolute, hub))
+                })
+            });
+        // Also with None: the switch, map, preview or another period end the
+        // history, so a later run at this place starts like the first one.
+        self.leaf_hold = hold;
+        if let Some(h) = &hold {
+            u.leaf_center = h.uniform();
+        }
         // Select once for every encoder. A night frame never creates a
         // foliage or district sunlight cache, so the daylight key stays valid.
         #[cfg(any(target_os = "ios", test))]
@@ -1069,22 +1103,43 @@ impl Scene {
         if direct && quality >= 0 {
             let mut key = LeafKey {
                 center: u.leaf_center,
+                hub: hold.as_ref().map(|h| h.hub),
                 specialized,
                 clear,
                 time,
                 tiles: [0; world::TILE_COUNT.div_ceil(64)],
             };
             for tile in &self.land.tiles {
-                if tile.center.distance_squared(absolute) <= (tile.radius + 2060.).powi(2)
-                    && self.stream.active.get(&tile.id).is_some_and(|g| !clear || g.has_trees())
+                if hold.as_ref().map_or_else(
+                    || tile.center.distance_squared(absolute) <= (tile.radius + 2060.).powi(2),
+                    |h| h.reaches(tile.center, tile.radius),
+                )
+                    && self.stream.active.get(&tile.id)
+                        .is_some_and(|g| (!clear && hold.is_none()) || g.has_trees())
                 {
                     key.mark(tile.id);
                 }
             }
+            if super::rt240::force() {self.leaves = None;}
             if self.leaves.as_ref() != Some(&key) {
                 let e = pass("Foliage sunlight", None, Some(&self.foliage));
+                if measured {
+                    super::rt240::redrawn();
+                }
                 e.set_depth_stencil_state(&self.shade);
-                send(e, &u);
+                if let Some(h) = &hold {
+                    // leaf_vs alone reads this copy. Receivers keep `u`.
+                    let mut cast = u;
+                    cast.leaf_center[3] = 1.;
+                    cast.eye = h.hub.extend(u.eye[3]).to_array();
+                    send(e, &cast);
+                    // No receiver looks beyond this square, see leaf_hold.rs.
+                    let edge = u64::from(leaf_hold::SIDE / 2 - leaf_hold::HALF);
+                    let side = u64::from(2 * leaf_hold::HALF);
+                    e.set_scissor_rect(MTLScissorRect { x: edge, y: edge, width: side, height: side });
+                } else {
+                    send(e, &u);
+                }
                 self.inputs.bind(e);
                 e.set_render_pipeline_state(&pipes.foliage);
                 if let Some(a) = &self.avenues {
@@ -1146,6 +1201,23 @@ impl Scene {
                     e.draw_primitives_instanced(TRI, 0, 6, group.len() as u64);
                 }
             }
+            // 239: skip static city tiles that no visible sea pixel can read in
+            // this frame. The mask above, all states and the order stay.
+            let mut taps = if super::rt240::mirror() && !self.full_mirror && !map {
+                self.cover.taps(
+                    v.vp,
+                    eye,
+                    absolute,
+                    Mat4::from_cols_array(&rev.vp),
+                    s.p,
+                    night,
+                    time.look().strong_waves,
+                    mirror_size(t.size),
+                    cutoff,
+                )
+            } else {
+                None
+            };
             // In daylight the ray hit already supplies the articulated reflection.
             // Night still needs the planar pass for the navigation lights.
             if !map && (hardware.is_none() || night) && sides.iter().all(|p| p.w >= -15.) {
@@ -1159,6 +1231,7 @@ impl Scene {
                 } else {
                     (&pipes.town, &pipes.mirror_land)
                 };
+                let (mut total240,mut skipped240) = (0u64,0u64);
                 reflected_runs(
                     m,
                     e,
@@ -1166,8 +1239,16 @@ impl Scene {
                     &m.above_water.scenery,
                     opaque,
                     clipped,
-                    |t| visible(&sides, t) && range(t, 0.18),
+                    |t| {
+                        if !visible(&sides,t) || !range(t,0.18) {return false;}
+                        let count=t.far.len() as u64 / 3;
+                        total240+=count;
+                        let cut=taps.as_mut().is_some_and(|k|m.static_box(t).is_some_and(|b| k.unread(b)));
+                        if cut {skipped240+=count;}
+                        !cut
+                    },
                 );
+                super::rt240::reflect(total240,skipped240);
             }
 
             for (tiles, flags) in [
@@ -1261,7 +1342,13 @@ impl Scene {
         }
         for m in &self.city {
             e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
-            subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
+            let mut main240=0u64;
+            subset(m,e,&m.scenery,|t|{
+                let take=visible(&clip,t)&&range(t,detail);
+                if take {main240+=t.far.len() as u64/3;}
+                take
+            });
+            super::rt240::main_pass(main240);
         }
         let traffic = if map {
             None
