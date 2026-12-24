@@ -1,0 +1,13 @@
+[package]
+name = "arc49-harness"
+version = "0.0.0"
+edition = "2021"
+publish = false
+[workspace]
+[dependencies]
+sky-sim = { path = "/Volumes/SkyArcStorage/Workspace/SkyArcEngine/crates/sky-sim" }
+sky-replay = { path = "/Volumes/SkyArcStorage/Workspace/SkyArcEngine/apps/sky-replay" }
+[features]
+arc49 = ["sky-sim/arc49"]
+[profile.dev.package.sky-aero]
+opt-level = 3
