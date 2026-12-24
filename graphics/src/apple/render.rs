@@ -1,17 +1,14 @@
-//! Direct Metal path. No Dev renderer, software tracing or Swift trampoline.
-use super::{fx::Scaler, ray::Rays};
-use crate::{
-    period::TimeOfDay,
-    world::{self, Mesh, Vertex},
-};
+//! Rust presentation on CAMetalLayer. All scene passes go directly to Metal.
+use super::{fx::Scaler,pipeline::{self,COLOR},scene::{Scene,Targets}};
+use crate::session::{Session,Sample};
 use core_graphics_types::geometry::CGSize;
 use foreign_types::ForeignType;
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Vec3,Mat4};
 use metal::*;
 use objc::{msg_send, runtime::Object, sel, sel_impl};
-use std::sync::{Arc, Condvar, Mutex};
-type Gate = Arc<(Mutex<bool>, Condvar)>;
-
+use std::sync::{Arc, Condvar, Mutex,mpsc::{self,Receiver}};
+use std::collections::VecDeque;
+pub(super) type Gate = Arc<(Mutex<bool>, Condvar)>;
 pub(super) fn buffer(d: &DeviceRef, bytes: &[u8]) -> Option<Buffer> {
     if bytes.is_empty() {
         return None;
@@ -28,217 +25,12 @@ pub(super) fn allocate_texture(d: &DeviceRef, td: &TextureDescriptorRef) -> Opti
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-pub(crate) struct Packed {
-    p: [f32; 3],
-    n: [i8; 4],
-    paint: [u8; 4],
-    part: f32,
-}
-const _: () = assert!(std::mem::size_of::<Packed>() == 24);
-impl From<&Vertex> for Packed {
-    fn from(v: &Vertex) -> Self {
-        let [x, y, z] = v.n.map(|c| (c.clamp(-1., 1.) * 127.).round() as i8);
-        let [r, g, b, k] = v.paint;
-        let [r, g, b] = [r, g, b].map(|c| (c.clamp(0., 1.).sqrt() * 255.).round() as u8);
-        Self {
-            p: v.p,
-            n: [x, y, z, 0],
-            paint: [r, g, b, k.round() as u8],
-            part: v.part,
-        }
-    }
-}
 
-use std::{
-    collections::VecDeque,
-    sync::mpsc::{self, Receiver},
-    time::Instant,
-};
-
-const COLOR: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm_sRGB;
-const DEPTH: MTLPixelFormat = MTLPixelFormat::Depth32Float;
-type Pipe = RenderPipelineState;
-pub(super) struct View {
-    pub rig: [Vec4; 3],
-    pub vp: Mat4,
-    pub eye: Vec3,
-    pub model: Option<Mat4>,
-    pub gear: bool,
-    pub drone: bool,
-    pub time: f32,
-    pub period: u8,
-    pub quality: u8,
-    pub preview: bool,
-    pub map: bool,
-    pub rays: bool,
+pub(super) struct View{
+ pub vp:Mat4,pub eye:Vec3,pub pose:Sample,pub camera:u8,
+ pub period:u8,pub quality:u8,pub preview:bool,pub map:bool,pub rays:bool
 }
-#[repr(C)]
-struct Globals {
-    vp: Mat4,
-    inv: Mat4,
-    model: Mat4,
-    eye: Vec4,
-    sun: Vec4,
-    params: Vec4,
-    screen: Vec4,
-    rig: [Vec4; 3],
-}
-fn pipeline(d: &DeviceRef, l: &LibraryRef, name: &str, depth: bool) -> Result<Pipe, String> {
-    let p = RenderPipelineDescriptor::new();
-    p.set_label(name);
-    let vs = l.get_function(&format!("{name}_vs"), None)?;
-    let fs = l.get_function(&format!("{name}_fs"), None)?;
-    p.set_vertex_function(Some(&vs));
-    p.set_fragment_function(Some(&fs));
-    p.color_attachments()
-        .object_at(0)
-        .unwrap()
-        .set_pixel_format(COLOR);
-    if depth {
-        p.set_depth_attachment_pixel_format(DEPTH)
-    }
-    d.new_render_pipeline_state(&p)
-}
-fn library(d: &DeviceRef, rt: bool) -> Result<Library, String> {
-    let source = format!(
-        "#define SKY_RT {}\n{}",
-        u8::from(rt),
-        include_str!("scene.metal")
-    );
-    d.new_library_with_source(&source, &CompileOptions::new())
-}
-struct Page {
-    v: Buffer,
-    i: Buffer,
-    count: u64,
-    cut: u64,
-    kind: u32,
-    lo: Vec3,
-    hi: Vec3,
-}
-impl Page {
-    fn upload(d: &DeviceRef, m: &Mesh, kind: u32) -> Option<Self> {
-        let mut lo = Vec3::splat(f32::INFINITY);
-        let mut hi = -lo;
-        for v in &m.vertices {
-            let p = Vec3::from_array(v.p);
-            lo = lo.min(p);
-            hi = hi.max(p);
-        }
-        let packed: Vec<_> = m.vertices.iter().map(Packed::from).collect();
-        Some(Self {
-            v: buffer(d, bytemuck::cast_slice(&packed))?,
-            i: buffer(d, bytemuck::cast_slice(&m.indices))?,
-            count: m.indices.len() as u64,
-            cut: m.cut as u64,
-            kind,
-            lo,
-            hi,
-        })
-    }
-    fn visible(&self, planes: &[Vec4; 5]) -> bool {
-        planes.iter().all(|p| {
-            p.truncate().dot(Vec3::select(
-                p.truncate().cmpgt(Vec3::ZERO),
-                self.hi,
-                self.lo,
-            )) + p.w
-                >= -0.01
-        })
-    }
-    fn draw(&self, enc: &RenderCommandEncoderRef, gear: bool) {
-        enc.set_vertex_buffer(0, Some(&self.v), 0);
-        let count = if !gear && self.cut > 0 {
-            self.cut
-        } else {
-            self.count
-        };
-        enc.draw_indexed_primitives(
-            MTLPrimitiveType::Triangle,
-            count,
-            MTLIndexType::UInt32,
-            &self.i,
-            0,
-        );
-    }
-}
-struct Scene {
-    pages: Vec<Page>,
-    jet: Page,
-    outfit: Page,
-    drone: Page,
-    rt: Option<(Pipe, Rays)>,
-}
-impl Scene {
-    fn build(d: &DeviceRef, q: &CommandQueueRef, gate: Gate) -> Option<Self> {
-        let mut oom = false;
-        let t = Instant::now();
-        let mut pages = vec![];
-        let mut tris = vec![];
-        world::apple::build(
-            |m, kind| {
-                if !oom && !m.indices.is_empty() {
-                    if let Some(p) = Page::upload(d, m, kind) {
-                        pages.push(p)
-                    } else {
-                        oom = true;
-                    }
-                }
-            },
-            |p| tris.push(p),
-        );
-        if oom {
-            return None;
-        }
-        let mut ocean = Mesh::default();
-        for (x, z) in [(-1., -1.), (-1., 1.), (1., 1.), (1., -1.)] {
-            ocean.vertices.push(Vertex {
-                p: [80000. * x, 0., 80000. * z],
-                n: [0., 1., 0.],
-                paint: [0.02, 0.1, 0.18, 0.],
-                part: 0.,
-            });
-        }
-        ocean.indices = vec![0, 1, 2, 0, 2, 3];
-        pages.push(Page::upload(d, &ocean, 4)?);
-        let jet = Page::upload(d, &world::aircraft(), 3)?;
-        let outfit = Page::upload(d, &world::outfit(), 3)?;
-        let drone = Page::upload(d, &world::quad::model(), 3)?;
-        // Do not submit acceleration-structure work while UIKit is suspended.
-        let guard = gate
-            .1
-            .wait_while(gate.0.lock().unwrap(), |active| !*active)
-            .unwrap();
-        let rt = Rays::build(d, q, &tris)
-            .and_then(|r| Ok((pipeline(d, &*library(d, true)?, "world", true)?, r)));
-        drop(guard);
-        match &rt {
-            Ok((_, r)) => eprintln!("Metal HW RT • {} triangles", r.triangles()),
-            Err(e) => eprintln!("RT OFF • {e}"),
-        }
-        eprintln!(
-            "Metal scene {:?}, {} pages, {} triangles, {} MiB",
-            t.elapsed(),
-            pages.len(),
-            pages.iter().map(|p| p.count / 3).sum::<u64>(),
-            pages
-                .iter()
-                .map(|p| p.v.length() + p.i.length())
-                .sum::<u64>()
-                >> 20
-        );
-        Some(Self {
-            pages,
-            jet,
-            outfit,
-            drone,
-            rt: rt.ok(),
-        })
-    }
-}
-fn texture(d: &DeviceRef, size: [u32; 2], fmt: MTLPixelFormat, shared: bool) -> Option<Texture> {
+pub(super) fn texture(d: &DeviceRef, size: [u32; 2], fmt: MTLPixelFormat, shared: bool) -> Option<Texture> {
     let t = TextureDescriptor::new();
     t.set_pixel_format(fmt);
     t.set_width(size[0] as u64);
@@ -250,8 +42,7 @@ fn texture(d: &DeviceRef, size: [u32; 2], fmt: MTLPixelFormat, shared: bool) -> 
     });
     t.set_usage(if shared {
         MTLTextureUsage::ShaderRead
-    } else if fmt == DEPTH {
-        MTLTextureUsage::RenderTarget
+
     } else {
         MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead
     });
@@ -261,18 +52,14 @@ struct Surface {
     wants_fx: bool,
     output: [u32; 2],
     input: [u32; 2],
-    color: Texture,
-    depth: Texture,
+    targets: Targets,
     fx: Option<Scaler>,
 }
 pub(super) struct Renderer {
     layer: MetalLayer,
     d: Device,
     q: CommandQueue,
-    sky: Pipe,
-    world: Pipe,
-    overlay: Pipe,
-    z: DepthStencilState,
+    overlay: RenderPipelineState,
     surface: Option<Surface>,
     ui: Option<Texture>,
     scene: Option<Scene>,
@@ -290,19 +77,7 @@ impl Renderer {
         eprintln!("SkyArc Apple • native Metal • {}", d.name());
         layer.set_device(&d);
         layer.set_pixel_format(COLOR);
-        let lib = library(&d, false)?;
-        let sky = pipeline(&d, &lib, "sky", true)?;
-        let world = pipeline(&d, &lib, "world", true)?;
-        let overlay = pipeline(
-            &d,
-            &*d.new_library_with_source(include_str!("composite.metal"), &CompileOptions::new())?,
-            "compose",
-            false,
-        )?;
-        let z = DepthStencilDescriptor::new();
-        z.set_depth_compare_function(MTLCompareFunction::GreaterEqual);
-        z.set_depth_write_enabled(true);
-        let z = d.new_depth_stencil_state(&z);
+        let overlay=pipeline::compose(&d)?;
         let (tx, pending) = mpsc::channel();
         let gate = Arc::new((Mutex::new(true), Condvar::new()));
         let init_gate = gate.clone();
@@ -311,10 +86,9 @@ impl Renderer {
             .name("SkyArc Metal scene".into())
             .spawn(move || {
                 objc::rc::autoreleasepool(|| {
-                    if let Some(scene) =
-                        Scene::build(&worker, &worker.new_command_queue(), init_gate)
-                    {
-                        let _ = tx.send(scene);
+                    match Scene::build(&worker,&worker.new_command_queue(),init_gate){
+                        Ok(scene)=>{let _=tx.send(scene);},
+                        Err(e)=>eprintln!("A1 scene error: {e}"),
                     }
                 })
             })
@@ -323,10 +97,7 @@ impl Renderer {
             layer,
             d,
             q,
-            sky,
-            world,
             overlay,
-            z,
             surface: None,
             ui: None,
             scene: None,
@@ -390,13 +161,13 @@ impl Renderer {
                 _ => {}
             }
         }
-        changed
+        changed || self.scene.as_ref().is_some_and(Scene::pending)
     }
     pub fn ready(&self) -> bool {
         self.scene.is_some()
     }
     pub fn supports_rt(&self) -> bool {
-        !self.disable_rt && self.scene.as_ref().is_some_and(|s| s.rt.is_some())
+        !self.disable_rt && self.scene.as_ref().is_some_and(|s| s.supports_rt())
     }
     pub fn overlay(&mut self, size: [u32; 2], data: &[u8]) {
         let Some(tex) = texture(&self.d, size, MTLPixelFormat::BGRA8Unorm, true) else {
@@ -413,7 +184,7 @@ impl Renderer {
         );
         self.ui = Some(tex);
     }
-    pub fn draw(&mut self, out: [u32; 2], v: View, verify: bool) -> bool {
+    pub fn draw(&mut self, out: [u32; 2], mut v: View, session:Option<&Session>, verify: bool) -> bool {
         if self.submitted.len() >= 3 {
             return false;
         }
@@ -444,10 +215,7 @@ impl Renderer {
                 out,
                 fx.is_some()
             );
-            let (Some(color), Some(depth)) = (
-                texture(&self.d, input, COLOR, false),
-                texture(&self.d, input, DEPTH, false),
-            ) else {
+            let Some(targets) = Targets::new(&self.d,input) else {
                 eprintln!("Metal render target allocation failed {input:?}");
                 self.failed = true;
                 return false;
@@ -456,98 +224,28 @@ impl Renderer {
                 wants_fx,
                 output: out,
                 input,
-                color,
-                depth,
+                targets,
                 fx,
             });
         }
         let s = self.surface.as_ref().unwrap();
-        let Some(drawable) = self.layer.next_drawable() else {
-            return false;
-        };
-        let cmd = self.q.new_command_buffer();
-        let pass = RenderPassDescriptor::new();
-        let color = pass.color_attachments().object_at(0).unwrap();
-        color.set_texture(Some(&s.color));
-        color.set_load_action(MTLLoadAction::Clear);
-        color.set_store_action(MTLStoreAction::Store);
-        let depth = pass.depth_attachment().unwrap();
-        depth.set_texture(Some(&s.depth));
-        depth.set_clear_depth(0.);
-        depth.set_load_action(MTLLoadAction::Clear);
-        depth.set_store_action(MTLStoreAction::DontCare);
-        let enc = cmd.new_render_command_encoder(pass);
-        let period = [
-            TimeOfDay::Day,
-            TimeOfDay::Dusk,
-            TimeOfDay::Sunset,
-            TimeOfDay::Night,
-        ][v.period as usize];
-        let mut g = Globals {
-            vp: v.vp,
-            inv: v.vp.inverse(),
-            model: Mat4::IDENTITY,
-            eye: v.eye.extend(v.time),
-            sun: period.sun().extend(period.look().intensity),
-            params: Vec4::new(v.period as f32, 0., v.quality as f32, 0.),
-            screen: Vec4::new(input[0] as f32, input[1] as f32, v.drone as u8 as f32, 0.),
-            rig: v.rig,
-        };
-        let send = |g: &Globals| {
-            let ptr = std::ptr::from_ref(g).cast();
-            let bytes = std::mem::size_of::<Globals>() as u64;
-            enc.set_vertex_bytes(1, bytes, ptr);
-            enc.set_fragment_bytes(1, bytes, ptr);
-        };
-        enc.set_render_pipeline_state(&self.sky);
-        send(&g);
-        enc.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
-        if let Some(scene) = &self.scene {
-            enc.set_depth_stencil_state(&self.z);
-            if let Some((pipe, rays)) = scene.rt.as_ref().filter(|_| v.rays && !self.disable_rt) {
-                enc.set_render_pipeline_state(pipe);
-                rays.bind(enc);
-            } else {
-                enc.set_render_pipeline_state(&self.world)
-            }
-            let m = v.vp.transpose();
-            let w = m.w_axis;
-            let planes = [
-                w + m.x_axis,
-                w - m.x_axis,
-                w + m.y_axis,
-                w - m.y_axis,
-                w - m.z_axis,
-            ];
-            let mut last = u32::MAX;
-            for page in &scene.pages {
-                if !page.visible(&planes) {
-                    continue;
-                }
-                if page.kind != last {
-                    g.params.y = page.kind as f32;
-                    send(&g);
-                    last = page.kind
-                }
-                page.draw(enc, true);
-            }
-            if let Some(model) = v.model {
-                g.model = model;
-                g.params.y = 3.;
-                send(&g);
-                if v.drone {
-                    scene.drone.draw(enc, true)
-                } else {
-                    scene.jet.draw(enc, v.gear);
-                    scene.outfit.draw(enc, true);
-                }
-            }
+
+        let cmd=self.q.new_command_buffer();
+        if let Some(scene)=&mut self.scene{
+            v.rays &= !self.disable_rt;
+            scene.encode(&self.d,cmd,&s.targets,&v,session,false);
+        }else{
+            let pass=RenderPassDescriptor::new();
+            let dst=pass.color_attachments().object_at(0).unwrap();
+            dst.set_texture(Some(&s.targets.color));dst.set_load_action(MTLLoadAction::Clear);
+            dst.set_store_action(MTLStoreAction::Store);dst.set_clear_color(MTLClearColor::new(0.012,0.034,0.052,1.));
+            cmd.new_render_command_encoder(pass).end_encoding();
         }
-        enc.end_encoding();
+        let Some(drawable)=self.layer.next_drawable() else{return false;};
         let fx =
             s.fx.as_ref()
                 .filter(|_| v.quality == 1 || (v.map && v.quality == 0 && !v.preview));
-        let base = fx.map_or(&*s.color, |f| f.encode(cmd, &s.color));
+        let base = fx.map_or(&*s.targets.color, |f| f.encode(cmd, &s.targets.color));
         let pass = RenderPassDescriptor::new();
         let dst = pass.color_attachments().object_at(0).unwrap();
         dst.set_texture(Some(drawable.texture()));
@@ -576,19 +274,3 @@ impl Renderer {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    #[ignore = "native Metal device"]
-    fn validate_apple_programs() {
-        objc::rc::autoreleasepool(|| {
-            let d = metal::Device::system_default().unwrap();
-            for rt in [false, true] {
-                let lib = super::library(&d, rt).expect("MSL");
-                for name in ["sky", "world"] {
-                    super::pipeline(&d, &lib, name, true).expect("pipeline");
-                }
-            }
-        });
-    }
-}

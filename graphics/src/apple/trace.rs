@@ -15,7 +15,7 @@ use super::ray::Rays;
 use crate::world::{Mesh, Vertex};
 use foreign_types::ForeignType;
 use glam::Vec3;
-use metal::{Buffer, CommandQueueRef, DeviceRef, MTLResourceOptions, RenderCommandEncoderRef};
+use metal::{Buffer, DeviceRef, MTLResourceOptions, RenderCommandEncoderRef};
 use objc::runtime::{Object, BOOL, NO};
 use objc::{msg_send, sel, sel_impl};
 

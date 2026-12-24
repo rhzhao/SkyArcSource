@@ -54,13 +54,14 @@ impl Camera {
             (forward * d.y / (-self.pitch.to_radians().sin()).max(0.38) - right * d.x) * scale;
         self.limit()
     }
-    pub fn vp(&self, size: Vec2) -> Mat4 {
+    pub fn vp(&self, size: Vec2) -> Mat4 {self.local_vp(size)*Mat4::from_translation(-self.eye)}
+    pub fn local_vp(&self, size: Vec2) -> Mat4 {
         let (s, c) = self.pitch.to_radians().sin_cos();
         Mat4::perspective_infinite_reverse_rh(
             2. * (0.57735026 / self.lens).atan(),
             size.x / size.y,
-            1.,
-        ) * Mat4::look_to_rh(self.eye, self.forward() * c + Vec3::Y * s, Vec3::Y)
+            0.15,
+        ) * Mat4::look_to_rh(Vec3::ZERO, self.forward() * c + Vec3::Y * s, Vec3::Y)
     }
     pub fn pick(&self, p: Vec2, size: Vec2) -> Option<Vec3> {
         let uv = (2. * p / size - Vec2::ONE) * Vec2::new(1., -1.);

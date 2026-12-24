@@ -1,6 +1,9 @@
 //! Apple client. The host only forwards events and lends its Metal layer.
 #![allow(unexpected_cfgs)]
 mod camera;
+mod scene;
+#[cfg(all(test,target_os="macos"))] mod review;
+mod geometry; mod effects; mod trace; mod frame; mod inputs; mod pipeline;
 mod fx;
 mod host;
 mod notes;
@@ -551,13 +554,9 @@ impl Client {
         let out = [w, h].map(|x| (x * scale).round().clamp(1., 8192.) as u32);
         let elapsed = self.start.elapsed().as_secs_f32();
         let mut v = View {
-            rig: Default::default(),
-            vp: self.cam.vp(self.size),
-            eye: self.cam.eye,
-            model: None,
-            gear: false,
-            drone: self.ui.drone,
-            time: elapsed,
+            pose:crate::session::Sample::map(self.cam.eye,elapsed),camera:0,
+            vp: self.cam.local_vp(self.size),
+            eye:Vec3::ZERO,
             period: self.ui.period,
             quality: self.ui.quality,
             preview: self.preview.is_some(),
@@ -568,9 +567,9 @@ impl Client {
                 && self.preview.is_none(),
         };
         if self.ui.mode == 0 {
-            v.eye = Vec3::new(1150., 770., -890.);
+            v.pose.p = Vec3::new(1150., 770., -890.);
             v.vp = Mat4::perspective_infinite_reverse_rh(54f32.to_radians(), w / h, 0.5)
-                * Mat4::look_at_rh(v.eye, Vec3::new(2140., 120., -3240.), Vec3::Y);
+                * Mat4::look_to_rh(Vec3::ZERO, Vec3::new(2140., 120., -3240.)-v.pose.p, Vec3::Y);
         }
         if let Some(s) = &mut self.session {
             if fly {
@@ -585,21 +584,10 @@ impl Client {
             }
             let f = s.sample();
             let (eye, local) = f.camera_at(self.ui.view, self.orbit.x, self.orbit.y, w / h);
-            v.eye = f.p + eye;
-            v.vp = local * Mat4::from_translation(-f.p);
-            v.rig = [
-                f.act.into(),
-                [f.tail[0], f.tail[1], f.flap[0], f.flap[1]].into(),
-                f.wheel.into(),
-            ];
-            v.gear = f.act[3] > 0.1;
-            v.time = f.time;
-            if !s.is_quad() || self.ui.view != 0 {
-                v.model = Some(Mat4::from_rotation_translation(f.q, f.p))
-            }
+            v.eye=eye; v.vp=local; v.pose=f; v.camera=self.ui.view;
             self.ui.alt = f.p.y.round() as i32;
             self.ui.speed = (f.v.length() * 3.6) as i32;
-            self.ui.gear = v.gear;
+            self.ui.gear = f.act[3]>0.1;
             let dir = f.q * Vec3::NEG_Z;
             self.ui.heading = dir.x.atan2(-dir.z).to_degrees().rem_euclid(360.) as i32;
             self.ui.throttle = (s.cur().extra[0] * 100.) as i32;
@@ -620,7 +608,7 @@ impl Client {
             self.ui.count = self.notes.count();
             if v.map {
                 let project = |p: &[f32; 3]| {
-                    let clip = v.vp * Vec3::from_array(*p).extend(1.);
+                    let clip = v.vp * (Vec3::from_array(*p)-v.pose.p).extend(1.);
                     if clip.w < 0.1 {
                         return None;
                     }
@@ -648,7 +636,7 @@ impl Client {
             self.last_hud = now;
         }
         self.dirty = false;
-        self.redraw = !self.gpu.draw(out, v, self.verify);
+        self.redraw = !self.gpu.draw(out, v, self.session.as_ref(), self.verify);
         if !self.redraw {
             self.frames += 1
         }

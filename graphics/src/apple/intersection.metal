@@ -1,0 +1,10 @@
+    using namespace metal::raytracing;
+    ray r;
+    r.origin = rayStart;
+    r.direction = rayVector;
+    r.min_distance = 0.06f;
+    r.max_distance = metal::max(rayBound, 0.061f);
+    intersector<triangle_data> tracer;
+    auto hit = tracer.intersect(r, nativeScene);
+    if (hit.type == intersection_type::none) return metal::float2(rayBound, -1.0f);
+    return metal::float2(hit.distance, float(hit.primitive_id));
