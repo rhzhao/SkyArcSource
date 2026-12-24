@@ -1309,6 +1309,8 @@ impl Scene {
                 .as_ref()
                 .filter(|_| {
                     super::rt240::mirror()
+                        // Never leave M active after an unavailable F or a library mismatch.
+                        && !self.experiment218.use242.refused
                         && use_mirror_taps(
                             time,
                             v,
