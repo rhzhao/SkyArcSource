@@ -166,7 +166,7 @@ impl Trial {
     }
     pub fn camera(&self, sample: &crate::session::Sample, aspect: f32) -> (glam::Vec3, glam::Mat4, u8) {
         use glam::{Mat4, Vec2, Vec3};
-        if !self.airframe {
+        if !self.airframe || self.id == 0 {
             let (eye, vp) = self.pose.camera(aspect);
             return (eye, vp, 0);
         }

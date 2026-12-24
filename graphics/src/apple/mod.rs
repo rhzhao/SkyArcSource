@@ -1103,7 +1103,8 @@ impl Client {
                 self.dirty = true;
             }
             let f = s.sample();
-            let (eye, local, view) = if let Some(t) = &self.trial {
+            // While shaders load there is a Session but no active trial frame yet.
+            let (eye, local, view) = if let Some(t) = self.trial.as_ref().filter(|_| fly) {
                 t.camera(&f, w / h)
             } else {
                 let (eye, vp) = camera::flight(&f, self.ui.view, self.orbit, w / h);
