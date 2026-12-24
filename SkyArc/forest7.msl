@@ -1,0 +1,81 @@
+        Vertex shape = mesh[id];
+        uint sites = uint(shape.pos.w);
+        float4 grove = patches[instance/sites];
+        uint localSite = instance%sites, cell = localSite%16, rank = localSite/16;
+        float2 corner = grove.xy + float2(cell%4,cell/4)*32.;
+        // The first two sites occupy opposite quadrants. Extra sites fade
+        // before the far mesh drops them. Seeds never depend on tile slots.
+        uint2 grid = as_type<uint2>(int2(corner));
+        uint key = grid.x*0x8da6b343u ^ grid.y*0xd8163841u;
+        uint quadrant = ((key>>7)&3u) ^ ((rank&1u)*3u) ^ (rank>>1);
+        key += 0x9e3779b9u*(rank+1u);
+        key ^= key>>16; key *= 0x7feb352du;
+        key ^= key>>15; key *= 0x846ca68bu; key ^= key>>16;
+        float4 seed = float4(key&255u,(key>>8)&255u,(key>>16)&255u,key>>24)*(1./255.);
+        float2 offset = .5*float2(quadrant&1u,quadrant>>1)+.035+.43*seed.xy;
+        float2 base = corner+offset*32.;
+        uint k = uint(grove.z)+(cell/4)*33+cell%4;
+        float4 h = float4(heights[k],heights[k+1],heights[k+33],heights[k+34])*(1./16.);
+        float height = offset.x+offset.y < 1. ?
+            h.x + dot(offset,h.yz-h.x) : h.w + dot(1.-offset,h.zy-h.w);
+        float3 foot = float3(base.x,height,base.y);
+        float d = distance(u.eye.xyz,foot);
+        float fade = 1.-smoothstep(.73*grove.w,grove.w,d);
+        if (rank>1) fade *= 1.-smoothstep(365.,512.,d);
+        float slope = max(max(h.x,h.y),max(h.z,h.w))-min(min(h.x,h.y),min(h.z,h.w));
+        float glade = sin(dot(base,float2(.017,.008)))+sin(dot(base,float2(-.009,.022)))
+                    + .54*sin(dot(base,float2(.040,-.025)));
+        float barren = smoothstep(17.,34.,slope)+smoothstep(625.,795.,height);
+        bool city = base.x>507. && base.x<1663. && base.y>-1873. && base.y<433.;
+        if (height<10. || city || (base.x>3300. && base.y>4000.) || fade<=.01 ||
+            seed.z < .14+.80*smoothstep(.4,2.05,glade)+barren || barren>=1.) {
+            o.position=float4(2,2,2,1); o.world=foot; o.color=0; return o;
+        }
+        float tropical = smoothstep(2400.,4350.,base.x)*smoothstep(2900.,5500.,-base.y);
+        float broad = step(seed.w,.66+.30*tropical-.59*smoothstep(75.,540.,height));
+        float3 v = mix(shape.pos.xyz,shape.color.xyz,broad);
+        float size = (14.+12.*fract(seed.z*7.137+seed.x*1.373))*(1.-.14*broad)*fade;
+        float2 axis = normalize(seed.xy-float2(.501,.499));
+        float2 radial = v.xz*float2(1.12,.88+.39*seed.y);
+        v.xz = radial.x*axis+radial.y*float2(-axis.y,axis.x);
+        p = foot+v*size;
+        if (u.graphics.x==0.) {
+            float tint = fract(seed.w*4.84+.52*seed.z);
+            float3 fir = mix(float3(.036,.126,.098),float3(.168,.323,.149),tint);
+            float3 oak = mix(float3(.107,.222,.078),float3(.359,.481,.153),tint);
+            oak = mix(oak,oak*float3(.68,1.02,1.26),tropical);
+            bool bark = shape.color.w<0.;
+            o.material = bark ? 0. : 1.;
+            o.color = (bark ? float3(.29,.192,.116) : mix(fir,oak,broad))*abs(shape.color.w);
+            // A radial normal softens the polygon boundaries at grazing angles.
+            o.normal = float3(v.x,bark ? .001 : .039+.24*v.y,v.z);
+            o.normal = normalize(o.normal);
+        } else {
+            o.color = 0;
+        }
+// FRAGMENT
+float3 forestColor(float3 p,float3 n,float3 color,float material,float lit,float dist,constant Uniforms &u) {
+    float3 sun = u.light.xyz;
+    float day = u.light.w, overcast = smoothstep(.22,.98,u.weather.x);
+    float3 sky = mix(float3(.215,.304,.465),float3(.96,1.,1.05),day);
+    float direct = saturate(.18+.82*dot(n,sun));
+    float warm = 1.-smoothstep(.045,.39,sun.y);
+    float3 sunlight = mix(float3(1.,.99,.90),float3(1.26,.756,.45),warm);
+    float light = day*smoothstep(0.,.14,sun.y)*(1.-overcast)*lit;
+    // Metre-scale clumps and fine leaf / bark breakup fade independently.
+    // A fixed world-space domain keeps the texture stable while turning.
+    if (dist<440.) {
+        float2 uv = p.xz+p.y*float2(.66,-.81);
+        float detail = noise(uv*.87)-.5;
+        color *= 1.+.69*detail*(1.-smoothstep(190.,440.,dist));
+        if (dist<140.) {
+            float2 grain = material>.5 ? uv*4.5 : float2((p.x+p.z)*17.,p.y*.92);
+            color *= 1.+.46*(noise(grain)-.5)*(1.-smoothstep(45.,140.,dist));
+        }
+    }
+    float through = saturate(dot((p-u.eye.xyz)/max(.1,dist),sun));
+    through *= through;
+    float3 transmission = float3(.159,.154,.034)*material*through*through*(1.-direct);
+    float3 fill = sky*(.48+.135*n.y+.16*overcast);
+    return color*(fill+.68*direct*light*sunlight)*(1.-.16*u.weather.y)+transmission*light;
+}

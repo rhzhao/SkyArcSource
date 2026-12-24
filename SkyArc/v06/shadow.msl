@@ -1,0 +1,34 @@
+// World shadow projections are in sun space. Their origins are quantized in
+// Swift and shared by the caster and receiver, including across tile swaps.
+float3 worldSun(float3 p,float3 sun,float4 region) {
+    float3 r = normalize(float3(sun.z,0,-sun.x));
+    float3 v = float3(dot(p,r),dot(p,cross(sun,r)),dot(p,sun))-region.xyz;
+    return float3(v.xy/region.w,.5+v.z/32768.);
+}
+
+float sunVisibility(float3 lightSpace,float bias,depth2d<float> map) {
+    constexpr sampler compare(coord::normalized,address::clamp_to_edge,filter::linear,compare_func::greater_equal);
+    float2 uv = lightSpace.xy*float2(.5,-.5)+.5;
+    return map.sample_compare(compare,uv,lightSpace.z+bias/32768.);
+}
+
+float terrainVisibility(float3 p,float3 n,constant Uniforms &u,depth2d<float> closeMap,depth2d<float> distantMap) {
+    float3 sun = u.light.xyz;
+    float cosine = saturate(dot(n,sun));
+    float3 q = worldSun(p,sun,u.closeSun);
+    float border = max(abs(q.x),abs(q.y));
+    float slope = 1.-cosine;
+    float a = 1., b = 1.;
+    if (border<.99) {
+        float pitch = 2.*u.closeSun.w/float(closeMap.get_width());
+        float3 shifted = worldSun(p+n*(pitch*.79*slope),sun,u.closeSun);
+        a = sunVisibility(shifted,.32+pitch*(.08+.29*slope),closeMap);
+    }
+    if (border>.79) {
+        float pitch = 2.*u.distantSun.w/float(distantMap.get_width());
+        float3 farQ = worldSun(p+n*(pitch*.88*slope),sun,u.distantSun);
+        if (max(abs(farQ.x),abs(farQ.y))<.995)
+            b = sunVisibility(farQ,.42+pitch*(.075+.33*slope),distantMap);
+    }
+    return mix(a,b,smoothstep(.79,.99,border));
+}

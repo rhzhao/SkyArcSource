@@ -1,0 +1,40 @@
+import {browser,Q,file} from './browser.mjs';import fs from 'node:fs';import assert from 'node:assert/strict';import {createHash} from 'node:crypto';
+const root=process.env.OUT,p=file(root+'/index.html').href,plan=file(root+'/plan.html').href;const b=await browser('integrity');const e=b.evaluate;
+let report={browser:(await b.send('Browser.getVersion')).product,tests:[],h: createHash('sha256').update(fs.readFileSync(root+'/index.html')).digest('hex')};
+async function test(name,expr){assert.equal(await e(expr),true,name);report.tests.push(name)}
+const wait=()=>e('new Promise(r=>{let left=400;const go=()=>{if(ready||--left<0)r(ready);else setTimeout(go,22)};go()})');
+try{
+ await b.size(1120,970);await b.nav(plan);
+ await test('plan names hidden on open','!document.body.innerText.includes("P1B")');
+ await test('ten categories','(document.querySelector("summary").click(),document.querySelectorAll("tbody tr").length===10)');
+ await test('phone and mac filters','document.querySelector("[data-filter=phone]").click();const r=()=>document.querySelectorAll("tbody tr:not([hidden])").length;let phone=r();document.querySelector("[data-filter=mac]").click();let mac=r();document.querySelector("[data-filter=all]").click();phone===6&&mac===4&&r()===10');
+ await b.shot('07-Plan');
+ await b.size(340,780,1,true);
+ await test('compact table width','document.documentElement.scrollWidth===innerWidth');
+ await test('link to score page','document.querySelector("a.cta").href==='+JSON.stringify(p));
+ await b.nav(p);await wait();
+ await test('incomplete imported scores denied','(()=>{let x=empty(),ok=0;for(const f of [d=>d.id="wrong",d=>d.locked=true,d=>d.answers.pop(),d=>d.answers[0].Y=6,d=>d.decisions.P1B="X",d=>d.at=24,d=>d.answers[1].mode="bad",d=>d.answers[2].motion=1,d=>d.answers[0].X=3]){x=empty();f(x);try{parseFile(wrap(x))}catch{ok++}}return ok===9})()');
+ await test('saved partial + incomplete restored','(()=>{el("surface").click();$("[data-mode=diff]").click();document.querySelectorAll("[data-line=X] button")[1].click();el("note").value="验证恢复🌊";el("note").dispatchEvent(new Event("input"));return count()===0&&current().X===2})()');
+ await b.nav(p+'?restore');await wait();await test('reload incomplete despite gating','current().X===2&&current().note==="验证恢复🌊"&&el("fields").disabled&&current().Y===null');
+ await test('switch then complete','(()=>{el("surface").click();document.querySelectorAll("[data-line=Y] button")[3].click();return count()===1&&current().Y===4})()');
+ let data=await e('wrap(state)'),code=await e('code(state)');
+ fs.writeFileSync(Q+'/tmp/restore-test.json',data);
+ await e('go(1)');await wait();
+ await test('no score assigned to pending', 'el("surface").click();$("[data-mode=motion]").click();count()===2&&current().motion&&current().X===null&&current().Y===null');
+ await e('backup();el("paste").value='+JSON.stringify(code)+';el("readcode").click()');
+ await test('restore asks before replacing','!!el("import")&&count()===2');await e('el("cancel").click()');
+ await test('restore cancelled','!!el("paste")&&count()===2');
+ await e('el("paste").value="unsuitable";el("readcode").click()');
+ await test('invalid code leaves current intact','count()===2&&el("loadmsg").textContent.includes("未修改")');
+ const nodeId=(await b.send('DOM.querySelector',{nodeId:(await b.send('DOM.getDocument')).root.nodeId,selector:'#restore'})).nodeId;
+ await b.send('DOM.setFileInputFiles',{nodeId,files:[Q+'/tmp/restore-test.json']});
+ await test('actual JSON file import','(async()=>{for(let i=0;i<100&&!el("import");i++)await new Promise(r=>setTimeout(r,30));el("import").click();return index===0&&count()===1&&current().note==="验证恢复🌊"&&current().Y===4&&!state.locked})()');
+ await wait();await test('short code restore','(async()=>{backup();el("paste").value='+JSON.stringify(code)+';el("readcode").click();await new Promise(r=>setTimeout(r,5));el("import").click();return count()===1&&index===1&&!state.answers[0].note&&state.answers[0].X===2&&state.answers[0].Y===4})()');
+ await wait();
+ await test('fast navigation race','(async()=>{await Promise.all([go(7),go(8),go(2),go(9)]);return ready&&index===9&&document.images[1].src.endsWith("10-Y.png")&&el("seq").textContent==="10"&&seen.size===1})()');
+ await test('locked status cannot be set without completed answers','sealPage();!modal.open&&!state.locked');
+ await test('parse code 0 to 24 random valid','(()=>{for(let j=0;j<90;j++){let t=empty();for(let i=0;i<24;i++){let a=t.answers[i],mode=["same","motion","diff",""][Math.floor(Math.random()*4)];a.mode=mode;a.motion=mode==="motion"||Math.random()>.5;if(!mode||mode==="motion")continue;a.X=Math.floor(Math.random()*5)+1;a.Y=mode==="same"?a.X:Math.floor(Math.random()*5)+1}if(code(parseCode(code(t)))!==code(t))return false}return true})()');
+ await test('missing storage message','(()=>{allowStore=false;persist();return el("storage").textContent.includes("关闭前")})()');
+ await test('overlap storage conflict detected','window.dispatchEvent(new StorageEvent("storage",{key:slot,newValue:"{}"}));conflict&&el("storage").textContent.includes("另一个窗口")');
+ assert.equal(b.errs.length,0,JSON.stringify(b.errs));console.log(report.tests.length,'OK');fs.writeFileSync(Q+'/qa/integrity.json',JSON.stringify(report,null,1));
+}finally{await b.close()}

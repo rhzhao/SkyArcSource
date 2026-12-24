@@ -1,0 +1,129 @@
+// Tileable value noise and cell interiors. The volume is baked once instead of
+// evaluating the lattice and Voronoi neighbours at every ray sample.
+float hash3(uint3 q) {
+    uint bits = q.x*0x8DA6B343u ^ q.y*0xD8163841u ^ q.z*0xCB1AB31Fu;
+    bits ^= bits >> 16; bits *= 0x7FEB352Du;
+    bits ^= bits >> 15; bits *= 0x846CA68Bu;
+    bits ^= bits >> 16;
+    return float(bits >> 8)*(1./16777216.);
+}
+float lattice(float3 q,uint period) {
+    float3 v = q*float(period);
+    uint3 a = uint3(floor(v)), b = (a+1u)%period;
+    float3 t = smoothstep(float3(0),float3(1),fract(v));
+    float4 lo = float4(hash3(a),hash3(uint3(a.x,b.y,a.z)),hash3(uint3(a.xy,b.z)),hash3(uint3(a.x,b.yz)));
+    float4 hi = float4(hash3(uint3(b.x,a.yz)),hash3(uint3(b.xy,a.z)),hash3(uint3(b.x,a.y,b.z)),hash3(b));
+    float4 x = mix(lo,hi,t.x);
+    return mix(mix(x.x,x.y,t.y),mix(x.z,x.w,t.y),t.z);
+}
+float billow(float3 q, int period) {
+    float3 v = q*float(period);
+    int3 base = int3(floor(v));
+    float best = 2.;
+    for (int z=-1;z<=1;z++) for (int y=-1;y<=1;y++) for (int x=-1;x<=1;x++) {
+        int3 offset = int3(x,y,z);
+        uint3 cell = uint3((base+offset+period)%period);
+        float3 jitter = float3(hash3(cell),hash3(cell+19u),hash3(cell+47u));
+        float3 d = float3(offset)+.12+.76*jitter-fract(v);
+        best = min(best,dot(d,d));
+    }
+    return saturate(1.-sqrt(best));
+}
+kernel void bakeDensity(texture3d<float,access::write> target [[texture(0)]], uint3 id [[thread_position_in_grid]]) {
+    if (id.x>=target.get_width() || id.y>=target.get_height() || id.z>=target.get_depth()) return;
+    float3 q = (float3(id)+.5)/float(target.get_width());
+    float f = .58*lattice(q,6)+.254*lattice(q,12)+.118*lattice(q,24)+.048*lattice(q,48);
+    float g = .71*billow(q,10)+.29*billow(q,22);
+    target.write(float4(f,g,0,1),id);
+}
+
+constexpr sampler volumeSampler(coord::normalized,address::repeat,filter::linear);
+constexpr sampler skySampler(coord::normalized,address::clamp_to_edge,filter::linear);
+float2 cloudBand(float weather) {
+    // Even the highest peak is below the layer. Aircraft can cross its base.
+    return float2(2270.-55.*weather, 2920.+520.*weather);
+}
+float3 advect(float3 p,float t) {
+    return (p+float3(12.,.16,-6.)*t)*float3(.000095,.000181,.000095);
+}
+float macroCloud(texture3d<float> volume,float3 coord,float h,float cover) {
+    float2 base = volume.sample(volumeSampler,coord,level(0.)).rg;
+    float edge = (1.-smoothstep(.0,.21,h)) + smoothstep(.44,1.,h);
+    float cut = .588-.302*cover;
+    return .75*base.r+.25*base.g-cut-.25*edge;
+}
+float cloudShade(texture3d<float> volume, float3 p, constant Uniforms &u) {
+    float3 sun = u.light.xyz;
+    float2 band = cloudBand(u.weather.x);
+    if (p.y>=band.y || sun.y<.025) return 1.;
+    float mid = mix(max(p.y,band.x),band.y,.4);
+    float3 uvw = advect(p + sun*((mid-p.y)/max(.06,sun.y)),u.optics.w);
+    float field = macroCloud(volume,uvw,(mid-band.x)/(band.y-band.x),u.weather.x);
+    return 1.-.64*smoothstep(-.01,.13,field)*smoothstep(.025,.15,sun.y);
+}
+
+kernel void integrateClouds(constant Uniforms &u [[buffer(0)]],
+                            texture3d<float> volume [[texture(0)]],
+                            texture2d<half,access::write> result [[texture(1)]],
+                            uint2 id [[thread_position_in_grid]]) {
+    uint2 dim = uint2(result.get_width(),result.get_height());
+    if (any(id>=dim)) return;
+    float2 uv = ((float2(id)+.5)/float2(dim)-.5)*float2(2.,-2.);
+    float3 dir = normalize(u.forward.xyz+(u.right.xyz*uv.x*u.optics.x+u.up.xyz*uv.y)*u.optics.y);
+    float2 layer = cloudBand(u.weather.x);
+    float slope = copysign(max(abs(dir.y),.0001),dir.y);
+    float2 hit = (layer-u.eye.y)/slope;
+    float enter = max(0.,min(hit.x,hit.y));
+    float leave = min(22000.,max(hit.x,hit.y));
+    if (enter>=leave || !(uint(u.graphics.w)&2u)) { result.write(half4(0),id); return; }
+
+    float day = u.light.w, cover = u.weather.x, rain = u.weather.y;
+    float3 sun = u.light.xyz;
+    float facing = saturate(dot(sun,dir));
+    float phase = .18*pow(facing,5.)+.75*pow(facing,55.);
+    float dusk = 1.-smoothstep(.02,.45,abs(sun.y));
+    float3 lightColor = mix(float3(1.,.975,.937),float3(1.18,.58,.245),dusk);
+    float3 ambient = mix(float3(.048,.079,.155),float3(.45,.56,.70),day)*(1.-rain*.33);
+    float3 energy = lightColor*day*(1.-.7*rain);
+    int samples = int(u.graphics.y);
+    // Limit the stride while inside the layer. Early saturation bounds work.
+    float stride = min((leave-enter)/float(samples), 470.);
+    float jitter = fract(52.982*fract(dot(float2(id),float2(.06711056,.00583715))));
+    float t = enter+stride*(.18+.64*jitter);
+    float transmission = 1.;
+    float3 scatter = 0.;
+    float3 sunStep = sun*float3(.000095,.000181,.000095)*230.;
+    for (int i=0;i<samples && transmission>.018;i++,t+=stride) {
+        float3 point = u.eye.xyz + t*dir;
+        float h = (point.y-layer.x)/(layer.y-layer.x);
+        float3 q = advect(point,u.optics.w);
+        float shape = macroCloud(volume,q,h,cover);
+        if (shape<-.052) continue;
+        float2 edges = volume.sample(volumeSampler,q.zxy*3.82+float3(.19,u.optics.w*.0008,.67),level(0.)).rg;
+        float field = shape+dot(edges-.5,float2(.134,.10));
+        float density = smoothstep(-.018,.142,field) * smoothstep(0.,.105,h)*(1.-smoothstep(.835,1.,h));
+        if (density<.0005) continue;
+        float nextH = h+230.*sun.y/(layer.y-layer.x);
+        float optical = max(0.,macroCloud(volume,q+sunStep,nextH,cover));
+        float lit = exp(-10.5*optical-1.5*density*(1.-h));
+        float3 tint = ambient*(.78+.34*h+.22*lit) + energy*(.12+(.51+phase)*lit);
+        float alpha = 1.-exp(-density*stride*.0058);
+        scatter += transmission*alpha*tint;
+        transmission *= 1.-alpha;
+    }
+    float farFade = (1.-smoothstep(9500.,22000.,enter))*(1.-.62*u.weather.z);
+    result.write(half4(float4(scatter,1.-transmission)*farFade),id);
+}
+
+// Reflected views have different rays from the screen buffer. A coarse probe
+// through the same volume is sufficient for polished metal and canopy glass.
+float3 probeSky(float3 r,constant Uniforms &u,float3 horizon,texture3d<float> volume) {
+    float3 base = skyColor(r,u,horizon);
+    float2 layer = cloudBand(u.weather.x);
+    float t = (mix(layer.x,layer.y,.39)-u.eye.y)/max(.01,r.y);
+    if (t<0. || t>22000. || !(uint(u.graphics.w)&2u)) return base;
+    float3 q = advect(u.eye.xyz+r*t,u.optics.w);
+    float cover = smoothstep(-.02,.115,macroCloud(volume,q,.39,u.weather.x));
+    float3 white = mix(float3(.115,.164,.258),float3(.91,.93,.94),u.light.w);
+    return mix(base,white*(1.-u.weather.y*.52),cover*(1.-smoothstep(9200.,22000.,t)));
+}

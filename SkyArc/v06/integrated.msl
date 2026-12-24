@@ -1,0 +1,787 @@
+#include <metal_stdlib>
+using namespace metal;
+struct Uniforms {
+    float4 eye, right, up, forward;
+    float4 position, wing, roof, nose;
+    float4 gate, optics, light, weather;
+    float4 closeSun, distantSun, graphics;
+};
+struct Vertex { float4 pos, color; };
+struct Raster { float4 position [[position]]; float3 world; float3 normal; float3 color; float material [[flat]]; float mode [[flat]]; };
+
+float3 worldVector(float3 v, constant Uniforms &u) {
+    return v.x*u.wing.xyz+v.y*u.roof.xyz+v.z*u.nose.xyz;
+}
+float3 unpackNormal(float bits) {
+    if (bits < 2.) return 0;
+    float i = bits-2., y = floor(i/4096.);
+    float2 a = float2(i-y*4096.,y)/2047.-1.;
+    float3 n = float3(a,1.-abs(a.x)-abs(a.y));
+    n.xy -= select(float2(-1),float2(1),a>=0.)*max(0.,-n.z);
+    return normalize(n);
+}
+// Sun projection follows the aircraft. Coordinates remain near the origin.
+float3 sunProject(float3 d, float3 sun) {
+    float3 r = normalize(float3(sun.z,0,-sun.x));
+    return float3(dot(d,r)/12.,dot(d,cross(sun,r))/12.,.5+dot(d,sun)/128.);
+}
+vertex float4 silhouette(uint id [[vertex_id]],constant Uniforms &u [[buffer(1)]],
+                         device const Vertex *mesh [[buffer(0)]]) {
+    float3 p = mesh[id].pos.xyz;
+    if (u.optics.z == 5.) p.y *= u.gate.x;
+    return float4(sunProject(worldVector(p,u),u.light.xyz),1.);
+}
+float visibility(float3 d,float3 sun,float cosine,depth2d<float> atlas) {
+    constexpr sampler filt(coord::normalized,address::clamp_to_edge,filter::linear,compare_func::greater_equal);
+    float3 q = sunProject(d,sun);
+    if (max(abs(q.x),abs(q.y))>.995) return 1.;
+    float2 uv = q.xy*float2(.5,-.5)+.5;
+    q.z = max(0.,q.z);
+    float bias = (.012+.055*(1.-cosine))/128.;
+    float stepSize = .65/float(atlas.get_width());
+    return .25*(atlas.sample_compare(filt,uv+float2(stepSize,stepSize),q.z+bias)
+               +atlas.sample_compare(filt,uv+float2(-stepSize,stepSize),q.z+bias)
+               +atlas.sample_compare(filt,uv+float2(stepSize,-stepSize),q.z+bias)
+               +atlas.sample_compare(filt,uv-float2(stepSize,stepSize),q.z+bias));
+}
+// World shadow projections are in sun space. Their origins are quantized in
+// Swift and shared by the caster and receiver, including across tile swaps.
+float3 worldSun(float3 p,float3 sun,float4 region) {
+    float3 r = normalize(float3(sun.z,0,-sun.x));
+    float3 v = float3(dot(p,r),dot(p,cross(sun,r)),dot(p,sun))-region.xyz;
+    return float3(v.xy/region.w,.5+v.z/32768.);
+}
+
+float sunVisibility(float3 lightSpace,float bias,depth2d<float> map) {
+    constexpr sampler compare(coord::normalized,address::clamp_to_edge,filter::linear,compare_func::greater_equal);
+    float2 uv = lightSpace.xy*float2(.5,-.5)+.5;
+    return map.sample_compare(compare,uv,lightSpace.z+bias/32768.);
+}
+
+float terrainVisibility(float3 p,float3 n,constant Uniforms &u,depth2d<float> closeMap,depth2d<float> distantMap) {
+    float3 sun = u.light.xyz;
+    float cosine = saturate(dot(n,sun));
+    float3 q = worldSun(p,sun,u.closeSun);
+    float border = max(abs(q.x),abs(q.y));
+    float slope = 1.-cosine;
+    float a = 1., b = 1.;
+    if (border<.99) {
+        float pitch = 2.*u.closeSun.w/float(closeMap.get_width());
+        float3 shifted = worldSun(p+n*(pitch*.79*slope),sun,u.closeSun);
+        a = sunVisibility(shifted,.32+pitch*(.08+.29*slope),closeMap);
+    }
+    if (border>.79) {
+        float pitch = 2.*u.distantSun.w/float(distantMap.get_width());
+        float3 farQ = worldSun(p+n*(pitch*.88*slope),sun,u.distantSun);
+        if (max(abs(farQ.x),abs(farQ.y))<.995)
+            b = sunVisibility(farQ,.42+pitch*(.075+.33*slope),distantMap);
+    }
+    return mix(a,b,smoothstep(.79,.99,border));
+}
+
+float hash21(float2 p);
+vertex Raster scene(uint id [[vertex_id]], constant Uniforms &u [[buffer(1)]],
+                    device const Vertex *mesh [[buffer(0)]],
+                    device const ushort *heights [[buffer(2)]],
+                    constant float4 *patches [[buffer(3)]], uint instance [[instance_id]]) {
+    Raster o;
+    o.mode = u.optics.z; o.normal = 0; o.material = 1;
+    if (o.mode == 0) {
+        float2 p = float2(id == 1 ? 3 : -1, id == 2 ? 3 : -1);
+        o.position = float4(p,0,1);
+        o.world = u.forward.xyz + (u.right.xyz*p.x*u.optics.x+u.up.xyz*p.y)*u.optics.y;
+        o.color = 0;
+        return o;
+    }
+    float3 p;
+    if (o.mode == 6) {
+        // One jittered candidate per cell. Match the diagonal of LOD 0,
+        // then taper to zero before the terrain changes resolution.
+        float4 tile = patches[instance];
+        uint cell = id/12, j = id%6;
+        float2 corner = tile.xy + float2(cell%32,cell/32)*32.;
+        float seed = hash21(corner*.03125);
+        float2 offset = .08+.84*float2(seed,hash21(corner.yx+17.));
+        float2 base = corner+offset*32.;
+        uint k = uint(tile.z)+(cell/32)*33+cell%32;
+        float4 h = float4(heights[k],heights[k+1],heights[k+33],heights[k+34])*(1./16.);
+        float height = offset.x+offset.y < 1. ?
+            h.x + dot(offset,h.yz-h.x) : h.w + dot(1.-offset,h.zy-h.w);
+        float3 foot = float3(base.x,height,base.y);
+        float fade = 1.-smoothstep(935.,1420.,distance(u.eye.xyz,foot));
+        float variance = hash21(corner+231.);
+        if (height<11. || height>975. || fade<=0. || (base.x>3300. && base.y>4000.) ||
+            max(max(h.x,h.y),max(h.z,h.w))-min(min(h.x,h.y),min(h.z,h.w))>25. ||
+            variance<.23+.15*sin(base.x*.028+base.y*.015)) {
+            o.position=float4(2,2,2,1); o.world=foot; o.color=0; return o;
+        }
+        float tree = (6.+11.*variance)*fade;
+        bool high = id%12>=6;
+        float a = float(j)*1.256637+seed*6.28;
+        float radius = tree*(high?.245:.33);
+        float rise = j==5 ? (high?1.:.735) : (high?.36:-.08);
+        p = foot+float3(0,rise*tree,0);
+        if (j!=5) p.xz += float2(cos(a),sin(a))*radius;
+        o.color = mix(float3(.035,.104,.074),float3(.25,.367,.145),seed*.72);
+        o.color *= (high?1.08:.79)*(j==5?1.31:.85);
+    } else if (o.mode == 1) {
+        float4 patchData = patches[instance];
+        float2 xz = patchData.xy + float2(id%33,id/33)*32.;
+        p = float3(xz.x,float(heights[uint(patchData.z)+id])*(1./16.),xz.y);
+        o.color = 0;
+        if (u.graphics.x==0.) {
+        // Use the neighbour's interior for central differences across seams.
+        int base = int(patchData.z), slot = base/1090, x = slot%19, y = slot/19;
+        int k = base+int(id);
+        int l = k-(id%33==0 ? (x==0 ? -18 : 1)*1090-31 : 1);
+        int r = k+(id%33==32 ? (x==18 ? -18 : 1)*1090-31 : 1);
+        int b = k-(id<33 ? (y==0 ? -18 : 1)*19*1090-1023 : 33);
+        int t = k+(id>=1056 ? (y==18 ? -18 : 1)*19*1090-1023 : 33);
+        o.normal = normalize(float3(float(heights[l])-float(heights[r]),1024.,
+                                    float(heights[b])-float(heights[t])));
+        }
+    } else {
+        p = mesh[id].pos.xyz;
+        o.color = mesh[id].color.xyz;
+        o.material = mesh[id].color.w;
+        if (o.mode==3 || o.mode==5) {
+            float3 n = unpackNormal(mesh[id].pos.w);
+            if (o.mode==5) n.y /= max(.01,u.gate.x);
+            o.normal = worldVector(n,u);
+        }
+    }
+    if (o.mode == 2) p = u.gate.xyz + p*u.gate.w;
+    if (o.mode == 5) p.y *= u.gate.x;
+    if (o.mode == 3 || o.mode == 5) p = u.position.xyz + p.x*u.wing.xyz + p.y*u.roof.xyz + p.z*u.nose.xyz;
+
+    o.world = p;
+    if (u.graphics.x!=0.) {
+        float4 region = u.graphics.x==1. ? u.closeSun : u.distantSun;
+        o.position = float4(worldSun(p,u.light.xyz,region),1.);
+        return o;
+    }
+    float3 d = p-u.eye.xyz;
+    float z = dot(d,u.forward.xyz);
+    o.position = float4(dot(d,u.right.xyz)/(u.optics.x*u.optics.y),
+                        dot(d,u.up.xyz)/u.optics.y,0.24,z);
+    return o;
+}
+
+float hash21(float2 p) {
+    float3 q = fract(p.xyx*float3(.1031,.1030,.0973));
+    q += dot(q,q.yzx+33.33);
+    return fract((q.x+q.y)*q.z);
+}
+float noise(float2 p) {
+    float2 f = fract(p), i = floor(p);
+    f = f*f*(3.-2.*f);
+    return mix(mix(hash21(i),hash21(i+float2(1,0)),f.x),
+               mix(hash21(i+float2(0,1)),hash21(i+1.),f.x),f.y);
+}
+float rainLines(float2 uv, float t) {
+    uv.x += 0.18*uv.y;
+    float2 q = uv*float2(155.,8.);
+    q.y -= t*11.;
+    float h = hash21(floor(q));
+    float2 f = fract(q);
+    float body = max(0.,1.-abs(f.x-.5)*6.) * max(0.,1.-abs(f.y-.5)*3.6);
+    return body * smoothstep(.76,1.,h);
+}
+
+// Value and analytic gradient of the same cubic lattice used by noise().
+// Reuse its four samples for relief instead of another set for normals.
+float3 reliefNoise(float2 p) {
+    float2 q = fract(p), i = floor(p);
+    float2 t = q*q*(3.-2.*q), d = 6.*q*(1.-q);
+    float a = hash21(i), b = hash21(i+float2(1,0));
+    float c = hash21(i+float2(0,1)), e = hash21(i+1.);
+    float r = mix(a,b,t.x), s = mix(c,e,t.x);
+    return float3(mix(r,s,t.y),d*float2(mix(b-a,e-c,t.y),s-r));
+}
+
+float2 turnField(float2 v) {
+    return float2(.8*v.x-.6*v.y,.6*v.x+.8*v.y);
+}
+
+float3 skyColor(float3 dir, constant Uniforms &u, float3 horizon) {
+    float3 sun = u.light.xyz;
+    float day = u.light.w, t = u.optics.w;
+    float clouds = u.weather.x, rain = u.weather.y, mist = u.weather.z;
+    float overcast = smoothstep(.25,.96,clouds);
+    float warm = (1.-smoothstep(.045,.39,abs(sun.y)))*(1.-overcast);
+    float y = max(0.,dir.y), light = saturate(dot(dir,sun));
+    float3 blue = mix(float3(.007,.018,.058),float3(.065,.295,.611),day);
+    blue = mix(blue,float3(.28,.37,.48)*(.22+.78*day),overcast);
+    float3 sky = mix(horizon,blue,1.-exp(-y*3.55));
+    if (day < .97) {
+        float2 grid = dir.xz/(.6+y)*355.;
+        float star = hash21(floor(grid));
+        float dotMask = saturate(1.-length(fract(grid)-.5)*3.8);
+        sky += dotMask*smoothstep(.991,1.,star)*(1.-day)*smoothstep(.01,.24,y);
+        float moon = saturate(dot(dir,normalize(float3(-.36,.255,1.))));
+        sky += float3(.68,.79,.98)*(smoothstep(.99965,.99971,moon)+.14*pow(moon,122.))*(1.-day);
+    }
+    float3 solar = mix(float3(1.,.945,.86),float3(1.,.605,.295),warm);
+    float shine = day*(1.-overcast)*(1.-mist*.8);
+    sky += solar*shine*(.20*pow(light,14.)+.39*pow(light,138.)+.65*pow(light,1650.));
+    sky = mix(sky,float3(1.,.994,.932),smoothstep(.99982,.99988,light)*shine);
+    return mix(sky,horizon,mist*.68);
+}
+
+// Tileable value noise and cell interiors. The volume is baked once instead of
+// evaluating the lattice and Voronoi neighbours at every ray sample.
+float hash3(uint3 q) {
+    uint bits = q.x*0x8DA6B343u ^ q.y*0xD8163841u ^ q.z*0xCB1AB31Fu;
+    bits ^= bits >> 16; bits *= 0x7FEB352Du;
+    bits ^= bits >> 15; bits *= 0x846CA68Bu;
+    bits ^= bits >> 16;
+    return float(bits >> 8)*(1./16777216.);
+}
+float lattice(float3 q,uint period) {
+    float3 v = q*float(period);
+    uint3 a = uint3(floor(v)), b = (a+1u)%period;
+    float3 t = smoothstep(float3(0),float3(1),fract(v));
+    float4 lo = float4(hash3(a),hash3(uint3(a.x,b.y,a.z)),hash3(uint3(a.xy,b.z)),hash3(uint3(a.x,b.yz)));
+    float4 hi = float4(hash3(uint3(b.x,a.yz)),hash3(uint3(b.xy,a.z)),hash3(uint3(b.x,a.y,b.z)),hash3(b));
+    float4 x = mix(lo,hi,t.x);
+    return mix(mix(x.x,x.y,t.y),mix(x.z,x.w,t.y),t.z);
+}
+float billow(float3 q, int period) {
+    float3 v = q*float(period);
+    int3 base = int3(floor(v));
+    float best = 2.;
+    for (int z=-1;z<=1;z++) for (int y=-1;y<=1;y++) for (int x=-1;x<=1;x++) {
+        int3 offset = int3(x,y,z);
+        uint3 cell = uint3((base+offset+period)%period);
+        float3 jitter = float3(hash3(cell),hash3(cell+19u),hash3(cell+47u));
+        float3 d = float3(offset)+.12+.76*jitter-fract(v);
+        best = min(best,dot(d,d));
+    }
+    return saturate(1.-sqrt(best));
+}
+kernel void bakeDensity(texture3d<float,access::write> target [[texture(0)]], uint3 id [[thread_position_in_grid]]) {
+    if (id.x>=target.get_width() || id.y>=target.get_height() || id.z>=target.get_depth()) return;
+    float3 q = (float3(id)+.5)/float(target.get_width());
+    float f = .58*lattice(q,6)+.254*lattice(q,12)+.118*lattice(q,24)+.048*lattice(q,48);
+    float g = .71*billow(q,10)+.29*billow(q,22);
+    target.write(float4(f,g,0,1),id);
+}
+
+constexpr sampler volumeSampler(coord::normalized,address::repeat,filter::linear);
+constexpr sampler skySampler(coord::normalized,address::clamp_to_edge,filter::linear);
+float2 cloudBand(float weather) {
+    // Even the highest peak is below the layer. Aircraft can cross its base.
+    return float2(2270.-55.*weather, 2920.+520.*weather);
+}
+float3 advect(float3 p,float t) {
+    return (p+float3(12.,.16,-6.)*t)*float3(.000095,.000181,.000095);
+}
+float macroCloud(texture3d<float> volume,float3 coord,float h,float cover) {
+    float2 base = volume.sample(volumeSampler,coord,level(0.)).rg;
+    float edge = (1.-smoothstep(.0,.21,h)) + smoothstep(.44,1.,h);
+    float cut = .588-.302*cover;
+    return .75*base.r+.25*base.g-cut-.25*edge;
+}
+float cloudShade(texture3d<float> volume, float3 p, constant Uniforms &u) {
+    float3 sun = u.light.xyz;
+    float2 band = cloudBand(u.weather.x);
+    if (p.y>=band.y || sun.y<.025) return 1.;
+    float mid = mix(max(p.y,band.x),band.y,.4);
+    float3 uvw = advect(p + sun*((mid-p.y)/max(.06,sun.y)),u.optics.w);
+    float field = macroCloud(volume,uvw,(mid-band.x)/(band.y-band.x),u.weather.x);
+    return 1.-.64*smoothstep(-.01,.13,field)*smoothstep(.025,.15,sun.y);
+}
+
+kernel void integrateClouds(constant Uniforms &u [[buffer(0)]],
+                            texture3d<float> volume [[texture(0)]],
+                            texture2d<half,access::write> result [[texture(1)]],
+                            uint2 id [[thread_position_in_grid]]) {
+    uint2 dim = uint2(result.get_width(),result.get_height());
+    if (any(id>=dim)) return;
+    float2 uv = ((float2(id)+.5)/float2(dim)-.5)*float2(2.,-2.);
+    float3 dir = normalize(u.forward.xyz+(u.right.xyz*uv.x*u.optics.x+u.up.xyz*uv.y)*u.optics.y);
+    float2 layer = cloudBand(u.weather.x);
+    float slope = copysign(max(abs(dir.y),.0001),dir.y);
+    float2 hit = (layer-u.eye.y)/slope;
+    float enter = max(0.,min(hit.x,hit.y));
+    float leave = min(22000.,max(hit.x,hit.y));
+    if (enter>=leave || !(uint(u.graphics.w)&2u)) { result.write(half4(0),id); return; }
+
+    float day = u.light.w, cover = u.weather.x, rain = u.weather.y;
+    float3 sun = u.light.xyz;
+    float facing = saturate(dot(sun,dir));
+    float phase = .18*pow(facing,5.)+.75*pow(facing,55.);
+    float dusk = 1.-smoothstep(.02,.45,abs(sun.y));
+    float3 lightColor = mix(float3(1.,.975,.937),float3(1.18,.58,.245),dusk);
+    float3 ambient = mix(float3(.048,.079,.155),float3(.45,.56,.70),day)*(1.-rain*.33);
+    float3 energy = lightColor*day*(1.-.7*rain);
+    int samples = int(u.graphics.y);
+    // Limit the stride while inside the layer. Early saturation bounds work.
+    float stride = min((leave-enter)/float(samples), 470.);
+    float jitter = fract(52.982*fract(dot(float2(id),float2(.06711056,.00583715))));
+    float t = enter+stride*(.18+.64*jitter);
+    float transmission = 1.;
+    float3 scatter = 0.;
+    float3 sunStep = sun*float3(.000095,.000181,.000095)*230.;
+    for (int i=0;i<samples && transmission>.018;i++,t+=stride) {
+        float3 point = u.eye.xyz + t*dir;
+        float h = (point.y-layer.x)/(layer.y-layer.x);
+        float3 q = advect(point,u.optics.w);
+        float shape = macroCloud(volume,q,h,cover);
+        if (shape<-.052) continue;
+        float2 edges = volume.sample(volumeSampler,q.zxy*3.82+float3(.19,u.optics.w*.0008,.67),level(0.)).rg;
+        float field = shape+dot(edges-.5,float2(.134,.10));
+        float density = smoothstep(-.018,.142,field) * smoothstep(0.,.105,h)*(1.-smoothstep(.835,1.,h));
+        if (density<.0005) continue;
+        float nextH = h+230.*sun.y/(layer.y-layer.x);
+        float optical = max(0.,macroCloud(volume,q+sunStep,nextH,cover));
+        float lit = exp(-10.5*optical-1.5*density*(1.-h));
+        float3 tint = ambient*(.78+.34*h+.22*lit) + energy*(.12+(.51+phase)*lit);
+        float alpha = 1.-exp(-density*stride*.0058);
+        scatter += transmission*alpha*tint;
+        transmission *= 1.-alpha;
+    }
+    float farFade = (1.-smoothstep(9500.,22000.,enter))*(1.-.62*u.weather.z);
+    result.write(half4(float4(scatter,1.-transmission)*farFade),id);
+}
+
+// Reflected views have different rays from the screen buffer. A coarse probe
+// through the same volume is sufficient for polished metal and canopy glass.
+float3 probeSky(float3 r,constant Uniforms &u,float3 horizon,texture3d<float> volume) {
+    float3 base = skyColor(r,u,horizon);
+    float2 layer = cloudBand(u.weather.x);
+    float t = (mix(layer.x,layer.y,.39)-u.eye.y)/max(.01,r.y);
+    if (t<0. || t>22000. || !(uint(u.graphics.w)&2u)) return base;
+    float3 q = advect(u.eye.xyz+r*t,u.optics.w);
+    float cover = smoothstep(-.02,.115,macroCloud(volume,q,.39,u.weather.x));
+    float3 white = mix(float3(.115,.164,.258),float3(.91,.93,.94),u.light.w);
+    return mix(base,white*(1.-u.weather.y*.52),cover*(1.-smoothstep(9200.,22000.,t)));
+}
+
+// One toroidal tile shared by every terrain patch. The wrap includes the
+// lattice neighbours, so both height and derivative close across UV seams.
+float3 bedrockLattice(float2 uv, int cells) {
+    float2 p = uv*float(cells), q = fract(p);
+    int2 lo = int2(floor(p)) & int2(cells-1), hi = (lo+1) & int2(cells-1);
+    float a = hash21(float2(lo)), b = hash21(float2(hi.x,lo.y));
+    float c = hash21(float2(lo.x,hi.y)), d = hash21(float2(hi));
+    float2 t = q*q*(3.-2.*q);
+    float l = mix(a,b,t.x), h = mix(c,d,t.x);
+    return float3(mix(l,h,t.y),6.*q*(1.-q)*float2(mix(b-a,d-c,t.y),h-l));
+}
+
+// The gap between the two closest stones gives a continuous fracture mask.
+// The last two components point away from the fracture on each side.
+float3 bedrockJoints(float2 p) {
+    float2 ij = floor(p), uv = fract(p);
+    float d0 = 8., d1 = 8.;
+    float2 v0 = 0, v1 = 0;
+    for (int j=-1; j<=1; ++j) {
+        for (int i=-1; i<=1; ++i) {
+            float2 ofs = float2(i,j);
+            float2 cell = float2(int2(ij+ofs)&int2(31));
+            float2 d = ofs+.09+.82*float2(hash21(cell),hash21(cell.yx+83.))-uv;
+            float r = dot(d,d);
+            if (r < d0) { d1=d0; v1=v0; d0=r; v0=d; }
+            else if (r < d1) { d1=r; v1=d; }
+        }
+    }
+    float gap = sqrt(d1)-sqrt(d0);
+    float2 normal = v0-v1;
+    return float3(1.-smoothstep(.0,.127,gap),normal*rsqrt(max(.0001,dot(normal,normal))));
+}
+
+kernel void bakeRelief(texture2d<float,access::write> target [[texture(0)]],
+                       uint2 id [[thread_position_in_grid]]) {
+    uint2 extent = uint2(target.get_width(),target.get_height());
+    if (any(id>=extent)) return;
+    float2 uv = (float2(id)+.5)/float2(extent);
+    float2 bend = float2(bedrockLattice(uv,8).x,bedrockLattice(uv+.384,16).x);
+    float2 q = uv+(bend-.5)*.028;
+    float3 coarse = bedrockLattice(q,8);
+    float3 ledge = bedrockLattice(float2(q.x+q.y,q.y-q.x),16);
+    float3 gravel = bedrockLattice(q+.138,64);
+    float3 chips = bedrockLattice(uv+.211,128);
+    float3 sand = bedrockLattice(float2(uv.x-uv.y,uv.x+uv.y),256);
+    float3 joint = bedrockJoints(32.*q+.115*gravel.x+.044*chips.x);
+    float grain = hash21(float2(id));
+    float ridge = 1.-abs(ledge.x*2.-1.);
+    float h = .365*coarse.x+.235*ridge+.185*gravel.x+.12*chips.x+.095*sand.x;
+    float2 slope = .23*coarse.yz+.22*sign(.5-ledge.x)*float2(ledge.y-ledge.z,ledge.y+ledge.z)
+                 + .29*gravel.yz+.24*chips.yz+.13*float2(sand.y+sand.z,sand.z-sand.y);
+    slope += joint.yz*joint.x*(1.-joint.x)*1.5;
+    // R relief, GB gradients, A weathering (bright aggregate and dark joints).
+    float finish = .35+.22*sand.x+.16*grain-joint.x*(.32+.18*gravel.x);
+    target.write(saturate(float4(h-.105*joint.x,.5+.59*slope,finish)),id);
+}
+
+float3 pavementDetail(float2 uv, float dist, texture2d<float> relief) {
+    constexpr sampler s(coord::normalized,address::repeat,filter::linear,mip_filter::linear);
+    float fade = 1.-smoothstep(40.,255.,dist);
+    if (fade<=0.) return float3(1.);
+    float lod = max(0.,log2(max(1.,dist)*.109));
+    float4 tar = relief.sample(s,uv/11.7,level(lod));
+    float micro = dot(tar.ra-float2(.515,.494),float2(.19,.37));
+    return float3(1.)+fade*(micro+float3(.019,.003,-.017)*(tar.r-.5));
+}
+
+struct RockSample {
+    float height, wear;
+    float3 gradient;
+};
+
+// Each plane has its own tangent basis. Sampling explicit mip levels keeps
+// filtering defined even when steep rock and level soil share a pixel quad.
+RockSample bedrockSample(texture2d<float> relief, float3 q, float3 weights, float lod) {
+    constexpr sampler s(coord::normalized,address::repeat,filter::linear,mip_filter::linear);
+    float4 x = 0, y = 0, z = 0;
+    if (weights.x>.001) x = weights.x*relief.sample(s,q.zy+.175,level(lod));
+    if (weights.y>.001) y = weights.y*relief.sample(s,q.xz,level(lod));
+    if (weights.z>.001) z = weights.z*relief.sample(s,q.xy+.627,level(lod));
+    float4 value = x+y+z;
+    float2 dx = 2.*x.gb-weights.x, dy = 2.*y.gb-weights.y, dz = 2.*z.gb-weights.z;
+    RockSample result;
+    result.height = value.r;
+    result.wear = value.a;
+    result.gradient = float3(dy.x+dz.x,dx.y+dz.y,dy.y+dx.x);
+    return result;
+}
+
+float3 landColor(float3 p, float3 n, float3 dir, float dist, constant Uniforms &u,
+                 float3 horizon, float visibility, texture2d<float> relief) {
+    float3 sun = u.light.xyz;
+    float day = u.light.w, t = u.optics.w;
+    float rain = u.weather.y, overcast = smoothstep(.22,.98,u.weather.x);
+    float warm = (1.-smoothstep(.045,.39,abs(sun.y)))*(1.-overcast);
+    float3 tint = mix(float3(.225,.32,.51),float3(1.),day);
+    float3 solar = mix(float3(1.,.976,.92),float3(1.24,.825,.56),warm);
+    float island = smoothstep(2000.,4800.,p.x)*smoothstep(3000.,7500.,-p.z);
+    if (p.y < .83) {
+        float2 q = turnField(p.xz);
+        float3 swell = reliefNoise(q*float2(.017,.054)+float2(.13,.21)*t);
+        float3 chop = reliefNoise(p.xz*float2(.071,.221)+float2(-.22,.47)*t+swell.x);
+        float fade = 1.-smoothstep(380.,2350.,dist);
+        float2 tilt = float2(.8*swell.y+.6*swell.z,.8*swell.z-.6*swell.y)*.068;
+        tilt += chop.yz*(.015+fade*.094);
+        if (dist < 720.) {
+            float3 ripple = reliefNoise(q*float2(.39,1.14)+float2(.55,.85)*t+chop.x);
+            tilt += .067*ripple.yz*(1.-smoothstep(130.,720.,dist));
+        }
+        float3 wave = normalize(float3(tilt.x,1.,tilt.y));
+        float3 ray = reflect(dir,wave);
+        float reef = noise(p.xz*.00186+.14*swell.x);
+        float3 deep = mix(float3(.018,.153,.223),float3(.03,.327,.399),reef);
+        float3 lagoon = mix(float3(.016,.29,.4),float3(.09,.724,.676),smoothstep(.19,.87,reef));
+        float3 water = mix(deep,lagoon,island)*tint*(1.-.46*overcast);
+        float glancing = pow(1.-saturate(dot(-dir,wave)),4.);
+        float3 reflection = mix(horizon,float3(.07,.31,.52)*tint,saturate(ray.y*1.56)*(1.-overcast));
+        float3 color = mix(water,reflection,.105+.53*glancing);
+        float sunDot = saturate(dot(ray,sun));
+        float spec = .31*pow(sunDot,38.)+1.34*pow(sunDot,615.);
+        color *= 1.-.22*(1.-visibility)*day*(1.-overcast);
+        color += solar*spec*day*(1.-overcast)*visibility;
+        color += (.02+.043*fade)*(swell.x+chop.x-1.)*tint;
+        return color;
+    }
+
+    float north = smoothstep(3000.,7500.,p.z);
+    float desert = smoothstep(2000.,4800.,p.x)*north;
+    float ice = smoothstep(2000.,4800.,-p.x)*north;
+    float2 uv = p.xz+p.y*float2(.37,-.65);
+    float broad = noise(turnField(uv)*.0027);
+    float crag = noise(uv*.013+broad*1.16);
+    float3 weights = n*n;
+    weights *= weights;
+    weights /= max(.001,weights.x+weights.y+weights.z);
+    // Footprint in metres, accounting for FOV, render height and foreshortening.
+    float pixel = (2.*u.optics.y*dist/max(1.,u.weather.w))*rsqrt(max(.07,abs(dot(n,dir))));
+    float lod = log2(max(.00001,pixel)*1024.);
+    if (!(uint(u.graphics.w)&4u)) lod = 22.;
+    float3 warp = float3(broad,crag,broad-crag);
+    RockSample stone = bedrockSample(relief,p/584.+.173*warp,weights,lod-9.19);
+    float close = 1.-smoothstep(1.6,6.2,pixel);
+    float micro = .5, wear = stone.wear;
+    float3 gradient = stone.gradient;
+    if (close>0.) {
+        RockSample grain = bedrockSample(relief,p/69.+.197*warp,weights,lod-6.11);
+        micro += close*(grain.height-.5);
+        wear += .56*close*(grain.wear-.494);
+        gradient += .86*close*grain.gradient;
+    }
+    float chips = stone.height;
+    float v = saturate(.31*broad+.23*crag+.32*chips+.14*micro);
+    float flatness = smoothstep(.575,.954,n.y+.3*(v-.5)+.135*(chips-.54));
+    float crack = saturate((.434-wear)*2.88);
+    float3 rock = mix(float3(.132,.152,.181),float3(.651,.598,.506),smoothstep(.18,.80,v));
+    rock *= (.97+.5*(chips-.5)+.33*(micro-.5))*(1.-.43*crack);
+    float canopy = saturate(.42*crag+.31*broad+.27*chips+.16*(micro-.5));
+    float meadow = smoothstep(.39,.665,canopy);
+    float3 growth = mix(float3(.074,.172,.108),float3(.445,.504,.243),meadow);
+    float3 tropical = mix(float3(.024,.127,.111),float3(.27,.506,.232),meadow);
+    growth = mix(growth,tropical,island);
+    growth *= .9+.43*(chips-.5)+.46*(micro-.5)+.20*wear;
+    float3 base = mix(rock,growth,flatness*(1.-smoothstep(405.,1000.,p.y)));
+    if (desert > 0.) {
+        float beds = p.y*.162+broad*5.+crag*1.45+chips*.79;
+        float stratum = sin(beds)*.08+sin(.38*beds)*.13+.046*sin(2.72*beds)*close;
+        float3 clay = mix(float3(.587,.217,.101),float3(.923,.636,.38),flatness);
+        clay *= (.98+stratum*(1.-.69*flatness)+.52*(v-.5)+.26*(micro-.5))*(1.-.42*crack);
+        base = mix(base,clay,desert);
+    }
+    float snowLine = smoothstep(1035.,1330.,p.y+ice*340.+(v-.5)*506.);
+    float settled = smoothstep(.535,.865,n.y+(crag-.5)*.29+(chips-.5)*.41-.14*crack);
+    float3 snow = mix(float3(.504,.616,.75),float3(.959,.981,1.),settled);
+    snow *= .99+.105*(micro-.5)+.067*(chips-.5);
+    base = mix(base,snow,snowLine*(.07+.93*settled));
+    float beach = 1.-smoothstep(1.4,10.+island*15.,p.y+(v-.5)*9.);
+    float3 sand = mix(float3(.536,.448,.319),float3(.883,.792,.575),smoothstep(1.,5.,p.y));
+    float surf = p.y-1.53-.35*sin(t*1.55+p.z*.15)-.78*(chips-.5)-.61*(micro-.5);
+    float foam = 1.-smoothstep(.07,.67,abs(surf));
+    sand = mix(sand,float3(.88,.935,.905),.88*foam);
+    base = mix(base,sand*(.85+.22*v+.12*(micro-.5)),beach);
+    float reliefScale = mix(.63,.246,flatness)*(1.-.46*settled*snowLine);
+    gradient -= n*dot(gradient,n);
+    n = normalize(n-gradient*reliefScale);
+    float direct = saturate(dot(n,sun))*visibility;
+    float3 bounce = float3(.405,.482,.588)*(.78+.22*saturate(n.y));
+    float3 lit = bounce+solar*direct*.705;
+    lit = mix(lit,float3(.706,.751,.787),overcast*.89);
+    return base*lit*tint*(1.-rain*.136)+float3(.028,.048,.079)*(1.-direct)*day;
+}
+
+// Vertex pigments and the procedural sky use display colours. Keep all BRDF
+// math linear and encode once before blending display-space fog / UI.
+float3 surfaceLinear(float3 s) {
+    s = max(s, 0.);
+    return select(s / 12.92, pow((s + .055) / 1.055, float3(2.4)), s > .04045);
+}
+float3 surfaceDisplay(float3 c) {
+    c = max(c, 0.);
+    // Soft shoulder on solar glints, identity through the midtones.
+    float3 high = max(c - .71, 0.);
+    c = min(c, .71) + high * .29 / (.29 + high);
+    return select(c * 12.92, 1.055 * pow(c, float3(1./2.4)) - .055, c > .0031308);
+}
+float pow5PBR(float a) {
+    float a2 = a*a;
+    return a2*a2*a;
+}
+// Trowbridge-Reitz GGX distribution with height-correlated Smith visibility.
+// pi is folded into the direct light scale for both diffuse and specular.
+float microfacet(float nh, float nv, float nl, float roughness, float variance) {
+    float a = roughness*roughness;
+    float a2 = min(1., a*a + variance);
+    float k = (nh*a2 - nh)*nh + 1.;
+    float Dpi = a2 / max(1.e-8,k*k);
+    float v = nl*sqrt(nv*nv*(1.-a2)+a2);
+    float l = nv*sqrt(nl*nl*(1.-a2)+a2);
+    return (.5*Dpi)/max(.0001,v+l);
+}
+
+float3 surfaceBRDF(float3 pigment, float metallic, float roughness, float coat,
+                   float3 n, float3 view, float3 sun, float3 radiance,
+                   float3 bounce, float3 probe, float variance) {
+    float3 h = view+sun;
+    h *= rsqrt(max(dot(h,h),1.e-6));
+    float nv = max(.001,saturate(dot(n,view)));
+    float nl = saturate(dot(n,sun)), nh = saturate(dot(n,h));
+    float fh = pow5PBR(1.-saturate(dot(view,h)));
+    float fv = pow5PBR(1.-nv);
+    float3 base = surfaceLinear(pigment);
+    float3 f0 = mix(float3(.04),base,metallic);
+    float3 fres = f0 + (1.-f0)*fh;
+    float3 diffuse = base*(1.-metallic);
+    float3 outgoing = (1.-fres)*diffuse + fres*microfacet(nh,nv,nl,roughness,variance);
+
+    // Rougher surfaces approach a blurred hemisphere at grazing angles.
+    float3 envF = f0 + (max(float3(1.-roughness),f0)-f0)*fv;
+    float3 blurred = mix(probe,bounce,roughness*roughness);
+    float3 ambient = (1.-envF)*diffuse*bounce + envF*blurred;
+    if (coat > .001) {
+        float fc = coat*(.04+.96*fh);
+        float ec = coat*(.04+.96*fv);
+        outgoing = outgoing*(1.-fc) + fc*microfacet(nh,nv,nl,.185,variance);
+        ambient = ambient*(1.-ec)+probe*ec;
+    }
+    return surfaceDisplay(ambient + radiance*nl*outgoing);
+}
+
+fragment half4 paint(Raster in [[stage_in]],depth2d<float> shadow [[texture(0)]],
+                     depth2d<float> closeMap [[texture(1)]],depth2d<float> distantMap [[texture(2)]],
+                     texture2d<float> relief [[texture(3)]],texture3d<float> volume [[texture(4)]],
+                     texture2d<half> cloudsTex [[texture(5)]],constant Uniforms &u [[buffer(1)]]) {
+    float3 p = in.world;
+    float3 ray = in.mode == 0 ? p : (p-u.eye.xyz);
+    float dist = length(ray);
+    float3 dir = ray/dist;
+    float3 sun = u.light.xyz;
+    float day = u.light.w;
+    float clouds = u.weather.x, rain = u.weather.y, mist = u.weather.z;
+    float overcast = smoothstep(.22,.98,clouds);
+    float warm = (1.-smoothstep(.045,.39,abs(sun.y)))*(1.-overcast);
+    float light = saturate(dot(dir,sun));
+    float3 horizon = mix(float3(.085,.153,.253),float3(.70,.846,.925),day);
+    horizon = mix(horizon,float3(1.,.60,.33),warm*(.16+.84*light*light));
+    horizon = mix(horizon,float3(.57,.66,.74)*(.30+.70*day),overcast*.85);
+    horizon = mix(horizon,float3(.85,.87,.85)*(.3+.7*day),mist*.84);
+    float3 rgb;
+    float2 skyUV = in.position.xy / float2(u.graphics.z,u.weather.w);
+    if (in.mode == 0) {
+        float4 sky = float4(cloudsTex.sample(skySampler,skyUV,level(0.)));
+        rgb = sky.rgb + (1.-sky.a)*skyColor(dir,u,horizon);
+    } else {
+        float3 face = cross(dfdx(p),dfdy(p));
+        float3 n = normalize(dot(in.normal,in.normal)>.01 ? in.normal : face);
+        if (dot(n,ray)>0 && in.mode!=1) n = -n;
+        float direct = saturate(dot(n,sun));
+        float3 tint = mix(float3(.235,.332,.54),float3(1.),day);
+        float3 sunlight = mix(float3(1.,.98,.935),float3(1.30,.795,.49),warm);
+        float beam = day*(1.-overcast)*smoothstep(.0,.145,sun.y);
+        float3 d = p-u.position.xyz;
+        float lit = 1.;
+        if (beam>.001) {
+            if (uint(u.graphics.w)&1u) {
+                lit = terrainVisibility(p,n,u,closeMap,distantMap);
+                if (in.mode!=2)
+                    lit *= visibility(d+n*(in.mode==3 || in.mode==5 ? .054*(1.-direct) : 0.),sun,direct,shadow);
+            }
+            if (uint(u.graphics.w)&2u) lit *= cloudShade(volume,p,u);
+        }
+        if (in.mode == 1) {
+            rgb = landColor(p,n,dir,dist,u,horizon,lit,relief);
+        } else if (in.mode==6) {
+            rgb = in.color*tint*(.57+.51*direct*lit+.15*overcast);
+        } else if (in.mode == 2) {
+            rgb = in.color;
+        } else {
+            float3 r = reflect(dir,n);
+            float fresnel = pow(1.-saturate(dot(-dir,n)),5.);
+            float3 blue = mix(float3(.09,.255,.50),float3(.43,.52,.60),overcast)*tint;
+            float3 env = mix(horizon,blue,smoothstep(.0,.72,r.y));
+            env = mix(float3(.195,.208,.204)*tint,env,smoothstep(-.11,.025,r.y));
+            float3 fill = mix(float3(.375,.361,.335),float3(.57,.66,.79),.5+.5*n.y);
+            fill = mix(fill,float3(.655,.695,.735),overcast*.77);
+
+            // Broaden the specular lobe where normals vary across a pixel.
+            float3 nx = dfdx(n), ny = dfdy(n);
+            float variance = min(.16,.27*(dot(nx,nx)+dot(ny,ny)))+.00038;
+            float3 bounced = surfaceLinear(fill*tint)
+                           + float3(.018,.023,.03)*(1.-day);
+            float3 radiance = sunlight*(.96*beam*lit);
+            float3 probe = surfaceLinear(env);
+            if (in.mode==4) {
+                if (in.material==3.) {
+                    rgb = in.color*(1.58-.45*day);
+                } else if (in.material==2.) {
+                    // Opaque tinted window backing beneath a polished pane.
+                    if (r.y>.02 && dist<650.) probe = surfaceLinear(probeSky(r,u,horizon,volume));
+                    rgb = surfaceBRDF(in.color*.54,0.,.245,.78,n,-dir,sun,radiance,
+                                      bounced+.14*probe,probe,variance);
+                    rgb += (1.-day)*float3(.46,.32,.155)*(.82+.18*sin(p.y));
+                } else if (abs(p.y-5.)<.24) {
+                    float2 uv = p.xz;
+                    float nearFade = 1.-smoothstep(18.,98.,dist);
+                    float2 footprint = max(fwidth(uv),.001);
+                    float grit = noise(uv*9.);
+                    float pebble = hash21(floor(uv*58.));
+                    float rubber = noise(uv*float2(11.2,.42));
+                    float wear = noise(uv*float2(1.2,.038));
+                    float tar = noise(uv*.47);
+                    float2 spacing = float2(5.,6.);
+                    float2 joints = abs(fract(uv/spacing+.5)-.5)*spacing;
+                    float2 joint = (1.-smoothstep(float2(.0),.03+footprint,joints))*min(1.,.03/footprint);
+                    float seam = max(joint.x,joint.y)*nearFade;
+                    float track = abs(abs(uv.x)-2.1);
+                    float skid = (1.-smoothstep(.22,1.7,track))*smoothstep(.24,.95,.55*wear+.45*rubber);
+                    float pavement = 1.-smoothstep(39.,41.,abs(uv.x));
+                    float grain = 1.-smoothstep(.008,.028,max(footprint.x,footprint.y));
+                    float aggregate = .88+.22*tar+.11*(wear-.5)+(.18*(grit-.5)+.14*(pebble-.5)*grain)*nearFade;
+                    float wetness = rain*smoothstep(.15,.85,.7*tar+.3*wear)*pavement;
+                    float3 pigment = in.color*aggregate*(1.-seam*.27-skid*.32*pavement)*(1.-.26*wetness);
+                    if (uint(u.graphics.w)&4u) pigment *= pavementDetail(uv,dist,relief);
+                    float roughness = mix(.83,.255,wetness);
+                    rgb = surfaceBRDF(pigment,0.,roughness,wetness,n,-dir,sun,radiance,bounced,probe,variance);
+                    float dotLight = length(float2(abs(p.x)-42.,fract((p.z+2200.)/50.+.5)*50.-25.));
+                    rgb += float3(.78,.91,1.)*(1.-smoothstep(.15,3.5,dotLight))*(1.-day+rain*.4);
+                    float2 local = float2(dot(d,u.wing.xyz),dot(d,u.nose.xyz));
+                    float ao = length(local/float2(4.,9.));
+                    float wheels = min(length(local-float2(0,4.65)),length(float2(abs(local.x)-1.87,local.y+2.35)));
+                    rgb *= 1.-.68*(1.-smoothstep(.10,.62,wheels))*(1.-smoothstep(7.,7.6,u.position.y));
+                    rgb *= 1.-.29*(1.-smoothstep(.23,1.15,ao))*(1.-smoothstep(7.,14.,u.position.y));
+                } else {
+                    rgb = surfaceBRDF(in.color,0.,.77,0.,n,-dir,sun,radiance,bounced,probe,variance);
+                }
+            } else {
+                float3 local = float3(dot(d,u.wing.xyz),dot(d,u.roof.xyz),dot(d,u.nose.xyz));
+                float facing = saturate(dot(n,u.roof.xyz));
+                float3 pigment = in.color;
+                float metal = 0., rough = .385, seal = .82;
+                if (in.material==1.) {
+                    // Analytic widths in local metres keep seams from sparkling.
+                    float2 uv = float2(local.z+.38*abs(local.x),abs(local.x)+local.y*.54);
+                    float2 spacing = float2(1.77,1.365);
+                    float2 grid = abs(fract(uv/spacing+.5)-.5)*spacing;
+                    float2 w = max(.002,fwidth(uv));
+                    float2 lines = (1.-smoothstep(float2(.0),w+.008,grid))*min(1.,.012/w);
+                    float line = max(lines.x,lines.y);
+                    float hole = length(float2(grid.x-.042,abs(fract(uv.y*7.)-.5)/7.));
+                    float fw = max(w.x,w.y);
+                    float rivet = (1.-smoothstep(.006,.016+fw,hole))*min(1.,.012/fw);
+                    float flake = (noise(uv*22.)-.5)*(1.-smoothstep(.009,.047,fw));
+                    float pearl = smoothstep(.42,.82,pigment.g)*(1.-facing*.3);
+                    pigment *= 1.-.235*line-.30*rivet+.07*flake;
+                    pigment *= mix(float3(1.),float3(.905,.969,1.045),pearl*fresnel);
+                    rough += .17*line+.095*flake;
+                    metal = .09*pearl;
+                    seal *= 1.-.56*line;
+                } else if (in.material==2.) {
+                    metal = .94;
+                    rough = .285;
+                    seal = .0;
+                } else if (in.material==3.) {
+                    rough = .15;
+                    seal = 1.;
+                } else if (in.material==6.) {
+                    rough = .90;
+                    seal = .0;
+                }
+                if ((in.material==2. || in.material==3.) && r.y>.02)
+                    probe = surfaceLinear(probeSky(r,u,horizon,volume));
+                if (in.material==3.) {
+                    // Absorbing blue cabin backing, with an unbroken outer lobe.
+                    bounced += .35*probe;
+                    probe *= float3(1.37,1.80,2.15);
+                }
+                float occ = smoothstep(1.45,2.7,abs(local.x));
+                float root = (1.-occ)*smoothstep(.1,.92,facing)*(1.-smoothstep(.2,.79,local.y));
+                rgb = surfaceBRDF(pigment,metal,rough,seal,n,-dir,sun,radiance,
+                                  bounced*(1.-.49*root),probe,variance);
+                if (in.material==4.) rgb = in.color*1.45;
+                if (in.material==5.) {
+                    float2 uv = float2(abs(local.x)-1.,local.y*1.245);
+                    float radius = length(uv);
+                    float power = saturate(u.gate.y/205.);
+                    float core = (1.-smoothstep(.05,.49,radius))*power;
+                    rgb = float3(.078,.061,.049)+float3(1.,.36,.076)*(.16+.84*power)
+                        *(.38+.62*smoothstep(.395,.48,radius))+float3(1.1,.88,.68)*core;
+                }
+            }
+        }
+        float fog = 1.-exp(-(.000225+.00031*rain+.00115*mist)*dist);
+        fog = mix(fog,1.,smoothstep(5700.,8060.,dist));
+        rgb = mix(rgb,horizon,fog);
+        // Terrain lies below the cloud base. Seen from in or above the layer,
+        // integrate down to it too, without painting sky over the player.
+        if (u.eye.y>cloudBand(clouds).x && in.mode!=3. && in.mode!=5.) {
+            float4 sky = float4(cloudsTex.sample(skySampler,skyUV,level(0.)));
+            float blend = smoothstep(40.,360.,dist);
+            rgb = sky.rgb*blend+(1.-sky.a*blend)*rgb;
+        }
+    }
+    if (rain > .01) {
+        float2 screen = in.position.xy/u.weather.w;
+        float streak = rainLines(screen,u.optics.w);
+        rgb += (.12+.19*day)*streak*rain;
+    }
+    return half4(half3(rgb),1);
+}

@@ -1,0 +1,103 @@
+        rgb = skyColor(dir,u,horizon);
+    } else {
+        float3 face = cross(dfdx(p),dfdy(p));
+        float3 n = normalize(dot(in.normal,in.normal)>.01 ? in.normal : face);
+        if (dot(n,ray)>0 && in.mode!=1) n = -n;
+        float direct = saturate(dot(n,sun));
+        float3 tint = mix(float3(.235,.332,.54),float3(1.),day);
+        float3 sunlight = mix(float3(1.,.98,.935),float3(1.30,.795,.49),warm);
+        float beam = day*(1.-overcast)*smoothstep(.0,.145,sun.y);
+        if (in.mode == 1) {
+            rgb = landColor(p,n,dir,dist,u,horizon);
+        } else if (in.mode == 2) {
+            rgb = in.color;
+        } else {
+            float3 d = p-u.position.xyz;
+            float lit = 1.;
+            if (beam>.001 && (in.mode!=4 || (abs(p.y-5.)<.25 && dot(d,d)<3600.)))
+                lit = visibility(d,sun,direct,shadow);
+            float3 r = reflect(dir,n);
+            float fresnel = pow(1.-saturate(dot(-dir,n)),5.);
+            float solar = saturate(dot(r,sun));
+            float3 blue = mix(float3(.09,.255,.50),float3(.43,.52,.60),overcast)*tint;
+            float3 env = mix(horizon,blue,smoothstep(.0,.72,r.y));
+            env = mix(float3(.195,.208,.204)*tint,env,smoothstep(-.11,.025,r.y));
+            float3 fill = mix(float3(.375,.361,.335),float3(.57,.66,.79),.5+.5*n.y);
+            fill = mix(fill,float3(.655,.695,.735),overcast*.77);
+            float3 irradiance = fill*tint+sunlight*direct*beam*lit*.49;
+            if (in.mode==4) {
+                rgb = in.color*irradiance;
+                if (in.material==3.) {
+                    rgb = in.color*(1.58-.45*day);
+                } else if (in.material==2.) {
+                    rgb = in.color*.42*tint+env*(.49+.39*fresnel);
+                    rgb += sunlight*pow(solar,180.)*beam;
+                    rgb += (1.-day)*float3(.46,.32,.155)*(.82+.18*sin(p.y));
+                } else if (abs(p.y-5.)<.24) {
+                    float2 uv = p.xz;
+                    float nearFade = 1.-smoothstep(18.,98.,dist);
+                    float grit = noise(uv*6.);
+                    float wear = noise(uv*float2(1.2,.038));
+                    float tar = noise(uv*.47);
+                    float2 joints = abs(fract(uv/float2(5.,6.)+.5)-.5);
+                    float seam = (1.-smoothstep(.0,.006,min(joints.x,joints.y)))*nearFade;
+                    float track = abs(abs(uv.x)-2.1);
+                    float skid = (1.-smoothstep(.22,1.7,track))*smoothstep(.24,.95,wear);
+                    float pavement = 1.-smoothstep(39.,41.,abs(uv.x));
+                    float aggregate = .88+.22*tar+.11*(wear-.5)+.35*(grit-.5)*nearFade;
+                    rgb *= aggregate*(1.-seam*.27-skid*.32*pavement);
+                    float wetness = rain*smoothstep(.15,.85,.7*tar+.3*wear)*pavement;
+                    rgb = mix(rgb,env,.7*wetness*(.22+.78*fresnel));
+                    rgb += sunlight*lit*beam*(.19*pow(solar,26.)+.04*pow(solar,170.));
+                    float dotLight = length(float2(abs(p.x)-42.,fract((p.z+2200.)/50.+.5)*50.-25.));
+                    rgb += float3(.78,.91,1.)*(1.-smoothstep(.15,3.5,dotLight))*(1.-day+rain*.4);
+                    float2 local = float2(dot(d,u.wing.xyz),dot(d,u.nose.xyz));
+                    float ao = length(local/float2(4.,9.));
+                    rgb *= 1.-(.29*(1.-smoothstep(.23,1.15,ao))+.20*(1.-lit)*beam)
+                              *(1.-smoothstep(7.,14.,u.position.y));
+                }
+            } else {
+                float3 local = float3(dot(d,u.wing.xyz),dot(d,u.roof.xyz),dot(d,u.nose.xyz));
+                float facing = saturate(dot(n,u.roof.xyz));
+                float metal = float(in.material==2.);
+                float canopy = float(in.material==3.);
+                float3 clearcoat = env;
+                if (canopy>0. || metal>0.) {
+                    if (r.y>.02) clearcoat = skyColor(r,u,horizon);
+                }
+                float gloss = .048+.22*metal+.36*canopy;
+                float shine = gloss+(1.-gloss)*fresnel*.69;
+                float3 pigment = in.color;
+                if (in.material==1.) {
+                    // Filtered service joints and recessed fasteners, in local metres.
+                    float2 uv = float2(local.z+.38*abs(local.x),abs(local.x)+local.y*.54);
+                    float2 spacing = float2(1.77,1.365);
+                    float2 grid = abs(fract(uv/spacing+.5)-.5)*spacing;
+                    float w = max(.004,dist*.95/u.weather.w);
+                    float line = (1.-smoothstep(.0,w+.008,min(grid.x,grid.y)))*min(1.,.012/w);
+                    float hole = length(float2(grid.x-.042,abs(fract(uv.y*7.)-.5)/7.));
+                    float rivet = (1.-smoothstep(.006,.016+w,hole))*min(1.,.012/w);
+                    pigment *= 1.-.31*line-.38*rivet;
+                }
+                float occ = smoothstep(1.45,2.7,abs(local.x));
+                float root = (1.-occ)*smoothstep(.1,.92,facing)*(1.-smoothstep(.2,.79,local.y));
+                rgb = mix(pigment*irradiance,clearcoat,shine);
+                float spec = pow(solar,128.+metal*76.+canopy*360.);
+                rgb += beam*lit*sunlight*(.17*pow(solar,22.)+spec*(.63+metal*.49+canopy));
+                rgb *= 1.-.30*root;
+                if (in.material==3.) {
+                    rgb *= float3(.78,.926,1.);
+                    rgb += float3(.084,.176,.18)*(1.-fresnel)*day;
+                }
+                if (in.material==4.) rgb = in.color*1.45;
+                if (in.material==5.) {
+                    float2 uv = float2(abs(local.x)-1.,local.y*1.245);
+                    float radius = length(uv);
+                    float power = saturate(u.gate.y/205.);
+                    float core = (1.-smoothstep(.05,.49,radius))*power;
+                    rgb = float3(.078,.061,.049)+float3(1.,.36,.076)*(.16+.84*power)
+                        *(.38+.62*smoothstep(.395,.48,radius))+float3(1.1,.88,.68)*core;
+                }
+                if (in.material==6.) rgb = pigment*irradiance+env*(.024+.08*fresnel);
+            }
+        }

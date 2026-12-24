@@ -1,0 +1,160 @@
+// Vertex pigments and the procedural sky use display colours. Keep all BRDF
+// math linear and encode once before blending display-space fog / UI.
+float3 surfaceLinear(float3 s) {
+    s = max(s, 0.);
+    return select(s / 12.92, pow((s + .055) / 1.055, float3(2.4)), s > .04045);
+}
+float3 surfaceDisplay(float3 c) {
+    c = max(c, 0.);
+    // Soft shoulder on solar glints, identity through the midtones.
+    float3 high = max(c - .71, 0.);
+    c = min(c, .71) + high * .29 / (.29 + high);
+    return select(c * 12.92, 1.055 * pow(c, float3(1./2.4)) - .055, c > .0031308);
+}
+float pow5PBR(float a) {
+    float a2 = a*a;
+    return a2*a2*a;
+}
+// Trowbridge-Reitz GGX distribution with height-correlated Smith visibility.
+// pi is folded into the direct light scale for both diffuse and specular.
+float microfacet(float nh, float nv, float nl, float roughness, float variance) {
+    float a = roughness*roughness;
+    float a2 = min(1., a*a + variance);
+    float k = (nh*a2 - nh)*nh + 1.;
+    float Dpi = a2 / max(1.e-8,k*k);
+    float v = nl*sqrt(nv*nv*(1.-a2)+a2);
+    float l = nv*sqrt(nl*nl*(1.-a2)+a2);
+    return (.5*Dpi)/max(.0001,v+l);
+}
+
+float3 surfaceBRDF(float3 pigment, float metallic, float roughness, float coat,
+                   float3 n, float3 view, float3 sun, float3 radiance,
+                   float3 bounce, float3 probe, float variance) {
+    float3 h = view+sun;
+    h *= rsqrt(max(dot(h,h),1.e-6));
+    float nv = max(.001,saturate(dot(n,view)));
+    float nl = saturate(dot(n,sun)), nh = saturate(dot(n,h));
+    float fh = pow5PBR(1.-saturate(dot(view,h)));
+    float fv = pow5PBR(1.-nv);
+    float3 base = surfaceLinear(pigment);
+    float3 f0 = mix(float3(.04),base,metallic);
+    float3 fres = f0 + (1.-f0)*fh;
+    float3 diffuse = base*(1.-metallic);
+    float3 outgoing = (1.-fres)*diffuse + fres*microfacet(nh,nv,nl,roughness,variance);
+
+    // Rougher surfaces approach a blurred hemisphere at grazing angles.
+    float3 envF = f0 + (max(float3(1.-roughness),f0)-f0)*fv;
+    float3 blurred = mix(probe,bounce,roughness*roughness);
+    float3 ambient = (1.-envF)*diffuse*bounce + envF*blurred;
+    if (coat > .001) {
+        float fc = coat*(.04+.96*fh);
+        float ec = coat*(.04+.96*fv);
+        outgoing = outgoing*(1.-fc) + fc*microfacet(nh,nv,nl,.185,variance);
+        ambient = ambient*(1.-ec)+probe*ec;
+    }
+    return surfaceDisplay(ambient + radiance*nl*outgoing);
+}
+// BEGIN_BODY
+            // Broaden the specular lobe where normals vary across a pixel.
+            float3 nx = dfdx(n), ny = dfdy(n);
+            float variance = min(.16,.27*(dot(nx,nx)+dot(ny,ny)))+.00038;
+            float3 bounced = surfaceLinear(fill*tint)
+                           + float3(.018,.023,.03)*(1.-day);
+            float3 radiance = sunlight*(.96*beam*lit);
+            float3 probe = surfaceLinear(env);
+            if (in.mode==4) {
+                if (in.material==3.) {
+                    rgb = in.color*(1.58-.45*day);
+                } else if (in.material==2.) {
+                    // Opaque tinted window backing beneath a polished pane.
+                    if (r.y>.02 && dist<650.) probe = surfaceLinear(skyColor(r,u,horizon));
+                    rgb = surfaceBRDF(in.color*.54,0.,.245,.78,n,-dir,sun,radiance,
+                                      bounced+.14*probe,probe,variance);
+                    rgb += (1.-day)*float3(.46,.32,.155)*(.82+.18*sin(p.y));
+                } else if (abs(p.y-5.)<.24) {
+                    float2 uv = p.xz;
+                    float nearFade = 1.-smoothstep(18.,98.,dist);
+                    float2 footprint = max(fwidth(uv),.001);
+                    float grit = noise(uv*9.);
+                    float pebble = hash21(floor(uv*58.));
+                    float rubber = noise(uv*float2(11.2,.42));
+                    float wear = noise(uv*float2(1.2,.038));
+                    float tar = noise(uv*.47);
+                    float2 spacing = float2(5.,6.);
+                    float2 joints = abs(fract(uv/spacing+.5)-.5)*spacing;
+                    float2 joint = (1.-smoothstep(float2(.0),.03+footprint,joints))*min(1.,.03/footprint);
+                    float seam = max(joint.x,joint.y)*nearFade;
+                    float track = abs(abs(uv.x)-2.1);
+                    float skid = (1.-smoothstep(.22,1.7,track))*smoothstep(.24,.95,.55*wear+.45*rubber);
+                    float pavement = 1.-smoothstep(39.,41.,abs(uv.x));
+                    float grain = 1.-smoothstep(.008,.028,max(footprint.x,footprint.y));
+                    float aggregate = .88+.22*tar+.11*(wear-.5)+(.18*(grit-.5)+.14*(pebble-.5)*grain)*nearFade;
+                    float wetness = rain*smoothstep(.15,.85,.7*tar+.3*wear)*pavement;
+                    float3 pigment = in.color*aggregate*(1.-seam*.27-skid*.32*pavement)*(1.-.26*wetness);
+                    float roughness = mix(.83,.255,wetness);
+                    rgb = surfaceBRDF(pigment,0.,roughness,wetness,n,-dir,sun,radiance,bounced,probe,variance);
+                    float dotLight = length(float2(abs(p.x)-42.,fract((p.z+2200.)/50.+.5)*50.-25.));
+                    rgb += float3(.78,.91,1.)*(1.-smoothstep(.15,3.5,dotLight))*(1.-day+rain*.4);
+                    float2 local = float2(dot(d,u.wing.xyz),dot(d,u.nose.xyz));
+                    float ao = length(local/float2(4.,9.));
+                    float wheels = min(length(local-float2(0,4.65)),length(float2(abs(local.x)-1.87,local.y+2.35)));
+                    rgb *= 1.-.68*(1.-smoothstep(.10,.62,wheels))*(1.-smoothstep(7.,7.6,u.position.y));
+                    rgb *= 1.-.29*(1.-smoothstep(.23,1.15,ao))*(1.-smoothstep(7.,14.,u.position.y));
+                } else {
+                    rgb = surfaceBRDF(in.color,0.,.77,0.,n,-dir,sun,radiance,bounced,probe,variance);
+                }
+            } else {
+                float3 local = float3(dot(d,u.wing.xyz),dot(d,u.roof.xyz),dot(d,u.nose.xyz));
+                float facing = saturate(dot(n,u.roof.xyz));
+                float3 pigment = in.color;
+                float metal = 0., rough = .385, seal = .82;
+                if (in.material==1.) {
+                    // Analytic widths in local metres keep seams from sparkling.
+                    float2 uv = float2(local.z+.38*abs(local.x),abs(local.x)+local.y*.54);
+                    float2 spacing = float2(1.77,1.365);
+                    float2 grid = abs(fract(uv/spacing+.5)-.5)*spacing;
+                    float2 w = max(.002,fwidth(uv));
+                    float2 lines = (1.-smoothstep(float2(.0),w+.008,grid))*min(1.,.012/w);
+                    float line = max(lines.x,lines.y);
+                    float hole = length(float2(grid.x-.042,abs(fract(uv.y*7.)-.5)/7.));
+                    float fw = max(w.x,w.y);
+                    float rivet = (1.-smoothstep(.006,.016+fw,hole))*min(1.,.012/fw);
+                    float flake = (noise(uv*22.)-.5)*(1.-smoothstep(.009,.047,fw));
+                    float pearl = smoothstep(.42,.82,pigment.g)*(1.-facing*.3);
+                    pigment *= 1.-.235*line-.30*rivet+.07*flake;
+                    pigment *= mix(float3(1.),float3(.905,.969,1.045),pearl*fresnel);
+                    rough += .17*line+.095*flake;
+                    metal = .09*pearl;
+                    seal *= 1.-.56*line;
+                } else if (in.material==2.) {
+                    metal = .94;
+                    rough = .285;
+                    seal = .0;
+                } else if (in.material==3.) {
+                    rough = .15;
+                    seal = 1.;
+                } else if (in.material==6.) {
+                    rough = .90;
+                    seal = .0;
+                }
+                if ((in.material==2. || in.material==3.) && r.y>.02)
+                    probe = surfaceLinear(skyColor(r,u,horizon));
+                if (in.material==3.) {
+                    // Absorbing blue cabin backing, with an unbroken outer lobe.
+                    bounced += .35*probe;
+                    probe *= float3(1.37,1.80,2.15);
+                }
+                float occ = smoothstep(1.45,2.7,abs(local.x));
+                float root = (1.-occ)*smoothstep(.1,.92,facing)*(1.-smoothstep(.2,.79,local.y));
+                rgb = surfaceBRDF(pigment,metal,rough,seal,n,-dir,sun,radiance,
+                                  bounced*(1.-.49*root),probe,variance);
+                if (in.material==4.) rgb = in.color*1.45;
+                if (in.material==5.) {
+                    float2 uv = float2(abs(local.x)-1.,local.y*1.245);
+                    float radius = length(uv);
+                    float power = saturate(u.gate.y/205.);
+                    float core = (1.-smoothstep(.05,.49,radius))*power;
+                    rgb = float3(.078,.061,.049)+float3(1.,.36,.076)*(.16+.84*power)
+                        *(.38+.62*smoothstep(.395,.48,radius))+float3(1.1,.88,.68)*core;
+                }
+            }

@@ -1,0 +1,189 @@
+// One toroidal tile shared by every terrain patch. The wrap includes the
+// lattice neighbours, so both height and derivative close across UV seams.
+float3 bedrockLattice(float2 uv, int cells) {
+    float2 p = uv*float(cells), q = fract(p);
+    int2 lo = int2(floor(p)) & int2(cells-1), hi = (lo+1) & int2(cells-1);
+    float a = hash21(float2(lo)), b = hash21(float2(hi.x,lo.y));
+    float c = hash21(float2(lo.x,hi.y)), d = hash21(float2(hi));
+    float2 t = q*q*(3.-2.*q);
+    float l = mix(a,b,t.x), h = mix(c,d,t.x);
+    return float3(mix(l,h,t.y),6.*q*(1.-q)*float2(mix(b-a,d-c,t.y),h-l));
+}
+
+// The gap between the two closest stones gives a continuous fracture mask.
+// The last two components point away from the fracture on each side.
+float3 bedrockJoints(float2 p) {
+    float2 ij = floor(p), uv = fract(p);
+    float d0 = 8., d1 = 8.;
+    float2 v0 = 0, v1 = 0;
+    for (int j=-1; j<=1; ++j) {
+        for (int i=-1; i<=1; ++i) {
+            float2 ofs = float2(i,j);
+            float2 cell = float2(int2(ij+ofs)&int2(31));
+            float2 d = ofs+.09+.82*float2(hash21(cell),hash21(cell.yx+83.))-uv;
+            float r = dot(d,d);
+            if (r < d0) { d1=d0; v1=v0; d0=r; v0=d; }
+            else if (r < d1) { d1=r; v1=d; }
+        }
+    }
+    float gap = sqrt(d1)-sqrt(d0);
+    float2 normal = v0-v1;
+    return float3(1.-smoothstep(.0,.127,gap),normal*rsqrt(max(.0001,dot(normal,normal))));
+}
+
+kernel void bakeRelief(texture2d<float,access::write> target [[texture(0)]],
+                       uint2 id [[thread_position_in_grid]]) {
+    uint2 extent = uint2(target.get_width(),target.get_height());
+    if (any(id>=extent)) return;
+    float2 uv = (float2(id)+.5)/float2(extent);
+    float2 bend = float2(bedrockLattice(uv,8).x,bedrockLattice(uv+.384,16).x);
+    float2 q = uv+(bend-.5)*.028;
+    float3 coarse = bedrockLattice(q,8);
+    float3 ledge = bedrockLattice(float2(q.x+q.y,q.y-q.x),16);
+    float3 gravel = bedrockLattice(q+.138,64);
+    float3 chips = bedrockLattice(uv+.211,128);
+    float3 sand = bedrockLattice(float2(uv.x-uv.y,uv.x+uv.y),256);
+    float3 joint = bedrockJoints(32.*q+.115*gravel.x+.044*chips.x);
+    float grain = hash21(float2(id));
+    float ridge = 1.-abs(ledge.x*2.-1.);
+    float h = .365*coarse.x+.235*ridge+.185*gravel.x+.12*chips.x+.095*sand.x;
+    float2 slope = .23*coarse.yz+.22*sign(.5-ledge.x)*float2(ledge.y-ledge.z,ledge.y+ledge.z)
+                 + .29*gravel.yz+.24*chips.yz+.13*float2(sand.y+sand.z,sand.z-sand.y);
+    slope += joint.yz*joint.x*(1.-joint.x)*1.5;
+    // R relief, GB gradients, A weathering (bright aggregate and dark joints).
+    float finish = .35+.22*sand.x+.16*grain-joint.x*(.32+.18*gravel.x);
+    target.write(saturate(float4(h-.105*joint.x,.5+.59*slope,finish)),id);
+}
+
+float3 pavementDetail(float2 uv, float dist, texture2d<float> relief) {
+    constexpr sampler s(coord::normalized,address::repeat,filter::linear,mip_filter::linear);
+    float fade = 1.-smoothstep(40.,255.,dist);
+    if (fade<=0.) return float3(1.);
+    float lod = max(0.,log2(max(1.,dist)*.109));
+    float4 tar = relief.sample(s,uv/11.7,level(lod));
+    float micro = dot(tar.ra-float2(.515,.494),float2(.19,.37));
+    return float3(1.)+fade*(micro+float3(.019,.003,-.017)*(tar.r-.5));
+}
+
+struct RockSample {
+    float height, wear;
+    float3 gradient;
+};
+
+// Each plane has its own tangent basis. Sampling explicit mip levels keeps
+// filtering defined even when steep rock and level soil share a pixel quad.
+RockSample bedrockSample(texture2d<float> relief, float3 q, float3 weights, float lod) {
+    constexpr sampler s(coord::normalized,address::repeat,filter::linear,mip_filter::linear);
+    float4 x = 0, y = 0, z = 0;
+    if (weights.x>.001) x = weights.x*relief.sample(s,q.zy+.175,level(lod));
+    if (weights.y>.001) y = weights.y*relief.sample(s,q.xz,level(lod));
+    if (weights.z>.001) z = weights.z*relief.sample(s,q.xy+.627,level(lod));
+    float4 value = x+y+z;
+    float2 dx = 2.*x.gb-weights.x, dy = 2.*y.gb-weights.y, dz = 2.*z.gb-weights.z;
+    RockSample result;
+    result.height = value.r;
+    result.wear = value.a;
+    result.gradient = float3(dy.x+dz.x,dx.y+dz.y,dy.y+dx.x);
+    return result;
+}
+
+float3 landColor(float3 p, float3 n, float3 dir, float dist, constant Uniforms &u,
+                 float3 horizon, float visibility, texture2d<float> relief) {
+    float3 sun = u.light.xyz;
+    float day = u.light.w, t = u.optics.w;
+    float rain = u.weather.y, overcast = smoothstep(.22,.98,u.weather.x);
+    float warm = (1.-smoothstep(.045,.39,abs(sun.y)))*(1.-overcast);
+    float3 tint = mix(float3(.225,.32,.51),float3(1.),day);
+    float3 solar = mix(float3(1.,.976,.92),float3(1.24,.825,.56),warm);
+    float island = smoothstep(2000.,4800.,p.x)*smoothstep(3000.,7500.,-p.z);
+    if (p.y < .83) {
+        float2 q = turnField(p.xz);
+        float3 swell = reliefNoise(q*float2(.017,.054)+float2(.13,.21)*t);
+        float3 chop = reliefNoise(p.xz*float2(.071,.221)+float2(-.22,.47)*t+swell.x);
+        float fade = 1.-smoothstep(380.,2350.,dist);
+        float2 tilt = float2(.8*swell.y+.6*swell.z,.8*swell.z-.6*swell.y)*.068;
+        tilt += chop.yz*(.015+fade*.094);
+        if (dist < 720.) {
+            float3 ripple = reliefNoise(q*float2(.39,1.14)+float2(.55,.85)*t+chop.x);
+            tilt += .067*ripple.yz*(1.-smoothstep(130.,720.,dist));
+        }
+        float3 wave = normalize(float3(tilt.x,1.,tilt.y));
+        float3 ray = reflect(dir,wave);
+        float reef = noise(p.xz*.00186+.14*swell.x);
+        float3 deep = mix(float3(.018,.153,.223),float3(.03,.327,.399),reef);
+        float3 lagoon = mix(float3(.016,.29,.4),float3(.09,.724,.676),smoothstep(.19,.87,reef));
+        float3 water = mix(deep,lagoon,island)*tint*(1.-.46*overcast);
+        float glancing = pow(1.-saturate(dot(-dir,wave)),4.);
+        float3 reflection = mix(horizon,float3(.07,.31,.52)*tint,saturate(ray.y*1.56)*(1.-overcast));
+        float3 color = mix(water,reflection,.105+.53*glancing);
+        float sunDot = saturate(dot(ray,sun));
+        float spec = .31*pow(sunDot,38.)+1.34*pow(sunDot,615.);
+        color *= 1.-.22*(1.-visibility)*day*(1.-overcast);
+        color += solar*spec*day*(1.-overcast)*visibility;
+        color += (.02+.043*fade)*(swell.x+chop.x-1.)*tint;
+        return color;
+    }
+
+    float north = smoothstep(3000.,7500.,p.z);
+    float desert = smoothstep(2000.,4800.,p.x)*north;
+    float ice = smoothstep(2000.,4800.,-p.x)*north;
+    float2 uv = p.xz+p.y*float2(.37,-.65);
+    float broad = noise(turnField(uv)*.0027);
+    float crag = noise(uv*.013+broad*1.16);
+    float3 weights = n*n;
+    weights *= weights;
+    weights /= max(.001,weights.x+weights.y+weights.z);
+    // Footprint in metres, accounting for FOV, render height and foreshortening.
+    float pixel = (2.*u.optics.y*dist/max(1.,u.weather.w))*rsqrt(max(.07,abs(dot(n,dir))));
+    float lod = log2(max(.00001,pixel)*1024.);
+    float3 warp = float3(broad,crag,broad-crag);
+    RockSample stone = bedrockSample(relief,p/584.+.173*warp,weights,lod-9.19);
+    float close = 1.-smoothstep(1.6,6.2,pixel);
+    float micro = .5, wear = stone.wear;
+    float3 gradient = stone.gradient;
+    if (close>0.) {
+        RockSample grain = bedrockSample(relief,p/69.+.197*warp,weights,lod-6.11);
+        micro += close*(grain.height-.5);
+        wear += .56*close*(grain.wear-.494);
+        gradient += .86*close*grain.gradient;
+    }
+    float chips = stone.height;
+    float v = saturate(.31*broad+.23*crag+.32*chips+.14*micro);
+    float flatness = smoothstep(.575,.954,n.y+.3*(v-.5)+.135*(chips-.54));
+    float crack = saturate((.434-wear)*2.88);
+    float3 rock = mix(float3(.132,.152,.181),float3(.651,.598,.506),smoothstep(.18,.80,v));
+    rock *= (.97+.5*(chips-.5)+.33*(micro-.5))*(1.-.43*crack);
+    float canopy = saturate(.42*crag+.31*broad+.27*chips+.16*(micro-.5));
+    float meadow = smoothstep(.39,.665,canopy);
+    float3 growth = mix(float3(.074,.172,.108),float3(.445,.504,.243),meadow);
+    float3 tropical = mix(float3(.024,.127,.111),float3(.27,.506,.232),meadow);
+    growth = mix(growth,tropical,island);
+    growth *= .9+.43*(chips-.5)+.46*(micro-.5)+.20*wear;
+    float3 base = mix(rock,growth,flatness*(1.-smoothstep(405.,1000.,p.y)));
+    if (desert > 0.) {
+        float beds = p.y*.162+broad*5.+crag*1.45+chips*.79;
+        float stratum = sin(beds)*.08+sin(.38*beds)*.13+.046*sin(2.72*beds)*close;
+        float3 clay = mix(float3(.587,.217,.101),float3(.923,.636,.38),flatness);
+        clay *= (.98+stratum*(1.-.69*flatness)+.52*(v-.5)+.26*(micro-.5))*(1.-.42*crack);
+        base = mix(base,clay,desert);
+    }
+    float snowLine = smoothstep(1035.,1330.,p.y+ice*340.+(v-.5)*506.);
+    float settled = smoothstep(.535,.865,n.y+(crag-.5)*.29+(chips-.5)*.41-.14*crack);
+    float3 snow = mix(float3(.504,.616,.75),float3(.959,.981,1.),settled);
+    snow *= .99+.105*(micro-.5)+.067*(chips-.5);
+    base = mix(base,snow,snowLine*(.07+.93*settled));
+    float beach = 1.-smoothstep(1.4,10.+island*15.,p.y+(v-.5)*9.);
+    float3 sand = mix(float3(.536,.448,.319),float3(.883,.792,.575),smoothstep(1.,5.,p.y));
+    float surf = p.y-1.53-.35*sin(t*1.55+p.z*.15)-.78*(chips-.5)-.61*(micro-.5);
+    float foam = 1.-smoothstep(.07,.67,abs(surf));
+    sand = mix(sand,float3(.88,.935,.905),.88*foam);
+    base = mix(base,sand*(.85+.22*v+.12*(micro-.5)),beach);
+    float reliefScale = mix(.63,.246,flatness)*(1.-.46*settled*snowLine);
+    gradient -= n*dot(gradient,n);
+    n = normalize(n-gradient*reliefScale);
+    float direct = saturate(dot(n,sun))*visibility;
+    float3 bounce = float3(.405,.482,.588)*(.78+.22*saturate(n.y));
+    float3 lit = bounce+solar*direct*.705;
+    lit = mix(lit,float3(.706,.751,.787),overcast*.89);
+    return base*lit*tint*(1.-rain*.136)+float3(.028,.048,.079)*(1.-direct)*day;
+}
