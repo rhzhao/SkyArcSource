@@ -1,3 +1,4 @@
+import {isDeck} from './parkway.js'
 import {F} from './urbanMaterial.js'
 import {dist,offset} from './urbanPlan.js'
 import {steel,metal,ink,stone,wood,pearl,aqua,oxide,sand} from './urbanSkyline.js'
@@ -122,7 +123,7 @@ export function buildRoads(fabric,plan,segments,urban,ground,random,parked){
       if(Math.min(Math.abs(p.nx),Math.abs(p.nz))>.174)stats.slanted++
       bend+=Math.abs(Math.asin(Math.min(1,Math.max(-1,a.nx*p.nz-a.nz*p.nx))))
       const foundation=y-ground(x,z)
-      if(foundation>1.02||bridge){
+      if((foundation>1.02||bridge)&&!isDeck(road,p)){
         const d=bridge?1.02:foundation+2.2
         b(x,y-d*.5-.24,z,width+2*walk-.16,d,l+.41,bridge?steel:stone,0,'box',angle,0,-Math.atan2(p.y-a.y,l))
       }
@@ -154,7 +155,7 @@ export function buildRoads(fabric,plan,segments,urban,ground,random,parked){
       if(i%(rank>0?5:8)===1){
         furnishings(fabric,p,side,road,'lamp');stats.lamps++
       }
-      if(rank&&i%39===9&&!path[i-1].open&&!path[i+1]?.open){
+      if(!isDeck(road,p)&&rank&&i%39===9&&!path[i-1].open&&!path[i+1]?.open){
         furnishings(fabric,p,-side,road,'stop');stats.shelters++
         continue
       }

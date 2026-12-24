@@ -30,7 +30,7 @@ export class AircraftShadow {
   }
 }
 
-// Two static solar maps. Keep their projections tight and independent.
+// Three static solar maps. Keep their projections tight and independent.
 // Only bake a map on the first visit and on changes of sun position.
 class SiteShadow{
   last=-1
@@ -68,10 +68,12 @@ export class CityShadow{
   constructor(scenery,light){
     this.scenery=scenery
     this.urban=new SiteShadow(light,'City',2,new T.Vector3(2530,103,-3000),2410,2560)
+    this.bay=new SiteShadow(light,'Bay',2,new T.Vector3(2470,72,2050),2820,2048)
     this.airport=new SiteShadow(light,'Airport',3,new T.Vector3(1310,45,6140),1360,2048)
   }
   update(renderer,scene){
     if(this.scenery.city.visible)this.urban.bake(renderer,scene,this.depth)
+    if(this.scenery.city.visible)this.bay.bake(renderer,scene,this.depth)
     if(this.scenery.airport.visible)this.airport.bake(renderer,scene,this.depth)
   }
 }

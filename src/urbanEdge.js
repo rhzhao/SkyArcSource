@@ -46,11 +46,11 @@ export function survey(plan,segments,blocks){
     }
   }
   function excludes(x,z,r=4){
-    if(x<580||x>4090||z< -5440||z> -280)return false
+    if(x<580||x>4090||z< -5440||z>6760)return false
     const v=Math.min(7,r)
     return busy({x,z,c:1,s:0,a:v,b:v,dx:v,dz:v})
   }
-  excludes.bounds=[580,-5440,4090,-280]
+  excludes.bounds=[580,-5440,4090,6760]
   return {reserve,busy,excludes}
 }
 

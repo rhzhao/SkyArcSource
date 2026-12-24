@@ -1,3 +1,4 @@
+import {windTexture} from './seaTexture.js'
 import {Mirror,mirrorShader} from './mirror.js'
 import {rockVertex,rock,Alpine} from './alpine.js'
 import {cloudVertex,cloudFrag,extraClouds} from './skyclouds.js'
@@ -105,7 +106,7 @@ export class World{
       p.updateMatrix();p.matrixAutoUpdate=false
       this.patches.push(p);scene.add(p)
     }
-    const sea=this.sea=new T.Mesh(seaGrid(),light.material(oceanVertex,mirrorShader+ocean,this.mirror.uniforms))
+    const sea=this.sea=new T.Mesh(seaGrid(),light.material(oceanVertex,mirrorShader+ocean,{...this.mirror.uniforms,uWindWaves:{value:windTexture()}}))
     sea.frustumCulled=false;sea.renderOrder=2;scene.add(sea)
     const sky=this.sky=new T.Mesh(new T.SphereGeometry(34000,40,28),light.material(pass,skyFrag,{}, {depthWrite:false,side:T.BackSide}))
     sky.renderOrder=3;scene.add(sky)

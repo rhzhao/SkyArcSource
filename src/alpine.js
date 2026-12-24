@@ -77,7 +77,9 @@ void main(){
   float water=waterLevel(xz);
   mask*=smoothstep(7.,36.,h-water);
   vec2 field=abs(xz-vec2(1160.,6200.));
-  bool protectedSite=(field.x<500.&&field.y<2020.)||
+  bool protectedSite=(abs(xz.x-2660.)<300.&&abs(xz.y-3510.)<372.)||
+     (xz.x>2510.&&xz.x<3560.&&xz.y> -514.&&xz.y<109.)||
+     (field.x<500.&&field.y<2020.)||
      length((xz-vec2(2530.,-3000.))/vec2(1600.,2420.))<.94||
      (abs(xz.x+1380.)<522.&&abs(xz.y-3760.)<382.);
   if(protectedSite)mask=0.;

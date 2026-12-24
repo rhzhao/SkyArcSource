@@ -3,7 +3,7 @@ import * as T from 'three'
 // Bake setbacks once into the ground surface. No stack of transparent
 // grass, driveway or plaza decals competing with the terrain's depth.
 export function cityCover(){
-  const width=1024,height=1536,data=new Uint8Array(width*height*2)
+  const width=1024,height=3328,data=new Uint8Array(width*height*2)
   const tex=new T.DataTexture(data,width,height,T.RGFormat)
   tex.generateMipmaps=true;tex.magFilter=T.LinearFilter;tex.minFilter=T.LinearMipmapLinearFilter
   tex.needsUpdate=true
@@ -17,10 +17,10 @@ export function stampCity(light,plan,plots){
   const s=4
   function stamp(x,z,a,b,c,sn,r,tone,ao){
     const size=Math.ceil((Math.hypot(a,b)+r)/s)
-    const u=Math.floor(x/s),v=Math.floor(z/s)+height
+    const u=Math.floor(x/s),v=Math.floor(z/s)+1536
     for(let i=Math.max(0,u-size);i<=Math.min(width-1,u+size);i++)
       for(let j=Math.max(0,v-size);j<=Math.min(height-1,v+size);j++){
-        const dx=s*(i+.5)-x,dz=s*(j+.5-height)-z
+        const dx=s*(i+.5)-x,dz=s*(j+.5-1536)-z
         const dist=Math.hypot(Math.max(Math.abs(c*dx-sn*dz)-a,0),Math.max(Math.abs(sn*dx+c*dz)-b,0))
         if(dist>=r)continue
         const k=(i+j*width)*2
@@ -39,7 +39,7 @@ export function stampCity(light,plan,plots){
 export const urbanGround=`
 uniform sampler2D uCityLand;
 vec3 cityLevel(vec3 base,vec3 p,float noiseA,float noiseB){
-  vec2 uv=p.xz/vec2(4096.,6144.)+vec2(0.,1.);
+  vec2 uv=p.xz/vec2(4096.,13312.)+vec2(0.,6144./13312.);
   vec2 land=texture2D(uCityLand,uv).rg;
   float area=smoothstep(.02,.66,land.r)*smoothstep(3.,15.,p.y);
   vec3 soil=mix(vec3(.293,.357,.202),vec3(.394,.393,.36),smoothstep(.25,.762,land.r));

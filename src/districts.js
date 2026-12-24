@@ -1,3 +1,5 @@
+import {bayPlaces} from './bayPlaces.js'
+import {viaduct} from './parkway.js'
 import {stampCity} from './urbanGround.js'
 import {waterworks} from './waterworks.js'
 import {joineryRange} from './urbanDetail.js'
@@ -135,6 +137,7 @@ export function buildCity(scene,lightSource,_material,blocks,ground,random){
   const surveyor=survey(network,roadSegments,blocks)
   urban.excludesVegetation=surveyor.excludes
   Object.assign(stats,buildRoads(buffers,network,roadSegments,urban,ground,random,parked))
+  const link=viaduct(buffers,network.routes,blocks,ground)
   const parts=layout(buffers,blocks,urban,parked),styleCounts=Array(styles.length).fill(0)
   const {site,close,add:b}=parts
   parts.styleCounts=styleCounts
@@ -170,6 +173,7 @@ export function buildCity(scene,lightSource,_material,blocks,ground,random){
       break
     }
   }
+  const venues=bayPlaces(parts,surveyor,lots,ground,random)
   const paint=[[.71,.274,.138],[.363,.191,.138],[.284,.217,.193],[.139,.258,.262],[.326,.351,.319]]
   let dwellings=0,total=0
   const index=new Map()
@@ -177,7 +181,7 @@ export function buildCity(scene,lightSource,_material,blocks,ground,random){
   const roads=network.routes.slice().sort((a,b)=>b.rank-a.rank)
   for(const road of roads){
     const {path,rank,width}=road
-    if(road.bridge)continue
+    if(road.bridge||road.dedicated)continue
     for(const side of sides){
       const r=random(471759+index.get(road)*6961+side*15821)
       const theme=Math.floor(r()*paint.length)
@@ -243,7 +247,8 @@ export function buildCity(scene,lightSource,_material,blocks,ground,random){
       }
     }
   }
-  for(const {path} of roads)for(let i=1;i<path.length;i++){
+  venues.innerCourts(roads)
+  for(const {path} of roads.filter(r=>!r.dedicated))for(let i=1;i<path.length;i++){
     const p=path[i],zone=zones[district(p.x,p.z)]
     if(zone)zone.metres+=p.d-path[i-1].d
   }
@@ -255,6 +260,8 @@ export function buildCity(scene,lightSource,_material,blocks,ground,random){
   }
   stampCity(lightSource,network,lots)
   const {city,roofTiles}=buffers.finish()
+  Object.defineProperty(roadSegments,'express',{value:network.express})
+  city.userData.link=link;city.userData.venues={places:venues.places,counts:venues.counts}
   city.userData.roadSegments=roadSegments
   city.userData.promenade=promenade
   city.userData.architecture={styles,styleCounts,anchorCounts,landmarks,zones,dwellings,

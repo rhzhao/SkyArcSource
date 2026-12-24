@@ -3,6 +3,7 @@ import {swellGLSL} from './swells.js'
 // Ocean shading is evaluated in world metres. Reuse the terrain, weather,
 // noise and height-field reflection. Low flybys also use the planar mirror.
 export const ocean=bottomGLSL+swellGLSL+`
+uniform sampler2D uWindWaves;
 varying vec3 vP;
 
 void main(){
@@ -29,6 +30,23 @@ void main(){
   vec3 chop=texture2D(uNoise,waveUV+gust.gr*.054).rgb-vec3(.57,.41,.5);
   vec2 bending=texture2D(uNoise,mat2(.0018,.00076,-.00094,.0014)*s+vec2(-.002,.0006)*t).rg-vec2(.57,.41);
 
+  // World-anchored wave packets of different sizes travel at different
+  // phase speeds. Explicit gradients preserve the long crest direction
+  // under a grazing camera and integrate smaller capillaries into roughness.
+  vec2 shear=17.*gust.gr+5.*bending+vec2(1.1,-2.7)*chop.g;
+  vec2 shelf=s+shear;
+  mat2 crossSea=mat2(.851,-.526,.526,.851);
+  vec4 mid=textureGrad(uWindWaves,(shelf-vec2(4.11,.17)*t)/184.,dx/184.,dy/184.)-.5;
+  vec4 fineWave=textureGrad(uWindWaves,(crossSea*(s+.24*shear)-vec2(2.06,-.42)*t)/39.,
+                           crossSea*dx/39.,crossSea*dy/39.)-.5;
+  vec4 micro=vec4(0.);
+  if(uLow<.5&&footprint<1.6){
+    vec2 tilt=s+vec2(.092,-.068)*mid.a+.63*bending;
+    micro=textureGrad(uWindWaves,(tilt-vec2(.95,.12)*t)/7.34,dx/7.34,dy/7.34)-.5;
+    micro*=1.-smoothstep(.35,1.6,footprint);
+  }
+  float residual=.82*mid.a+.51*fineWave.a+.24*micro.a;
+  float breaking=.61*mid.b+.38*fineWave.b+.22*micro.b;
   // Shorter intersecting wave trains split the tops of the longer swells.
   // Distort the phase slowly in world space to avoid rigid parallel bands.
   vec3 kx=vec3(.318,.471,.824),kz=vec3(.073,-.166,.371);
@@ -42,13 +60,15 @@ void main(){
   float gustPower=clamp(1.+1.26*gust.r+.81*bending.y,.48,1.56);
   vec2 largeSlope=facets*gustPower+.054*gust.rg+.045*bending;
   vec2 ripple=vec2(.226,.142)*chop.rg;
-  float grain=chop.b;
+  vec2 flutter=(.188*mid.rg+.168*(fineWave.rg*crossSea)+.112*micro.rg);
+  ripple=.49*ripple+flutter*(.64+.42*gustPower);
+  float grain=chop.b+residual*.76+breaking*.42;
   if(uLow<.5 && footprint<2.5){
     mat2 scale=mat2(.034,-.019,.008,.016);
     vec2 uv=scale*(s-vec2(.97,-.17)*t)+chop.gr*.035;
     vec3 cap=textureGrad(uNoise,uv,scale*dx,scale*dy).rgb-vec3(.57,.41,.5);
     float fine=1.-smoothstep(.35,2.5,footprint);
-    ripple+=fine*vec2(.203,.122)*cap.rg;
+    ripple+=fine*vec2(.078,.058)*cap.rg;
     grain+=fine*(cap.b+.41*cap.r);
   }
   // Use the actual depth contour for refraction on the shelf. A single
@@ -73,7 +93,8 @@ void main(){
   // normal again would require undefined second derivatives on WebGL.
   vec2 sigma=fwidth(chop.rg)*vec2(.226,.142);
   vec3 waveWidth=min(vec3(1.),fwidth(phase))*vec3(.049,.042,.031)*resolved;
-  float variance=dot(sigma,sigma)+dot(waveWidth,waveWidth);
+  float variance=dot(sigma,sigma)+dot(waveWidth,waveWidth)
+      +.0046*smoothstep(.1,2.9,footprint)+.004*smoothstep(1.7,13.,footprint);
   float cutOff=1.-smoothstep(1.3,9.,footprint);
   float shoreWidth=min(2.4,fwidth(depth)*.55);
   // Keep derivatives above the dry-pixel test. A fixed ownership rule on
@@ -86,13 +107,15 @@ void main(){
 
   // Depth-dependent blue/green attenuation and patches of cloud shadow.
   float sand=exp(-depth*.032);
-  vec3 water=mix(vec3(.021,.195,.285),vec3(.05,.545,.526),sand);
+  vec3 water=mix(vec3(.014,.132,.207),vec3(.036,.478,.493),sand);
   water+=vec3(.019,.081,.093)*(gust.r+.54*chop.g);
   water*=.58+.44*uWarm.b;
+  float plume=smoothstep(-.23,.24,gust.r+.45*bending.y-.24*gust.g);
+  water+=vec3(.012,.061,.047)*plume+vec3(.023,.086,.074)*residual;
   float cloud=1.-.19*uClouds*smoothstep(.54,.79,noise(q*.000115+uTime*.00049));
   // A wind-facing facet catches more light, while the trough is shaded
   // by the neighbouring crest. This remains visible away from the sun path.
-  float relief=swell.x+amp*gustPower*dot(windSea,vec3(.128,.071,.026))+.213*lipHeight;
+  float relief=.81*swell.x+.56*residual+amp*gustPower*dot(windSea,vec3(.128,.071,.026))+.213*lipHeight;
   float windLight=dot(-bodySlope-detail*wind*largeSlope,uSun.xz);
   water*=cloud*clamp(1.+.254*relief+1.39*windLight,.62,1.5);
   float transmitted=smoothstep(.035,.74,relief+.34*windLight);
@@ -103,7 +126,7 @@ void main(){
 
   // Filter the reflected horizon more strongly than the small bright
   // glints, so distant coastlines don't shimmer on individual ripples.
-  vec2 slopeR=bodySlope+detail*wind*(largeSlope*.79+ripple*.19);
+  vec2 slopeR=bodySlope+detail*wind*(largeSlope*.74+ripple*.47);
   vec3 ray=reflect(-eye,normalize(vec3(-slopeR.x,1.,-slopeR.y)));
   float skyAngle=max(.0,ray.y);
   vec3 reflection=mix(horizon(ray),uDeep,1.-exp(-skyAngle*4.8));
@@ -115,7 +138,7 @@ void main(){
   }
   // Project the mirror onto the mean sea plane, not a second distorted
   // plane. Let the slope, not a discontinuous height test, move its image.
-  reflection=reflectScene(vec3(q.x,0.,q.y),slope,reflection);
+  reflection=reflectScene(vec3(q.x,0.,q.y),slopeR,reflection);
   reflection=mix(reflection,horizon(ray)*.81,grazing*(.39+.52*sat(footprint*.046)));
   vec3 col=mix(water,reflection,.107+.73*fresnel+.069*(1.-sand));
   // A broader, lower sun lobe represents unresolved waves in distant water.
@@ -140,20 +163,25 @@ void main(){
 
   // The forward shoulder of a high wave sheds spray in a narrow band.
   // Two back-traces advect the residue more slowly than the crests.
-  float peak=relief+.32*gust.r+.18*chop.g;
+  float peak=.64*relief+.34*gust.r+.26*chop.g+.47*residual+.36*breaking;
+  // Break a crest into individual streaks rather than painting the
+  // whole sinusoidal wave white whenever its height exceeds a threshold.
+  float islands=smoothstep(-.15,.26,.71*mid.a+.68*chop.g+.76*gust.r+.36*breaking);
   float face=dot(slope,wind[0]);
-  float plumes=smoothstep(.272,.618,peak)*smoothstep(-.082,.066,-face);
+  float plumes=smoothstep(.196,.568,peak)*(.18+.82*islands)*smoothstep(-.082,.066,-face);
   float aerated=plumes*(.25+.71*grainMask)*smoothstep(1.45,7.,depth);
   if(uLow<.5&&footprint<6.&&depth>1.45){
     vec2 drift=wind*(vec2(.83,.035)+.75*gust.rg);
     float crest1=seaHeight(q-.46*drift,t-.46)*amp;
     float crest2=seaHeight(q-1.16*drift,t-1.16)*amp;
     float thread=smoothstep(.17,.54,grain+.25+.26*chop.g);
-    float lace=thread*(.37*smoothstep(.41,.72,crest1)+.19*smoothstep(.39,.70,crest2));
+    float lace=thread*islands*.65*(.37*smoothstep(.41,.72,crest1)+.19*smoothstep(.39,.70,crest2));
     aerated+=lace*(1.-smoothstep(1.4,6.,footprint))*(1.-plumes);
   }
+  float sunlight=1.-.38*cityShade(vec3(q.x,0.,q.y));
+  col*=sunlight;
   vec3 froth=vec3(.853,.949,.974)*(.48+.5*uWarm)*cloud;
-  col=mix(col,froth,sat(wash+aerated*cutOff));
+  col=mix(col,froth,sat(wash*(.7+.43*grainMask)+aerated*cutOff));
   col*=1.-planeShadow(p);
   gl_FragColor=vec4(air(col,p),1.);
 }

@@ -36,7 +36,15 @@ export const lookouts=[
   {name:'入海船闸',route:13,eye:[977,146,-2383],target:[1440,10,-2510],light:1},
   {name:'沿岸小镇',route:1,eye:[1713,330,-141],target:[2130,31,-763],light:1},
   {name:'滨河夜路',route:1,eye:[2298,53,-2401],target:[2600,23,-2380],light:2},
-  {name:'河湾都会',route:1,eye:[1525,516,-2000],target:[2400,22,-2930],light:1}
+  {name:'河湾都会',route:1,eye:[1525,516,-2000],target:[2400,22,-2930],light:1},
+  {name:'航站迎宾道',route:14,eye:[1524,101,6546],target:[1428,34,6285],light:1},
+  {name:'棕榈度假岛',route:14,eye:[2040,339,3970],target:[2680,19,3480],light:1},
+  {name:'海湾斜拉桥',route:14,eye:[1980,146,1240],target:[2350,86,780],light:0},
+  {name:'白帆港',route:14,eye:[3285,232,544],target:[3010,23,-45],light:1},
+  {name:'大学花园',route:1,eye:[2679,114,-1704],target:[2610,38,-1830],light:1},
+  {name:'长涌浪',route:8,eye:[-202,21,8533],target:[-77,5,8409],light:1},
+  {name:'彩釉商街',route:14,eye:[2812,27,39],target:[2855,22,-19],light:1},
+  {name:'暮色码头',route:14,eye:[3096,48,292],target:[3082,19,-55],light:2}
 ]
 const ferry={}
 export function compose(camera,orbit,floor,spot,time=0){

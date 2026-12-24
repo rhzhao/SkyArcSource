@@ -1,3 +1,4 @@
+import {bayRoutes,fairGrade} from './bayRoad.js'
 import {CatmullRomCurve3,Vector3} from 'three'
 
 // The three ends of the existing sea crossing, surveyed in world metres.
@@ -12,9 +13,9 @@ export function closest(path,x,z){
   }
   return p
 }
-export function curve(controls,spacing=7){
+export function curve(controls,spacing=7,divisions=40){
   const spline=new CatmullRomCurve3(controls.map(p=>new Vector3(p.x??p[0],0,p.z??p[1])))
-  spline.arcLengthDivisions=controls.length*40
+  spline.arcLengthDivisions=controls.length*divisions
   return spline.getSpacedPoints(Math.ceil(spline.getLength()/spacing)).map(p=>({x:p.x,z:p.z}))
 }
 function station(path){
@@ -80,7 +81,9 @@ const widths=[8.8,13,19.6]
 export function plan(ground,random){
   const routes=[],r=random(30871)
   function add(name,rank,controls,options={}){
-    const path=station(options.samples||curve(controls))
+    // Long unequal control spans need a finer arc-length lookup so the
+    // traffic tick advances by nearly equal metres through a tight bend.
+    const path=station(options.samples||curve(controls,7,options.dedicated?224:40))
     const width=options.width??widths[rank]
     grade(path,ground,width*.5+3.3)
     const road={name,rank,width,path,length:path.at(-1).d,junctions:[],...options}
@@ -272,5 +275,7 @@ export function plan(ground,random){
     p.half=12+(river.at(-1).half-12)*(1-(i+1)/spring.length);p.y=22.31
   }
   for(const p of pass)p.y=Math.max(p.y,29-Math.max(0,Math.abs(p.z+2786)-30)*.095)
-  return {routes,river:station([...inlet,...river,...spring])}
+  const express=bayRoutes(add,at,wharf,inland,ground)
+  for(const r of routes)if(r.dedicated)fairGrade(r.path,r.express?.059:.09)
+  return {routes,express,river:station([...inlet,...river,...spring])}
 }

@@ -6,7 +6,7 @@ import {openBrowser} from './chrome.mjs'
 // node tests/shoreline.mjs [path/to/0.4]
 // The 384 x 256 m windows are inside separate terrain patches. Pixel
 // centres sample the same world points on both sides of every LOD switch.
-const beaches=[['east',3682,1321],['south',212,11704],['inlet',1100,-2464]]
+const beaches=[['east',3682,1321],['south',212,11704],['inlet',1100,-2464],['island',2380,3500],['quay',3020,158]]
 const cases=process.argv[2]?[['baseline',resolve(process.argv[2])]]:[]
 cases.push(['current',process.cwd()])
 const probe=String.raw`

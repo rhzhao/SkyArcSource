@@ -19,6 +19,7 @@ export class Lighting{
   constructor(){
     this.u={uLow:{value:0},uFlow:{value:new T.Vector4()},uMist:{value:0},uTrace:{value:0},uTerrain:{value:null},uAirportDepth:{value:null},uAirportMatrix:{value:new T.Matrix4()},uCityDepth:{value:null},uCityMatrix:{value:new T.Matrix4()},uShadowOn:{value:0},uLightMatrix:{value:new T.Matrix4()},uOcclusion:{value:null},uTime:{value:0},uNoise:{value:tex(tile,512,T.RGBAFormat,true)},uShade:{value:tex(mask,1024,T.RedFormat)},
       uPlane:{value:new T.Vector3()},uClouds:{value:1}}
+    this.u.uBayDepth={value:null};this.u.uBayMatrix={value:new T.Matrix4()}
     this.u.uCityLand={value:cityCover()}
     this.u.uForestCover={value:forestCover()}
     this.set(0)
@@ -115,8 +116,8 @@ vec3 bounce(vec3 start,vec3 ray,vec3 sky){
   if(p.y<0.)ground=vec3(.044,.215,.279);
   return mix(ground,sky,.085+.915*smoothstep(550.,12300.,t));
 }
-uniform sampler2D uCityDepth,uAirportDepth;
-uniform mat4 uCityMatrix,uAirportMatrix;
+uniform sampler2D uCityDepth,uAirportDepth,uBayDepth;
+uniform mat4 uCityMatrix,uAirportMatrix,uBayMatrix;
 // Bias the lookup according to receiver slope, with sub-texel interpolation
 // between neighbouring depth comparisons for stable shadows in motion.
 float sunShadow(sampler2D atlas,vec3 l,float size,float bias){
@@ -133,6 +134,10 @@ float sunShadow(sampler2D atlas,vec3 l,float size,float bias){
   return sum/9.;
 }
 float cityShade(vec3 p){
+  if(p.z> -530.){
+    if(p.z>4660.||abs(p.x-2490.)>2000.)return 0.;
+    return sunShadow(uBayDepth,(uBayMatrix*vec4(p,1.)).xyz,2048.,.000244);
+  }
   if(any(greaterThan(abs(p.xz-vec2(2530.,-3000.)),vec2(1960.,2860.))))return 0.;
   return sunShadow(uCityDepth,(uCityMatrix*vec4(p,1.)).xyz,2560.,.000208);
 }

@@ -73,11 +73,14 @@ export class Scenery{
     for(const mesh of this.ramp)mesh.visible=Math.hypot(x-1320,y-42,z-6140)<(low?2100:4650)
     for(const tile of this.roofTiles){
       const bounds=tile.boundingSphere
-      tile.visible=dist<4700&&bounds.center.distanceToSquared(f.p)<(bounds.radius+(low?(tile.userData.lowRange??510):(tile.userData.range??1790)))**2
+      tile.visible=bounds.center.distanceToSquared(f.p)<(bounds.radius+(low?(tile.userData.lowRange??510):(tile.userData.range??1790)))**2
     }
     const nearAirport=Math.abs(x-1300)<570&&Math.abs(z-6200)<1950&&y<220
-    if(!f.ended&&(nearAirport||dist<3600&&y<780)){
-      const footprints=nearAirport?this.airportBlocks:this.blocks
+    if(!f.ended&&nearAirport){
+      for(const [bx,bz,w,d,h] of this.airportBlocks)if(y<h+3&&Math.abs(x-bx)<w+4&&Math.abs(z-bz)<d+4){f.ended='触及建筑';break}
+    }
+    if(!f.ended&&y<780&&(dist<3600||z>=-660&&z<6750&&x>1300&&x<3750&&y<270)){
+      const footprints=this.blocks
       for(const [bx,bz,w,d,h,bottom=-Infinity,c=1,s=0] of footprints){
         const dx=x-bx,dz=z-bz
         if(y>bottom-3&&y<h+3&&Math.abs(c*dx-s*dz)<w+4&&Math.abs(s*dx+c*dz)<d+4){f.ended='触及建筑';break}

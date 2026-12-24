@@ -1,3 +1,4 @@
+import {frond} from './bayFrond.js'
 import {frontage} from './frontage.js'
 import * as T from 'three'
 import {pavement,pavingVertex} from './urbanPaving.js'
@@ -95,7 +96,7 @@ void main(){
   float dist=length(P-cameraPosition);
   float detail=1.-smoothstep(440.,1800.,dist);
   float sun=max(0.,dot(n,uSun));
-  float occl=cityShade(P+n*1.48);
+  float occl=P.z>4660.?airportShade(P+n*1.48):cityShade(P+n*1.48);
   float sky=.79+.21*smoothstep(22.,72.,P.y);
   vec3 illum=(vec3(.487,.548,.632)+.186*n.y)*(.74+.26*uWarm.b);
   illum+=uWarm*(sun*.77)*(1.-occl*.86);
@@ -324,7 +325,7 @@ gable.setAttribute('position',new T.Float32BufferAttribute([
 gable.setAttribute('uv',new T.Float32BufferAttribute([0,0,1,0,.5,1,0,0,1,0,.5,1],2))
 gable.setIndex([0,1,2,3,4,5]);gable.computeVertexNormals()
 const shapes={
-  box,gable,...fittings,...frontage,...joinery,
+  box,gable,frond:frond(),...fittings,...frontage,...joinery,
   octagon:new T.CylinderGeometry(.5,.5,1,8),
   vault:new T.CylinderGeometry(.5,.5,1,18,1,false,Math.PI/2,Math.PI).rotateX(Math.PI/2),
   drum:new T.CylinderGeometry(.5,.5,1,20),
@@ -392,7 +393,7 @@ export function fabric(scene,light){
         }
         roofTiles.push(mesh);scene.add(mesh)
       }else{
-        mesh.layers.enable(2);city.add(mesh)
+        mesh.layers.enable(2);mesh.layers.enable(3);city.add(mesh)
       }
       parts.length=0
     }

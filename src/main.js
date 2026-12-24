@@ -156,6 +156,7 @@ function state(hangar){
     }
     else if(route===2)toast(isAgy()?(touchUI()?'油门推至顶部 · '+(prefs.reverse?'上推抬头':'下拉抬头'):'按住 Shift 加油 · Z 加力 · S 抬头'):'保持油门 · 下方向键抬头')
     else if(route===3)toast('依次飞过 8 个光环')
+    else if(route===14)toast('机场海湾线 · 棕榈岛、斜拉桥与白帆港')
     else if(route===13)toast('海湾大桥 · 飞越双塔和山腰街区')
     else if(route===1)toast('港湾新城 · 沿河弯道和环城公路')
     else if(route===11)toast('镜湾风场 · 沿风机间的开阔水道巡航')
@@ -228,7 +229,7 @@ function openDialog(type){
       (isAgy()?row('低头 / 抬头','W ↑','S ↓')+row('左倾 / 右倾','A ←','D →')+row('增加 / 减少油门','Shift 或 =','Ctrl 或 −')+
       row('减速板 / 轮刹','X','B 或空格')+row('起落架 / 增稳 / 力向量','G','F','V')+row('装油 / 收轮 / 放轮','U','K','J')+row('视角 / 地图 / 暂停','C','Tab','Esc')+row('跑道 / 巡航 / 低空','1','2','3'):
       row('俯仰 / 滚转','↑ ↓','← →')+row('增加 / 减少油门','W','S')+row('满推 / 怠速 / 制动','=','−','B')+row('收轮 / 放轮 / 自动','U','J','A')+row('视角 / 地图 / 暂停','C','G','Esc'))+
-      row('飞行数据 / 自动油门','I','T')+row('飞行时段 / 云量','N','Y')+'<p>点左上角燃油查看实时数据和装油预设。自动油门保持当前校准空速或马赫数，手动调油即接管。重试采用选中的装油量。</p>'+row('海湾大桥 / 滨海航线','4')+row('掠海凝结 / 高空破音','5','6')+row('加力 120% / 常规 100%','Z')+'<p>按住加油键越过 100% 卡点，或把触屏油门推入橙色区。松开保持当前档位。手柄可按下左摇杆切换。</p>'+row('翡翠群岛 / 冰川蓝湖','0','L')+row('镜湾风场 / 选景页巡览','O','P')+row('左舵 / 右舵','Q','E')+row('破音 / 穿云 / 进近 / 掠海','6','7','8','9')+
+      row('选景页 · 海湾巡览','B')+row('飞行数据 / 自动油门','I','T')+row('飞行时段 / 云量','N','Y')+'<p>点左上角燃油查看实时数据和装油预设。自动油门保持当前校准空速或马赫数，手动调油即接管。重试采用选中的装油量。</p>'+row('海湾大桥 / 滨海航线','4')+row('掠海凝结 / 高空破音','5','6')+row('加力 120% / 常规 100%','Z')+'<p>按住加油键越过 100% 卡点，或把触屏油门推入橙色区。松开保持当前档位。手柄可按下左摇杆切换。</p>'+row('翡翠群岛 / 冰川蓝湖','0','L')+row('镜湾风场 / 选景页巡览','O','P')+row('左舵 / 右舵','Q','E')+row('破音 / 穿云 / 进近 / 掠海','6','7','8','9')+
       '<p>默认支持三轴连续 360°。轻推微调，深拉或深推可加快俯仰。持续满舵可转满一圈。可在高空用环绕视角观察，注意预留高度。</p>'+btn('ok','知道了',true)
     el('ok').onclick=close
   }else if(type==='settings'){
@@ -348,6 +349,7 @@ window.addEventListener('keydown',e=>{
   if(k==='KeyT'&&menu||k==='KeyN'&&!menu)el('sun').click()
   if(k==='KeyY')el('sky').click()
   if(menu){
+    if(k==='KeyB'){if(sight<0){origin=route;oldSky=light.index}lookout(35)}
     if(k==='ArrowLeft'||k==='ArrowRight')choose(k==='ArrowLeft'?-1:1)
     if(k==='KeyP'||k==='Escape'&&sight>=0)toggleSights()
     if(k==='Space'||k==='Enter'&&document.activeElement===document.body)state(false)
@@ -559,6 +561,12 @@ function render(now){
     }
   }
 }
-resize();select(0);render(performance.now())
+resize();select(0)
+const entry=new URLSearchParams(location.search).get('bay')
+if(entry==='fly')select(14)
+else if(entry&&Number.isInteger(+entry)&&+entry>=36&&+entry<=43){
+  origin=route;oldSky=light.index;lookout(+entry-1)
+}
+render(performance.now())
 el('loading').remove()
 document.body.dataset.ready='1'

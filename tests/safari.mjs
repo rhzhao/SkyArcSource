@@ -12,8 +12,13 @@ const script=`<script>
  const view=code=>{
    for(const event of ['keydown','keyup'])window.dispatchEvent(new KeyboardEvent(event,{code}))
  }
- el('sights').click()
- for(const [turns,id] of [[1,'bank'],[2,'town'],[3,'waves'],[1,'ridge']]){
+ view('KeyB')
+ for(const [steps,id] of [[0,'terminal'],[1,'island'],[1,'cables'],[1,'quay'],[2,'ocean'],[2,'boats']]){
+   for(let i=0;i<steps;i++)view('ArrowRight')
+   await wait(1750)
+   await fetch('/'+id+'?d='+encodeURIComponent([el('title').textContent,el('scene').getContext('webgl2').getError()].join(' / ')))
+ }
+ for(const [turns,id] of [[8,'bank'],[2,'town'],[3,'waves'],[1,'ridge']]){
    for(let i=0;i<turns;i++)view('ArrowLeft')
    await wait(1900)
    await fetch('/'+id+'?d='+encodeURIComponent([el('title').textContent,el('scene').getContext('webgl2').getError()].join(' / ')))
@@ -98,10 +103,16 @@ const script=`<script>
 })()
 </script>`
 const page=readFileSync('dist/index.html','utf8').replace('</body>',()=>script+'</body>')
-const timeout=setTimeout(()=>{console.log('Timed out');process.exit(1)},195000)
-const names={systems:'190-safari-systems',bank:'182-safari-river',town:'183-safari-town',waves:'184-safari-waves',ridge:'185-safari-hills',bay:'144-safari-city',mist:'145-safari-mist',boost:'106-safari-afterburn',offshore:'107-safari-wind',flight:'13-safari-flight',instruments:'14-safari-cockpit',transonic:'35-safari-transonic',cloud:'36-safari-cloud',yaw:'42-safari-yaw',pitch:'49-safari-pitch',ground:'50-safari-ground',emerald:'73-safari-emerald',glacier:'74-safari-glacier'}
+const timeout=setTimeout(()=>{console.log('Timed out');process.exit(1)},275000)
+const names={terminal:'199-safari-arrival',island:'200-safari-palm',cables:'201-safari-bridge',quay:'202-safari-marina',ocean:'203-safari-swells',boats:'204-safari-boats',systems:'190-safari-systems',bank:'182-safari-river',town:'183-safari-town',waves:'184-safari-waves',ridge:'185-safari-hills',bay:'144-safari-city',mist:'145-safari-mist',boost:'106-safari-afterburn',offshore:'107-safari-wind',flight:'13-safari-flight',instruments:'14-safari-cockpit',transonic:'35-safari-transonic',cloud:'36-safari-cloud',yaw:'42-safari-yaw',pitch:'49-safari-pitch',ground:'50-safari-ground',emerald:'73-safari-emerald',glacier:'74-safari-glacier'}
 const expected={flight:/flight.*已放下/,instruments:/cockpit.* \/ 0 \/ [01]/,transonic:/凝结云.* \/ 0$/,cloud:/穿云.* \/ 0$/,yaw:/偏航 (?:3[6-9][0-9]|[4-9][0-9][0-9])° \/ 0$/}
 expected.systems=/100% . 8[.]00 G . [0-9]+ KT . 0$/
+expected.terminal=/航站迎宾道 . 0$/
+expected.island=/棕榈度假岛 . 0$/
+expected.cables=/海湾斜拉桥 . 0$/
+expected.quay=/白帆港 . 0$/
+expected.ocean=/长涌浪 . 0$/
+expected.boats=/暮色码头 . 0$/
 expected.bank=/河湾都会 . 0$/
 expected.town=/沿岸小镇 . 0$/
 expected.waves=/浪尖浮标 . 0$/

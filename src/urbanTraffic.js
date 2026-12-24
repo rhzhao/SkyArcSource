@@ -207,7 +207,7 @@ export function traffic(city,light,routes,parked,random){
   city.userData.traffic={loops:lines.length+(coast?1:0),coast,moving,parked:parked.length,types:fleet.map(f=>f.length),models:vehicleModels}
   function updateCity(eye,low){
     const t=(light.u?.uTime?.value??0),radius=low?565:1290
-    const near=!eye||Math.hypot(eye.x-2500,eye.z+3000)<3310+radius&&eye.y<radius+64
+    const near=!eye||(Math.hypot(eye.x-2500,eye.z+3000)<3310+radius||eye.z> -600&&eye.z<6700+radius&&Math.abs(eye.x-2310)<1260+radius)&&eye.y<radius+64
     for(let k=0;k<fleet.length;k++){
       const mesh=meshes[k];mesh.visible=near
       if(!near)continue

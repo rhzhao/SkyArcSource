@@ -27,6 +27,12 @@ function drawStreets(c){
     c.lineWidth=[.6,.94,1.24][rank]
     c.stroke()
   }
+  if(roads.express){
+    c.beginPath()
+    for(const p of roads.express)c.lineTo(256+p.x/64,256+p.z/64)
+    c.lineWidth=2.6;c.strokeStyle='#3f4741';c.stroke()
+    c.lineWidth=1.54;c.strokeStyle='#ffbb52';c.stroke()
+  }
   c.restore()
 }
 export function compassMap(){
@@ -77,6 +83,8 @@ export function mapView(canvas,flight,history){
   ctx.font='600 23px system-ui'
   ctx.fillStyle='#ade8e2';ctx.fillText('镜湾风场',346,787)
   ctx.fillText('海湾大桥',418,452)
+  ctx.fillStyle='#ffce85';ctx.font='600 19px system-ui'
+  ctx.fillText('机场海湾线',612,591);ctx.fillText('棕榈岛',616,629);ctx.fillText('白帆港',626,519)
   for(const [x,z] of [[-1257,7699],[2272,9734],[-2430,5721]]){
     ctx.save();ctx.translate(512+x/32,512+z/32)
     ctx.strokeStyle='#ade8e2';ctx.lineWidth=4;ctx.lineCap='round'
