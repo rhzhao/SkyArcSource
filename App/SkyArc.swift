@@ -108,7 +108,7 @@ struct FlightDeck: View {
                 ForEach(0..<3,id:\.self) { _ in
                     Rectangle().frame(width:5,height:14).rotationEffect(.degrees(25))
                 }
-                Text("BAY FIELD   /   05").tracking(2).padding(.leading,5)
+                Text("BAY FIELD   /   06").tracking(2).padding(.leading,5)
             }.font(.system(size:11,weight:.bold,design:.monospaced)).foregroundStyle(lime)
             Text(ready ? "SKYARC" : end ? result : "已暂停")
                 .font(.system(size:small ? 39 : 65,weight:.black,design:.rounded)).italic()

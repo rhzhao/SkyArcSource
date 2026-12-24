@@ -209,12 +209,6 @@ final class Session: ObservableObject {
     }
 }
 
-private struct Uniforms {
-    var eye, right, up, forward: V4
-    var position, wing, roof, nose: V4
-    var gate, optics, light, weather: V4
-}
-
 private func axes(_ heading: Float, _ pitch: Float, _ bank: Float) -> (V4,V4,V4) {
     let x = V3(cos(heading),0,-sin(heading))
     let z = V3(sin(heading)*cos(pitch),sin(pitch),cos(heading)*cos(pitch))
@@ -225,40 +219,29 @@ private func axes(_ heading: Float, _ pitch: Float, _ bank: Float) -> (V4,V4,V4)
 final class Renderer: NSObject, MTKViewDelegate {
     private let pipeline: MTLRenderPipelineState
     private let depth: MTLDepthStencilState
-    private let sunPipeline: MTLRenderPipelineState
-    private let shadow: MTLTexture
-    private let queue: MTLCommandQueue
+    let lighting: Lighting
+    let targets: SceneTargets
+    let queue: MTLCommandQueue
     private let terrain: Terrain
     private let aircraft, ring, wheels, airport: Mesh
     private let game: Session
 
-    init(device: MTLDevice, game: Session) throws {
+    init(device: MTLDevice, game: Session, shaderURL: URL? = nil, profile: RenderProfile? = nil) throws {
         self.game = game
-        guard let url = Bundle.main.url(forResource:"Scene",withExtension:"msl"),
+        guard let url = shaderURL ?? Bundle.main.url(forResource:"Scene",withExtension:"msl"),
               let queue = device.makeCommandQueue() else { throw CocoaError(.fileReadUnknown) }
         self.queue = queue
         let library = try device.makeLibrary(source:String(contentsOf:url, encoding:.utf8),options:nil)
+        let quality = profile ?? RenderProfile(device,economy:ProcessInfo.processInfo.arguments.contains("--economy"))
+        targets = SceneTargets(device,quality)
+        lighting = try Lighting(device,library:library,queue:queue,profile:quality)
         let desc = MTLRenderPipelineDescriptor()
+        desc.rasterSampleCount = quality.samples
         desc.vertexFunction = library.makeFunction(name:"scene")
         desc.fragmentFunction = library.makeFunction(name:"paint")
         desc.colorAttachments[0].pixelFormat = .bgra8Unorm
         desc.depthAttachmentPixelFormat = .depth32Float
         pipeline = try device.makeRenderPipelineState(descriptor:desc)
-        let sunPass = MTLRenderPipelineDescriptor()
-        sunPass.vertexFunction = library.makeFunction(name:"silhouette")
-        sunPass.depthAttachmentPixelFormat = .depth16Unorm
-        sunPipeline = try device.makeRenderPipelineState(descriptor:sunPass)
-        #if os(iOS)
-        let resolution = 512
-        #else
-        let resolution = 1024
-        #endif
-        let target = MTLTextureDescriptor.texture2DDescriptor(pixelFormat:.depth16Unorm,
-            width:resolution,height:resolution,mipmapped:false)
-        target.usage = [.renderTarget,.shaderRead]
-        target.storageMode = .private
-        guard let map = device.makeTexture(descriptor:target) else { throw CocoaError(.featureUnsupported) }
-        shadow = map
         let test = MTLDepthStencilDescriptor()
         test.depthCompareFunction = .greaterEqual
         test.isDepthWriteEnabled = true
@@ -271,45 +254,73 @@ final class Renderer: NSObject, MTKViewDelegate {
         super.init()
     }
 
-    // A tight directional depth map provides self-shadow and a projected
-    // silhouette on the airfield. No world-sized texture or CPU readback.
-    private func cast(_ u:inout Uniforms, buffer:MTLCommandBuffer) {
-        let pass = MTLRenderPassDescriptor()
-        pass.depthAttachment.texture = shadow
-        pass.depthAttachment.clearDepth = 0
-        pass.depthAttachment.loadAction = .clear
-        pass.depthAttachment.storeAction = .store
-        guard let encoder = buffer.makeRenderCommandEncoder(descriptor:pass) else { return }
-        encoder.setRenderPipelineState(sunPipeline)
-        encoder.setDepthStencilState(depth)
-        func project(_ mesh:Mesh,_ mode:Float) {
-            u.optics.z = mode
+    private func mesh(_ encoder:MTLRenderCommandEncoder, _ mesh:Mesh, _ mode:Float,
+                      _ u:inout Uniforms, fragment:Bool = false) {
+        u.optics.z = mode
+        encoder.setVertexBytes(&u,length:MemoryLayout<Uniforms>.stride,index:1)
+        if fragment { encoder.setFragmentBytes(&u,length:MemoryLayout<Uniforms>.stride,index:1) }
+        encoder.setVertexBuffer(mesh.vertices,offset:0,index:0)
+        encoder.drawIndexedPrimitives(type:.triangle,indexCount:mesh.count,indexType:mesh.indexType,
+                                      indexBuffer:mesh.indices,indexBufferOffset:0)
+    }
+
+    private func bindGeometry(_ encoder:MTLRenderCommandEncoder) {
+        encoder.setVertexBuffer(terrain.heights,offset:0,index:2)
+        var placeholder = V4.zero
+        encoder.setVertexBytes(&placeholder,length:16,index:3)
+        encoder.setVertexBuffer(aircraft.vertices,offset:0,index:0)
+    }
+
+    private func shadows(_ buffer:MTLCommandBuffer, _ camera:TerrainCamera, _ u:inout Uniforms) -> Bool {
+        let near = SunRegion(eye:u.eye,sun:u.light,radius:1088,size:lighting.close.width)
+        let far = SunRegion(eye:u.eye,sun:u.light,radius:8400,size:lighting.distant.width)
+        u.closeSun = near.projection
+        u.distantSun = far.projection
+        guard let local = lighting.beginShadow(buffer,map:lighting.local,depth:depth) else { return false }
+        mesh(local,aircraft,3,&u)
+        if u.gate.x>0.01 { mesh(local,wheels,5,&u) }
+        local.endEncoding()
+        func landscape(_ region:SunRegion,_ map:MTLTexture,_ layer:Float) -> Bool {
+            guard let encoder = lighting.beginShadow(buffer,map:map,depth:depth) else { return false }
+            u.graphics.x = layer
+            bindGeometry(encoder)
+            if region.intersects(V3(0,40,-1200),V3(325,46,1160)) { mesh(encoder,airport,4,&u) }
+            u.optics.z = 1
             encoder.setVertexBytes(&u,length:MemoryLayout<Uniforms>.stride,index:1)
-            encoder.setVertexBuffer(mesh.vertices,offset:0,index:0)
-            encoder.drawIndexedPrimitives(type:.triangle,indexCount:mesh.count,indexType:mesh.indexType,
-                                          indexBuffer:mesh.indices,indexBufferOffset:0)
+            terrain.draw(encoder,camera:camera,light:region)
+            u.optics.z = 6
+            encoder.setVertexBytes(&u,length:MemoryLayout<Uniforms>.stride,index:1)
+            terrain.drawTrees(encoder)
+            encoder.endEncoding()
+            return true
         }
-        project(aircraft,3)
-        if u.gate.x>0.01 { project(wheels,5) }
-        encoder.endEncoding()
+        guard landscape(near,lighting.close,1), landscape(far,lighting.distant,2) else { return false }
+        u.graphics.x = 0
+        return true
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     func draw(in view: MTKView) {
-        guard let pass = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
-              let buffer = queue.makeCommandBuffer() else { return }
-        // Sky fills any uncovered pixel. Depth has no consumers after this pass.
-        pass.colorAttachments[0].loadAction = .dontCare
-        pass.depthAttachment.storeAction = .dontCare
-
+        guard let drawable = view.currentDrawable, let buffer = queue.makeCommandBuffer() else { return }
         let state = game.frame(CACurrentMediaTime())
+        guard encode(state,to:drawable.texture,buffer:buffer) else {
+            if game.problem == nil { DispatchQueue.main.async { self.game.problem = "无法创建场景渲染缓冲" } }
+            return
+        }
+        buffer.present(drawable)
+        buffer.commit()
+    }
+
+    // Offscreen tests supply deterministic snapshots to this same frame encoder.
+    func encode(_ state:Snapshot, to output:MTLTexture, buffer:MTLCommandBuffer, features:UInt32 = 7) -> Bool {
+        guard let pass = targets.pass(for:output), let sky = targets.sky else { return false }
         let inspecting = game.inspecting
         let p = state.pose, inside = game.cockpit && !inspecting
         let pos = V4(p.x,p.y,p.z,1)
         let (wing,roof,nose) = axes(p.heading,p.pitch,p.bank)
         let intro = game.phase == .ready && !inside && game.mode == .runway
-        let aspect = Float(drawable.texture.width)/Float(drawable.texture.height)
+        let aspect = Float(output.width)/Float(output.height)
         let pitch = inside ? p.pitch : p.pitch*0.82 - 0.155
         var (right,up,forward) = intro ? axes(0.42,-0.22,0) :
             axes(p.heading,pitch,p.bank*(inside ? 1 : 0.31))
@@ -337,15 +348,17 @@ final class Renderer: NSObject, MTKViewDelegate {
                          position:pos,wing:wing,roof:roof,nose:nose,
                          gate:V4(state.gear,p.speed,0,0),optics:V4(aspect,tangent,0,state.seconds),
                          light:game.conditions.light(state.seconds),
-                         weather:V4(game.conditions.weather.value(at:state.seconds),Float(drawable.texture.height)))
+                         weather:V4(game.conditions.weather.value(at:state.seconds),Float(output.height)))
+        let camera = TerrainCamera(eye:eye,right:right,up:up,forward:forward,aspect:aspect,tangent:tangent)
+        u.graphics = V4(0,Float(lighting.profile.steps),Float(output.width),Float(features))
         terrain.prepare(eye:eye,buffer:buffer)
-        if u.light.y>0 && u.weather.x<0.98 && (!inside || pos.y<65) { cast(&u,buffer:buffer) }
-        guard let enc = buffer.makeRenderCommandEncoder(descriptor:pass) else { return }
-        enc.setFragmentTexture(shadow,index:0)
-        enc.setVertexBuffer(terrain.heights,offset:0,index:2)
-        var placeholder = V4.zero
-        enc.setVertexBytes(&placeholder,length:16,index:3)
-        enc.setVertexBuffer(aircraft.vertices,offset:0,index:0)
+        if features & 1 != 0 && u.light.y>0 && u.weather.x<0.98 {
+            guard shadows(buffer,camera,&u) else { return false }
+        }
+        guard lighting.clouds(buffer,&u,sky:sky),
+              let enc = buffer.makeRenderCommandEncoder(descriptor:pass) else { return false }
+        lighting.bind(enc,sky:sky)
+        bindGeometry(enc)
         enc.setRenderPipelineState(pipeline)
         enc.setDepthStencilState(depth)
         func uniforms(_ mode: Float) {
@@ -353,11 +366,8 @@ final class Renderer: NSObject, MTKViewDelegate {
             enc.setVertexBytes(&u,length:MemoryLayout<Uniforms>.stride,index:1)
             enc.setFragmentBytes(&u,length:MemoryLayout<Uniforms>.stride,index:1)
         }
-        func drawMesh(_ mesh: Mesh, _ mode: Float) {
-            uniforms(mode)
-            enc.setVertexBuffer(mesh.vertices,offset:0,index:0)
-            enc.drawIndexedPrimitives(type:.triangle,indexCount:mesh.count,indexType:mesh.indexType,
-                                      indexBuffer:mesh.indices,indexBufferOffset:0)
+        func drawMesh(_ m: Mesh, _ mode: Float) {
+            mesh(enc,m,mode,&u,fragment:true)
         }
         if !inside {
             drawMesh(aircraft,3)
@@ -368,8 +378,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             drawMesh(airport,4)
         }
         uniforms(1)
-        terrain.draw(enc,camera:TerrainCamera(eye:eye,right:right,up:up,forward:forward,
-                                               aspect:aspect,tangent:u.optics.y))
+        terrain.draw(enc,camera:camera)
         uniforms(6)
         terrain.drawTrees(enc)
         let limit = game.mode == .race ? min(state.passed+3,Int32(RouteLength)) : state.passed
@@ -381,7 +390,6 @@ final class Renderer: NSObject, MTKViewDelegate {
         uniforms(0)
         enc.drawPrimitives(type:.triangle,vertexStart:0,vertexCount:3)
         enc.endEncoding()
-        buffer.present(drawable)
-        buffer.commit()
+        return true
     }
 }

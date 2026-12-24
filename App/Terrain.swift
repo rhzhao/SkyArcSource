@@ -87,6 +87,27 @@ struct Patch: Sendable {
     var extent: V3 { V3(512,(high-low)*0.5,512) }
 }
 
+// Match the light-space projection in Scene.msl. Snap the lateral origin to
+// texel centres so small camera movements don't crawl over stationary scenery.
+struct SunRegion {
+    let right, up: V3
+    let projection: V4
+    init(eye: V4, sun: V4, radius: Float, size: Int) {
+        let d = V3(sun.x,sun.y,sun.z), e = V3(eye.x,eye.y,eye.z)
+        let r = normalize(V3(sun.z,0,-sun.x)), v = cross(d,r)
+        let step = radius*2/Float(size)
+        func snap(_ x: Float) -> Float { (x/step).rounded()*step }
+        right = r
+        up = v
+        projection = V4(snap(dot(r,e)),snap(dot(v,e)),dot(d,e),radius)
+    }
+    func intersects(_ center: V3, _ extent: V3) -> Bool {
+        let x = abs(dot(right,center)-projection.x) - dot(abs(right),extent)
+        let y = abs(dot(up,center)-projection.y) - dot(abs(up),extent)
+        return max(x,y) <= projection.w+20 // include tree crowns on tile edges
+    }
+}
+
 struct TerrainCamera {
     let eye, forward, left, right, top, bottom: V3
     init(eye: V4, right: V4, up: V4, forward: V4, aspect: Float, tangent: Float) {
@@ -102,11 +123,16 @@ struct TerrainCamera {
     }
     func level(_ patch: Patch) -> Int? {
         let d = patch.center-eye, e = patch.extent
-        let closest = simd_max(abs(d)-e,.zero)
-        let distance = simd_length_squared(closest)
-        if distance > 8192*8192 { return nil }
         func outside(_ n: V3) -> Bool { dot(n,d)+dot(abs(n),e) < -1 }
         if outside(forward) || outside(left) || outside(right) || outside(top) || outside(bottom) { return nil }
+        return lod(patch,limit:8192)
+    }
+
+    func lod(_ patch:Patch, limit:Float) -> Int? {
+        let d = patch.center-eye, e = patch.extent
+        let closest = simd_max(abs(d)-e,.zero)
+        let distance = simd_length_squared(closest)
+        if distance > limit*limit { return nil }
         if distance < 1500*1500 { return 0 }
         if distance < 3200*3200 { return 1 }
         if distance < 5200*5200 { return 2 }
@@ -214,11 +240,21 @@ final class Terrain {
         }
     }
 
-    func draw(_ encoder: MTLRenderCommandEncoder, camera: TerrainCamera) {
+    func draw(_ encoder: MTLRenderCommandEncoder, camera: TerrainCamera, light: SunRegion? = nil) {
         for i in groups.indices { groups[i].removeAll(keepingCapacity:true) }
         groves.removeAll(keepingCapacity:true)
         for case let p? in patches {
-            guard let level = camera.level(p) else { continue }
+            // A caster behind the viewer can still shade the visible ground.
+            // Keep identical LOD for shared receivers, even in the outer map.
+            let level: Int
+            if let light {
+                guard p.high>1, light.intersects(p.center,p.extent),
+                      let index = camera.lod(p,limit:10100) else { continue }
+                level = index
+            } else {
+                guard let index = camera.level(p) else { continue }
+                level = index
+            }
             let o = p.tile.origin
             let batch = V4(o.x,o.y,Float(p.tile.slot*Tile.stride),0)
             groups[level].append(batch)

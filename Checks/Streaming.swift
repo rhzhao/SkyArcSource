@@ -6,11 +6,47 @@ import Metal
 // downloading occurs in the game loop.
 @main
 struct StreamingTest {
+    // Keep the numerical sweep test out of the shipping shader library.
+    static let sweep = """
+    kernel void checkCoat(device float4 *results [[buffer(0)]], uint id [[thread_position_in_grid]]) {
+        if (id>=257u*257u) return;
+        float nv=float(id%257)/256., nl=float(id/257)/256.;
+        float3 n = float3(0,1,0);
+        float3 v = float3(0,nv,sqrt(max(0.,1.-nv*nv)));
+        float3 l = float3(0,nl,-sqrt(max(0.,1.-nl*nl)));
+        float3 rgb = surfaceBRDF(float3(.88,.91,.93),.09,.385,.82,n,v,l,float3(.94),
+                                 float3(.29,.38,.55),float3(.11,.27,.58),.00038);
+        results[id] = float4(rgb,1.);
+    }
+    """
+
+    static func checkCoat(_ device:MTLDevice,_ library:MTLLibrary,_ queue:MTLCommandQueue) throws {
+        let count = 257*257
+        let samples = device.makeBuffer(length:16*count,options:.storageModeShared)!
+        let cmd = queue.makeCommandBuffer()!
+        let enc = cmd.makeComputeCommandEncoder()!
+        enc.setComputePipelineState(try device.makeComputePipelineState(function:library.makeFunction(name:"checkCoat")!))
+        enc.setBuffer(samples,offset:0,index:0)
+        enc.dispatchThreadgroups(MTLSize(width:(count+63)/64,height:1,depth:1),
+                                 threadsPerThreadgroup:MTLSize(width:64,height:1,depth:1))
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        precondition(cmd.status == .completed)
+        let results = samples.contents().bindMemory(to:V4.self,capacity:count)
+        for i in 0..<count {
+            for j in 0..<3 { precondition((0...1.001).contains(results[i][j])) }
+        }
+        precondition(results[count-1].x>results[256].x)
+        print("PASS: PBR sweep",count,"samples")
+    }
+
     static func main() throws {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue()
         else { print("No Metal device"); exit(2) }
         let source = try String(contentsOfFile:"App/Scene.msl",encoding:.utf8)
-        let library = try device.makeLibrary(source:source,options:nil)
+        let library = try device.makeLibrary(source:source+"\n"+sweep,options:nil)
+        try checkCoat(device,library,queue)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name:"scene")
         descriptor.fragmentFunction = library.makeFunction(name:"paint")

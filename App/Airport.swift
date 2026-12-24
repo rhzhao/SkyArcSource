@@ -204,7 +204,6 @@ private final class BayAirfield {
     }
 
     private func tower(_ x: Float, _ z: Float) {
-        paint(x-25,x+17,z-48,z+10,apronShadow)
         box(x,z,25,26,5,12,stone)
         box(x,z,12,12,12,41,chalk)
         box(x-6.12,z,0.4,6,12,40,glass,.glazing)
@@ -257,10 +256,8 @@ private final class BayAirfield {
         box(x,z,26,27,12,12.65,slate)
     }
 
-    private let apronShadow = V3(0.33,0.37,0.385)
 
     private func hangar(_ z: Float, trim: V3) {
-        paint(182,260,z-51,z+50,apronShadow)
         paint(114,187,z-0.33,z+0.33,sun)
         paint(165,166,z-13,z+13,sun)
         box(222,z,70,96,5,25,stone)
@@ -318,7 +315,6 @@ private final class BayAirfield {
             hangar(z,trim: j%2 == 0 ? V3(0.79,0.27,0.12) : V3(0.21,0.4,0.49))
         }
         // Terminal, two strips of glazing and sun canopies.
-        paint(155,261,-1309,-1146,apronShadow)
         box(213,-1225,89,147,5,16,chalk)
         box(212,-1225,89,149,16,23,glass,.glazing)
         box(208,-1225,108,156,23,25,stone)
@@ -346,7 +342,6 @@ private final class BayAirfield {
         }
         // Smaller service court near the southern runway entrance.
         paint(114,208,-1993,-1930,V3(0.48,0.50,0.51))
-        paint(145,207,-1985,-1960,apronShadow)
         box(176,-1972,51,20,5,12,stone)
         box(176,-1972,52,21,12,13,clay)
         box(176,-1972,53,22,13,13.5,chalk)

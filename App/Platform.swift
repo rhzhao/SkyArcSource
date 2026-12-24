@@ -73,8 +73,6 @@ struct FlightView: PlatformView {
     func make(_ context: Context) -> Surface {
         let view = Surface(frame:.zero,device:MTLCreateSystemDefaultDevice())
         view.colorPixelFormat = .bgra8Unorm
-        view.depthStencilPixelFormat = .depth32Float
-        view.clearDepth = 0
         view.preferredFramesPerSecond = 60
         view.isPaused = true
         view.enableSetNeedsDisplay = true
