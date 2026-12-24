@@ -1,0 +1,1212 @@
+--- a/graphics/Cargo.toml
++++ b/graphics/Cargo.toml
+@@ -43,6 +43,8 @@
+ default=["dev","arc49"]
+ dev=["dep:wgpu","dep:pollster"]
+ apple-native=["dep:naga","dep:block2","dep:serde_json","dep:serde"]
++# Diagnostic Dev / A1 tree-shadow comparison. Never enable it in a delivery.
++tree-review=["dev","apple-native"]
+ # Tooling only. Rebuild the airport and outlying geometry against the
+ # ungraded regional survey, without linking either city into the other.
+ survey143 = ["sky-world/survey143","dev"]
+--- a/graphics/Info.plist
++++ b/graphics/Info.plist
+@@ -7,8 +7,8 @@
+   <key>CFBundleIdentifier</key><string>org.skyarc.flightlab</string>
+   <key>CFBundleName</key><string>SkyArc</string>
+   <key>CFBundlePackageType</key><string>APPL</string>
+-  <key>CFBundleShortVersionString</key><string>0.10.39</string>
+-  <key>CFBundleVersion</key><string>233</string>
++  <key>CFBundleShortVersionString</key><string>0.10.11</string>
++  <key>CFBundleVersion</key><string>161</string>
+   <key>LSMinimumSystemVersion</key><string>13.0</string>
+   <key>LSApplicationCategoryType</key><string>public.app-category.simulation-games</string>
+   <key>NSHighResolutionCapable</key><true/>
+--- a/graphics/src/gpu.rs
++++ b/graphics/src/gpu.rs
+@@ -7,6 +7,8 @@
+ mod stream;
+ mod surf;
+ mod traffic;
++#[cfg(feature = "tree-review")]
++pub(crate) mod tree_run;
+ use crate::world::survey::{self, FacadeVertex, MirrorFlags, SurveyVertex, SURVEY_STRIDE, FACADE_STRIDE};
+ use crate::{
+     session::{point, velocity, Sample, Session},
+@@ -606,6 +608,8 @@
+ }
+ pub struct Renderer {
+     pub(crate) post: crate::post::Post,
++    #[cfg(feature = "tree-review")]
++    review_view: std::cell::Cell<Option<(Vec3, Mat4)>>,
+     #[cfg(all(target_os = "ios", target_abi = "sim"))]
+     pub(crate) world_triangles: std::cell::Cell<u64>,
+     dim: [u32; 2],
+@@ -1267,6 +1271,8 @@
+         let plume_pipe = pipe("plume_vs", "plume_fs", &[], true);
+         Self {
+             post: crate::post::Post::new(gpu, size),
++            #[cfg(feature = "tree-review")]
++            review_view: Default::default(),
+                     #[cfg(all(target_os = "ios", target_abi = "sim"))]
+             world_triangles: std::cell::Cell::new(0),
+             mirror,
+@@ -1513,6 +1519,8 @@
+             let rotation=glam::Quat::from_rotation_y(-settings.orbit)*glam::Quat::from_rotation_x(settings.look);
+             (Vec3::ZERO,Mat4::perspective_infinite_reverse_rh(settings.map_fov,aspect,0.15)*Mat4::from_quat(rotation.conjugate()))
+         };
++        #[cfg(feature = "tree-review")]
++        let (eye, vp) = self.review_view.get().unwrap_or((eye, vp));
+         let preview = map && !settings.fx;
+         let rays_requested = session.is_none_or(|v| v.rays);
+         #[cfg(test)]
+--- a/graphics/src/apple/mod.rs
++++ b/graphics/src/apple/mod.rs
+@@ -23,6 +23,10 @@
+ mod scene;
+ mod stages;
+ mod trace;
++#[cfg(feature = "tree-review")]
++pub(crate) mod tree_run;
++#[cfg(feature="tree-review")]
++pub(crate) mod tree_review;
+ mod trial;
+ mod ui;
+ use crate::session::Session;
+--- a/graphics/src/apple/host.rs
++++ b/graphics/src/apple/host.rs
+@@ -113,7 +113,15 @@
+         scene.add_protocol(Protocol::get("UIWindowSceneDelegate").unwrap());
+         scene.register();
+     }
++    #[cfg(all(feature="tree-review",target_os="macos"))]
++    if let Some(trial)=super::tree_review::Trial::read() {
++        return autoreleasepool(||trial.run());
++    }
+     let events = EventLoop::new().expect("event loop");
++    #[cfg(all(feature="tree-review",target_os="ios"))]
++    if let Some(trial)=super::tree_review::Trial::read() {
++        return events.run_app(&mut TreeWindow { trial:Some(trial), ..Default::default() }).expect("tree loop");
++    }
+     events.run_app(&mut Host::default()).expect("event loop");
+ }
+ 
+@@ -696,5 +704,79 @@
+             }
+             self.client = None;
+         })
++    }
++}
++
++// Runs only in the separately signed comparison package. No live session,
++// preference mutation or writes to the user's saved flights.
++#[cfg(all(feature="tree-review",target_os="ios"))]
++#[derive(Default)]
++struct TreeWindow {
++    stage: Option<Stage>,
++    awake: Awake,
++    trial: Option<super::tree_review::Trial>,
++    worker: Option<std::thread::JoinHandle<bool>>,
++}
++#[cfg(all(feature="tree-review",target_os="ios"))]
++impl TreeWindow {
++    fn status(&self, message:&std::ffi::CStr) {
++        let Some(stage) = self.stage.as_ref() else {return};
++        // UIKit main thread. The label's parent retains it for this launch.
++        unsafe {
++            let view=stage.view;
++            let bounds:Rect=msg_send![view,bounds];
++            let label:Id=msg_send![class!(UILabel),new];
++            let text:Id=msg_send![class!(NSString),stringWithUTF8String:message.as_ptr()];
++            let white:Id=msg_send![class!(UIColor),whiteColor];
++            let bg:Id=msg_send![class!(UIColor),blackColor];
++            let _:()=msg_send![label,setFrame:bounds];
++            let _:()=msg_send![label,setAutoresizingMask:18usize];
++            let _:()=msg_send![label,setTextAlignment:1isize];
++            let _:()=msg_send![label,setTextColor:white];
++            let _:()=msg_send![label,setBackgroundColor:bg];
++            let _:()=msg_send![label,setText:text];
++            let _:()=msg_send![view,addSubview:label];
++            let _:()=msg_send![label, release];
++        }
+     }
+ }
++#[cfg(all(feature="tree-review",target_os="ios"))]
++impl ApplicationHandler for TreeWindow {
++    fn resumed(&mut self, el: &ActiveEventLoop) {
++        if let Some(stage)=self.stage.as_mut(){stage.fit();}
++        let Some(trial)=self.trial.take() else {return};
++        self.awake.set(true);
++        self.stage=Some(Stage::open(el));
++        let description=std::ffi::CString::new(format!("SkyArc    ·    Arc07    /    {}    ·    正在对照渲染，请保持前台",trial.name)).unwrap();
++        self.status(&description);
++        self.worker=Some(std::thread::Builder::new().name("Arc07 comparison".into()).stack_size(12*1024*1024)
++            .spawn(move || {
++                let label=trial.name.clone();
++                let ok=std::panic::catch_unwind(move || autoreleasepool(||trial.run())).is_ok();
++                if !ok {
++                    let dir=std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("Documents/SkyTrials").join(&label);
++                    let _=std::fs::write(dir.join("error.txt"), "Interrupted. Discard trial.");
++                    eprintln!("Tree233 failed {label}");
++                }
++                ok
++            }).expect("trial worker"));
++    }
++    fn about_to_wait(&mut self, el:&ActiveEventLoop) {
++        if self.worker.as_ref().is_some_and(|t|t.is_finished()) {
++            let ok=self.worker.take().unwrap().join().unwrap_or(false);
++            self.awake.set(false);
++            self.status(if ok {c"SkyArc    ·    Arc07    /    采样完成，正在导出"} else {c"SkyArc    ·    Arc07    /    采样已中断"});
++        }
++        el.set_control_flow(if self.worker.is_some(){ControlFlow::WaitUntil(Instant::now()+Duration::from_millis(500))}else{ControlFlow::Wait});
++    }
++    fn suspended(&mut self,_:&ActiveEventLoop) {
++        super::tree_review::CANCELLED.store(true,Ordering::Release);
++        self.awake.set(false);
++        super::tree_run::drain();
++    }
++    fn window_event(&mut self,_:&ActiveEventLoop,_:WindowId,event:WindowEvent) {
++        if matches!(event,WindowEvent::Resized(_)|WindowEvent::ScaleFactorChanged{..}) {
++            if let Some(stage)=self.stage.as_mut(){stage.fit();}
++        }
++    }
++}
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -835,7 +835,7 @@
+         }
+         Some((batch, poses.len() as u64))
+     }
+-    #[cfg(all(test, target_os = "macos"))]
++    #[cfg(any(feature = "tree-review", all(test, target_os = "macos")))]
+     pub(super) fn settle_only(&mut self, d: &DeviceRef, v: &View) {
+         let (p, drift) = v.pose.streaming_focus(v.camera, v.eye);
+         self.stream.advance(d, &self.land.tiles, p, drift, true);
+--- /dev/null
++++ b/graphics/src/apple/tree_review.rs
+@@ -0,0 +1,263 @@
++//! Internal, opt-in pair runner. Not part of the Apple release feature set.
++#![allow(unexpected_cfgs)]
++use super::route::nora;
++use crate::session::Session;
++use glam::{Mat4, Vec3};
++use objc::{class, msg_send, rc::autoreleasepool, sel, sel_impl};
++use std::{
++    fs::{self, File},
++    io::Write,
++    path::{Path, PathBuf},
++    sync::atomic::{AtomicBool, Ordering},
++};
++
++const SIZE: [u32; 2] = [1536, 1081];
++const ASPECT: f32 = SIZE[0] as f32 / SIZE[1] as f32;
++pub(crate) static CANCELLED: AtomicBool = AtomicBool::new(false);
++
++fn thermal() -> isize {
++    // NSProcessInfoThermalState: nominal, fair, serious, critical.
++    unsafe {
++        let process: *mut objc::runtime::Object = msg_send![class!(NSProcessInfo), processInfo];
++        msg_send![process, thermalState]
++    }
++}
++#[derive(Clone)]
++pub(super) struct Trial {
++    pub name: String,
++    native: bool,
++    period: u8,
++}
++impl Trial {
++    pub(super) fn read() -> Option<Self> {
++        let args: Vec<_> = std::env::args().collect();
++        let i = args.iter().position(|a| a == "--tree-review")?;
++        let name = args.get(i + 1).expect("requires label");
++        let fields: Vec<_> = name.split('-').collect();
++        assert!(
++            fields.len() == 3
++                && name.len() <= 40
++                && fields[2].len() >= 2
++                && fields[2].bytes().all(|c| c.is_ascii_alphanumeric())
++        );
++        Some(Self {
++            name: name.clone(),
++            native: match fields[0] {
++                "A1" => true,
++                "Dev" => false,
++                _ => panic!("wrong renderer"),
++            },
++            period: match fields[1] {
++                "day" => 0,
++                "dusk" => 1,
++                _ => panic!("wrong period"),
++            },
++        })
++    }
++    pub(super) fn run(self) {
++        let dir = if cfg!(target_os = "ios") {
++            PathBuf::from(std::env::var_os("HOME").unwrap()).join("Documents/SkyTrials")
++        } else {
++            PathBuf::from(std::env::var_os("TREE_OUT").expect("TREE_OUT"))
++        }
++        .join(&self.name);
++        fs::create_dir_all(dir.parent().unwrap()).unwrap();
++        fs::create_dir(&dir).expect("unique trial");
++        eprintln!("Tree233 start {} Arc07 thermal={}", self.name, thermal());
++        let mut samples = File::create(dir.join("flight.csv")).unwrap();
++        writeln!(
++            samples,
++            "frame,time_s,wall_ms,gpu_ms,thermal,streaming,x,y,z,eye_x,eye_y,eye_z,library"
++        )
++        .unwrap();
++        let mut shots = File::create(dir.join("photos.csv")).unwrap();
++        writeln!(shots, "id,view,x,y,z,eye_x,eye_y,eye_z,vp").unwrap();
++        let mut backend = autoreleasepool(|| {
++            if self.native {
++                Backend::Apple(Box::new(super::tree_run::Backend::new(SIZE, self.period)))
++            } else {
++                Backend::Dev(Box::new(crate::gpu::tree_run::Backend::new(
++                    SIZE,
++                    self.period,
++                )))
++            }
++        });
++        let mut session = Session::new(10, true);
++        let mut render = |s: &Session, cam: (Vec3, Mat4), settle: bool| {
++            assert!(!CANCELLED.load(Ordering::Acquire), "suspended");
++            let (eye, vp) = cam;
++            autoreleasepool(|| {
++                let (wall, gpu, streaming, library) = match &mut backend {
++                    Backend::Apple(a) => {
++                        let (w, g) = a.render(s, eye, vp, settle);
++                        (w, g, a.streaming(), a.library())
++                    }
++                    Backend::Dev(d) => {
++                        let (w, g) = d.render(s, eye, vp, settle);
++                        (w, g, d.streaming(), 0u8)
++                    }
++                };
++                assert!(wall.is_finite() && wall > 0.);
++                (wall, gpu, streaming, library)
++            })
++        };
++        let start = nora::camera(nora::fly(&mut session, 7.8), ASPECT);
++        for j in 0..8 {
++            render(&session, start, j == 0);
++        }
++        eprintln!("Tree233 warm {} thermal={}", self.name, thermal());
++        for frame in 0..=60 {
++            let t = 7.8 + frame as f32 / 30.;
++            let cam = nora::camera(nora::fly(&mut session, t), ASPECT);
++            let (wall, gpu, pending, library) = render(&session, cam, false);
++            let p = session.sample().p;
++            let q = p + cam.0;
++            writeln!(
++                samples,
++                "{frame},{t:.6},{wall:.6},{gpu:.6},{},{},{},{},{},{},{},{},{library}",
++                thermal(),
++                u8::from(pending),
++                p.x,
++                p.y,
++                p.z,
++                q.x,
++                q.y,
++                q.z
++            )
++            .unwrap();
++        }
++        samples.sync_all().unwrap();
++        drop(render);
++        eprintln!(
++            "Tree233 timed {} frames=61 thermal={}",
++            self.name,
++            thermal()
++        );
++        // Replay the exact photo time separately. File compression and
++        // readback cannot affect the timing window.
++        let mut still = Session::new(10, true);
++        let nora = nora::camera(nora::fly(&mut still, 8.8), ASPECT);
++        let p = still.sample().p;
++        let lookout = |from: Vec3, to: Vec3| {
++            let eye = from - p;
++            let proj = Mat4::perspective_infinite_reverse_rh(39f32.to_radians(), ASPECT, 0.55);
++            (eye, proj * Mat4::look_at_rh(eye, to - p, Vec3::Y))
++        };
++        let park = Vec3::new(2591., 21.4, -2571.);
++        let views = [
++            ("nora", nora),
++            ("park", lookout(park + Vec3::new(-82., 830., 310.), park)),
++            (
++                "near",
++                lookout(
++                    Vec3::new(2550., 116., -2476.),
++                    Vec3::new(2602., 21.5, -2545.),
++                ),
++            ),
++            (
++                "handover",
++                lookout(park + Vec3::new(-82., 420., 270.), park),
++            ),
++        ];
++        let prefix = if cfg!(target_os = "ios") { 0 } else { 20 };
++        for (index, (label, (eye, vp))) in views.into_iter().enumerate() {
++            let id = prefix + 1 + u8::from(self.native) + 2 * self.period + 4 * index as u8;
++            let q = p + eye;
++            let pose = vp
++                .to_cols_array()
++                .map(|x| format!("{:08x}", x.to_bits()))
++                .join("-");
++            writeln!(
++                shots,
++                "{id:02},{label},{},{},{},{},{},{},{pose}",
++                p.x, p.y, p.z, q.x, q.y, q.z
++            )
++            .unwrap();
++            assert!(!CANCELLED.load(Ordering::Acquire), "suspended");
++            let pixels = autoreleasepool(|| match &mut backend {
++                Backend::Apple(a) => {
++                    a.render(&still, eye, vp, true);
++                    a.render(&still, eye, vp, true);
++                    assert!(!a.streaming());
++                    a.rgba()
++                }
++                Backend::Dev(d) => {
++                    for _ in 0..2 {
++                        assert!(d.render(&still, eye, vp, true).0.is_finite());
++                    }
++                    assert!(!d.streaming());
++                    d.rgba()
++                }
++            });
++            save(&dir.join(format!("{id:02}-{label}.png")), &pixels);
++            eprintln!("Tree233 photo {id:02} {label}");
++        }
++        #[cfg(target_os = "macos")]
++        if std::env::var_os("TREE_RETURN").is_some() {
++            let far = lookout(
++                Vec3::new(-8600., 900., -5600.),
++                Vec3::new(-8400., 260., -6000.),
++            );
++            for cam in [far, views[1].1] {
++                let (eye, vp) = cam;
++                autoreleasepool(|| match &mut backend {
++                    Backend::Apple(a) => {
++                        a.render(&still, eye, vp, true);
++                        a.render(&still, eye, vp, true);
++                        assert!(!a.streaming());
++                    }
++                    Backend::Dev(a) => {
++                        for _ in 0..2 {
++                            assert!(a.render(&still, eye, vp, true).0.is_finite());
++                        }
++                        assert!(!a.streaming());
++                    }
++                })
++            }
++            let id = 61 + u8::from(self.native) + 2 * self.period;
++            let pixels = autoreleasepool(|| match &mut backend {
++                Backend::Apple(a) => a.rgba(),
++                Backend::Dev(a) => a.rgba(),
++            });
++            save(&dir.join(format!("{id:02}-return.png")), &pixels);
++        }
++        shots.sync_all().unwrap();
++        let proof = match &backend {
++            Backend::Apple(a) => a.evidence(),
++            Backend::Dev(d) => d.evidence(),
++        };
++        drop(backend);
++        let record = format!(
++            "{} Arc07 {}x{} flight=61 photos=4 thermal={} {proof}\n",
++            self.name,
++            SIZE[0],
++            SIZE[1],
++            thermal()
++        );
++        assert!(!CANCELLED.load(Ordering::Acquire), "suspended");
++        let temp = dir.join("complete.part");
++        let mut file = File::create_new(&temp).unwrap();
++        file.write_all(record.as_bytes()).unwrap();
++        file.sync_all().unwrap();
++        drop(file);
++        fs::rename(temp, dir.join("complete.txt")).unwrap();
++        eprintln!("Tree233 complete {record}");
++    }
++}
++
++enum Backend {
++    Apple(Box<super::tree_run::Backend>),
++    Dev(Box<crate::gpu::tree_run::Backend>),
++}
++fn save(path: &Path, pixels: &[u8]) {
++    assert_eq!(pixels.len(), SIZE[0] as usize * SIZE[1] as usize * 4);
++    let out = File::create_new(path).unwrap();
++    let mut enc = png::Encoder::new(std::io::BufWriter::new(out), SIZE[0], SIZE[1]);
++    enc.set_color(png::ColorType::Rgba);
++    enc.set_depth(png::BitDepth::Eight);
++    enc.set_compression(png::Compression::Fast);
++    let mut writer = enc.write_header().unwrap();
++    writer.write_image_data(pixels).unwrap();
++    writer.finish().unwrap();
++    File::open(path).unwrap().sync_all().unwrap();
++}
+--- /dev/null
++++ b/graphics/src/apple/tree_run.rs
+@@ -0,0 +1,308 @@
++//! Arc07 tree-shadow review. Drives the shipping A1 encoder off screen, with
++//! no HUD, scaler or drawable. Diagnostic only (`tree-review`).
++//!
++//! `eye` is relative to `session.sample().p` and `vp` maps that same local
++//! space to clip space, exactly as returned by `Sample::camera_at`,
++//! `route::Pose::camera` and `nora::camera`. The aspect of `vp` must match
++//! `size`. Call from one worker thread, never from the UI thread.
++use super::{
++    mobile_profile, ray,
++    render::{shared, View},
++    scene::{Scene, Targets},
++    tree_review::CANCELLED,
++};
++use crate::session::Session;
++use glam::{Mat4, Vec3};
++use metal::*;
++use objc::{msg_send, rc::autoreleasepool, sel, sel_impl};
++use std::{
++    cell::Cell,
++    sync::{atomic::Ordering, Mutex, MutexGuard, PoisonError},
++    time::Instant,
++};
++
++/// 均衡, the default A1 setting on iPhone and Mac. The encoder then selects
++/// the daylight (day) or clear-dusk (dusk) library that a release runs. There
++/// is no scaler here, so the image keeps every pixel of `size`.
++const QUALITY: u8 = 1;
++/// Expected `Stats::library` for day and dusk: daylight, then clear dusk.
++const LIBRARY: [u8; 2] = [2, 3];
++/// A camera farther than this from the aircraft is a fixed lookout. Streaming
++/// must then follow the eye (camera >= 8), or the park loses its trees.
++const LOOKOUT: f32 = 256.;
++
++/// Held from the cancellation check until the GPU has finished.
++static SUBMIT: Mutex<()> = Mutex::new(());
++
++fn check() {
++    assert!(!CANCELLED.load(Ordering::Acquire), "suspended");
++}
++pub(crate) fn submit() -> MutexGuard<'static, ()> {
++    // A failed frame poisons the lock but leaves no work behind it.
++    let guard = SUBMIT.lock().unwrap_or_else(PoisonError::into_inner);
++    check();
++    guard
++}
++/// For `suspended`, after it has set CANCELLED: returns once the current frame
++/// or readback has left the GPU. No later one can start. Does not cover the
++/// scene build, which is far too long to wait for on the UI thread.
++#[allow(dead_code)]
++pub(crate) fn drain() {
++    drop(SUBMIT.lock().unwrap_or_else(PoisonError::into_inner));
++}
++
++/// Frames per library, indexed by `Stats::library`.
++type Tally = [u32; 5];
++fn list(tally: Tally) -> String {
++    let used: Vec<_> = (0..tally.len())
++        .filter(|&i| tally[i] > 0)
++        .map(|i| format!("{i}x{}", tally[i]))
++        .collect();
++    if used.is_empty() {
++        "none".into()
++    } else {
++        used.join("+")
++    }
++}
++
++pub(crate) struct Backend {
++    d: Device,
++    q: CommandQueue,
++    // Optional only so that Drop can release them inside a pool.
++    scene: Option<Scene>,
++    targets: Option<Targets>,
++    size: [u32; 2],
++    period: u8,
++    frames: u32,
++    /// `settle` false: warm-up and timed frames.
++    regular: Tally,
++    /// `settle` true: the first warm-up frame and every photo frame.
++    settled: Tally,
++    /// Frames that were read back, i.e. the saved photos.
++    photos: Cell<Tally>,
++}
++
++impl Backend {
++    /// Blocks while the city, acceleration structures and pipelines build.
++    /// Panics without hardware ray tracing. There is no raster fallback here.
++    pub(crate) fn new(size: [u32; 2], period: u8) -> Self {
++        assert!(period < 2, "tree review covers 0 day and 1 dusk");
++        assert!(size[0] > 0 && size[1] > 0, "empty tree review target");
++        check();
++        autoreleasepool(|| {
++            let d = Device::system_default().expect("Metal unavailable");
++            // Refuse before the expensive build.
++            ray::support(&d).expect("hardware ray tracing required");
++            let q = d.new_command_queue();
++            let scene = Scene::build(&d, &q, Default::default()).expect("A1 scene");
++            check();
++            assert!(scene.supports_rt(), "A1 scene fell back to raster");
++            let targets = Targets::new(&d, size).expect("tree review targets");
++            eprintln!(
++                "Tree review A1 • {} • {size:?} native, 1 sample • period {period} • {} B",
++                d.name(),
++                d.current_allocated_size()
++            );
++            Self {
++                d,
++                q,
++                scene: Some(scene),
++                targets: Some(targets),
++                size,
++                period,
++                frames: 0,
++                regular: [0; 5],
++                settled: [0; 5],
++                photos: Cell::new([0; 5]),
++            }
++        })
++    }
++
++    /// Returns (wall ms, GPU ms). Wall time runs from the start of encoding
++    /// until the GPU has finished. Settling happens before the clock starts.
++    /// The first call also initializes the scene and must not be a sample.
++    pub(crate) fn render(
++        &mut self,
++        session: &Session,
++        eye: Vec3,
++        vp: Mat4,
++        settle: bool,
++    ) -> (f64, f64) {
++        assert!(
++            !session.is_arc49() && !session.is_quad(),
++            "tree review is Arc07 only"
++        );
++        assert!(
++            session.weather == 0 && session.visibility == 0,
++            "tree review needs clear weather"
++        );
++        assert!(eye.is_finite() && vp.is_finite(), "invalid review camera");
++        let view = View {
++            vp,
++            eye,
++            pose: session.sample(),
++            camera: if eye.length() > LOOKOUT { 8 } else { 0 },
++            period: self.period,
++            quality: QUALITY,
++            preview: false,
++            map: false,
++            rays: true,
++        };
++        let Self {
++            d,
++            q,
++            scene,
++            targets,
++            frames,
++            regular,
++            settled,
++            period,
++            ..
++        } = self;
++        let scene = scene.as_mut().unwrap();
++        let targets = targets.as_ref().unwrap();
++        autoreleasepool(|| {
++            check();
++            if settle {
++                scene.settle_only(d, &view);
++            }
++            let _busy = submit();
++            let start = Instant::now();
++            let cmd = q.new_command_buffer();
++            cmd.set_label("Tree review");
++            scene.encode(d, cmd, targets, &view, Some(session), false);
++            cmd.commit();
++            cmd.wait_until_completed();
++            let wall = start.elapsed().as_secs_f64() * 1e3;
++            // Never report the time or image of a failed frame.
++            assert_eq!(
++                cmd.status(),
++                MTLCommandBufferStatus::Completed,
++                "tree review frame failed"
++            );
++            // Set by the encoder from the pipelines it actually used:
++            // 0 raster, 1 general RT, 2 daylight, 3 clear dusk, 4 night.
++            let library = scene.experiment218.library;
++            assert_eq!(
++                library,
++                LIBRARY[usize::from(*period)],
++                "frame did not use the release library"
++            );
++            (if settle { settled } else { regular })[usize::from(library)] += 1;
++            assert!(!settle || !scene.streaming(), "terrain did not settle");
++            let (begin, end): (f64, f64) =
++                unsafe { (msg_send![cmd, GPUStartTime], msg_send![cmd, GPUEndTime]) };
++            let gpu = if begin > 0. && end > begin {
++                (end - begin) * 1e3
++            } else {
++                f64::NAN
++            };
++            if *frames == 0 {
++                eprintln!("Tree review A1 first frame {wall:.1} ms includes initialization");
++            }
++            *frames += 1;
++            (wall, gpu)
++        })
++    }
++
++    /// Last rendered frame, tightly packed from the top left, sRGB encoded.
++    /// A separate submission, so it never enters a sample of `render`.
++    pub(crate) fn rgba(&self) -> Vec<u8> {
++        assert!(self.frames > 0, "no tree review frame to read");
++        let [w, h] = self.size.map(u64::from);
++        let bytes = w * h * 4;
++        autoreleasepool(|| {
++            let _busy = submit();
++            let read = shared(&self.d, bytes).expect("tree review readback");
++            let cmd = self.q.new_command_buffer();
++            let blit = cmd.new_blit_command_encoder();
++            blit.copy_from_texture_to_buffer(
++                &self.targets.as_ref().unwrap().color,
++                0,
++                0,
++                MTLOrigin { x: 0, y: 0, z: 0 },
++                MTLSize {
++                    width: w,
++                    height: h,
++                    depth: 1,
++                },
++                &read,
++                0,
++                w * 4,
++                bytes,
++                MTLBlitOption::None,
++            );
++            blit.end_encoding();
++            cmd.commit();
++            cmd.wait_until_completed();
++            assert_eq!(
++                cmd.status(),
++                MTLCommandBufferStatus::Completed,
++                "tree review readback failed"
++            );
++            let mut photos = self.photos.get();
++            photos[usize::from(self.library())] += 1;
++            self.photos.set(photos);
++            // SAFETY: a live shared allocation of at least `bytes` bytes, and
++            // the only command that writes it has completed.
++            let mut data =
++                unsafe { std::slice::from_raw_parts(read.contents().cast::<u8>(), bytes as usize) }
++                    .to_vec();
++            for c in data.chunks_exact_mut(4) {
++                c.swap(0, 2);
++                c[3] = 255; // compose_fs presents an opaque image.
++            }
++            data
++        })
++    }
++
++    /// Terrain or trees around the camera are still being uploaded.
++    pub(crate) fn streaming(&self) -> bool {
++        self.scene.as_ref().unwrap().streaming()
++    }
++
++    /// Library of the last frame. Store it with each sample.
++    pub(crate) fn library(&self) -> u8 {
++        self.scene.as_ref().unwrap().experiment218.library
++    }
++
++    /// Drops the cached foliage depth, so the next frame rebuilds it. Use it to
++    /// time a tree-shadow update, or to compare a cached and a rebuilt frame.
++    #[allow(dead_code)]
++    pub(crate) fn invalidate_shadows(&mut self) {
++        self.scene.as_mut().unwrap().invalidate_shadows();
++    }
++
++    /// One line to store beside the samples.
++    #[allow(dead_code)]
++    pub(crate) fn evidence(&self) -> String {
++        let scene = self.scene.as_ref().unwrap();
++        format!(
++            "gpu={} rt_support={} rt_library={} rt_regular={} rt_settled={} rt_photos={} mobile={} planar={} streaming={} quality={QUALITY} size={}x{} period={} frames={} bytes={}",
++            self.d.name(),
++            ray::supported(&self.d) && scene.supports_rt(),
++            self.library(),
++            list(self.regular),
++            list(self.settled),
++            list(self.photos.get()),
++            mobile_profile(),
++            scene.planar_encoded,
++            scene.streaming(),
++            self.size[0],
++            self.size[1],
++            self.period,
++            self.frames,
++            self.d.current_allocated_size()
++        )
++    }
++}
++
++impl Drop for Backend {
++    fn drop(&mut self) {
++        // Every submission was waited for, so nothing still reads these.
++        autoreleasepool(|| {
++            self.targets = None;
++            self.scene = None;
++        });
++    }
++}
+--- /dev/null
++++ b/graphics/src/gpu/tree_run.rs
+@@ -0,0 +1,362 @@
++//! Offscreen Dev reference for the paired tree-shadow review (Arc 07, clear
++//! day and dusk). It runs the shipping `Renderer::draw`, including its own
++//! software rays and final filter, at one sample per native pixel, without
++//! HUD. Only the camera is supplied by the caller.
++//!
++//! `eye` and `vp` follow `Sample::camera_at`: metres relative to
++//! `session.sample().p`, reverse-Z. World coordinates are not accepted.
++use super::{attachment, w, Gpu, Renderer, Settings, TimeOfDay, OUTPUT};
++use crate::session::Session;
++use glam::{Mat4, Vec3};
++use metal::objc::rc::autoreleasepool;
++use std::{
++    sync::{atomic::Ordering, mpsc},
++    time::{Duration, Instant},
++};
++use w::hal::metal::flight_time::track_submission;
++
++/// Beyond this distance from the aircraft the view is a fixed lookout. Keep it
++/// equal to `LOOKOUT` in apple/tree_run.rs, or the pair streams different trees.
++const LOOKOUT: f32 = 256.;
++const SETTLE_LIMIT: Duration = Duration::from_secs(30);
++const UPLOAD_INTERVAL: Duration = Duration::from_millis(50);
++
++/// Set when the host leaves the foreground, where iOS refuses GPU work.
++fn cancelled() -> bool {
++    crate::apple::tree_review::CANCELLED.load(Ordering::Acquire)
++}
++
++/// Camera slot that selects the streaming and tree-index centre. Chase views
++/// follow the aircraft (0), lookouts follow the eye (8), as in the game.
++pub(crate) fn camera_slot(eye: Vec3) -> u8 {
++    if eye.length() > LOOKOUT {
++        8
++    } else {
++        0
++    }
++}
++
++pub(crate) struct Backend {
++    // Taken first on drop, so the device can retire the scene while it lives.
++    renderer: Option<Renderer>,
++    view: w::TextureView,
++    target: w::Texture,
++    gpu: Gpu,
++    size: [u32; 2],
++    period: TimeOfDay,
++    drawn: bool,
++}
++
++impl Backend {
++    pub(crate) fn streaming(&self) -> bool {
++        self.renderer.as_ref().unwrap().map_pending()
++    }
++    pub(crate) fn evidence(&self) -> String {
++        format!(
++            "gpu={} renderer=Dev wgsl_software_queries=true streaming={} {} bytes={}",
++            self.gpu.name,
++            self.streaming(),
++            self.renderer.as_ref().unwrap().stats(),
++            allocated(&self.gpu.device)
++        )
++    }
++    /// `period`: 0 day, 1 dusk. The ridge bake belongs to the period, so each
++    /// period needs its own backend. Drop the previous one first.
++    /// Panics if the host is suspended meanwhile.
++    pub(crate) fn new(size: [u32; 2], period: u8) -> Self {
++        assert!(size[0] > 0 && size[1] > 0, "empty review target");
++        let period = match period {
++            0 => TimeOfDay::Day,
++            1 => TimeOfDay::Dusk,
++            _ => panic!("tree review covers day (0) and dusk (1), not {period}"),
++        };
++        assert!(!cancelled(), "suspended");
++        autoreleasepool(|| {
++            // `Gpu::open` is desktop only. Without a surface this is the same path.
++            let gpu = pollster::block_on(Gpu::connect(Gpu::instance(), None, size));
++            assert_eq!(gpu.format, OUTPUT);
++            let renderer = build(&gpu, size, period);
++            let target = attachment(&gpu.device, size, OUTPUT, 1, w::TextureUsages::COPY_SRC);
++            let view = target.create_view(&Default::default());
++            let backend = Self {
++                renderer: Some(renderer),
++                view,
++                target,
++                gpu,
++                size,
++                period,
++                drawn: false,
++            };
++            // Scene uploads must not be billed to the first measured frame.
++            assert!(
++                flush(&backend.gpu.device, &backend.gpu.queue),
++                "suspended, or Metal rejected the scene uploads"
++            );
++            backend
++        })
++    }
++
++    /// Returns (wall ms, GPU ms). Wall time runs from the start of CPU encoding
++    /// until Metal completes the frame. Settling, readback and wgpu cleanup are
++    /// outside it. GPU time is NaN when the driver gives no timestamps. Both are
++    /// NaN if the frame is invalid: the host was suspended, settling timed out
++    /// or Metal rejected the work. Discard it. `rgba` refuses to read it.
++    pub(crate) fn render(
++        &mut self,
++        session: &Session,
++        eye: Vec3,
++        vp: Mat4,
++        settle: bool,
++    ) -> (f64, f64) {
++        check(session, eye, vp);
++        autoreleasepool(|| self.render_in_pool(session, eye, vp, settle))
++    }
++
++    fn render_in_pool(
++        &mut self,
++        session: &Session,
++        eye: Vec3,
++        vp: Mat4,
++        settle: bool,
++    ) -> (f64, f64) {
++        self.drawn = false;
++        let camera = camera_slot(eye);
++        if settle && !self.settle(session, camera, eye) {
++            return (f64::NAN, f64::NAN);
++        }
++        let settings = Settings {
++            camera,
++            time_of_day: self.period,
++            ..Default::default()
++        };
++        let renderer = self.renderer.as_ref().unwrap();
++
++        let start = Instant::now();
++        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
++        renderer.review_view.set(Some((eye, vp)));
++        renderer.draw(&self.gpu, &mut encoder, &self.view, session, settings, None);
++        renderer.review_view.set(None);
++        let commands = encoder.finish();
++        if cancelled() {
++            eprintln!("Tree review: suspended before submission");
++            return (f64::NAN, f64::NAN);
++        }
++        let _busy = crate::apple::tree_run::submit();
++        let submitted = track_submission(|| {
++            self.gpu.queue.submit(Some(commands));
++        });
++        // wgpu polls its fence with 1 ms sleeps, too coarse for this clock.
++        for command in &submitted {
++            command.wait_until_completed();
++        }
++        let wall = start.elapsed().as_secs_f64() * 1e3;
++
++        // Retire staging and evicted terrain now, outside the measurement.
++        let _ = self.gpu.device.poll(w::Maintain::Wait);
++        if !completed(&submitted) {
++            eprintln!("Tree review: Metal did not complete the frame");
++            return (f64::NAN, f64::NAN);
++        }
++        self.drawn = true;
++        (wall, gpu_ms(&submitted))
++    }
++
++    /// Tightly packed sRGB RGBA8 of the last frame, top row first. Separate
++    /// from `render`, with a transfer buffer that lives only for this call.
++    /// Panics if the host is suspended.
++    pub(crate) fn rgba(&self) -> Vec<u8> {
++        assert!(self.drawn, "no completed frame to read");
++        autoreleasepool(|| self.read_in_pool())
++    }
++
++    fn read_in_pool(&self) -> Vec<u8> {
++        let [width, height] = self.size;
++        let row = width as usize * 4;
++        let stride = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
++        let d = &self.gpu.device;
++        let buffer = d.create_buffer(&w::BufferDescriptor {
++            label: Some("Tree review pixels"),
++            size: u64::from(stride) * u64::from(height),
++            usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
++            mapped_at_creation: false,
++        });
++        let mut encoder = d.create_command_encoder(&Default::default());
++        encoder.copy_texture_to_buffer(
++            self.target.as_image_copy(),
++            w::TexelCopyBufferInfo {
++                buffer: &buffer,
++                layout: w::TexelCopyBufferLayout {
++                    offset: 0,
++                    bytes_per_row: Some(stride),
++                    rows_per_image: None,
++                },
++            },
++            self.target.size(),
++        );
++        let commands = encoder.finish();
++        assert!(!cancelled(), "suspended");
++        let _busy = crate::apple::tree_run::submit();
++        let submitted = track_submission(|| {
++            self.gpu.queue.submit(Some(commands));
++        });
++        let slice = buffer.slice(..);
++        let (tx, rx) = std::sync::mpsc::channel();
++        slice.map_async(w::MapMode::Read, move |result| {
++            let _ = tx.send(result);
++        });
++        let _ = d.poll(w::Maintain::Wait);
++        rx.recv().unwrap().expect("map review pixels");
++        assert!(completed(&submitted), "Metal did not complete the readback");
++        let mut pixels = Vec::with_capacity(row * height as usize);
++        {
++            let mapped = slice.get_mapped_range();
++            for line in mapped.chunks_exact(stride as usize) {
++                pixels.extend_from_slice(&line[..row]);
++            }
++        }
++        buffer.unmap();
++        pixels
++    }
++
++    // Load every tile the budget allows around the same centre `draw` will use.
++    fn settle(&self, session: &Session, camera: u8, eye: Vec3) -> bool {
++        let renderer = self.renderer.as_ref().unwrap();
++        let (focus, drift) = session.sample().streaming_focus(camera, eye);
++        let start = Instant::now();
++        loop {
++            if cancelled() {
++                eprintln!("Tree review: suspended while settling");
++                return false;
++            }
++            {
++                let mut terrain = renderer.terrain.borrow_mut();
++                terrain.advance(&self.gpu.device, &renderer.land.tiles, focus, drift, true);
++                if !terrain.unsettled() {
++                    break;
++                }
++            }
++            if start.elapsed() > SETTLE_LIMIT {
++                eprintln!("Tree review: terrain did not settle. {}", renderer.stats());
++                return false;
++            }
++            // A tile may still be in the hands of the terrain worker.
++            std::thread::sleep(Duration::from_millis(1));
++        }
++        let flushed = flush(&self.gpu.device, &self.gpu.queue);
++        if !flushed {
++            eprintln!("Tree review: suspended, or Metal rejected the terrain uploads");
++        }
++        flushed
++    }
++}
++
++// wgpu keeps a staging copy of every new buffer until the next submission. The
++// whole city would exist twice at the end of the build. Submit finished uploads
++// as it proceeds, so their copies are released early. The scene is the same.
++fn build(gpu: &Gpu, size: [u32; 2], period: TimeOfDay) -> Renderer {
++    let (device, queue) = (gpu.device.clone(), gpu.queue.clone());
++    let (done, building) = mpsc::channel::<()>();
++    std::thread::scope(|scope| {
++        let done = done; // close before scope joins, even on unwind
++        let uploads = scope.spawn(move || {
++            // Dropping `done`, also by a panicking build, ends this loop.
++            while let Err(mpsc::RecvTimeoutError::Timeout) = building.recv_timeout(UPLOAD_INTERVAL)
++            {
++                if !autoreleasepool(|| flush(&device, &queue)) {
++                    return false;
++                }
++            }
++            true
++        });
++        let renderer = Renderer::for_period(gpu, size, 1, period);
++        drop(done);
++        assert!(
++            uploads.join().unwrap(),
++            "suspended, or Metal rejected the scene uploads"
++        );
++        renderer
++    })
++}
++
++// Submit queued uploads on their own and wait for them.
++fn flush(device: &w::Device, queue: &w::Queue) -> bool {
++    if cancelled() {
++        return false;
++    }
++    let _busy = crate::apple::tree_run::submit();
++    let submitted = track_submission(|| {
++        queue.submit(std::iter::empty());
++    });
++    let _ = device.poll(w::Maintain::Wait);
++    // Empty when nothing was queued.
++    submitted.is_empty() || completed(&submitted)
++}
++
++impl Drop for Backend {
++    fn drop(&mut self) {
++        // Submits nothing, so it is also safe once suspended.
++        autoreleasepool(|| {
++            drop(self.renderer.take());
++            let _ = self.gpu.device.poll(w::Maintain::Wait);
++        });
++    }
++}
++
++// Fail loudly instead of producing a pair that does not compare the same scene.
++fn check(session: &Session, eye: Vec3, vp: Mat4) {
++    assert!(
++        !session.is_arc49() && !session.is_quad(),
++        "review uses Arc 07 only"
++    );
++    assert!(session.rays, "review needs scene rays");
++    assert!(
++        session.weather == 0 && session.visibility_m() == 0.,
++        "review needs clear weather"
++    );
++    assert!(eye.is_finite() && vp.is_finite(), "invalid review camera");
++    // A perspective matrix has w = 0 at its own eye.
++    let w = (vp * eye.extend(1.)).w;
++    assert!(w.abs() < 0.25, "eye and vp disagree: w = {w}");
++}
++
++// Same figure as `bytes` in the A1 evidence line.
++fn allocated(device: &w::Device) -> u64 {
++    // SAFETY: only reads a property. The raw device never leaves the closure.
++    unsafe {
++        device.as_hal::<w::hal::api::Metal, _, _>(|d| {
++            d.map_or(0, |d| d.raw_device().lock().current_allocated_size())
++        })
++    }
++}
++
++fn completed(commands: &[metal::CommandBuffer]) -> bool {
++    !commands.is_empty()
++        && commands
++            .iter()
++            .all(|c| c.status() == metal::MTLCommandBufferStatus::Completed)
++}
++
++// First GPU start to last GPU end over the whole submission, including any
++// upload commands wgpu puts in front of the frame.
++#[allow(unexpected_cfgs)] // objc 0.2 msg_send! expands its own cargo-clippy cfg.
++fn gpu_ms(commands: &[metal::CommandBuffer]) -> f64 {
++    use metal::foreign_types::ForeignType;
++    use metal::objc::{msg_send, runtime::Object, sel, sel_impl};
++    let (mut first, mut last) = (f64::INFINITY, 0f64);
++    for command in commands {
++        let raw = command.as_ptr().cast::<Object>();
++        // SAFETY: both are CFTimeInterval properties of a live, completed
++        // MTLCommandBuffer retained by `commands`.
++        let (start, end): (f64, f64) =
++            unsafe { (msg_send![raw, GPUStartTime], msg_send![raw, GPUEndTime]) };
++        if start > 0. && end >= start {
++            first = first.min(start);
++            last = last.max(end);
++        }
++    }
++    if last > first {
++        (last - first) * 1e3
++    } else {
++        f64::NAN
++    }
++}
+--- /dev/null
++++ b/platform/Apple/build-tree-review.sh
+@@ -0,0 +1,83 @@
++#!/bin/bash
++# First standalone Rust / Metal target. Never invokes an older host or installs to a device.
++set -euo pipefail
++cd "$(dirname "$0")/../.."
++. ./tools/rust-env.sh
++# A frozen diagnostic checkout can have the same package/version as a
++# release. Cargo's shared output may then contain the other checkout's
++# executable even if both produced identical hardware.metal sources.
++source_id=$(pwd -P | shasum -a 256 | cut -c1-20)
++export CARGO_TARGET_DIR="$CARGO_TARGET_DIR/native-$source_id"
++unset IPHONEOS_DEPLOYMENT_TARGET
++out="${SKYARC_NATIVE_OUT:-$HOME/Applications/SkyArc-Apple}"
++case "${2:-}" in
++ ""|--arc49) features=tree-review,arc49;;
++ --arc07-only) features=apple-native;;
++ *) echo 'usage: build-native.sh mac|sim|ios [--arc49|--arc07-only]' >&2; exit 2;;
++esac
++args=(--release --locked -p sky-arc --no-default-features --features "$features" --bin sky-apple)
++assets="$PWD/platform/Apple/FlightLab/Assets.xcassets"
++mkdir -p "$out"
++case "${1:-mac}" in
++ mac) platform=MacOSX; bin="$CARGO_TARGET_DIR/release/sky-apple";;
++ sim|ios)
++  unset MACOSX_DEPLOYMENT_TARGET
++  export IPHONEOS_DEPLOYMENT_TARGET=17.0
++  platform=iPhoneOS; target=aarch64-apple-ios; sdk=iphoneos
++  if [[ $1 == sim ]];then target+=-sim; sdk=iphonesimulator; platform=iPhoneSimulator;fi
++  # Pin Apple's linker to the selected platform, even when the host
++  # compiler defaults to the macOS sysroot under a non-Xcode shell.
++  export SDKROOT="$(xcrun --sdk "$sdk" --show-sdk-path)"
++  test -d "$SDKROOT/System/Library/Frameworks/UIKit.framework"
++  if [[ "$platform" == iPhoneOS ]]; then
++    export CARGO_TARGET_AARCH64_APPLE_IOS_LINKER="$(xcrun --sdk "$sdk" --find clang)"
++  else
++    export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_LINKER="$(xcrun --sdk "$sdk" --find clang)"
++  fi
++  args+=(--target "$target"); bin="$CARGO_TARGET_DIR/$target/release/sky-apple";;
++ *) exit 2;;
++esac
++cargo build "${args[@]}"
++work=$(mktemp -d "$out/.build.XXXXXX")
++trap 'rm -rf "$work"' EXIT
++app="$work/SkyArc Apple.app"
++if [[ "$platform" == MacOSX ]]; then
++  contents="$app/Contents"
++  mkdir -p "$contents/MacOS" "$contents/Resources" "$work/SkyArc.iconset"
++  cp "$bin" "$contents/MacOS/SkyArcApple"
++  for edge in 16 32 128 256 512;do
++   for ratio in 1 2;do suffix=""; if [[ $ratio == 2 ]];then suffix=@2x;fi
++    sips -Z $((edge*ratio)) "$assets/AppIcon.appiconset/SkyArc.png" --out "$work/SkyArc.iconset/icon_${edge}x${edge}$suffix.png" >/dev/null
++   done
++  done
++  iconutil -c icns "$work/SkyArc.iconset" -o "$contents/Resources/SkyArc.icns"
++else
++  contents="$app"
++  mkdir -p "$contents"
++  cp "$bin" "$app/SkyArcApple"
++  xcrun --sdk "$sdk" actool "$assets" --compile "$app" --platform "$sdk" --target-device iphone --minimum-deployment-target 17.0 --app-icon AppIcon --output-partial-info-plist "$work/icons.plist" >&2
++fi
++python3 - "$contents" "$platform" "$work" <<'PY'
++import plistlib,sys,re
++contents,platform,work=sys.argv[1:]
++version=re.search(r'^version = "(.*)"',open('graphics/Cargo.toml').read(),re.M)[1]
++p=dict(CFBundleExecutable="SkyArcApple",CFBundleIdentifier="org.skyarc.flightlab.apple",CFBundlePackageType="APPL",
++ CFBundleDisplayName="SkyArc Apple",CFBundleName="SkyArc Apple",CFBundleVersion="233",CFBundleShortVersionString=version,CFBundleInfoDictionaryVersion="6.0", CFBundleSupportedPlatforms=[platform])
++if platform=="MacOSX":
++ p.update(NSHighResolutionCapable=True,NSPrincipalClass="NSApplication",LSMinimumSystemVersion="13.0",CFBundleIconFile="SkyArc.icns")
++else:
++ p.update(plistlib.load(open(work+"/icons.plist","rb")))
++ p.update(UIDeviceFamily=[1],MinimumOSVersion="17.0",LSRequiresIPhoneOS=True,UILaunchScreen={},UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=False,UISceneConfigurations=dict(UIWindowSceneSessionRoleApplication=[dict(UISceneConfigurationName="Default",UISceneDelegateClassName="SkyArcSceneDelegate",UISceneClassName="UIWindowScene")])),
++  UISupportedInterfaceOrientations=["UIInterfaceOrientationLandscapeRight","UIInterfaceOrientationLandscapeLeft"],UIStatusBarHidden=True,UIRequiresFullScreen=True)
++with open(contents+'/Info.plist','wb') as f:plistlib.dump(p,f)
++PY
++if [[ "$platform" != iPhoneOS ]];then
++ xattr -cr "$app"
++ codesign --force --sign - "$app"
++ codesign --verify --strict "$app"
++fi
++dest="$out/$platform/SkyArc Apple.app"
++mkdir -p "$out/$platform"
++if [[ -d "$dest" ]];then mv "$dest" "$work/old.app";fi
++mv "$app" "$dest"
++echo "$dest"

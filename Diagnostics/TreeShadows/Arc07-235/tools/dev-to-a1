@@ -1,0 +1,9 @@
+set -eu
+cd "$(dirname "$0")/.."
+python3 tools/check4.py dev
+python3 tools/to-apple4.py >logs/check4-freeze 2>&1 || { tail -19 logs/check4-freeze;exit 1; }
+head -2 logs/check4-freeze
+python3 -u tools/queue4.py check4 4 >logs/queue4.log 2>&1 || { tail -25 logs/queue4.log;exit 1; }
+tail -4 logs/queue4.log
+python3 tools/check4.py apple raster control parity
+python3 tools/casebook.py verify4 ctrl4 app4 full4

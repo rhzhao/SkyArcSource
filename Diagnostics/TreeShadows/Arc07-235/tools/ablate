@@ -1,0 +1,11 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")/.."
+tag=$1; src=$2; marker=$3
+if [ ! -e "$tag" ];then python3 tools/ablate.py "$tag" "$src";fi
+if [ ! -f "packages/$tag" ];then bash tools/build-qa "$tag" native "$src";fi
+for stage in repeated noBoat noHorizon oldRange;do
+ for p in day dusk; do
+  if [ ! -f shots/$stage-$p-$marker/complete.txt ];then python3 tools/run-qa.py "$tag" "$stage" "$p" "$marker";fi
+ done
+done

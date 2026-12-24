@@ -1,0 +1,57 @@
+--- a/graphics/shaders/common.wgsl
++++ b/graphics/shaders/common.wgsl
+@@ -75,7 +75,7 @@
+  let uv=v.xy*vec2f(.5,-.5)+.5;
+  let edge=max(abs(uv.x-.5),abs(uv.y-.5));
+  if edge>.498||v.z<=0.||v.z>=1.{return 1.;}
+- let visibility=textureSampleCompareLevel(district_depth,shadow_sampler,uv,v.z-.00049);
++ let visibility=textureSampleCompareLevel(district_depth,shadow_sampler,uv,v.z-.000245);
+  return mix(.26+.74*visibility,1.,smoothstep(.424,.495,edge));
+ }
+ fn tonemap(c:vec3f)->vec4f{
+--- a/graphics/src/apple/frame.rs
++++ b/graphics/src/apple/frame.rs
+@@ -85,8 +85,8 @@
+     let basis = Mat4::look_to_rh(Vec3::ZERO, -sun, Vec3::Y);
+     let cell = ((focus.x / 192.).round(), (focus.z / 192.).round());
+     let aim = basis.transform_vector3(Vec3::new(cell.0 * 192., 35., cell.1 * 192.));
+-    let shift = basis.transform_vector3(p) - (aim * 0.5).round() * 2. - Vec3::Z * 3000.;
+-    Mat4::orthographic_rh(-2048., 2048., -2048., 2048., 0.01, 6000.)
++    let shift = basis.transform_vector3(p) - (aim * 0.5).round() * 2. - Vec3::Z * 6000.;
++    Mat4::orthographic_rh(-4096., 4096., -4096., 4096., 0.01, 12000.)
+         * Mat4::from_translation(shift)
+         * basis
+ }
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -710,7 +710,7 @@
+             // Low sun stretches only the vertical texel axis on the runway.
+             // Allocation failure retains the normal flight target.
+             landing_depth: texture(d, [512, 1536], DEPTH, false),
+-            district: texture(d, [2048; 2], DEPTH, false).ok_or("district depth")?,
++            district: texture(d, [4096; 2], DEPTH, false).ok_or("district depth")?,
+             cell: None,
+             leaves: None,
+             first_city: Some(q.to_owned()),
+--- a/graphics/src/gpu.rs
++++ b/graphics/src/gpu.rs
+@@ -1060,7 +1060,7 @@
+         let (mirror, mirror_depth, mirror_group) = mirrored(gpu, size, &mirror_layout);
+         let district = view(&attachment(
+             d,
+-            [if night_only { 1 } else { 2048 }; 2],
++            [if night_only { 1 } else { 4096 }; 2],
+             DEPTH,
+             1,
+             w::TextureUsages::TEXTURE_BINDING,
+@@ -1604,8 +1604,8 @@
+             35.,
+             cell.1 as f32 * 192.,
+         ));
+-        let shift = light_basis.transform_vector3(s.p) - (aim * 0.5).round() * 2. - Vec3::Z * 3000.;
+-        let district = Mat4::orthographic_rh(-2048., 2048., -2048., 2048., 0.01, 6000.)
++        let shift = light_basis.transform_vector3(s.p) - (aim * 0.5).round() * 2. - Vec3::Z * 6000.;
++        let district = Mat4::orthographic_rh(-4096., 4096., -4096., 4096., 0.01, 12000.)
+             * Mat4::from_translation(shift)
+             * light_basis;
+         let direction = s.v.normalize_or_zero();

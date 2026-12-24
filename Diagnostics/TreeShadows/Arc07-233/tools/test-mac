@@ -1,0 +1,8 @@
+#!/bin/bash
+set -euo pipefail
+D=$(cd "$(dirname "$0")/.." && pwd)
+cd "$D/work"
+export SKYARC_PARK_WITNESSES=/Volumes/SkyArcStorage/SideChat/2026-12-22-AQ1/公园投影.csv
+test=$(sed -nE 's/^ *Executable unittests .*\((.*)\)/\1/p' "$D/logs/tests-build.log")
+PYTHONPATH=$D/tools python3 -c "import quiescent as q;print(q.preclear(5))"
+"$test" --test-threads=1 --nocapture world::street_shadows world::grove::tests::canopy_masks world::reflection:: apple::frame::clear_dusk apple::pipeline::native_programs_never_trace_in_software apple::scene::daylight_matches gpu::crowns::

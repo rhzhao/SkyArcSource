@@ -1,0 +1,26 @@
+#!/bin/bash
+set -euo pipefail
+D=$(cd "$(dirname "$0")/.." && pwd)
+cd "$D/work"
+cp -cR "$D/packages/Dev-233" "$D/packages/Dev-233-initial"
+for x in graphics/src/apple/host.rs platform/Apple/build-tree-review.sh; do
+ cmp "$x" "$D/replay2/$x"
+done
+python3 - <<'PY'
+from pathlib import Path
+p=Path('graphics/src/apple/host.rs')
+t=p.read_text()
+marker='    fn about_to_wait(&mut self, el:&ActiveEventLoop) {\n        if self.worker'
+assert t.count(marker)==1
+p.write_text(t.replace(marker,marker.replace('        if self.worker','        if let Some(stage)=self.stage.as_mut(){stage.fit();}\n        if self.worker')))
+p=Path('platform/Apple/build-tree-review.sh')
+t=p.read_text()
+assert t.count('--arc07-only) features=apple-native;;')==1
+p.write_text(t.replace('--arc07-only) features=apple-native;;','--arc07-only) features=tree-review;;'))
+PY
+for x in graphics/src/apple/host.rs platform/Apple/build-tree-review.sh; do
+ diff -u -L "a/$x" -L "b/$x" "$D/replay2/$x" "$x" >>"$D/checks/ios-review-hardening.patch" || [[ $? == 1 ]]
+done
+export CARGO_BUILD_JOBS=7 SKYARC_NATIVE_OUT="$D/packages/Dev-233"
+bash platform/Apple/build-tree-review.sh ios >"$D/logs/ios233-final.log" 2>&1 || { tail -45 "$D/logs/ios233-final.log";exit 1; }
+tail -2 "$D/logs/ios233-final.log"

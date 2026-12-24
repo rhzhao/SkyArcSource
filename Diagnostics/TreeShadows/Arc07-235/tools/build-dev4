@@ -1,0 +1,8 @@
+#!/bin/bash
+set -euo pipefail
+D=$(cd "$(dirname "$0")/.." && pwd)
+cd "$D/work"; . ./tools/rust-env.sh
+export CARGO_TARGET_DIR="$D/target/dev" CARGO_BUILD_JOBS=7
+PYTHONPATH="$D/tools" python3 -c 'import quiescent as q; q.preclear(5)'
+cargo test --locked --release -p sky-arc --no-default-features --features dev --lib --bin sky-arc --no-run > "$D/logs/dev4-build.log" 2>&1 || { tail -50 "$D/logs/dev4-build.log";exit 1; }
+tail -10 "$D/logs/dev4-build.log"

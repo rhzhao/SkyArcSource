@@ -1,0 +1,127 @@
+--- a/graphics/shaders/scene.wgsl
++++ b/graphics/shaders/scene.wgsl
+@@ -146,9 +146,20 @@
+  if (u32(select(flags.x,flags.y,bit>=18u)) & (1u<<(bit%18u)))==0u{return base;}
+  return vec3f(.29,.28,.26)*slab_finish(p.xz,fp);
+ }
++// The base survey and the outer part of near tiles take the same building
++// shadow as landscape(). Otherwise it ends with the 3290..5180 m material blend.
++fn city_shade(p:vec3f,local:vec3f,dist:f32)->f32{
++ if no_direct_sun(){return 1.;}
++ if g.optics.x<.5{return district_shadow(local);}
++ if g.origin.w>.5{return 1.;}
++ return town_sun(p,dist);
++}
+ // Both the permanent survey and the streaming tiles use the same paving.
+ // No dependency on residency of a nearby tile, including in the mirror.
+ fn hills(s:Surface)->vec4f{
++ return hills_lit(s,city_shade(s.local,s.p,length(s.p-g.eye.xyz)));
++}
++fn hills_lit(s:Surface,city:f32)->vec4f{
+  let n=normalize(s.n);let p=s.local;
+  let q=p.xz-g.pavement[0].xy;
+  let airport=abs(q.x+150.)<710. && abs(q.y)<2210. && p.y>20.;
+@@ -165,7 +176,7 @@
+  var direct=0.;
+  var cloud=1.;
+  if !nosun {
+-    direct=sat(dot(n,g.sun.xyz))*(1.-.97*s.paint.w)*(1.-avenue_opacity(p,vec3f(1e6),0.));
++    direct=sat(dot(n,g.sun.xyz))*(1.-.97*s.paint.w)*(1.-avenue_opacity(p,vec3f(1e6),0.))*city;
+     cloud=1.-.52*smoothstep(.42,.72,noise((p.xz+g.sun.xz*(2600.-p.y)/max(.02,g.sun.y))*.0005));
+  }
+  let dusk=twilight();
+@@ -619,6 +630,7 @@
+  // reflections remain while the direct and cast-shadow terms vanish.
+  let nosun=no_direct_sun();
+  var vis=0.;
++ var city=1.;
+  var jet=1.;
+  let landing=airport && (base || (s.part==1. && n.y>.9)) && g.flap.w<.5 && g.controls.w>.90 && g.power.w<12.;
+  if !nosun {
+@@ -626,11 +638,9 @@
+     if landing {jet=plane;}
+     vis=select(plane,1.,landing)*crown_sun(p,dist);
+     if base || s.part==1. || s.part==7. || s.part==86. || s.part==89. || s.part==90. || s.part==3. {vis*=detail_sun(p,dist);}
+-    if g.optics.x<.5 {
+-       vis*=district_shadow(s.p);
+-    }else if g.origin.w<.5 {
+-       vis*=town_sun(p,dist);
+-    }
++    // Keep the value for the blend into hills. Never trace it twice.
++    city=city_shade(p,s.p,dist);
++    vis*=city;
+     if s.part==7. || s.part==86. || s.part==89. {vis*=1.-.97*s.occlusion.x;}
+     if architectural_surface(s.part) && vis>.04 && dot(n,g.sun.xyz)>.0 {
+       vis*=1.-.97*ridge_eclipse(p);
+@@ -824,7 +834,7 @@
+    // Do not erase the distant engineered runway during the approach.
+ 
+    if dist>2170.&&!airport{
+-     return mix(tonemap(fog(land_radiance(c,p,n,dist,light*vis,s.part,s.paint.rgb),s.p)),hills(s),smoothstep(3290.,5180.,dist));
++     return mix(tonemap(fog(land_radiance(c,p,n,dist,light*vis,s.part,s.paint.rgb),s.p)),hills_lit(s,city),smoothstep(3290.,5180.,dist));
+    }
+ 
+  }else if s.part>=90.{
+--- a/graphics/shaders/sun.wgsl
++++ b/graphics/shaders/sun.wgsl
+@@ -97,16 +97,22 @@
+ 
+ // Stable, bounded visibility queries for architecture. Cell headers contain
+ // a conservative upper bound over the sunward corridor, including empty cells.
++// Camera ranges only. The 1150 m ray below is caster-to-receiver distance and
++// must match the 18-cell corridors in reflection.rs and trace.rs.
++const TOWN_FADE:f32=4500.;
++const TOWN_END:f32=6500.;
++const DETAIL_FADE:f32=2360.;
++const DETAIL_END:f32=3300.;
+ fn town_sun(p:vec3f,dist:f32)->f32{
+  if no_direct_sun(){return 1.;}
+  // All callers use scene rays. Economy and preview use district_shadow directly.
+- if dist>3250. || any(abs(p.xz)>=vec2f(24576.)){return 1.;}
++ if dist>TOWN_END || any(abs(p.xz)>=vec2f(24576.)){return 1.;}
+  let cell=vec2u((p.xz+24576.)/64.);
+  let packed=u32(blocks[cell.x+768u*cell.y].w);
+  if p.y>=f32(packed)-8. {return 1.;}
+  let limit=1150.;
+  let blocker=city_query(p+vec3f(0.,.12,0.),g.sun.xyz,limit,true);
+- return 1.-.94*(1.-smoothstep(.84*limit,limit,blocker.d))*(1.-smoothstep(2250.,3250.,dist));
++ return 1.-.94*(1.-smoothstep(.84*limit,limit,blocker.d))*(1.-smoothstep(TOWN_FADE,TOWN_END,dist));
+ }
+ 
+ // Sky-facing visibility for water, where the terrain vertex mask is not
+@@ -187,7 +193,7 @@
+ // actual silhouette, including thin reef branches and open hangar doors.
+ fn detail_sun(p:vec3f,dist:f32)->f32{
+  if no_direct_sun(){return 1.;}
+- if g.optics.x<.5 || dist>1650. || g.origin.w>.5 {return 1.;}
++ if g.optics.x<.5 || dist>DETAIL_END || g.origin.w>.5 {return 1.;}
+  let field=all(abs(p.xz-g.pavement[0].xy)<vec2f(850.,2580.));
+  let inland=p.x>3500. && p.x<10200. && p.z< -500. && p.z> -8600.;
+  if !field && !inland {
+@@ -204,5 +210,5 @@
+  let id=select(6u,7u,field);
+  let sun=g.sun.xyz;
+  let hit=flight_hit(id,p+sun*.017,sun,sun,Bounce(select(190.,495.,field),vec3f(0.),0.),true);
+- return 1.-.97*hit.weight*(1.-smoothstep(1180.,1650.,dist));
++ return 1.-.97*hit.weight*(1.-smoothstep(DETAIL_FADE,DETAIL_END,dist));
+ }
+--- a/graphics/src/apple/lighting.wgsl
++++ b/graphics/src/apple/lighting.wgsl
+@@ -117,7 +117,7 @@
+ fn crown_sun(p:vec3f,dist:f32)->f32{return grove_visibility(p,dist,vec3f(1e6));}
+ fn detail_sun(p:vec3f,dist:f32)->f32{
+  if no_direct_sun(){return 1.;}
+- if g.optics.x<.5 || dist>1650. || g.origin.w>.5 {return 1.;}
++ if g.optics.x<.5 || dist>DETAIL_END || g.origin.w>.5 {return 1.;}
+  let field=all(abs(p.xz-g.pavement[0].xy)<vec2f(850.,2580.));
+  let inland=p.x>3500. && p.x<10200. && p.z< -500. && p.z> -8600.;
+  if !field && !inland {
+@@ -133,7 +133,7 @@
+  }
+  let sun=g.sun.xyz;
+  let t=nativeAny(p+sun*.017,sun,select(190.,495.,field),select(.07,.58,field));
+- return 1.-.97*select(0.,1.,t.y>=0.)*(1.-smoothstep(1180.,1650.,dist));
++ return 1.-.97*select(0.,1.,t.y>=0.)*(1.-smoothstep(DETAIL_FADE,DETAIL_END,dist));
+ }
+ // Bound each transformed aircraft ray to the local model before entering
+ // its submesh in the packed Metal structure. Roll and gear transforms

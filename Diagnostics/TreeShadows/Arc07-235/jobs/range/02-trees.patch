@@ -1,0 +1,180 @@
+--- a/graphics/shaders/grove.wgsl
++++ b/graphics/shaders/grove.wgsl
+@@ -11,8 +11,10 @@
+ }
+ // The near paths already fade their occlusion to zero. Complement the same
+ // weight on planar reflections and the low-power path that have no near pass.
++const CROWN_FADE:f32=720.;
++const CROWN_END:f32=1240.;
+ fn grove_far_weight(dist:f32)->f32 {
+-    return select(smoothstep(360.,620.,dist),1.,g.origin.w>.5 || g.optics.x<0.);
++    return select(smoothstep(CROWN_FADE,CROWN_END,dist),1.,g.origin.w>.5 || g.optics.x<0.);
+ }
+ 
+ // All passes, including the mirror, use the same thinning rule as the
+--- a/graphics/shaders/sun.wgsl
++++ b/graphics/shaders/sun.wgsl
+@@ -142,13 +142,13 @@
+ fn street_in_leaf_pass()->bool{return false;}
+ fn canopy_visibility(p:vec3f,dist:f32,owner:vec3f)->f32{
+  if no_direct_sun() || g.optics.x<0. {return 1.;}
+- if dist>=620. || p.y>1450. || g.origin.w>.5 {return 1.;}
++ if dist>=CROWN_END || p.y>1450. || g.origin.w>.5 {return 1.;}
+  let sun=g.sun.xyz;
+  let right=normalize(cross(sun,vec3f(0.,1.,0.)));
+  let up=cross(right,sun);
+- let bin=vec2i(floor((vec2f(dot(right,p),dot(up,p))-g.canopy_origin.xy)/12.+64.));
+- if any(bin<vec2i(0)) || any(bin>=vec2i(128)){return 1.;}
+- let header=crowns[bin.x+128*bin.y];
++ let bin=vec2i(floor((vec2f(dot(right,p),dot(up,p))-g.canopy_origin.xy)/12.+128.));
++ if any(bin<vec2i(0)) || any(bin>=vec2i(256)){return 1.;}
++ let header=crowns[bin.x+256*bin.y];
+  var trans=1.;
+  for(var i=0u;i<u32(header.y);i++){
+     let stem=crowns[u32(header.x)+i];
+@@ -180,7 +180,7 @@
+     trans*=1.-.86*opacity;
+     if trans<.09 {break;}
+  }
+- return mix(trans,1.,smoothstep(360.,620.,dist));
++ return mix(trans,1.,smoothstep(CROWN_FADE,CROWN_END,dist));
+ }
+ 
+ // Groups 6 and 7 hold static world triangles. Each triangle keeps its
+--- a/graphics/src/apple/frame.rs
++++ b/graphics/src/apple/frame.rs
+@@ -232,7 +232,7 @@
+         for (axis, snapped) in axes.into_iter().zip(center) {
+             assert_eq!(snapped % 12., 0.);
+             let error = (axis.dot(eye) - snapped).abs();
+-            assert!(error <= 60.01 && error + 620. + 2. < 768.);
++            assert!(error <= 60.01 && error + 1240. + 2. < 1536.);
+         }
+     }
+ }
+--- a/graphics/src/apple/lighting.wgsl
++++ b/graphics/src/apple/lighting.wgsl
+@@ -81,10 +81,18 @@
+  let up=cross(right,sun);
+  let q=vec3f(dot(right,p),dot(up,p),dot(sun,p));
+  let delta=q-g.leaf_center.xyz;
+- return vec4f(delta.xy/768.,.5-delta.z/4096.,1.);
++ return vec4f(delta.xy/1536.,.5-delta.z/4096.,1.);
+ }
+ struct LeafDepth { @builtin(position) position: vec4f, @location(0) uv:vec2f }
+ @vertex fn leaf_vs(v:MeshIn,@builtin(vertex_index) i:u32)->LeafDepth{
++ // Plants below 4 m vanish 639..940 m from the camera. Thin them from the
++ // snapped centre that keys this cached map (at most 104 m away), never from
++ // the moving eye. Taller tiers stay visible beyond CROWN_END.
++ let axis=normalize(cross(g.sun.xyz,vec3f(0.,1.,0.)));
++ let hub=axis*g.leaf_center.x+cross(axis,g.sun.xyz)*g.leaf_center.y+g.sun.xyz*g.leaf_center.z;
++ if v.n.x<4. && distance(v.p,hub)>grove_reach(v.n.x,v.c.z)-110. {
++    return LeafDepth(vec4f(0.,0.,-1.,1.),vec2f(0.));
++ }
+  let overhead=i>=6u;
+  let corners=array<vec2f,6>(vec2f(-1.,0.),vec2f(1.,0.),vec2f(1.,1.),
+                              vec2f(-1.,0.),vec2f(1.,1.),vec2f(-1.,1.));
+@@ -106,13 +114,13 @@
+ }
+ fn street_in_leaf_pass()->bool{return true;}
+ fn canopy_visibility(p:vec3f,dist:f32,owner:vec3f)->f32{
+- if g.optics.x<0. || dist>=620. || p.y>1450. || g.origin.w>.5 || no_direct_sun(){return 1.;}
++ if g.optics.x<0. || dist>=CROWN_END || p.y>1450. || g.origin.w>.5 || no_direct_sun(){return 1.;}
+  let c=leaf_space(p);
+  let uv=c.xy*vec2f(.5,-.5)+.5;
+  let tree=owner.x<1e5;
+  let bias=select(.35,clamp(abs(p.y-owner.y)*.64,1.25,9.),tree);
+  let light=textureSampleCompareLevel(leafDepth,shadow_sampler,uv,c.z-bias/4096.);
+- return 1.-select(.82,.53,tree)*(1.-light)*(1.-smoothstep(360.,620.,dist));
++ return 1.-select(.82,.53,tree)*(1.-light)*(1.-smoothstep(CROWN_FADE,CROWN_END,dist));
+ }
+ fn crown_sun(p:vec3f,dist:f32)->f32{return grove_visibility(p,dist,vec3f(1e6));}
+ fn detail_sun(p:vec3f,dist:f32)->f32{
+--- a/graphics/src/apple/scene.rs
++++ b/graphics/src/apple/scene.rs
+@@ -705,7 +705,7 @@
+             alpha: depth(d, false, true),
+             shade: depth(d, true, false),
+             linear: d.new_sampler(&sampler),
+-            foliage: texture(d, [1536; 2], DEPTH, false).ok_or("foliage depth")?,
++            foliage: texture(d, [3072; 2], DEPTH, false).ok_or("foliage depth")?,
+             shadow: texture(d, [512; 2], DEPTH, false).ok_or("jet depth")?,
+             // Low sun stretches only the vertical texel axis on the runway.
+             // Allocation failure retains the normal flight target.
+@@ -961,7 +961,7 @@
+         let pipes = self.clear_dusk.as_ref().filter(|_| clear).unwrap_or(pipes);
+         if clear {
+             // Still 1 m per texel. Even on the snap boundary all receivers
+-            // plus a filter margin fit in the light plane (60+620+2 < 768).
++            // plus a filter margin fit in the light plane (60+1240+2 < 1536).
+             u.leaf_center = frame::leaf_center(time.sun(), absolute, 120.);
+         }
+         // Select once for every encoder. A night frame never creates a
+@@ -1076,7 +1076,7 @@
+                 tiles: [0; world::TILE_COUNT.div_ceil(64)],
+             };
+             for tile in &self.land.tiles {
+-                if tile.center.distance_squared(absolute) <= (tile.radius + 1250.).powi(2)
++                if tile.center.distance_squared(absolute) <= (tile.radius + 1870.).powi(2)
+                     && self.stream.active.get(&tile.id).is_some_and(|g| !clear || g.has_trees())
+                 {
+                     key.mark(tile.id);
+--- a/graphics/src/gpu/crowns.rs
++++ b/graphics/src/gpu/crowns.rs
+@@ -5,10 +5,10 @@
+ use glam::Vec2;
+ use std::cell::{Cell, RefCell};
+ 
+-const SIDE: usize = 128;
++const SIDE: usize = 256;
+ const STEP: f32 = 12.;
+ const HEADERS: usize = SIDE * SIDE;
+-pub(super) const WORDS: usize = HEADERS + 480_000;
++pub(super) const WORDS: usize = HEADERS * (1 + PER_CELL);
+ type Stem = [f32; 4];
+ 
+ pub(super) fn stems(m: &Mesh) -> Vec<Stem> {
+@@ -66,7 +66,7 @@
+         for (&id, m) in &terrain.active {
+             let x = (id % world::SIDE) as f32 * 1024. + 512. - world::SPAN;
+             let z = (id / world::SIDE) as f32 * 1024. + 512. - world::SPAN;
+-            if !m.stems.is_empty() && (x - center.x).abs().max((z - center.z).abs()) < 1750. {
++            if !m.stems.is_empty() && (x - center.x).abs().max((z - center.z).abs()) < 2370. {
+                 resident[id / 64] |= 1u64 << (id % 64);
+             }
+         }
+@@ -129,15 +129,21 @@
+     let h = (data as u32 & 511) as f32 / 14.;
+     let r = ((data as u32 >> 9) & 511) as f32 / 16.;
+     let p = Vec3::new(x, y + h * 0.5, z);
+-    if (p - center).length_squared() > 1200. * 1200. {
++    let range = (p - center).length_squared();
++    if range > 1820. * 1820. {
+         return;
+     }
+-    let uv = (Vec2::new(p.dot(axis), p.dot(up)) - origin) / STEP + 64.;
++    // Plants below 4 m vanish 639..940 m from the camera, before the shadow
++    // range ends. The cell centre is up to 111 m away from that camera.
++    if h < 4. && range > 528. * 528. {
++        return;
++    }
++    let uv = (Vec2::new(p.dot(axis), p.dot(up)) - origin) / STEP + SIDE as f32 * 0.5;
+     let e = Vec2::new(r, up.y * h * 0.5 + sun.y * r) / STEP;
+     let lo = (uv - e).floor().as_ivec2();
+     let hi = (uv + e).floor().as_ivec2();
+-    for j in lo.y.max(0)..=hi.y.min(127) {
+-        for i in lo.x.max(0)..=hi.x.min(127) {
++    for j in lo.y.max(0)..=hi.y.min(SIDE as i32 - 1) {
++        for i in lo.x.max(0)..=hi.x.min(SIDE as i32 - 1) {
+             bins[j as usize * SIDE + i as usize].push(stem);
+         }
+     }
+@@ -164,7 +170,7 @@
+ }
+ 
+ // Write both sections without reading staging memory or assuming alignment.
+-// Retain only small buckets. Scratch payload stays at or below 4 MiB even after
++// Retain only small buckets. Scratch payload stays at or below 16 MiB even after
+ // visiting every patch of dense forest, plus the fixed Vec headers.
+ fn write_bins(bins: &mut [Vec<Stem>], dest: &mut [u8]) {
+     let (headers, body) = dest.split_at_mut(HEADERS * STRIDE);

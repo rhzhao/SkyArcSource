@@ -1,0 +1,24 @@
+diff -ru a/graphics/src/apple/mod.rs b/graphics/src/apple/mod.rs
+--- a/graphics/src/apple/mod.rs	2026-12-22 22:26:02
++++ b/graphics/src/apple/mod.rs	2026-12-22 22:26:02
+@@ -26,7 +26,7 @@
+ #[cfg(feature = "tree-review")]
+ pub(crate) mod tree_run;
+ #[cfg(feature="tree-review")]
+-mod tree_review;
++pub(crate) mod tree_review;
+ mod trial;
+ mod ui;
+ use crate::session::Session;
+diff -ru a/graphics/src/apple/tree_review.rs b/graphics/src/apple/tree_review.rs
+--- a/graphics/src/apple/tree_review.rs	2026-12-22 22:26:02
++++ b/graphics/src/apple/tree_review.rs	2026-12-22 22:26:02
+@@ -13,7 +13,7 @@
+ 
+ const SIZE: [u32; 2] = [1536, 1081];
+ const ASPECT: f32 = SIZE[0] as f32 / SIZE[1] as f32;
+-pub(super) static CANCELLED: AtomicBool = AtomicBool::new(false);
++pub(crate) static CANCELLED: AtomicBool = AtomicBool::new(false);
+ 
+ fn thermal() -> isize {
+     // NSProcessInfoThermalState: nominal, fair, serious, critical.

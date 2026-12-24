@@ -1,0 +1,8 @@
+#!/bin/bash
+set -eu
+D=$(cd "$(dirname "$0")/.." && pwd)
+cd "$D/work"
+for i in 'horizon lib world::lighting::horizon' 'validate lib shaders_are_valid' 'landing lib landing_stays recorded_landing' 'controls main keyboard_landing landing_lesson' 'range lib crown street_shadows downtown_ridge canopy_masks_track sun_corridors'; do
+ set -- $i; n=$1; shift; bash "$D/tools/test-bin" dev-tests-build "$@" >"$D/logs/dev-$n.log" 2>&1 || { tail -19 "$D/logs/dev-$n.log"; exit 1; }
+ tail -3 "$D/logs/dev-$n.log"
+done

@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+D=$(cd "$(dirname "$0")/.." && pwd)
+tag=$1
+cd "$D/$tag"
+export SKYARC_PANEL_OUT="$D/shots/$tag-panels"
+test ! -e "$SKYARC_PANEL_OUT"
+export PYTHONPATH="$D/tools"
+python3 -c "import quiescent as q; print(q.preclear(5), flush=True)"
+"$D/packages/$tag" --list >"$D/checks/$tag-testlist.txt"
+"$D/packages/$tag" --test-threads=1 --nocapture apple::ui:: apple::frame:: apple::scene::daylight_matches apple::pipeline::native_programs_never_trace_in_software landing_stays a_crashed_recording recorded_landing >"$D/logs/$tag-ui.log" 2>&1 || { tail -40 "$D/logs/$tag-ui.log"; exit 1; }
+tail -4 "$D/logs/$tag-ui.log"
+"$D/packages/$tag" --exact apple::ui::panels::capture_flight_panels --ignored --nocapture

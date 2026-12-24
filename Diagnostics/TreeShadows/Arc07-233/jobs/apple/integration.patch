@@ -1,0 +1,36 @@
+diff -ru a/graphics/Cargo.toml b/graphics/Cargo.toml
+--- a/graphics/Cargo.toml	2026-12-22 22:01:33
++++ b/graphics/Cargo.toml	2026-12-22 22:01:33
+@@ -43,6 +43,8 @@
+ default=["dev","arc49"]
+ dev=["dep:wgpu","dep:pollster"]
+ apple-native=["dep:naga","dep:block2","dep:serde_json","dep:serde"]
++# Diagnostic Dev / A1 tree-shadow comparison. Never enable it in a delivery.
++tree-review=["dev","apple-native"]
+ # Tooling only. Rebuild the airport and outlying geometry against the
+ # ungraded regional survey, without linking either city into the other.
+ survey143 = ["sky-world/survey143","dev"]
+diff -ru a/graphics/src/apple/mod.rs b/graphics/src/apple/mod.rs
+--- a/graphics/src/apple/mod.rs	2026-12-22 22:01:33
++++ b/graphics/src/apple/mod.rs	2026-12-22 22:01:33
+@@ -23,6 +23,8 @@
+ mod scene;
+ mod stages;
+ mod trace;
++#[cfg(feature = "tree-review")]
++pub(crate) mod tree_run;
+ mod trial;
+ mod ui;
+ use crate::session::Session;
+diff -ru a/graphics/src/apple/scene.rs b/graphics/src/apple/scene.rs
+--- a/graphics/src/apple/scene.rs	2026-12-22 22:01:33
++++ b/graphics/src/apple/scene.rs	2026-12-22 22:01:33
+@@ -835,7 +835,7 @@
+         }
+         Some((batch, poses.len() as u64))
+     }
+-    #[cfg(all(test, target_os = "macos"))]
++    #[cfg(any(feature = "tree-review", all(test, target_os = "macos")))]
+     pub(super) fn settle_only(&mut self, d: &DeviceRef, v: &View) {
+         let (p, drift) = v.pose.streaming_focus(v.camera, v.eye);
+         self.stream.advance(d, &self.land.tiles, p, drift, true);

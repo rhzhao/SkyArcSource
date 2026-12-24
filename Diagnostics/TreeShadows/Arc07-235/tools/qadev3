@@ -1,0 +1,12 @@
+set -eu
+cd "$(dirname "$0")/.."
+bash tools/build-dev3
+export SKYARC_PARK_WITNESSES=/Volumes/SkyArcStorage/SideChat/2026-12-22-AQ1/公园投影.csv
+bash tools/test-bin dev3-build lib --skip arc49 --skip quad --skip tail_slots --skip roster --skip sdk --skip selected_airframe --skip runtime_selector >logs/dev3-lib.log 2>&1 || { tail -30 logs/dev3-lib.log;exit 1; }
+tail -3 logs/dev3-lib.log
+bash tools/test-bin dev3-build main keyboard_landing landing_lesson flight_keys_resume gear_knob_resumes >logs/dev3-main.log 2>&1 || { tail -22 logs/dev3-main.log;exit 1; }
+tail -4 logs/dev3-main.log
+test ! -e dev3-checked
+cp -cR work dev3-checked
+bash tools/build-qa dev3 dev dev3-checked
+PYTHONPATH=tools python3 -c "from queue2 import test;[test('dev3','Dev235',p,'verify',True) for p in ['day','dusk']]"

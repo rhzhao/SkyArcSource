@@ -1,0 +1,14 @@
+#!/bin/bash
+set -euo pipefail
+D=$(cd "$(dirname "$0")/.." && pwd)
+cd "$D/work"; . ./tools/rust-env.sh
+export CARGO_TARGET_DIR="$D/target/dev" CARGO_BUILD_JOBS=7
+clear_slot(){ PYTHONPATH="$D/tools" python3 -c 'import quiescent as q; print(q.preclear(5),flush=True)'; }
+clear_slot
+cargo test --locked --release -p sky-sim -p sky-replay -p sky-host --no-run > "$D/logs/physics-build.log" 2>&1 || { tail -36 "$D/logs/physics-build.log";exit 1; }
+clear_slot
+for i in $(sed -nE 's/^ +Executable .* \(([^)]+)\)$/\1/p' "$D/logs/physics-build.log"); do
+ echo "$i"
+ "$i" --test-threads=2 --nocapture --skip arc49 >> "$D/logs/physics-tests.log" 2>&1 || { tail -36 "$D/logs/physics-tests.log";exit 1; }
+done
+tail -4 "$D/logs/physics-tests.log"

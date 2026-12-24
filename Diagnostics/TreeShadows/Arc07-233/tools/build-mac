@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+D=$(cd "$(dirname "$0")/.." && pwd)
+cd "$D/work"; . ./tools/rust-env.sh; export CARGO_TARGET_DIR=$(cat "$D/targetpath")
+cargo build --locked -j 7 --release -p sky-arc --no-default-features --features tree-review,arc49 --bin sky-apple

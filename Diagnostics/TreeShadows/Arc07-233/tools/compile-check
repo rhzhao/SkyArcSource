@@ -1,0 +1,6 @@
+#!/bin/bash
+set -eu
+D=$(cd "$(dirname "$0")/.." && pwd)
+cd "$D/work"; . ./tools/rust-env.sh
+export CARGO_TARGET_DIR=$(cat "$D/targetpath")
+cargo test -j 7 --locked --release --lib -p sky-arc --features apple-native --no-run

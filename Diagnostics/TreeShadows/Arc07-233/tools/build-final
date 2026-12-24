@@ -1,0 +1,36 @@
+#!/bin/bash
+set -euo pipefail
+D=$(cd "$(dirname "$0")/.." && pwd); id=${1:?id}
+out=/Volumes/SkyArcStorage/Deliveries/Arc07-TreeShadows-234
+cd "$D/$id"; . ./tools/rust-env.sh
+export CARGO_BUILD_JOBS=7 SKYARC_NATIVE_OUT="$out/A1-234"
+python3 - "$D" <<'PY'
+import sys,pathlib
+D=pathlib.Path(sys.argv[1]);sys.path.insert(0,str(D/'tools'))
+from quiescent import preclear
+assert not any(row for row in __import__('subprocess').check_output(['ps','-axo','args='],text=True).splitlines() if 'python3 tools/run_mac.py' in row and 'build-final' not in row and '/bin/' not in row)
+print(preclear(5),flush=True)
+PY
+dev="$D/target/dev-$id"
+dt="$out/Dev-233/MacOSX/SkyArc Dev.app"
+echo "Dev 233 $(date)"
+CARGO_TARGET_DIR="$dev" cargo build --locked --release -p sky-arc --bin sky-arc --no-default-features --features dev,arc49 >"$D/logs/$id-dev.log" 2>&1 || { tail -30 "$D/logs/$id-dev.log"; exit 1; }
+for k in ios mac; do
+ echo "A1 234 $k $(date)"
+ bash platform/Apple/build-native.sh "$k" >"$D/logs/$id-$k.log" 2>&1 || { tail -30 "$D/logs/$id-$k.log";exit 1; }
+ tail -2 "$D/logs/$id-$k.log"
+done
+test ! -d "$dt"
+mkdir -p "$dt/Contents/MacOS" "$dt/Contents/Resources"
+cp -c "$dev/release/sky-arc" "$dt/Contents/MacOS/SkyArcMenu"
+cp -c "$out/A1-234/MacOSX/SkyArc Apple.app/Contents/Resources/SkyArc.icns" "$dt/Contents/Resources/SkyArc.icns"
+python3 - "$dt" <<'PY'
+import plistlib,sys,pathlib
+i=plistlib.loads(pathlib.Path('graphics/Info.plist').read_bytes());assert i['CFBundleVersion']=='233' and i['CFBundleExecutable']=='SkyArcMenu'
+i.update(CFBundleDisplayName='SkyArc Dev',CFBundleName='SkyArc Dev',CFBundleIconFile='SkyArc.icns')
+(pathlib.Path(sys.argv[1])/'Contents/Info.plist').write_bytes(plistlib.dumps(i))
+PY
+xattr -cr "$dt"
+codesign --force --sign - "$dt"
+codesign --verify --strict "$dt"
+echo "Built Dev 233 & Apple 234 $(date)"

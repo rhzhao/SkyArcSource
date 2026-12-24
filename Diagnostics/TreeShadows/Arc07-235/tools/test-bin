@@ -1,0 +1,8 @@
+#!/bin/bash
+set -eu
+D=$(cd "$(dirname "$0")/.." && pwd)
+cd "$D/work"
+log=$1
+src=$2;shift 2
+exe=$(grep "src/$src.rs (" "$D/logs/$log.log"|tail -1|cut -d'(' -f2|cut -d')' -f1)
+test -x "$exe" && PYTHONPATH="$D/tools" python3 -c 'import quiescent as q; q.preclear(5)' && "$exe" --test-threads=2 --nocapture "$@"

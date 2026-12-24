@@ -1,0 +1,20 @@
+#!/bin/bash
+set -eu
+D=$(cd "$(dirname "$0")/.." && pwd)
+tag=$1; mode=$2; src=$3
+if [ ! -e "$D/$tag" ];then python3 "$D/tools/qa.py" "$tag" "$mode" "$src";fi
+cd "$D/$tag"; . ./tools/rust-env.sh
+cache="$D/target/qa-$tag-$mode"
+if [ ! -e "$cache" ] && [ "$mode" = dev ];then cp -cR "$D/target/dev" "$cache";fi
+if [ ! -e "$cache" ] && [ "$mode" = native ] && [ -d "$D/target/qa-app1-native" ];then cp -cR "$D/target/qa-app1-native" "$cache";fi
+# APFS clones share dependency bytes only. Force the local workspace
+# crates and build scripts in each copy from this tag.
+find crates graphics -type f \( -name '*.rs' -o -name '*.toml' -o -name '*.wgsl' \) -exec touch {} +
+export CARGO_TARGET_DIR="$cache" CARGO_BUILD_JOBS=7
+if [ "$mode" = dev ];then features="dev";else features="apple-native,arc49";fi
+PYTHONPATH="$D/tools" python3 -c 'import quiescent as q; q.preclear(5)'
+cargo test --locked --release -p sky-arc --no-default-features --features "$features" --lib --no-run -j 7 >"$D/logs/$tag-build.log" 2>&1 || { tail -42 "$D/logs/$tag-build.log";exit 1; }
+exe=$(grep "src/lib.rs (" "$D/logs/$tag-build.log"|tail -1|cut -d'(' -f2|cut -d')' -f1)
+test -x "$exe"
+cp -c "$exe" "$D/packages/$tag"
+shasum -a 256 "$D/packages/$tag"

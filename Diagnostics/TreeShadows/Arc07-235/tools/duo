@@ -1,0 +1,20 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")/.."
+u=${IOS_SIM:?set IOS_SIM}
+app=org.skyarc.flightlab.apple
+src="/Volumes/SkyArcStorage/Deliveries/Arc07-Shadows-236/A1-236/iPhoneSimulator/SkyArc Apple.app"
+case "$1" in
+install)
+  xcrun simctl install "$u" "$src"
+  path=$(xcrun simctl get_app_container "$u" "$app" app)
+  echo "$path"
+  test "$(plutil -extract CFBundleVersion raw "$path/Info.plist")" = 236
+  cmp "$src/SkyArcApple" "$path/SkyArcApple"
+  echo "236 simulator match"
+  xcrun simctl launch --stdout="$PWD/logs/duo-out.log" --stderr="$PWD/logs/duo-err.log" --terminate-running-process "$u" "$app" --fly
+  ;;
+read) xcrun simctl get_app_container "$u" "$app" app ;;
+snap) xcrun simctl io "$u" screenshot --display=1 "$PWD/shots/Duo/$2-ui.png";;
+end) xcrun simctl terminate "$u" "$app" || true; xcrun simctl shutdown "$u";;
+esac

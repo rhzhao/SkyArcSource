@@ -1,0 +1,7 @@
+set -eu
+cd "$(dirname "$0")/.."
+tag=$1; src=$2
+test -e "$tag" || python3 tools/switch-qa.py "$tag" "$src"
+test -e packages/"$tag" || bash tools/build-qa "$tag" native "$src"
+export SWITCH_PLAN="$PWD/checks/$tag-plan.csv"
+PYTHONPATH=tools python3 -c "from queue2 import test;test('$tag','conditions','multi','$tag')"

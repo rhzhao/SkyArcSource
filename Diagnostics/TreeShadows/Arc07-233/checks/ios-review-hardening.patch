@@ -1,0 +1,21 @@
+--- a/graphics/src/apple/host.rs
++++ b/graphics/src/apple/host.rs
+@@ -762,6 +762,7 @@
+             }).expect("trial worker"));
+     }
+     fn about_to_wait(&mut self, el:&ActiveEventLoop) {
++        if let Some(stage)=self.stage.as_mut(){stage.fit();}
+         if self.worker.as_ref().is_some_and(|t|t.is_finished()) {
+             let ok=self.worker.take().unwrap().join().unwrap_or(false);
+             self.awake.set(false);
+--- a/platform/Apple/build-tree-review.sh
++++ b/platform/Apple/build-tree-review.sh
+@@ -12,7 +12,7 @@
+ out="${SKYARC_NATIVE_OUT:-$HOME/Applications/SkyArc-Apple}"
+ case "${2:-}" in
+  ""|--arc49) features=tree-review,arc49;;
+- --arc07-only) features=apple-native;;
++ --arc07-only) features=tree-review;;
+  *) echo 'usage: build-native.sh mac|sim|ios [--arc49|--arc07-only]' >&2; exit 2;;
+ esac
+ args=(--release --locked -p sky-arc --no-default-features --features "$features" --bin sky-apple)

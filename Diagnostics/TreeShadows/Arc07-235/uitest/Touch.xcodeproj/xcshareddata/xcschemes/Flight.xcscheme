@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Scheme LastUpgradeVersion="1600" version="1.7">
+ <BuildAction parallelizeBuildables="NO" buildImplicitDependencies="NO">
+ <BuildActionEntries><BuildActionEntry buildForTesting="YES" buildForRunning="NO" buildForProfiling="NO" buildForArchiving="NO" buildForAnalyzing="NO"><BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="A92000000000000000000006" BuildableName="FlightUITests.xctest" BlueprintName="FlightUITests" ReferencedContainer="container:Touch.xcodeproj"/></BuildActionEntry></BuildActionEntries></BuildAction>
+ <TestAction buildConfiguration="Debug" selectedDebuggerIdentifier="" selectedLauncherIdentifier="Xcode.IDEFoundation.Launcher.PosixSpawn" shouldUseLaunchSchemeArgsEnv="NO">
+ <Testables><TestableReference skipped="NO" parallelizable="NO"><BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="A92000000000000000000006" BuildableName="FlightUITests.xctest" BlueprintName="FlightUITests" ReferencedContainer="container:Touch.xcodeproj"/></TestableReference></Testables></TestAction></Scheme>
