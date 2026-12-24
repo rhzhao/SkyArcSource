@@ -109,7 +109,11 @@ fn diagnostic(cmd: &CommandBufferRef, buf: &BufferRef, serial: u64) -> Option<Bu
         if status == MTLCommandBufferStatus::Completed as usize {
             // The callback exclusively owns the CPU read. No subsequent GPU writer.
             let words = unsafe { std::slice::from_raw_parts(readback.contents().cast::<u32>(),64) };
-            eprintln!("S07GPU serial={serial} status={status} bins={words:?}");
+            // Same command times as Trial::observe. This matches an individual
+            // capture with no reliance on callback order or warm-up counts.
+            let gpu_begin: f64 = unsafe { msg_send![raw.cast::<Object>(), GPUStartTime] };
+            let gpu_end: f64 = unsafe { msg_send![raw.cast::<Object>(), GPUEndTime] };
+            eprintln!("S07GPU serial={serial} status={status} bins={words:?} gpu={gpu_begin:.8},{gpu_end:.8}");
         } else {
             eprintln!("S07GPU failed serial={serial} status={status}");
         }
@@ -2860,7 +2864,12 @@ fn phone_s07_smoke() {
         let points = super::super::render::buffer(&d, &bytes).unwrap();
         let slot = Slot::build(&d, &points, bytes.len()/36);
         assert_eq!(slot.mask(), expected);
-        if expected == 0 { return; }
+        if expected == 0 {
+            drop(slot);
+            settle_held();
+            assert_eq!(LIVE_BYTES.load(Ordering::Acquire),0);
+            return;
+        }
         use crate::period::TimeOfDay;
         let time = if expected == DAY {TimeOfDay::Day} else {TimeOfDay::Dusk};
         let (gain, period) = preset(expected);

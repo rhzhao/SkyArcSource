@@ -4061,10 +4061,12 @@ impl<M: GpuMem, K: Copy + PartialEq + Send + Sync + AsKey> Solar<M, K> {
         // items P2 cannot measure are flagged, never silently "paid".
         let plain_actual = plain_workers.saturating_mul(lower::dusk_plain_worker_base());
         let claims_actual = (claims.capacity() as u64).saturating_mul(8);
-        let writer_list_bytes = index::stage_list_bytes(&dirty.pages, &dirty.retired).ok();
+        // The Stage takes this independent retired vector, not dirty.retired.
+        let writer_list_bytes = index::stage_list_bytes(&dirty.pages, &retired).ok();
         let writer_accounted = full && !self.direct && base_gen.is_none() && full_seal.is_some()
             && inline_bytes == Some(2048) && claims_actual == 2048
-            && writer_list_bytes == Some(65536) && dirty.retired.capacity() == 0;
+            && writer_list_bytes == Some(65536)
+            && retired.capacity() == 0 && dirty.retired.capacity() == 0;
         let unmeasured: u32 = u32::from(!writer_accounted) | if full { 0 } else { 2 };
         // R26 (N07-R25-03): with an armed admission-time plan the receipt
         // is S1 `FrozenDay::finish` (frozen bins / exclusive / workers /
@@ -5465,7 +5467,20 @@ impl<K> Job<K> {
             // pricing condition (PAGE_DUSK, non-fused, dusk).
             && super::light07::day_of(view.s) == Some(false);
         std::thread::scope(|sc| {
-            for _ in 0..threads {
+            for _index in 0..threads {
+                #[cfg(test)]
+                if std::env::var("S07_FAULT").as_deref()==Ok("second") && _index==1 {
+                    use std::time::{Duration, Instant};
+                    let started=Instant::now();
+                    while !WINDOW_TEST.load(Ordering::Acquire) && started.elapsed()<Duration::from_secs(10) {
+                        std::thread::yield_now();
+                    }
+                    let reached=WINDOW_TEST.load(Ordering::Acquire);
+                    eprintln!("S07_TEST injected second spawn; at_wait={reached}");
+                    WINDOW_RELEASE.store(true,Ordering::Release);
+                    fatal=Some(Fault::Budget);
+                    break;
+                }
                 let tx = tx.clone();
                 let (stop, next, committed, wake, plane_pool, gathers) =
                     (&stop, &next, &committed, &wake, &plane_pool, &gathers);
@@ -5503,6 +5518,12 @@ impl<K> Job<K> {
                         }
                         if let Ok(mut c) = committed.lock() {
                             while i >= *c + window && !stop.load(Ordering::Acquire) {
+                                #[cfg(test)]
+                                if std::env::var("S07_FAULT").as_deref()==Ok("second") {
+                                    WINDOW_TEST.store(true,Ordering::Release);
+                                    while !WINDOW_RELEASE.load(Ordering::Acquire) {std::thread::yield_now();}
+                                    std::thread::sleep(std::time::Duration::from_millis(12));
+                                }
                                 c = match wake.wait(c) {
                                     Ok(c) => c,
                                     Err(_) => return,
@@ -5601,9 +5622,7 @@ impl<K> Job<K> {
                 });
                 if spawn.is_err() {
                     fatal = Some(Fault::Budget);
-                    stop.store(true, Ordering::Release);
-                    wake.notify_all();
-                    break;
+                    break; // always stop and join through the common exit below
                 }
             }
             drop(tx);
@@ -5628,6 +5647,12 @@ impl<K> Job<K> {
                     }
                     continue;
                 };
+                #[cfg(test)]
+                if k==0 && std::env::var("S07_FAULT").as_deref()==Ok("reject") {
+                    eprintln!("S07_TEST injected early stripe rejection");
+                    fatal=Some(Fault::Budget);
+                    break;
+                }
                 match r {
                     Ok(v) => {
                         // N07-09: one budget per direction and face.
@@ -5711,8 +5736,7 @@ impl<K> Job<K> {
                 }
                 wake.notify_all();
             }
-            stop.store(true, Ordering::Release);
-            wake.notify_all();
+            stop_and_wake(&committed, &stop, &wake);
             if let Ok(mut p) = plane_pool.lock() {
                 for (_, (_, buf)) in std::mem::take(&mut held) {
                     p.push(buf);
@@ -5999,9 +6023,16 @@ fn bin(
     let threads = plan.threads.clamp(1, 64);
     let chunk = n.div_ceil(threads).max(1);
     let bad = AtomicBool::new(false);
+    let mut spawn_failed = false;
     let rows = plan.strip_rows as f64;
     std::thread::scope(|sc| {
         for (c, out) in s.band.chunks_mut(chunk).enumerate() {
+            #[cfg(test)]
+            if c==1 && std::env::var("S07_FAULT").as_deref()==Ok("bin") {
+                eprintln!("S07_TEST injected bin spawn");
+                spawn_failed=true;
+                break;
+            }
             let bad = &bad;
             if std::thread::Builder::new().stack_size(2 << 20).spawn_scoped(sc, move || {
                 let base = c * chunk;
@@ -6018,11 +6049,12 @@ fn bin(
                     *o = band_range(view, p, rows);
                 }
             }).is_err() {
-                bad.store(true, Ordering::Relaxed);
+                spawn_failed = true;
                 break;
             }
         }
     });
+    if spawn_failed {return Err(Fault::Budget);}
     if bad.load(Ordering::Relaxed) {
         return Err(Fault::NonFinite);
     }
@@ -6190,4 +6222,21 @@ fn prioritise(mut strips: Vec<Rect>, focus: Option<u32>) -> Vec<Rect> {
         strips.sort_by_key(|r| ((r.y0 + r.y1) / 2).abs_diff(f));
     }
     strips
+}
+
+
+#[cfg(test)]
+static WINDOW_TEST: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static WINDOW_RELEASE: AtomicBool = AtomicBool::new(false);
+
+/// Synchronize every stop with the wait predicate, even when spawning fails.
+/// A waiter taking the lock later sees stop, while one about to sleep releases
+/// this lock atomically with wait before the notifier can acquire it.
+fn stop_and_wake(committed: &Mutex<usize>, stop: &AtomicBool, wake: &Condvar) {
+    {
+        let _guard = committed.lock().unwrap_or_else(|e| e.into_inner());
+        stop.store(true, Ordering::Release);
+    }
+    wake.notify_all();
 }

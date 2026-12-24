@@ -1170,6 +1170,11 @@ impl Scene {
         u.canopy_origin[0] = self.block_count as f32;
         if let Some((_, accel)) = self.rt.as_ref() {
             accel.s07_begin(&u.sun, u.optics[0], time as u32, cmd);
+            // Do not attempt a draw with proof buffer 11 missing. The host
+            // still calls cancel_uploads and abandon on this unsubmitted cmd.
+            if super::solar219::m2::proof_mode().0 && !accel.s07_committable(cmd) {
+                return;
+            }
         }
         let specialized = self.daylight.is_some() && use_daylight(time, v, !map, hardware.is_some(), &u);
         let pipes = self.daylight.as_ref().filter(|_| specialized).unwrap_or(pipes);
