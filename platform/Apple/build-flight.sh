@@ -15,10 +15,15 @@ case "${1:-}" in
 esac
 app="$out/$1/SkyArc.app"
 mkdir -p "$app"
+if [[ "$target" == ios* ]]; then
+    sources=("$src/Atlas.swift" "$src/MapNotes.swift" "$src/MapTrace.swift" "$src/FlightFX.swift")
+else
+    sources=("$src"/*.swift)
+fi
 archive=$(platform/Apple/compile-engine.sh "$sdk")
 sdkPath=$(xcrun --sdk "$sdk" --show-sdk-path)
 xcrun --sdk "$sdk" swiftc -sdk "$sdkPath" -target "arm64-apple-$os" -parse-as-library -O -whole-module-optimization \
-    -Xlinker -dead_strip -import-objc-header "$src/Game.h" "$src"/*.swift "$archive" \
+    -Xlinker -dead_strip -import-objc-header "$src/Game.h" "${sources[@]}" "$archive" \
     -framework Metal -framework MetalKit -framework QuartzCore -framework UIKit -framework CoreGraphics \
     -o "$app/SkyArc"
 python3 - "$app" "$platform" <<'PY'
@@ -31,7 +36,7 @@ p=dict(CFBundleExecutable='SkyArc',CFBundleIdentifier='org.skyarc.flightlab',CFB
     MinimumOSVersion='2.0' if xr else '17.0',LSRequiresIPhoneOS=True,UILaunchScreen={},
     UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=xr))
 if not xr:
-    p.update(UISupportedInterfaceOrientations=['UIInterfaceOrientationLandscapeRight','UIInterfaceOrientationLandscapeLeft'],
+    p.update(CFBundleShortVersionString='0.10.6',CFBundleVersion='151',UISupportedInterfaceOrientations=['UIInterfaceOrientationLandscapeRight','UIInterfaceOrientationLandscapeLeft'],
              UIStatusBarHidden=True,UIRequiresFullScreen=True)
 with open(app+'/Info.plist','wb') as f: plistlib.dump(p,f)
 PY

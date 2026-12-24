@@ -1,6 +1,16 @@
-//! Read-only survey of the Web 0.7.4 post-carving terrain. These samples
+//! Original Web 0.7.4 survey surrounded by a continuous alpine archipelago. Samples
 //! are independent of flight paths, inputs and expected replay output.
 #![forbid(unsafe_code)]
+mod archipelago;
+pub mod eastern;
+pub mod plan;
+pub mod kovik;
+pub mod regions;
+pub mod relief;
+pub use archipelago::height_grid;
+/// Centre to farthest edge in metres, on each horizontal axis.
+pub const HALF_EXTENT: f64 = 24576.;
+
 static HEIGHTS: &[u8; 1025 * 1025 * 2] = include_bytes!("../../../fixtures/world/heights.u16");
 static SHORE: &[u8] = include_bytes!("../../../fixtures/world/littoral.rg8");
 fn node(i: i32, j: i32) -> f64 {
@@ -22,8 +32,12 @@ pub fn ground(x: f64, z: f64) -> f64 {
     if !x.is_finite() || !z.is_finite() {
         return 0.;
     }
-    let x = x.clamp(-16384., 16384.);
-    let z = z.clamp(-16384., 16384.);
+    if x.abs().max(z.abs()) > 16384. {
+        return archipelago::height(
+            x.clamp(-HALF_EXTENT, HALF_EXTENT),
+            z.clamp(-HALF_EXTENT, HALF_EXTENT),
+        );
+    }
     let (u, v) = (x / 32. + 512., z / 32. + 512.);
     let (i, j) = (u.floor() as i32, v.floor() as i32);
     let (a, b) = (u - i as f64, v - j as f64);
@@ -51,7 +65,7 @@ pub fn ground(x: f64, z: f64) -> f64 {
         delta(k + 2049) * (a + b - 1.) + (1. - b) * delta(k + 1) + (1. - a) * delta(k + 2048)
     }
 }
-pub fn water(x: f64, z: f64) -> f64 {
+pub fn lake_radius(x: f64, z: f64) -> Option<(f64, f64)> {
     let (cx, cz, level, angle, rx, rz) = if x < 0. {
         (-6800., 4340., 738., 0.27_f64, 2870., 1690.)
     } else {
@@ -65,18 +79,31 @@ pub fn water(x: f64, z: f64) -> f64 {
         )
     };
     let (u, v) = (x - cx, z - cz);
-    if u.abs() >= rx || v.abs() >= rx {
-        return 0.;
+    if u.abs() >= 1.24 * rx || v.abs() >= 1.24 * rx {
+        return None;
     }
     let (s, c) = angle.sin_cos();
-    if ((u * c - v * s) / rx).powi(2) + ((u * s + v * c) / rz).powi(2) < 1. {
-        level
-    } else {
-        0.
+    let r2 = ((u * c - v * s) / rx).powi(2) + ((u * s + v * c) / rz).powi(2);
+    Some((r2.sqrt(), level))
+}
+pub fn water(x: f64, z: f64) -> f64 {
+    if let Some(h) = plan::lake(x, z) {
+        return h;
     }
+    if let Some(h) = kovik::stage(x, z) { return h; }
+    if x >= 0. {
+        return eastern::stage(x, z);
+    }
+    original_water(x, z)
+}
+pub(crate) fn original_water(x: f64, z: f64) -> f64 {
+    lake_radius(x, z).map_or(0., |(r, level)| if r < 1. { level } else { 0. })
 }
 pub fn floor(x: f64, z: f64) -> f64 {
-    ground(x, z).max(water(x, z))
+    ground(x, z).max(original_water(x, z))
+}
+pub fn airfield_reserve(x: f32, z: f32) -> bool {
+    (x - 1010.).abs() < 703. && (z - 6200.).abs() < 2180.
 }
 // Shared by ground contact and the Metal/Vulkan runway material.
 pub const FIELD: [[f32; 4]; 3] = [
@@ -90,21 +117,81 @@ pub enum Pavement {
     Taxi,
     Outside,
 }
+// Shared with runway() in scene.wgsl: runway separation, end crossover,
+// intermediate crossover and radius for the taxiway fillets (metres).
+pub const PARALLEL: [f32; 4] = [300., 1538., 780., 32.];
+
 pub fn pavement(x: f32, z: f32) -> Pavement {
     let [cx, cz, w, d] = FIELD[0];
-    let [t, r, a, b] = FIELD[1];
+    let [t, r, ..] = FIELD[1];
     let [c, e, ..] = FIELD[2];
-    let (u, v) = ((x - cx).abs(), (z - cz).abs());
+    let [span, end, mid, turn] = PARALLEL;
+    let v = (z - cz).abs();
+    let u = (x - cx).abs().min((x - cx + span).abs());
     if u < w && v < d {
-        Pavement::Strip
-    } else if u <= a && v <= b && ((u - t).abs() < r || (v - c).abs() < r || (v - e).abs() < r) {
+        return Pavement::Strip;
+    }
+    let mut dz = (v - c).abs().min((v - e).abs());
+    let dx = (u - t).abs();
+    if u > span * 0.5 || v > end + r {
+        return Pavement::Outside;
+    }
+    dz = dz.min((v - end).abs()).min((v - mid).abs()).min(v);
+    let inner = (x - cx + 0.5 * span).abs() < 0.5 * span;
+    // The outside lanes lead to the aprons. Keep the grass safety bays at both ends.
+    let link = inner
+        || (v - c).abs() < turn
+        || (v - e).abs() < turn
+        || (x < cx - span && (v - mid).abs() < turn);
+    let side = dx.min((u - w + r).max(0.));
+    let corner = (turn - side).max(0.).hypot((turn - dz).max(0.));
+    let exit = ((v - 920.) - 1.75 * (u - w)).abs() * 0.49614;
+    let end_cap = (u - t).max(0.).hypot((v - end).max(0.)) < r;
+    if (dx < r && end_cap) || (u <= t || link) && corner > turn - r || u < t && exit < r {
         Pavement::Taxi
     } else {
         Pavement::Outside
     }
 }
+
+#[test]
+fn parallel_field_is_level_and_connected() {
+    for cx in [860., 1160.] {
+        for i in -161i32..=161 {
+            let z = 6200. + i as f32 * 10.;
+            for u in [-46f32, 0., 46., -116., 116.] {
+                let x = cx + u;
+                if u.abs() < 47. {
+                    assert_eq!(pavement(x, z), Pavement::Strip);
+                } else if i.abs() <= 153 {
+                    assert_eq!(pavement(x, z), Pavement::Taxi);
+                }
+                assert!(
+                    (relief::surface(x.into(), z.into()) - 24.07).abs() < 0.18,
+                    "{x} {z}"
+                );
+            }
+        }
+        for side in [-1., 1.] {
+            for i in 47..116 {
+                assert_eq!(
+                    pavement(cx + side * i as f32, 7120. + 1.75 * (i - 47) as f32),
+                    Pavement::Taxi
+                );
+            }
+        }
+    }
+    for v in [0., 370., 780., 1190., 1538.] {
+        for x in 744..=1276 {
+            for z in [6200. + v, 6200. - v] {
+                assert_ne!(pavement(x as f32, z), Pavement::Outside);
+            }
+        }
+    }
+    assert_eq!(pavement(1010., 6400.), Pavement::Outside);
+}
 pub extern "C" fn query(x: f32, z: f32) -> f32 {
-    std::panic::catch_unwind(|| floor(x.into(), z.into()) as f32).unwrap_or(f32::NAN)
+    std::panic::catch_unwind(|| relief::floor(x.into(), z.into()) as f32).unwrap_or(f32::NAN)
 }
 
 #[cfg(test)]

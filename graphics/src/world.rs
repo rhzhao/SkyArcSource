@@ -1,5 +1,58 @@
+pub(crate) mod quad;
 mod airfield;
+mod canoes;
+// The old district compiler is used for the offline perimeter export. Some
+// helpers (e.g. airport trim and Studio model access) are shared with flight.
+#[cfg_attr(not(feature = "survey143"), allow(dead_code))]
+mod civic_detail;
+mod coral;
+#[cfg_attr(not(feature = "survey143"), allow(dead_code))]
+mod dam06;
+#[cfg_attr(not(feature = "survey143"), allow(dead_code))]
 mod district;
+#[cfg_attr(not(feature = "survey143"), allow(dead_code))]
+pub(crate) mod daylight;
+#[cfg(feature = "survey143")]
+pub(crate) use district::beacon_data;
+pub(crate) use district::downtown;
+#[cfg(not(feature = "survey143"))]
+pub(crate) mod kovik;
+#[cfg(not(feature = "survey143"))]
+pub(crate) use kovik::beacon_data;
+
+// Solid trees in the harbour and Studio use per-vertex shade. The
+// instanced crowns use the same lower-canopy falloff in grove.wgsl.
+#[cfg_attr(not(feature = "survey143"), allow(dead_code))]
+fn shade_tree(paint: &mut [f32; 4], height: f32) {
+    let h = ((height - 0.19) / 0.46).clamp(0., 1.);
+    let shade = 0.44 + 0.56 * h * h * (3. - 2. * h);
+    for c in &mut paint[..3] {
+        *c *= shade;
+    }
+}
+#[cfg_attr(not(feature = "survey143"), allow(dead_code))]
+mod expansion;
+#[cfg_attr(not(feature = "survey143"), allow(dead_code))]
+mod facades;
+mod fleet;
+pub(super) mod grove;
+#[cfg_attr(not(feature = "survey143"), allow(dead_code))]
+pub(crate) mod kit;
+#[cfg(feature = "survey143")]
+mod landmark_detail;
+mod lodge;
+mod mainland;
+mod reflection;
+mod skerries;
+#[cfg_attr(not(feature = "survey143"), allow(dead_code))]
+mod streets;
+// Linear RGB + material 46. All adjoining pours use the same world-space
+// expansion joints and aggregate sampled by district_paving.
+const APRON_CONCRETE: [f32; 4] = [0.36, 0.338, 0.308, 46.];
+pub const SPAN: f32 = sky_world::HALF_EXTENT as f32;
+pub const SIDE: usize = 2 * sky_world::HALF_EXTENT as usize / 1024;
+pub const NODES: usize = sky_world::relief::NODES;
+pub const TILE_COUNT: usize = SIDE * SIDE;
 pub mod lighting;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
@@ -16,11 +69,15 @@ pub struct Vertex {
 pub struct Tile {
     pub center: Vec3,
     pub radius: f32,
+    pub reach: f32,
     pub id: usize,
     pub far: Range<u32>,
 }
 #[derive(Default)]
 pub struct Mesh {
+    pub(crate) atlas: Option<u8>,
+    pub(crate) lights:Vec<[f32;4]>,
+    bake: lighting::Bake,
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub tiles: Vec<Tile>,
@@ -29,9 +86,66 @@ pub struct Mesh {
     pub cut: u32,
     pub glass_start: u32,
     pub casters: Range<u32>,
+    daylight_sites: Vec<daylight::Site>,
+    shells: Vec<reflection::Shell>,
+    entries: Vec<streets::Entry>,
+    #[cfg_attr(not(feature = "survey143"), allow(dead_code))]
+    shops: Vec<streets::Entry>,
+    screens: Vec<reflection::Shell>,
+    // Lamp centre in xyz, local street elevation in w.
+    lamps: Vec<glam::Vec4>,
+    pub street_trees: Vec<Vertex>,
 }
 pub fn aircraft() -> Mesh {
     decode(include_bytes!("../assets/arc09.mesh"))
+}
+// Flush, segmented formation strips follow the taper of the upper wing.
+// Navigation lenses are visible across the wing edge, including from below.
+pub(crate) fn outfit() -> Mesh {
+    let mut m = decode(include_bytes!("../assets/outfit.mesh"));
+    for side in [-1., 1.] {
+        let lens = if side < 0. { [1., 0.004, 0.001, 11.] } else { [0.002, 1., 0.045, 11.] };
+        let base = Vec3::new(side * 7.956, -0.192, 1.94);
+        m.block(base, Vec3::new(0.242, 0.174, 0.52), lens, 0.);
+        let x = Vec3::X * 0.121;
+        let z = Vec3::Z * 0.26;
+        m.face([base-x-z, base+x-z, base+x+z, base-x+z], lens, 0.);
+        let skin = |x: f32, z: f32| {
+            Vec3::new(side*x, 0.080-0.051*(x-4.5)-0.05*(z-1.7), z)
+        };
+        for i in 0..3 {
+            let a = 4.45 + 0.94 * i as f32;
+            let b = a + 0.83;
+            let mut strip = [skin(a,1.654),skin(a,1.746),skin(b,1.746),skin(b,1.654)];
+            if side<0. {strip.reverse();}
+            m.face(strip, [0.29,0.79,0.88,10.], 0.);
+        }
+    }
+    m
+}
+/// Complete the trimmed rear silhouette for the shadow and reflection
+/// passes. Keep the landing gear optional, regardless of the outfit order.
+pub(crate) fn aircraft_proxy(details: &Mesh) -> Mesh {
+    let mut m = decode(include_bytes!("../assets/arc09-lod2.mesh"));
+    let gear = m.indices.split_off(m.cut as usize);
+    let mut remap = vec![u32::MAX; details.vertices.len()];
+    for tri in details.indices.chunks_exact(3) {
+        let part = details.vertices[tri[0] as usize].part;
+        if part != 9. && part != 14. {
+            continue;
+        }
+        for &index in tri {
+            let dst = &mut remap[index as usize];
+            if *dst == u32::MAX {
+                *dst = m.vertices.len() as u32;
+                m.vertices.push(details.vertices[index as usize]);
+            }
+            m.indices.push(*dst);
+        }
+    }
+    m.cut = m.indices.len() as u32;
+    m.indices.extend(gear);
+    m
 }
 pub fn decode(data: &[u8]) -> Mesh {
     assert_eq!(&data[..8], b"ARC09M01");
@@ -69,21 +183,40 @@ pub fn decode(data: &[u8]) -> Mesh {
 pub mod water;
 
 fn bed(x: f32, z: f32) -> f32 {
-    sky_world::ground(x.into(), z.into()) as f32
+    sky_world::relief::surface(x.into(), z.into()) as f32
 }
-fn terrain_vertex(x: f32, z: f32) -> Vertex {
-    let y = bed(x, z);
-    let r = if y.abs() < 15. { 5. } else { 16. };
+fn terrain_vertex(bake: lighting::Bake, x: f32, z: f32) -> Vertex {
+    let coast = x as i32 % 16 != 0 || z as i32 % 16 != 0;
+    let y = if coast {
+        sky_world::relief::coast_post(x, z)
+    } else {
+        sky_world::relief::post(x, z)
+    };
+    let r = if (y - sky_world::water(x.into(), z.into()) as f32).abs() < 6. {
+        2.
+    } else {
+        16.
+    };
+    let get = |a: f32, b: f32| {
+        let (a, b) = (a.clamp(-SPAN, SPAN), b.clamp(-SPAN, SPAN));
+        if r == 2. {
+            sky_world::relief::coast_post(a, b)
+        } else if coast {
+            sky_world::relief::coarse(a.into(), b.into())
+        } else {
+            sky_world::relief::post(a, b)
+        }
+    };
     let n = Vec3::new(
-        bed(x - r, z) - bed(x + r, z),
+        get(x - r, z) - get(x + r, z),
         r * 2.,
-        bed(x, z - r) - bed(x, z + r),
+        get(x, z - r) - get(x, z + r),
     )
     .normalize();
     Vertex {
         p: [x, y, z],
         n: n.to_array(),
-        paint: lighting::mask(Vec3::new(x, y, z)),
+        paint: bake.mask(Vec3::new(x, y, z)),
         part: 0.,
     }
 }
@@ -96,7 +229,7 @@ impl Dice {
 }
 
 impl Mesh {
-    fn face(&mut self, p: [Vec3; 4], col: [f32; 4], kind: f32) {
+    pub(crate) fn face(&mut self, p: [Vec3; 4], col: [f32; 4], kind: f32) {
         let i = self.vertices.len() as u32;
         let n = (p[1] - p[0])
             .cross(p[2] - p[0])
@@ -125,62 +258,23 @@ impl Mesh {
             kind,
         );
     }
-    fn decorate(&mut self, x: f32, z: f32, r: &mut Dice) {
-        let dense = (x + 512.).abs() < 5300. && (z - 3600.).abs() < 6600.;
-        for _ in 0..if dense { 1670 } else { 165 } {
-            let a = x + 1024. * r.next();
-            let b = z + 1024. * r.next();
-            let y = bed(a, b);
-            if !(6.0..=1010.).contains(&y) || sky_world::water(a as f64, b as f64) > y as f64 {
-                continue;
-            }
-            if (a - 1160.).abs() < 380. && (b - 6200.).abs() < 2100. {
-                continue;
-            }
-            if a > 1100. && a < 3300. && (-2200.0..320.).contains(&b) && y < 55. {
-                continue;
-            }
-            let variation = 0.5 + (a * 0.011).sin() * 0.25 + (b * 0.021).cos() * 0.25;
-            if r.next() > 0.32 + variation * 0.55 {
-                continue;
-            }
-            if (bed(a - 5., b) - bed(a + 5., b)).abs() + (bed(a, b + 5.) - bed(a, b - 5.)).abs()
-                > 10.5
-            {
-                continue;
-            }
-            let h = 7. + 13. * r.next();
-            let p = Vec3::new(a, y - 1., b);
-            let tint = r.next();
-            let (s, c) = (tint * 11.43).sin_cos();
-            for dx in [Vec3::new(c, 0., s), Vec3::new(-s, 0., c)] {
-                let side = dx * h * 0.29;
-                let top = p + Vec3::Y * h;
-                let i = self.vertices.len() as u32;
-                for (position, uv) in [
-                    (p - side, [-1., 0.]),
-                    (p + side, [1., 0.]),
-                    (top + side, [1., 1.]),
-                    (top - side, [-1., 1.]),
-                ] {
-                    self.vertices.push(Vertex {
-                        p: position.to_array(),
-                        n: [0., 1., 0.],
-                        paint: [uv[0], uv[1], tint, h],
-                        part: 2.,
-                    });
-                }
-                self.indices.extend([i, i + 1, i + 2, i, i + 2, i + 3]);
-            }
-        }
-    }
     // Sort static landmarks by neighbourhood while keeping the caster
     // interval contiguous. Bounds enclose *all* corners, not just centroids.
     fn cluster(&mut self, first: usize) {
-        let mut bins = std::collections::BTreeMap::new();
+        // Group complete city instances by projected size. Restore the
+        // facade tag before the GPU sees it. Roads never use a short range.
+        let mut bins = std::collections::HashMap::with_capacity(520);
+        let tag = |part: f32| {
+            if (3.51..=3.53).contains(&part) {
+                ((part - 3.5) * 100.).round() as usize
+            } else {
+                0
+            }
+        };
         for tri in self.indices.split_off(first).chunks_exact(3) {
             let v = &self.vertices[tri[0] as usize];
             let key = (
+                tag(v.part),
                 (v.p[0] / 448.).floor() as i32,
                 (v.p[2] / 448.).floor() as i32,
             );
@@ -188,10 +282,18 @@ impl Mesh {
                 .or_insert_with(Vec::new)
                 .extend_from_slice(tri);
         }
-        for (_, indices) in bins {
+        let mut bins: Vec<_> = bins.into_iter().collect();
+        bins.sort_unstable_by_key(|(key, _)| *key);
+        for ((detail, _, _), indices) in bins {
             let start = self.indices.len();
             self.indices.extend(indices);
             self.sector(start, None, 0.);
+            self.scenery.last_mut().unwrap().reach = [f32::INFINITY, 2500., 5000., 10000.][detail];
+        }
+        for v in &mut self.vertices {
+            if tag(v.part) > 0 {
+                v.part = 3.5;
+            }
         }
     }
     pub fn sector(&mut self, start: usize, pivot: Option<Vec3>, padding: f32) {
@@ -215,131 +317,113 @@ impl Mesh {
         self.scenery.push(Tile {
             center,
             radius: radius + padding + 0.05,
+            reach: f32::INFINITY,
             id: self.scenery.len(),
             far: start as u32..self.indices.len() as u32,
         });
     }
-    fn landmarks(&mut self) {
+    fn landmarks(&mut self, instanced_trees: bool) {
         let mut rand = Dice(7);
         self.airfield(&mut rand);
-        self.district();
+        self.fleet();
+        self.lodge();
+        self.canoes();
+        self.skerries();
+        coral::shoal(self);
+        #[cfg(feature = "survey143")]
+        self.district(instanced_trees);
+        #[cfg(not(feature = "survey143"))]
+        if self.atlas.is_some() { kovik::components(self,instanced_trees); } else {kovik::populate(self, instanced_trees);}
     }
 }
 
-// The 4 m patch meets either another patch or an unsplit 32 m edge.
-// Work inward from each edge, preserving exactly the endpoints used across
-// LOD boundaries. A transition fan uses no skirts and never changes the survey.
-fn littoral_indices(mask: usize) -> Vec<u32> {
-    let mut result = Vec::with_capacity(384);
-    for z in 1..7 {
-        for x in 1..7 {
-            let a = z * 9 + x;
-            result.extend([a, a + 9, a + 1, a + 1, a + 9, a + 10]);
-        }
-    }
-    for edge in 0..4 {
-        let at = |x: u32, z: u32| match edge {
-            0 => z * 9 + x,
-            1 => x * 9 + 8 - z,
-            2 => (8 - z) * 9 + 8 - x,
-            _ => (8 - x) * 9 + z,
-        };
-        let outer = |i| at(i, 0);
-        let inner = |i| at(i, 1);
-        if mask & (1 << edge) != 0 {
-            for i in 1..7 {
-                result.extend([outer(if i < 4 { 0 } else { 8 }), inner(i), inner(i + 1)]);
-            }
-            result.extend([outer(0), inner(4), outer(8)]);
-        } else {
-            result.extend([outer(0), inner(1), outer(1)]);
-            for i in 1..7 {
-                result.extend([
-                    outer(i),
-                    inner(i),
-                    outer(i + 1),
-                    outer(i + 1),
-                    inner(i),
-                    inner(i + 1),
-                ]);
-            }
-            result.extend([outer(7), inner(7), outer(8)]);
-        }
-    }
-    result
-}
-fn refine(h: &[f32], a: usize) -> bool {
-    let corners = [h[a], h[a + 1], h[a + 33], h[a + 34]];
-    corners.iter().any(|&v| v < 5.) && corners.iter().any(|&v| v > -5.)
-}
-
+#[cfg(test)]
 pub fn detailed(id: usize) -> Mesh {
-    let (i, j) = (id % 32, id / 32);
-    let mut m = Mesh::default();
-    let x = (i as f32 - 16.) * 1024.;
-    let z = (j as f32 - 16.) * 1024.;
-    for a in 0..=32 {
-        for b in 0..=32 {
+    detailed_for(id, lighting::Bake::Survey)
+}
+#[cfg(test)]
+pub(crate) fn detailed_for(id: usize, bake: lighting::Bake) -> Mesh {
+    detailed_map(id,bake,None)
+}
+pub(crate) fn detailed_map(id:usize,bake:lighting::Bake,atlas:Option<u8>)->Mesh{
+    let (i, j) = (id % SIDE, id / SIDE);
+    let mut m = Mesh { bake,atlas, ..Default::default() };
+    let x = i as f32 * 1024. - SPAN;
+    let z = j as f32 * 1024. - SPAN;
+    for a in 0..=64 {
+        for b in 0..=64 {
             m.vertices
-                .push(terrain_vertex(x + b as f32 * 32., z + a as f32 * 32.));
+                .push(terrain_vertex(bake, x + b as f32 * 16., z + a as f32 * 16.));
         }
     }
     let height: Vec<_> = m.vertices.iter().map(|p| p.p[1]).collect();
-    static PATCHES: std::sync::OnceLock<Vec<Vec<u32>>> = std::sync::OnceLock::new();
-    let patches = PATCHES.get_or_init(|| (0..16).map(littoral_indices).collect());
-    for n in 0..32 {
-        for k in 0..32 {
-            let a = n * 33 + k;
-            let h = [height[a], height[a + 1], height[a + 33], height[a + 34]];
+    let refine = |a: usize| {
+        sky_world::relief::refine(
+            x + (a % 65) as f32 * 16.,
+            z + (a / 65) as f32 * 16.,
+            [height[a], height[a + 1], height[a + 65], height[a + 66]],
+        )
+    };
+    let mut fans = vec![];
+    for n in 0..64 {
+        for k in 0..64 {
+            let a = n * 65 + k;
+            let h = [height[a], height[a + 1], height[a + 65], height[a + 66]];
             let max = h.into_iter().fold(f32::MIN, f32::max);
-            let min = h.into_iter().fold(f32::MAX, f32::min);
 
             if max < -9. {
                 continue;
             }
-            if min < 5.0 && max > -5. && ((x + 512.).abs() < 6500. && (z + 512.).abs() < 11000.) {
+            if refine(a) {
                 let first = m.vertices.len() as u32;
                 for v in 0..=8 {
                     for u in 0..=8 {
                         m.vertices.push(terrain_vertex(
-                            x + k as f32 * 32. + u as f32 * 4.,
-                            z + n as f32 * 32. + v as f32 * 4.,
+                            bake,
+                            x + k as f32 * 16. + u as f32 * 2.,
+                            z + n as f32 * 16. + v as f32 * 2.,
                         ));
                     }
                 }
-                let m0 = usize::from(n == 0 || !refine(&height, a - 33));
-                let m1 = usize::from(k == 31 || !refine(&height, a + 1));
-                let m2 = usize::from(n == 31 || !refine(&height, a + 33));
-                let m3 = usize::from(k == 0 || !refine(&height, a - 1));
+                let m0 = usize::from(n == 0 || !refine(a - 65));
+                let m1 = usize::from(k == 63 || !refine(a + 1));
+                let m2 = usize::from(n == 63 || !refine(a + 65));
+                let m3 = usize::from(k == 0 || !refine(a - 1));
                 let mask = m0 + 2 * m1 + 4 * m2 + 8 * m3;
-                m.indices.extend(patches[mask].iter().map(|i| first + i));
+                let from = m.indices.len() as u32;
+                m.indices
+                    .extend(sky_world::relief::patch(mask).iter().map(|i| first + i));
+                if fans.is_empty() {
+                    fans.resize(64 * 64, 0..0);
+                }
+                fans[k + 64 * n] = from..m.indices.len() as u32;
             } else {
                 let q = a as u32;
-                m.indices.extend([q, q + 33, q + 1, q + 1, q + 33, q + 34]);
+                m.indices.extend([q, q + 65, q + 1, q + 1, q + 65, q + 66]);
             }
         }
     }
 
     m.cut = m.indices.len() as u32;
-    m.decorate(x, z, &mut Dice(132 ^ (id as u32).wrapping_mul(2654435761)));
+    m.decorate(x, z, &fans);
     m
 }
 // Keep only a simplified fallback per tile and the small height field. The
 // near mesh is built on demand. Deduplicate shared edges after indexing.
-pub fn terrain() -> (Mesh, &'static [f32]) {
+pub(crate) fn terrain_for(bake: lighting::Bake) -> (Mesh, &'static [f32]) {
     let mut m = Mesh::default();
     let height = lighting::heights();
-    for j in 0..32 {
-        for i in 0..32 {
-            let x = (i as f32 - 16.) * 1024.;
-            let z = (j as f32 - 16.) * 1024.;
+    for j in 0..SIDE {
+        for i in 0..SIDE {
+            let x = i as f32 * 1024. - SPAN;
+            let z = j as f32 * 1024. - SPAN;
             let mut high = -300.0_f32;
             let mut low = 5000.0_f32;
             let start = m.indices.len() as u32;
 
-            for row in 0..=32 {
-                let t = (j * 32 + row) * 1025 + i * 32;
-                for &h in &height[t..=t + 32] {
+            for row in 0..=64 {
+                let t = (j * 64 + row) * NODES + i * 64;
+                for &h in &height[t..=t + 64] {
                     low = low.min(h);
                     high = high.max(h);
                 }
@@ -347,28 +431,49 @@ pub fn terrain() -> (Mesh, &'static [f32]) {
             if high < -9. {
                 continue;
             }
-            // Keep boundary midpoints in the exterior tiles to prevent 32/64 m T-junctions.
-            for v in 0..16 {
-                for u in 0..16 {
-                    let q = (j * 32 + 2 * v) * 1025 + i * 32 + u * 2;
+            // Keep the steep cascade on the same 16 m diagonals as the water
+            // even while its detailed tile is waiting to stream in.
+            let cascade = x == 3072. && (z == -5120. || z == -6144.);
+            // Keep boundary midpoints in the exterior tiles to prevent 16/32 m T-junctions.
+            for v in 0..32 {
+                for u in 0..32 {
+                    let q = (j * 64 + 2 * v) * NODES + i * 64 + u * 2;
                     let q = q as u32;
-                    if u == 0 || v == 0 || u == 15 || v == 15 {
+                    if cascade {
+                        let stride = NODES as u32;
+                        for a in [q, q + 1, q + stride, q + stride + 1] {
+                            m.indices.extend([a, a + stride, a + 1, a + 1, a + stride, a + stride + 1]);
+                        }
+                    } else if u == 0 || v == 0 || u == 31 || v == 31 {
                         for (a, b, outside) in [
-                            (q, q + 2050, u == 0),
-                            (q + 2050, q + 2052, v == 15),
-                            (q + 2052, q + 2, u == 15),
+                            (q, q + 2 * NODES as u32, u == 0),
+                            (q + 2 * NODES as u32, q + 2 * NODES as u32 + 2, v == 31),
+                            (q + 2 * NODES as u32 + 2, q + 2, u == 31),
                             (q + 2, q, v == 0),
                         ] {
                             if outside {
                                 let mid = (a + b) / 2;
-                                m.indices.extend([a, mid, q + 1026, mid, b, q + 1026]);
+                                m.indices.extend([
+                                    a,
+                                    mid,
+                                    q + NODES as u32 + 1,
+                                    mid,
+                                    b,
+                                    q + NODES as u32 + 1,
+                                ]);
                             } else {
-                                m.indices.extend([a, b, q + 1026]);
+                                m.indices.extend([a, b, q + NODES as u32 + 1]);
                             }
                         }
                     } else {
-                        m.indices
-                            .extend([q, q + 2050, q + 2, q + 2, q + 2050, q + 2052]);
+                        m.indices.extend([
+                            q,
+                            q + 2 * NODES as u32,
+                            q + 2,
+                            q + 2,
+                            q + 2 * NODES as u32,
+                            q + 2 * NODES as u32 + 2,
+                        ]);
                     }
                 }
             }
@@ -376,62 +481,403 @@ pub fn terrain() -> (Mesh, &'static [f32]) {
             m.tiles.push(Tile {
                 center: Vec3::new(x + 512., mid, z + 512.),
                 radius: 790. + (high - low) * 0.5,
-                id: j * 32 + i,
+                reach: f32::INFINITY,
+                id: j * SIDE + i,
                 far: start..m.indices.len() as u32,
             });
         }
     }
 
-    let mut compact = vec![u32::MAX; 1025 * 1025];
+    let mut compact = vec![u32::MAX; NODES * NODES];
+    let mut nodes = Vec::with_capacity(NODES * NODES / 3);
     for index in &mut m.indices {
         let q = *index as usize;
         if compact[q] == u32::MAX {
-            compact[q] = m.vertices.len() as u32;
-            m.vertices.push(terrain_vertex(
-                (q % 1025) as f32 * 32. - 16384.,
-                (q / 1025) as f32 * 32. - 16384.,
-            ));
+            compact[q] = nodes.len() as u32;
+            nodes.push(q as u32);
         }
         *index = compact[q];
     }
     m.cut = m.indices.len() as u32;
-    for (cx, cz, y, rx, rz, angle) in [
-        (-6800., 4340., 738., 2870., 1690., 0.27),
-        (
-            8920.,
-            -7930.,
-            1264.,
-            2660.,
-            1440.,
-            std::f32::consts::FRAC_PI_2 + 0.55,
-        ),
-    ] {
-        let (s, c) = angle.sin_cos();
-        let center = Vec3::new(cx, y, cz);
-        for k in 0..128 {
-            let edge = |n: i32| {
-                let (sin, cos) = (n as f32 * std::f32::consts::TAU / 128.).sin_cos();
-                center + Vec3::new(c * rx * cos + s * rz * sin, 0., c * rz * sin - s * rx * cos)
-            };
-            m.face([center, edge(k), edge(k + 1), center], [0.; 4], 7.);
+    // Never grow the base buffers once per district. Keep the working
+    // set independent of view distance and reuse shared corner nodes.
+    drop(compact);
+    // Only the base survey uses parallel generation. Dynamic tiles keep
+    // their single bounded worker. Ordering is independent of worker count.
+    let threads = std::thread::available_parallelism()
+        .map_or(2, usize::from)
+        .min(6);
+    let count = nodes.len().div_ceil(threads);
+    m.vertices.resize(nodes.len(), Vertex::zeroed());
+    std::thread::scope(|scope| {
+        for (chunk, ids) in m.vertices.chunks_mut(count).zip(nodes.chunks(count)) {
+            scope.spawn(move || {
+                for (v, &id) in chunk.iter_mut().zip(ids) {
+                    let q = id as usize;
+                    *v = terrain_vertex(
+                            bake,
+                        (q % NODES) as f32 * 16. - SPAN,
+                        (q / NODES) as f32 * 16. - SPAN,
+                    );
+
+                }
+            });
         }
-    }
-    m.sector(m.cut as usize, None, 0.);
-    let start = m.indices.len() as u32;
-    m.landmarks();
-    m.cluster(start as usize);
-    m.casters = start..m.indices.len() as u32;
-    crate::harbour::populate(&mut m);
+    });
+    drop(nodes);
+    mainland::backdrop(&mut m, bake);
     (m, height)
 }
 
+// Match the contact lattice exactly. Cull the dry hills and batch the
+// sloping surface by reach; never draw a duplicate sheet over the sea.
+fn eastern_water(m: &mut Mesh) {
+    use sky_world::eastern::{stage, H, W, X, Z};
+    let mut ids = vec![u32::MAX; W * H];
+    let point = |i: usize| {
+        let x = (i % W) as f32 * 16. + X as f32;
+        let z = (i / W) as f32 * 16. + Z as f32;
+        Vec3::new(x, stage(x.into(), z.into()) as f32, z)
+    };
+    let levels: Vec<_> = (0..W * H).map(point).collect();
+    for col in (0..W - 1).step_by(64) {
+        let start = m.indices.len();
+        for row in 0..H - 1 {
+            for k in col..(col + 64).min(W - 1) {
+                let a = k + row * W;
+                let corners = [a, a + 1, a + W, a + W + 1];
+                if corners.iter().all(|&i| levels[i].y <= 0.) {
+                    continue;
+                }
+                if corners.iter().all(|&i| {
+                    let p = levels[i];
+                    sky_world::relief::post(p.x, p.z) > p.y + 5.
+                }) {
+                    continue;
+                }
+                for i in corners {
+                    if ids[i] != u32::MAX {
+                        continue;
+                    }
+                    let p = levels[i];
+                    let dx = (stage(p.x as f64 - 16., p.z.into())
+                        - stage(p.x as f64 + 16., p.z.into())) as f32
+                        / 32.;
+                    let dz = (stage(p.x.into(), p.z as f64 - 16.)
+                        - stage(p.x.into(), p.z as f64 + 16.)) as f32
+                        / 32.;
+                    let t = (p.x - 10336.) / 240.;
+                    let paint =
+                        if let Some([u, v, speed, impact]) = sky_world::regions::flow(p.x, p.z) {
+                            [speed, dx.hypot(dz), v.atan2(u), 1. + impact]
+                        } else {
+                            let strength = t.clamp(0., 1.) * (p.y / 18.).min(1.);
+                            [
+                                strength,
+                                dx.abs(),
+                                sky_world::eastern::tangent(p.x).atan(),
+                                0.,
+                            ]
+                        };
+                    let axis = Vec3::new(dx, 1., dz).normalize();
+                    ids[i] = m.vertices.len() as u32;
+                    m.vertices.push(Vertex {
+                        p: p.to_array(),
+                        n: axis.to_array(),
+                        paint,
+                        part: 7.,
+                    });
+                }
+                let [a, b, c, d] = corners.map(|i| ids[i]);
+                m.indices.extend([a, c, b, b, c, d]);
+            }
+        }
+        m.sector(start, None, 0.);
+    }
+}
+
+// The editor exports triangles only. Flight uses the same placements with
+// instanced tree crowns and a matching shadow silhouette.
+pub fn settlements() -> Mesh {
+    build_settlements(false, lighting::Bake::Survey)
+}
+fn build_settlements(instanced_trees: bool, bake: lighting::Bake) -> Mesh {
+    map_settlements(instanced_trees,bake,None)
+}
+pub(crate) fn map_settlements(instanced_trees:bool,bake:lighting::Bake,atlas:Option<u8>)->Mesh{
+    let (mut m, start) = map_sites(instanced_trees, bake,atlas);
+    m.daylight_sites.clear();
+    m.cluster(start as usize);
+    m.casters = start..m.indices.len() as u32;
+    crate::harbour::populate(&mut m);
+    m
+}
+#[cfg(all(feature="survey143",test))]
+fn site_mesh(instanced_trees: bool, bake: lighting::Bake) -> (Mesh, u32) {
+    map_sites(instanced_trees,bake,None)
+}
+fn map_sites(instanced_trees:bool,bake:lighting::Bake,atlas:Option<u8>)->(Mesh,u32){
+    let mut m = Mesh { bake,atlas, ..Default::default() };
+    eastern_water(&mut m);
+    #[cfg(not(feature = "survey143"))]
+    kovik::water(&mut m);
+    skerries::canyon(&mut m);
+    #[cfg(target_os = "macos")]
+    crate::studio::lake_mesh(&mut m);
+    let start = m.indices.len();
+    {
+        let (cx, cz, y, rx, rz, angle) = (-6800., 4340., 738., 2870., 1690., 0.27f32);
+        let (s, c) = angle.sin_cos();
+        let center = Vec3::new(cx, y, cz);
+        let edge = |n: u32| {
+            let (sin, cos) = (n as f32 * std::f32::consts::TAU / 128.).sin_cos();
+            Vec3::new(c * rx * cos + s * rz * sin, 0., c * rz * sin - s * rx * cos)
+        };
+        if bake == lighting::Bake::Sunset {
+            // Split the original perimeter without moving the bank. At low
+            // sun the shadow can cross the lake several times along a radius.
+            const RINGS: u32 = 80;
+            const SECTORS: u32 = 256;
+            let first = m.vertices.len() as u32;
+            let sun = bake.direction(false);
+            let vertex = |point: Vec3| Vertex {
+                p: point.to_array(),
+                n: Vec3::NEG_Y.to_array(),
+                // Negative w encodes a fixed mountain mask. Positive w is
+                // reserved for rapids. This avoids a ray per vertex per frame.
+                paint: [0., 0., 0., -1. - lighting::eclipse(point, sun)],
+                part: 7.,
+            };
+            m.vertices.push(vertex(center));
+            for ring in 1..=RINGS {
+                let radius = ring as f32 / RINGS as f32;
+                let row = m.vertices.len() as u32;
+                for k in 0..SECTORS {
+                    let e = edge(k / 2);
+                    let offset = if k % 2 == 0 { e } else { e.lerp(edge(k / 2 + 1), 0.5) };
+                    m.vertices.push(vertex(center + radius * offset));
+                    let a = row + k;
+                    let b = row + (k + 1) % SECTORS;
+                    if ring == 1 {
+                        m.indices.extend([first, a, b]);
+                    } else {
+                        m.indices.extend([a - SECTORS, a, b, a - SECTORS, b, b - SECTORS]);
+                    }
+                }
+            }
+        } else {
+            for k in 0..128 {
+                m.face([center, center + edge(k), center + edge(k + 1), center], [0.; 4], 7.);
+            }
+        }
+    }
+    m.sector(start, None, 0.);
+    let start = m.indices.len() as u32;
+    m.landmarks(instanced_trees);
+    #[cfg(feature = "survey143")]
+    {
+        m.facades();
+        m.landmark_details();
+        m.civic_details();
+        m.grandstands();
+        m.waterfront_details();
+    }
+    if atlas.is_none(){ m.obstruction_posts(); }
+    #[cfg(feature = "survey143")]
+    m.expansion();
+    #[cfg(target_os = "macos")]
+    crate::studio::append(&mut m);
+    #[cfg(feature = "survey143")]
+    {
+        streets::populate(&mut m);
+        dam06::apply(&mut m);
+    }
+    (m, start)
+}
+
+#[cfg(test)]
+fn plan_faces(out: &mut impl std::io::Write, m: &Mesh, base: f32, min_area: f32) {
+    // Large horizontal/roof triangles only. Their footprints retain the
+    // real apron curves, hangars and wharves without every slab of paint.
+    for tri in m.indices.chunks_exact(3) {
+        let [a, b, c] = [0, 1, 2].map(|k| Vec3::from(m.vertices[tri[k] as usize].p));
+        let area = (b - a).cross(c - a).y.abs() * 0.5;
+        if area < min_area {
+            continue;
+        }
+        let h = a.y.max(b.y).max(c.y) - base;
+        if h < -0.01 {
+            continue;
+        }
+        writeln!(
+            out,
+            "face {} {} {} {} {} {} {}",
+            if h > 4.7 { 1 } else { 0 },
+            a.x,
+            a.z,
+            b.x,
+            b.z,
+            c.x,
+            c.z
+        )
+        .unwrap();
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "offline map compiler, set SKYARC_ATLAS to write the survey"]
+fn export_survey() {
+    use std::io::Write;
+    let Some(dir) = std::env::var_os("SKYARC_ATLAS") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut out = std::io::BufWriter::new(std::fs::File::create(dir.join("native.txt")).unwrap());
+    let mut west = sky_world::FIELD;
+    west[0][0] -= sky_world::PARALLEL[0];
+    for field in [sky_world::FIELD, west] {
+        writeln!(
+            out,
+            "field {} {} {} {} {} {} {} {} {} {}",
+            field[0][0],
+            field[0][1],
+            field[0][2],
+            field[0][3],
+            field[1][0],
+            field[1][1],
+            field[1][2],
+            field[1][3],
+            field[2][0],
+            field[2][1]
+        )
+        .unwrap();
+    }
+    lodge::survey(&mut out);
+    crate::harbour::survey(&mut out);
+    let mut airport = Mesh::default();
+    airport.airfield(&mut Dice(7));
+    plan_faces(&mut out, &airport, 24., 8.);
+    out.flush().unwrap();
+    let heights = sky_world::relief::grid();
+    let mut grid = Vec::with_capacity(4 * NODES * NODES);
+    for (i, h) in heights.iter().enumerate() {
+        let x = (i % NODES) as f64 * 16. - sky_world::HALF_EXTENT;
+        let z = (i / NODES) as f64 * 16. - sky_world::HALF_EXTENT;
+        let water = sky_world::water(x, z);
+        let wet = if f64::from(*h) > water {
+            0
+        } else if water > 0. {
+            2
+        } else {
+            1
+        };
+        // Store the bed as well as water status so a brush can reclaim a
+        // shallow bank without raising the entire sea or mountain lake.
+        let level = ((f64::from(*h) + 512.) * 8.).round() as u16;
+        let basin = if x > 0. && water > 0. && water != 1264. {
+            3
+        } else if water == 738. {
+            1
+        } else if water == 1264. {
+            2
+        } else {
+            0
+        };
+        let fixed = u8::from(sky_world::relief::locked(x, z));
+        grid.extend_from_slice(&level.to_le_bytes());
+        grid.push(wet | (basin << 2) | (fixed << 4));
+        grid.push(0);
+    }
+    // Slice the actual near mesh (including transition fans) at the local sea or lake level.
+    // Offsets in 1/32 m fit a u16 within each 1,024 m streaming tile.
+    let mut shore = std::io::BufWriter::new(std::fs::File::create(dir.join("coast.bin")).unwrap());
+    for id in 0..TILE_COUNT {
+        let m = detailed(id);
+        let x0 = (id % SIDE) as f32 * 1024. - SPAN;
+        let z0 = (id / SIDE) as f32 * 1024. - SPAN;
+        let mut segments = Vec::new();
+        for face in m.indices[..m.cut as usize].chunks_exact(3) {
+            let mut pts = [0, 1, 2].map(|i| Vec3::from_array(m.vertices[face[i] as usize].p));
+            for p in &mut pts {
+                p.y -= sky_world::water(p.x.into(), p.z.into()) as f32;
+            }
+            let mut line = [0u16; 4];
+            let mut count = 0;
+            for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                let (a, b) = (pts[a], pts[b]);
+                if (a.y > 0.) == (b.y > 0.) {
+                    continue;
+                }
+                let (a, b) = if a.y < b.y { (a, b) } else { (b, a) };
+                let point = a.lerp(b, -a.y / (b.y - a.y));
+                line[count] = (32. * (point.x - x0)).round() as u16;
+                line[count + 1] = (32. * (point.z - z0)).round() as u16;
+                count += 2;
+            }
+            if count == 4 && line[..2] != line[2..] {
+                segments.push(line);
+            }
+        }
+        if !segments.is_empty() {
+            shore.write_all(&(id as u32).to_le_bytes()).unwrap();
+            shore
+                .write_all(&(segments.len() as u32).to_le_bytes())
+                .unwrap();
+            shore.write_all(bytemuck::cast_slice(&segments)).unwrap();
+        }
+        for tree in &m.vertices[m.glass_start as usize..] {
+            let index = |v: f32| ((v + SPAN) / 16.).round() as usize;
+            let k = 4 * (index(tree.p[0]) + NODES * index(tree.p[2])) + 3;
+            grid[k] = grid[k].saturating_add(1);
+        }
+    }
+    shore.flush().unwrap();
+    std::fs::write(dir.join("field.bin"), grid).unwrap();
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn contact_tracks_generated_relief_and_transition_fans() {
+        let mut samples = 0;
+        let mut coast_faces = 0;
+        for (col, row) in [
+            (-23, 3),
+            (-18, -9),
+            (2, 20),
+            (3, 20),
+            (1, -4),
+            (-7, -4),
+            (1, 6),
+            (-8, 4),
+            (9, -9),
+            (10, -8),
+            (13, -7),
+            (15, -8),
+            (17, -8),
+        ] {
+            let tile = detailed((row + 24) as usize * SIDE + (col + 24) as usize);
+            for tri in tile.indices[..tile.cut as usize]
+                .chunks_exact(3)
+                .step_by(13)
+            {
+                let [a, b, c] =
+                    [0, 1, 2].map(|i| Vec3::from_array(tile.vertices[tri[i] as usize].p));
+                let p = a + (b - a) * 0.25 + (c - a) * 0.25;
+                let y = sky_world::relief::surface(p.x as f64, p.z as f64) as f32;
+                assert!((p.y - y).abs() < 0.001, "{p} vs {y}");
+                coast_faces += usize::from(tri[0] >= 4225);
+                samples += 1;
+            }
+        }
+        assert!(samples > 1500 && coast_faces > 100);
+    }
+    #[test]
     fn every_shore_transition_is_closed_and_has_the_correct_winding() {
         for mask in 0..16 {
-            let strip = littoral_indices(mask);
+            let strip = sky_world::relief::patch(mask);
             let mut boundary = std::collections::BTreeMap::new();
             let mut area2 = 0;
             for t in strip.chunks_exact(3) {
@@ -465,7 +911,23 @@ mod tests {
     }
     #[test]
     fn scenery_batches_cover_all_static_geometry_without_gaps() {
-        let (m, _) = terrain();
+        let m = settlements();
+        // No quay, vessels, runway, village or lights in the former settlement.
+        let cleared = |x: f32, z: f32| (2700. ..4450.).contains(&x) && (19560. ..21360.).contains(&z);
+        for v in &m.vertices {
+            assert!(!cleared(v.p[0], v.p[2]), "unexpected south coast object {:?}", v.p);
+        }
+        assert!(m.lamps.iter().all(|p| !cleared(p.x, p.z)));
+        assert!(m.shells.iter().all(|s| !cleared(s.center.x, s.center.z)));
+        // Each packed static buffer must fit the baseline mobile device limit.
+        assert!(m.vertices.len() * 28 <= 256 * 1024 * 1024);
+        assert!(m.indices.len() * 4 <= 256 * 1024 * 1024);
+        eprintln!(
+            "Scenery GPU: {} vertices / {} indices",
+            m.vertices.len(),
+            m.indices.len()
+        );
+        assert!(m.vertices.iter().all(|v| !(3.5 < v.part && v.part < 3.54)));
         let mut cursor = m.cut;
         for batch in &m.scenery {
             assert_eq!(cursor, batch.far.start);
@@ -484,22 +946,108 @@ mod tests {
     #[test]
     fn solid_and_cutout_indices_remain_separate() {
         let mut card_count = 0;
-        for j in 16..24 {
-            let m = detailed(j * 32 + 16);
-            assert_eq!(m.cut % 3, 0);
-            for (slot, index) in m.indices.iter().enumerate() {
-                let tree = m.vertices[*index as usize].part == 2.;
-                assert_eq!(tree, slot >= m.cut as usize);
-                card_count += usize::from(tree);
+        // Sample both the treeless seawall and a forested column.
+        for j in SIDE / 2..SIDE / 2 + 8 {
+            for column in [SIDE / 2, SIDE / 2 + 5] {
+                let m = detailed(j * SIDE + column);
+                assert_eq!(m.cut % 3, 0);
+                for (slot, v) in m.vertices.iter().enumerate() {
+                    let tree = v.part == 2.;
+                    assert_eq!(tree, slot >= m.glass_start as usize);
+                    if tree {
+                        assert!(!sky_world::airfield_reserve(v.p[0], v.p[2]));
+                    }
+                    card_count += usize::from(tree);
+                }
+                assert!(m.indices.iter().all(|&i| i < m.glass_start));
+                assert_eq!(m.cut as usize, m.indices.len());
             }
         }
         assert!(card_count > 0);
         let mut scenery = Mesh::default();
-        scenery.landmarks();
+        scenery.landmarks(false);
         assert!(scenery
             .vertices
             .iter()
             .all(|v| v.part != 2. && Vec3::from(v.n).is_normalized()));
+    }
+    #[test]
+    fn moving_tail_is_two_whole_shells_on_all_levels() {
+        for bytes in [
+            include_bytes!("../assets/arc09.mesh").as_slice(),
+            include_bytes!("../assets/arc09-lod1.mesh").as_slice(),
+            include_bytes!("../assets/arc09-lod2.mesh").as_slice(),
+        ] {
+            let m = decode(bytes);
+            let mut limits = [(f32::INFINITY, f32::NEG_INFINITY); 2];
+            for tri in m.indices.chunks_exact(3) {
+                let vertices = [0, 1, 2].map(|i| m.vertices[tri[i] as usize]);
+                if vertices.iter().any(|v| v.part == 15.) {
+                    let side = vertices[0].p[0] > 0.;
+                    for v in vertices {
+                        assert!(v.part == 15. && (v.p[0] > 0.) == side);
+                        let (lo, hi) = &mut limits[side as usize];
+                        *lo = lo.min(v.p[2]);
+                        *hi = hi.max(v.p[2]);
+                    }
+                }
+            }
+            assert!(limits.iter().all(|&(a, b)| a < 4. && b > 7.5));
+        }
+    }
+    #[test]
+    fn swept_deck_is_complete_on_every_pass() {
+        let details = outfit();
+        let proxy = aircraft_proxy(&details);
+        let base = decode(include_bytes!("../assets/arc09-lod2.mesh"));
+        let added = &proxy.indices[base.cut as usize..proxy.cut as usize];
+        assert_eq!(&proxy.indices[proxy.cut as usize..], &base.indices[base.cut as usize..]);
+        let mut expected = Vec::new();
+        for tri in details.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| details.vertices[tri[i] as usize]);
+            if a.part != 9. && a.part != 14. {
+                continue;
+            }
+            assert_eq!(a.part, b.part);
+            assert_eq!(b.part, c.part);
+            let [p, q, r] = [a, b, c].map(|v| Vec3::from(v.p));
+            assert!((q - p).cross(r - p).length_squared() > 1e-14);
+            for v in [a, b, c] {
+                assert!(Vec3::from(v.n).is_normalized());
+                expected.push((v.part, v.p));
+            }
+        }
+        assert!(expected.len() > 3000);
+        assert!(added.iter().map(|&i| {
+            let v = proxy.vertices[i as usize];
+            (v.part, v.p)
+        }).eq(expected));
+        for side in [-1., 1.] {
+            let tip = |start: f32, end: f32, up: bool| {
+                details.vertices.iter().filter(|v| {
+                    let x = side * v.p[0];
+                    v.part == 9. && x >= start && x <= end && (v.p[1] > 0.) == up
+                }).map(|v| v.p[2]).fold(0f32, f32::max)
+            };
+            let top = tip(0.89, 0.96, true);
+            let lower = tip(0.89, 0.96, false);
+            assert!(top > 7.1 && top < 7.4 && lower < top - 0.1);
+            assert!(top > tip(1.48, 1.62, true) + 0.2);
+        }
+        for bytes in [
+            include_bytes!("../assets/arc09.mesh").as_slice(),
+            include_bytes!("../assets/arc09-lod1.mesh").as_slice(),
+            include_bytes!("../assets/arc09-lod2.mesh").as_slice(),
+        ] {
+            for v in decode(bytes).vertices {
+                let [x, y, z] = v.p;
+                // The former round hardware and moving root edges must
+                // never show up inside the dark mouth.
+                if z > 6.29 && y.abs() < 0.79 {
+                    assert!(x.abs() > 1.77, "unexpected geometry in rear cutout {x} {y} {z}");
+                }
+            }
+        }
     }
     #[test]
     fn mesh_integrity() {
@@ -509,9 +1057,22 @@ mod tests {
             .vertices
             .iter()
             .all(|v| v.p.iter().chain(v.n.iter()).all(|a| a.is_finite())));
-        assert_eq!(m.indices.len() / 3, 595564);
+        assert_eq!(m.indices.len() / 3, 478828);
         assert!(m.glass_start < m.cut && m.glass_start > 0);
-        let detail = decode(include_bytes!("../assets/outfit.mesh"));
+        let detail = outfit();
+        for side in [-1., 1.] {
+            let count = |tag| detail.vertices.iter().filter(|v| v.paint[3]==tag && v.p[0]*side>0.).count();
+            let recess = detail.vertices.iter().filter(|v| v.paint[3]==9. && v.p[0]*side>0.);
+            let mut span = Vec3::ZERO;
+            for v in recess {
+                assert_eq!(v.part, 9.);
+                span = span.max((Vec3::from_array(v.p)-Vec3::X*(side*0.925)).abs());
+            }
+            assert!(span.x > 0.69 && span.y > 0.22 && (2.7..3.1).contains(&(span.x/span.y)));
+            assert!(count(12.) > 0);
+            assert_eq!(count(10.),12);
+            assert_eq!(count(11.),24);
+        }
         assert!(detail.indices.len() > 30000);
     }
 }

@@ -5,6 +5,25 @@
 	};
 	objectVersion = 56;
 	objects = {
+        A920000000000000000000D1 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "FlightFX.swift"; sourceTree = "<group>"; };
+        A920000000000000000000F6 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MapTrace.swift"; sourceTree = "<group>"; };
+        A920000000000000000000F7 = {isa = PBXBuildFile; fileRef = A920000000000000000000F6; };
+        A920000000000000000000F1 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Atlas.swift"; sourceTree = "<group>"; };
+        A920000000000000000000F4 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MapNotes.swift"; sourceTree = "<group>"; };
+        A920000000000000000000D3 = {isa = PBXBuildFile; fileRef = A920000000000000000000D1; };
+        A920000000000000000000F3 = {isa = PBXBuildFile; fileRef = A920000000000000000000F1; };
+        A920000000000000000000F5 = {isa = PBXBuildFile; fileRef = A920000000000000000000F4; };
+        A920000000000000000000C1 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Departure.swift"; sourceTree = "<group>"; };
+        A920000000000000000000C2 = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = "Coast.jpg"; sourceTree = "<group>"; };
+        A920000000000000000000E6 = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = "Quad.jpg"; sourceTree = "<group>"; };
+        A920000000000000000000C3 = {isa = PBXBuildFile; fileRef = A920000000000000000000C1; };
+        A920000000000000000000C4 = {isa = PBXBuildFile; fileRef = A920000000000000000000C2; };
+        A920000000000000000000E7 = {isa = PBXBuildFile; fileRef = A920000000000000000000E6; };
+        A920000000000000000000B1 = {isa = PBXFileReference; lastKnownFileType = text.json; path = "../../fixtures/world/Regions06.json"; sourceTree = SOURCE_ROOT; };
+        A920000000000000000000B2 = {isa = PBXBuildFile; fileRef = A920000000000000000000B1; };
+        A920000000000000000000B3 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (A920000000000000000000C4, A920000000000000000000E7, A920000000000000000000B2, ); runOnlyForDeploymentPostprocessing = 0; };
+        A92000000000000000000018 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Studio.swift"; sourceTree = "<group>"; };
+        A92000000000000000000025 = {isa = PBXBuildFile; fileRef = A92000000000000000000018; };
 		A92000000000000000000001 = {
 			isa = PBXProject;
 			attributes = {
@@ -27,13 +46,13 @@
 		};
 		A92000000000000000000002 = {
 			isa = PBXGroup;
-			children = (A92000000000000000000003, A92000000000000000000013, A92000000000000000000004, );
+			children = (A920000000000000000000B1, A92000000000000000000003, A92000000000000000000013, A92000000000000000000004, );
 			sourceTree = "<group>";
 		};
 		A92000000000000000000003 = {
 			isa = PBXGroup;
 			path = FlightLab;
-			children = (A92000000000000000000010, A92000000000000000000011, A92000000000000000000012, A92000000000000000000016, A92000000000000000000017, );
+			children = (A920000000000000000000F6, A920000000000000000000F1, A920000000000000000000F4, A920000000000000000000D1, A920000000000000000000C1, A920000000000000000000C2, A920000000000000000000E6, A92000000000000000000018, A92000000000000000000010, A92000000000000000000011, A92000000000000000000012, A92000000000000000000016, A92000000000000000000017, );
 			sourceTree = "<group>";
 		};
 		A92000000000000000000004 = {
@@ -45,7 +64,7 @@
 		A92000000000000000000005 = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = A92000000000000000000008;
-			buildPhases = (A92000000000000000000030, A92000000000000000000031, A92000000000000000000032, );
+			buildPhases = (A92000000000000000000030, A92000000000000000000031, A92000000000000000000032, A920000000000000000000B3, );
 			buildRules = ();
 			dependencies = ();
 			name = SkyArc;
@@ -151,7 +170,7 @@
 		A92000000000000000000031 = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = (A92000000000000000000020, A92000000000000000000021, A92000000000000000000022, A92000000000000000000024, );
+			files = (A920000000000000000000F7, A920000000000000000000F3, A920000000000000000000F5, A920000000000000000000D3, A920000000000000000000C3, A92000000000000000000025, A92000000000000000000020, A92000000000000000000021, A92000000000000000000022, A92000000000000000000024, );
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		A92000000000000000000032 = {
@@ -204,6 +223,8 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				CURRENT_PROJECT_VERSION = 94;
 				MARKETING_VERSION = "0.9.4";
+				"MARKETING_VERSION[sdk=iphone*]" = "0.10.6";
+				"CURRENT_PROJECT_VERSION[sdk=iphone*]" = 151;
 				GENERATE_INFOPLIST_FILE = YES;
 				CODE_SIGN_STYLE = Automatic;
 				DEAD_CODE_STRIPPING = YES;
@@ -229,6 +250,8 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				CURRENT_PROJECT_VERSION = 94;
 				MARKETING_VERSION = "0.9.4";
+				"MARKETING_VERSION[sdk=iphone*]" = "0.10.6";
+				"CURRENT_PROJECT_VERSION[sdk=iphone*]" = 151;
 				GENERATE_INFOPLIST_FILE = YES;
 				CODE_SIGN_STYLE = Automatic;
 				DEAD_CODE_STRIPPING = YES;
@@ -239,6 +262,7 @@
 			name = Debug;
 			buildSettings = {
 				PRODUCT_BUNDLE_IDENTIFIER = "org.skyarc.flightlab";
+                "EXCLUDED_SOURCE_FILE_NAMES[sdk=iphone*]" = "Departure.swift Studio.swift Display.swift TouchControls.swift SkyArc.swift Immersive.swift";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
@@ -252,6 +276,7 @@
 			name = Release;
 			buildSettings = {
 				PRODUCT_BUNDLE_IDENTIFIER = "org.skyarc.flightlab";
+                "EXCLUDED_SOURCE_FILE_NAMES[sdk=iphone*]" = "Departure.swift Studio.swift Display.swift TouchControls.swift SkyArc.swift Immersive.swift";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";

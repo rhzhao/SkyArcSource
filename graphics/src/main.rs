@@ -14,22 +14,34 @@ use winit::{
     window::{Fullscreen, Window, WindowId},
 };
 
-// A Metal drawable can take much longer than a refresh to become
-// available. Keep input, focus, resize and close events on the main thread.
-struct Ready {
-    request: Instant,
-    acquired: Instant,
-    frame: Result<wgpu::SurfaceTexture, wgpu::SurfaceError>,
+use std::sync::mpsc::{channel, Receiver, Sender};
+use winit::event_loop::EventLoopProxy;
+
+// The OS window and the input callbacks stay on the event thread.
+// Only the flight thread acquires, resizes and presents surface textures.
+// Construct the Session there too: the opaque C aircraft never crosses threads.
+enum Notice {
+    Show,
+    Resize(LogicalSize<u32>),
+    Finished(std::thread::Result<()>),
+}
+struct Host {
+    args: Vec<String>,
+    window: Option<Arc<Window>>,
+    output: EventLoopProxy<Notice>,
+    input: Option<Sender<WindowEvent>>,
+    visible: bool,
 }
 struct Display {
-    acquire: std::sync::mpsc::SyncSender<()>,
-    pending: bool,
     dirty: bool,
+    destination: Option<(usize, u8)>,
     hidden: bool,
     wanted: [u32; 2],
+    #[cfg(not(target_os = "macos"))]
     window: Arc<Window>,
     gpu: Gpu,
-    renderer: Renderer,
+    renderer: Option<Renderer>,
+    period: gpu::TimeOfDay,
     hud: hud::Hud,
     dim: [u32; 2],
     last: Instant,
@@ -38,7 +50,6 @@ struct Display {
     fps: u32,
 }
 struct Game {
-    events: Option<winit::event_loop::EventLoopProxy<Ready>>,
     d: Option<Display>,
     s: Session,
     opt: Settings,
@@ -61,15 +72,38 @@ impl Game {
             .iter()
             .position(|a| a == "--soak")
             .map(|i| window_test::WindowTest::new(args.get(i + 1).expect("--soak PATH")));
-        let mut s = Session::new(0, flags("--live") && soak.is_none());
+        let index = args
+            .windows(2)
+            .find(|a| a[0] == "--preset")
+            .and_then(|a| a[1].parse::<usize>().ok())
+            .filter(|n| (1..=sky_arc::session::DEMOS.len()).contains(n))
+            .unwrap_or(1)
+            - 1;
+        let live = flags("--live") && soak.is_none();
+        let drone = flags("--drone") && soak.is_none();
+        let mut s = if drone {
+            Session::quadcopter(index)
+        } else if index == 2 {
+            Session::with_profile(index, live, sky_sim::Profile::Arcade)
+        } else {
+            Session::new(index, live)
+        };
         s.stop_at_end = soak.is_some();
         Self {
             d: None,
-            events: None,
             s,
             opt: Settings {
-                day: flags("--day"),
-                camera: if flags("--chase") && !flags("--cockpit") {
+                time_of_day: if flags("--night") {
+                    gpu::TimeOfDay::Night
+                } else if flags("--sunset") {
+                    gpu::TimeOfDay::Sunset
+                } else {
+                    flags("--day").into()
+                },
+                look: if flags("--studio") { 0.32 } else { 0. },
+                camera: if drone || flags("--studio") || flags("--follow") {
+                    1
+                } else if flags("--chase") && !flags("--cockpit") {
                     0
                 } else {
                     7
@@ -93,6 +127,18 @@ impl Game {
         use Key::*;
         let down = |v| self.keys.contains(&v);
         let axis = |a, b| i8::from(down(a)) - i8::from(down(b));
+        if self.s.is_quad() {
+            return PilotInput {
+                axes: [
+                    (axis(KeyS, KeyW) + axis(ArrowDown, ArrowUp)).clamp(-1,1) as f64,
+                    (axis(KeyD, KeyA) + axis(ArrowRight, ArrowLeft)).clamp(-1,1) as f64,
+                    axis(KeyE, KeyQ) as f64,
+                ],
+                throttle_rate: (i8::from(down(ShiftLeft) || down(ShiftRight) || down(Equal))
+                    - i8::from(down(ControlLeft) || down(ControlRight) || down(Minus))) as f64,
+                ..Default::default()
+            };
+        }
         PilotInput {
             keys: [
                 (axis(KeyS, KeyW) + axis(ArrowDown, ArrowUp)).clamp(-1, 1),
@@ -110,6 +156,26 @@ impl Game {
     }
     fn key(&mut self, k: Key) {
         use Key::*;
+        if self.s.is_quad() {
+            match k {
+                KeyK | KeyC | KeyV | Digit0 => self.opt.toggle_exterior(),
+                KeyR | KeyP => {
+                    self.s.reload(Session::quadcopter(self.s.demo));
+                    self.opt.center();
+                    self.keys.clear();
+                    if let Some(d) = self.d.as_mut() { d.destination = None; }
+                }
+                KeyZ => self.opt.center(),
+                KeyH => self.hud = !self.hud,
+                KeyL => self.opt.time_of_day = self.opt.time_of_day.next(),
+                Space => self.s.paused = !self.s.paused,
+                F2 | Comma => self.s.set_weather((self.s.weather+1)%3),
+                F3 | Slash => self.s.rays = !self.s.rays,
+                F4 | Semicolon => self.s.visibility = (self.s.visibility+1)%4,
+                _ => {}
+            }
+            return;
+        }
         let event = match k {
             KeyW | KeyS | KeyA | KeyD | KeyE | KeyQ | ArrowUp | ArrowDown | ArrowRight
             | ArrowLeft | ShiftLeft | ShiftRight | ControlLeft | ControlRight | Equal | Minus
@@ -125,7 +191,35 @@ impl Game {
             KeyJ => Event::ToggleBoost,
             KeyF => Event::ToggleSas,
             _ => {
+                let (weather, rays, visibility) = (self.s.weather, self.s.rays, self.s.visibility);
                 match k {
+                    F2 | Comma => {
+                        self.s.set_weather((weather + 1) % 3);
+                        return;
+                    }
+                    F4 | Semicolon => {
+                        self.s.visibility = (visibility + 1) % 4;
+                        return;
+                    }
+                    F3 | Slash => {
+                        self.s.rays = !rays;
+                        return;
+                    }
+                    F5 | KeyU | F6 | BracketLeft | F7 | BracketRight | F8 | Backslash | F9
+                    | Quote => {
+                        let (index, cam) = match k {
+                            F5 | KeyU => (14, 1),
+                            F6 | BracketLeft => (15, 0),
+                            F7 | BracketRight => (16, 1),
+                            F9 | Quote => (18, 1),
+                            _ => (17, 1),
+                        };
+                        self.s = Session::new(index, false);
+                        self.keys.clear();
+                        self.opt.orbit = 0.;
+                        self.opt.look = 0.;
+                        self.opt.camera = cam;
+                    }
                     Digit1 | Digit2 | Digit3 | Digit4 | Digit5 | Digit6 | Digit7 | Digit8 => {
                         let index = [Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7]
                             .iter()
@@ -163,14 +257,18 @@ impl Game {
                         self.s = Session::new(13, false);
                         self.keys.clear();
                         self.opt.center();
-                        self.opt.camera = 3;
+                        self.opt.camera = 1;
                     }
                     Digit9 | KeyO => {
                         let demo = if k == Digit9 { 11 } else { 12 };
                         self.s = Session::new(demo, false);
                         self.keys.clear();
                         self.opt.center();
-                        self.opt.camera = if demo == 11 { 2 } else { 1 };
+                        self.opt.camera = 1;
+                    }
+                    Tab if !self.s.live => {
+                        self.opt.camera = self.s.station(self.opt.camera);
+                        self.opt.center();
                     }
                     KeyI => self.opt.panel.select(3),
                     KeyN => {
@@ -183,10 +281,9 @@ impl Game {
                         self.opt.look = 0.;
                     }
                     KeyC | KeyV => {
-                        self.opt.camera = (self.opt.camera + 1) % 5;
-                        self.opt.orbit = 0.;
+                        self.opt.toggle_exterior();
                     }
-                    KeyL => self.opt.day = !self.opt.day,
+                    KeyL => self.opt.time_of_day = self.opt.time_of_day.next(),
                     KeyH => self.hud = !self.hud,
                     Enter => self.s.control(Event::None),
                     Period if self.s.paused && !self.s.finished() => {
@@ -195,6 +292,14 @@ impl Game {
                     }
                     _ => {}
                 }
+                if matches!(k, KeyP | KeyR) {
+                    if let Some(d) = self.d.as_mut() { d.destination = None; }
+                }
+                if self.s.weather != weather {
+                    self.s.set_weather(weather);
+                }
+                self.s.rays = rays;
+                self.s.visibility = visibility;
                 return;
             }
         };
@@ -202,33 +307,59 @@ impl Game {
             self.s.control(event);
         }
     }
-    fn render(&mut self, el: &ActiveEventLoop, ready: Ready) {
-        // AppKit can deliver a queued redraw after the final present.
-        if el.exiting() {
-            return;
+
+    fn draw_frame(
+        &mut self,
+        input_rx: &Receiver<WindowEvent>,
+        output: &EventLoopProxy<Notice>,
+    ) -> bool {
+        let d = self.d.as_mut().unwrap();
+        if d.period != self.opt.time_of_day {
+            drop(d.renderer.take());
+            let _ = d.gpu.device.poll(wgpu::Maintain::Wait);
+            d.period = self.opt.time_of_day;
+            d.destination = None;
+            let renderer = Renderer::for_vehicle(&d.gpu, d.dim, if self.fast { 1 } else { 4 }, d.period, self.s.is_quad());
+            d.renderer = Some(renderer);
+            d.last = Instant::now();
+        }
+        if d.dim != d.wanted {
+            d.dim = d.wanted;
+            d.gpu.resize(d.dim);
+            d.renderer.as_mut().unwrap().resize(&d.gpu, d.dim);
+        }
+        let request = Instant::now();
+        let frame = d.gpu.surface.as_ref().unwrap().get_current_texture();
+        let acquired = Instant::now();
+        // Consume input received while waiting for VSync. A resize drops
+        // this obsolete drawable before reconfiguring the surface.
+        for event in input_rx.try_iter() {
+            if matches!(event, WindowEvent::CloseRequested) {
+                return false;
+            }
+            self.handle(event);
         }
         let input = self.input();
-        let Some(d) = self.d.as_mut() else { return };
-        d.pending = false;
-        // The old texture is dropped before about_to_wait reconfigures.
-        if d.dim != d.wanted || d.hidden {
-            return;
+        if self.opt.camera >= 8 && self.s.live {
+            self.opt.camera = 0;
         }
-        let Ready {
-            request,
-            acquired,
-            frame,
-        } = ready;
+
+        let d = self.d.as_mut().unwrap();
+        if d.period != self.opt.time_of_day || d.dim != d.wanted || d.hidden {
+            return true;
+        }
+        let destination = (self.s.demo, if self.opt.camera >= 8 { self.opt.camera } else { 0 });
+        let loading = d.destination != Some(destination);
+        if loading {
+            d.renderer.as_ref().unwrap().prime_view(&d.gpu, &self.s, self.opt.camera);
+        }
         let frame = match frame {
             Ok(v) => v,
-            Err(wgpu::SurfaceError::OutOfMemory) => {
-                el.exit();
-                return;
-            }
-            Err(wgpu::SurfaceError::Timeout) => return,
+            Err(wgpu::SurfaceError::OutOfMemory) => panic!("surface out of memory"),
+            Err(wgpu::SurfaceError::Timeout) => return true,
             Err(_) => {
                 d.gpu.resize(d.dim);
-                return;
+                return true;
             }
         };
         d.dirty = false;
@@ -238,19 +369,23 @@ impl Game {
         }
         // The first drawable can block while the OS attaches the Metal layer.
         // Show step 1 through that handoff. Start real time at the next present.
-        if self.frames >= 2 {
+        if self.frames >= 2 && !loading {
             self.s.update(now - d.last, input);
         }
+        d.destination = Some(destination);
         d.last = now;
         let view = frame.texture.create_view(&Default::default());
         let mut e = d.gpu.device.create_command_encoder(&Default::default());
         let overlay = self
             .hud
             .then(|| d.hud.prepare(&d.gpu, &self.s, self.opt, (d.dim, d.fps)));
-        d.renderer
+        d.renderer.as_ref().unwrap()
             .draw(&d.gpu, &mut e, &view, &self.s, self.opt, overlay);
         d.gpu.queue.submit(Some(e.finish()));
         let submitted = Instant::now();
+        // On macOS winit 0.30 synchronously dispatches even the empty
+        // pre-present hook to AppKit. Only other backends need this hook.
+        #[cfg(not(target_os = "macos"))]
         d.window.pre_present_notify();
         frame.present();
         if self.frames < 2 {
@@ -263,9 +398,8 @@ impl Game {
                 &d.gpu.name,
                 [request, acquired, now, submitted],
             ) {
-                test.streaming(&d.renderer.stats());
-                el.exit();
-                return;
+                test.streaming(&d.renderer.as_ref().unwrap().stats());
+                return false;
             }
         }
         d.drawn += 1;
@@ -287,7 +421,7 @@ impl Game {
                     } else {
                         LogicalSize::new(1120, 660)
                     };
-                    let _ = d.window.request_inner_size(size);
+                    let _ = output.send_event(Notice::Resize(size));
                 }
                 61 => {
                     self.key(Key::Digit2);
@@ -308,31 +442,18 @@ impl Game {
                     let n = self.intervals.len();
                     let avg = self.intervals.iter().sum::<u128>() as f64 / n as f64;
                     println!("PRESENTED {} frames at {:?} with {}. After warmup {} intervals avg {:.1} FPS median {} us p95 {} us",self.frames,d.dim,d.gpu.name,n,1e6/avg,self.intervals[n/2],self.intervals[n*95/100]);
-                    el.exit();
+                    return false;
                 }
                 _ => {}
             }
         }
+
+        true
     }
-}
-impl ApplicationHandler<Ready> for Game {
-    fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.d.is_some() {
-            return;
-        }
-        let start = Instant::now();
-        let attrs = Window::default_attributes()
-            .with_visible(false)
-            .with_title("SkyArc   /   Flight Lab   0.9.4")
-            .with_inner_size(LogicalSize::new(1120, 660))
-            .with_min_inner_size(LogicalSize::new(720, 420));
-        let window = Arc::new(el.create_window(attrs).unwrap());
-        let sz = window.inner_size();
-        let dim = [sz.width.max(1), sz.height.max(1)];
-        let gpu = pollster::block_on(Gpu::open(Some(window.clone()), dim));
-        let renderer = Renderer::new(&gpu, dim, if self.fast { 1 } else { 4 });
+    fn open(&mut self, _window: Arc<Window>, gpu: Gpu, dim: [u32; 2], start: Instant) {
+        let renderer = Renderer::for_vehicle(&gpu, dim, if self.fast { 1 } else { 4 }, self.opt.time_of_day, self.s.is_quad());
+        renderer.prime_view(&gpu, &self.s, self.opt.camera);
         let hud = hud::Hud::new(&gpu);
-        renderer.prime(&gpu, &self.s);
         {
             let target = gpu::attachment(
                 &gpu.device,
@@ -352,39 +473,16 @@ impl ApplicationHandler<Ready> for Game {
             "hidden initialization + offscreen warmup {:.2} ms",
             start.elapsed().as_secs_f64() * 1000.
         );
-        window.set_visible(true);
-        let (acquire, requests) = std::sync::mpsc::sync_channel(1);
-        let surface = gpu.surface.as_ref().unwrap().clone();
-        let events = self.events.as_ref().unwrap().clone();
-        std::thread::Builder::new()
-            .name("skyarc-drawable".into())
-            .spawn(move || {
-                while requests.recv().is_ok() {
-                    let request = Instant::now();
-                    let frame = surface.get_current_texture();
-                    let acquired = Instant::now();
-                    if events
-                        .send_event(Ready {
-                            request,
-                            acquired,
-                            frame,
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-            .expect("drawable worker");
         self.d = Some(Display {
-            acquire,
-            pending: false,
             dirty: true,
+            destination: Some((self.s.demo, if self.opt.camera >= 8 { self.opt.camera } else { 0 })),
             hidden: false,
             wanted: dim,
-            window,
+            #[cfg(not(target_os = "macos"))]
+            window: _window,
             gpu,
-            renderer,
+            renderer: Some(renderer),
+            period: self.opt.time_of_day,
             hud,
             dim,
             last: Instant::now(),
@@ -393,30 +491,34 @@ impl ApplicationHandler<Ready> for Game {
             fps: 0,
         });
     }
-    fn user_event(&mut self, el: &ActiveEventLoop, ready: Ready) {
-        self.render(el, ready)
+
+    fn run(&mut self, input_rx: &Receiver<WindowEvent>, output: &EventLoopProxy<Notice>) {
+        while let Ok(event) = input_rx.recv() {
+            if matches!(event, WindowEvent::CloseRequested) {
+                return;
+            }
+            self.handle(event);
+            loop {
+                for next in input_rx.try_iter() {
+                    if matches!(next, WindowEvent::CloseRequested) {
+                        return;
+                    }
+                    self.handle(next);
+                }
+                let d = self.d.as_ref().unwrap();
+                if d.hidden
+                    || d.wanted.contains(&0)
+                    || (self.s.paused && !self.smoke && self.soak.is_none() && !d.dirty)
+                {
+                    break;
+                }
+                if !frame_scope(|| self.draw_frame(input_rx, output)) {
+                    return;
+                }
+            }
+        }
     }
-    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        let Some(d) = self.d.as_mut() else { return };
-        if el.exiting() || d.pending || d.hidden || d.wanted.contains(&0) {
-            return;
-        }
-        if self.s.paused && !self.smoke && self.soak.is_none() && !d.dirty {
-            return;
-        }
-        if d.dim != d.wanted {
-            d.dim = d.wanted;
-            d.gpu.resize(d.dim);
-            d.renderer.resize(&d.gpu, d.dim);
-        }
-        // A single outstanding request bounds latency and texture lifetime.
-        if d.acquire.try_send(()).is_ok() {
-            d.pending = true
-        } else {
-            el.exit()
-        }
-    }
-    fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, e: WindowEvent) {
+    fn handle(&mut self, e: WindowEvent) {
         let Some(d) = self.d.as_mut() else { return };
         if matches!(
             &e,
@@ -445,7 +547,6 @@ impl ApplicationHandler<Ready> for Game {
                     }
                 }
             }
-            WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Focused(false) => {
                 self.keys.clear();
                 self.drag = false;
@@ -487,13 +588,10 @@ impl ApplicationHandler<Ready> for Game {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if self.drag {
-                    self.opt.orbit += ((position.x - self.x) / d.dim[0] as f64 * 5.4) as f32;
-                }
-                if self.drag && self.opt.camera == 7 {
-                    self.opt.look = (self.opt.look
-                        - ((position.y - self.y) / d.dim[1] as f64 * 2.4) as f32)
-                        .clamp(-1.1, 1.2);
-                    self.opt.orbit = self.opt.orbit.clamp(-1.61, 1.61);
+                    self.opt.pan_vehicle(self.s.is_quad(),
+                        ((position.x - self.x) / d.dim[0] as f64 * std::f64::consts::TAU) as f32,
+                        -((position.y - self.y) / d.dim[1] as f64 * 2.4) as f32,
+                    );
                 }
                 self.y = position.y;
                 self.x = position.x;
@@ -508,25 +606,149 @@ impl ApplicationHandler<Ready> for Game {
                         return;
                     }
                     self.keys.insert(k);
-                    if k == Key::Escape {
-                        el.exit()
-                    } else if k == Key::F11 {
-                        d.window.set_fullscreen(if d.window.fullscreen().is_some() {
-                            None
-                        } else {
-                            Some(Fullscreen::Borderless(None))
-                        })
-                    } else {
-                        self.key(k)
-                    }
+                    self.key(k);
                 }
             }
             _ => {}
         }
     }
 }
+
+fn frame_scope<T>(f: impl FnOnce() -> T) -> T {
+    #[cfg(target_os = "macos")]
+    {
+        objc::rc::autoreleasepool(f)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        f()
+    }
+}
+
+impl ApplicationHandler<Notice> for Host {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let start = Instant::now();
+        let attrs = Window::default_attributes()
+            .with_visible(false)
+            .with_title("SkyArc   /   Flight Lab   0.9.6")
+            .with_inner_size(LogicalSize::new(1120, 660))
+            .with_min_inner_size(LogicalSize::new(720, 420));
+        let window = Arc::new(el.create_window(attrs).unwrap());
+        let sz = window.inner_size();
+        let dim = [sz.width.max(1), sz.height.max(1)];
+        let gpu = pollster::block_on(Gpu::open(Some(window.clone()), dim));
+
+        self.window = Some(window.clone());
+        // Accept input only once the hidden window has warmed up.
+        let (tx, rx) = channel();
+        self.input = Some(tx);
+        let args = std::mem::take(&mut self.args);
+        let output = self.output.clone();
+        std::thread::Builder::new()
+            .name("skyarc-flight".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut game = Game::new(&args);
+                    frame_scope(|| game.open(window, gpu, dim, start));
+                    if output.send_event(Notice::Show).is_ok() {
+                        game.run(&rx, &output);
+                    }
+                }));
+                let _ = output.send_event(Notice::Finished(result));
+            })
+            .expect("flight worker");
+    }
+    fn user_event(&mut self, el: &ActiveEventLoop, event: Notice) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        match event {
+            Notice::Show => {
+                self.visible = true;
+                window.set_visible(true);
+                if let Some(tx) = &self.input {
+                    let _ = tx.send(WindowEvent::Resized(window.inner_size()));
+                }
+            }
+            Notice::Resize(size) => {
+                let _ = window.request_inner_size(size);
+            }
+            Notice::Finished(Ok(())) => el.exit(),
+            Notice::Finished(Err(payload)) => std::panic::resume_unwind(payload),
+        }
+    }
+    fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, e: WindowEvent) {
+        if let WindowEvent::KeyboardInput { event, .. } = &e {
+            if event.state == ElementState::Pressed && !event.repeat {
+                if let PhysicalKey::Code(key) = event.physical_key {
+                    if key == Key::Escape {
+                        el.exit();
+                        return;
+                    }
+                    if key == Key::F11 {
+                        if let Some(w) = &self.window {
+                            w.set_fullscreen(if w.fullscreen().is_some() {
+                                None
+                            } else {
+                                Some(Fullscreen::Borderless(None))
+                            });
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        if !self.visible && !matches!(e, WindowEvent::CloseRequested) {
+            return;
+        }
+        if let Some(tx) = &self.input {
+            // The worker sends Finished after teardown, including on panic.
+            let _ = tx.send(e);
+        }
+    }
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        if let Some(tx) = self.input.take() {
+            let _ = tx.send(WindowEvent::CloseRequested);
+        }
+    }
+}
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    #[cfg(target_os = "macos")]
+    if let Some(i) = args.iter().position(|x| x == "--studio") {
+        let path = args.get(i + 1).expect("missing studio plan");
+        if let Err(e) = sky_arc::studio::load(path) {
+            eprintln!("Studio: {e}");
+            std::process::exit(2)
+        }
+        if let Some(i) = args.iter().position(|x| x == "--studio-shot") {
+            let mut s = Session::new(0, true);
+            let cap = capture::Capture::new([1500, 950], 4);
+            for _ in 0..506 {
+                s.tick(Default::default());
+                assert!(!s.finished());
+            }
+            let opt = Settings {
+                camera: 1,
+                time_of_day: true.into(),
+                look: 0.50,
+                ..Default::default()
+            };
+            for _ in 0..4 {
+                cap.render(&s, opt);
+            }
+            cap.shot(&s, opt, std::path::Path::new(&args[i + 1]));
+            println!(
+                "STUDIO SHOT tick={} position={:?}",
+                s.cur().tick,
+                s.sample().p
+            );
+            return;
+        }
+    }
     if args
         .first()
         .is_some_and(|x| x == "--shots" || x == "--video")
@@ -534,14 +756,44 @@ fn main() {
         capture::run(&args);
         return;
     }
-    let events = EventLoop::<Ready>::with_user_event().build().unwrap();
-    let mut app = Game::new(&args);
-    app.events = Some(events.create_proxy());
+
+    let events = EventLoop::<Notice>::with_user_event().build().unwrap();
+    let mut app = Host {
+        window: None,
+        input: None,
+        visible: false,
+        output: events.create_proxy(),
+        args,
+    };
     events.run_app(&mut app).unwrap();
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quad_keys_do_not_select_a_jet_or_cockpit() {
+        let mut app = Game::new(&["--preset", "14", "--drone"].map(String::from));
+        app.keys.extend([Key::KeyW, Key::KeyQ, Key::ShiftLeft]);
+        assert_eq!(app.input().axes, [-1., 0., -1.]);
+        assert_eq!(app.input().throttle_rate, 1.);
+        for k in [Key::KeyN, Key::KeyG, Key::Digit3, Key::KeyR, Key::KeyC] { app.key(k); }
+        assert!(app.s.is_quad());
+        assert_eq!(app.opt.camera, 0);
+    }
+    #[test]
+    fn launch_preset_selects_session_and_light_before_first_frame() {
+        for (arg, time) in [
+            ("--day", gpu::TimeOfDay::Day),
+            ("--dusk", gpu::TimeOfDay::Dusk),
+            ("--sunset", gpu::TimeOfDay::Sunset),
+            ("--night", gpu::TimeOfDay::Night),
+        ] {
+            let app = Game::new(&["--preset", "14", arg, "--follow"].map(String::from));
+            assert_eq!(app.s.demo, 13);
+            assert_eq!(app.opt.time_of_day, time);
+            assert_eq!(app.opt.camera, 1);
+        }
+    }
     #[test]
     fn landing_lesson_then_web_reset() {
         let mut app = Game::new(&[]);
@@ -565,7 +817,7 @@ mod tests {
     fn waterfront_flyover_can_be_replayed_and_taken_over() {
         let mut app = Game::new(&[]);
         app.key(Key::KeyY);
-        assert_eq!((app.s.demo, app.opt.camera), (13, 3));
+        assert_eq!((app.s.demo, app.opt.camera), (13, 1));
         app.s.seek(821);
         assert_eq!(app.s.cur().end, sky_sim::End::Flying);
         app.key(Key::Enter);
@@ -579,7 +831,7 @@ mod tests {
     fn console_shortcut_keeps_existing_controls() {
         let mut app = Game::new(&[]);
         app.key(Key::Digit9);
-        assert_eq!((app.s.demo, app.opt.camera), (11, 2));
+        assert_eq!((app.s.demo, app.opt.camera), (11, 1));
         app.key(Key::KeyO);
         assert_eq!((app.s.demo, app.opt.camera), (12, 1));
         app.key(Key::KeyN);
@@ -588,6 +840,40 @@ mod tests {
         app.key(Key::KeyJ);
         assert_eq!(app.s.events.back(), Some(&Event::ToggleBoost));
     }
+    #[test]
+    fn observation_controls_replay_and_environment() {
+        let mut app = Game::new(&[]);
+        app.key(Key::Comma);
+        app.key(Key::Slash);
+        app.key(Key::Semicolon);
+        app.key(Key::F4);
+        for (route, demo, first) in [
+            (Key::KeyU, 14, 8),
+            (Key::BracketLeft, 15, 14),
+            (Key::Backslash, 17, 10),
+            (Key::Quote, 18, 18),
+        ] {
+            app.key(route);
+            assert_eq!(app.s.visibility_m(), 8000.);
+            assert_eq!((app.s.demo, app.s.weather, app.s.rays), (demo, 1, false));
+            app.key(Key::Space);
+            let tick = app.s.cur().tick;
+            app.key(Key::Tab);
+            assert_eq!(app.opt.camera, first);
+            for _ in 0..app.s.stations().len() {
+                app.key(Key::Tab);
+            }
+            assert_eq!((app.opt.camera, app.s.cur().tick), (0, tick));
+            assert!(app.s.paused && !app.s.live);
+        }
+        app.key(Key::F7);
+        assert_eq!(app.s.demo, 16);
+        app.key(Key::F2);
+        app.key(Key::F2);
+        app.key(Key::F3);
+        assert_eq!((app.s.weather, app.s.rays), (0, true));
+    }
+
     #[test]
     fn keyboard_maps_and_pauses() {
         let mut app = Game::new(&[]);

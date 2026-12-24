@@ -172,6 +172,31 @@ impl Aircraft {
         // SAFETY: read-only live model, scalar argument, no retained pointers.
         unsafe { sys::sky_density(self.handle.as_ptr(), altitude) }
     }
+    /// World-space [east, up, south] m/s. Relative humidity is a fraction.
+    pub fn environment(&mut self, wind: [f32; 3], humidity: f32) -> Result<()> {
+        if !wind.iter().all(|v| (-150.0..=150.0).contains(v)) || !(0.0..=1.0).contains(&humidity) {
+            return Err("invalid atmosphere");
+        }
+        let [x, y, z] = wind;
+        // SAFETY: all inputs are bounded scalars on an exclusively owned model.
+        unsafe { sys::sky_environment(self.handle.as_ptr(), x, y, z, humidity) }
+        Ok(())
+    }
+    /// Only called by the parked-game scenario before the first simulation step.
+    pub fn cold_start(&mut self) {
+        // SAFETY: unique ownership, no other arguments.
+        unsafe { sys::sky_cold_start(self.handle.as_ptr()) }
+    }
+    /// Static temperature K, pressure Pa, density kg/m³, sound speed and CAS m/s.
+    pub fn airdata(&self, altitude: f32, mach: f32) -> Result<[f32; 5]> {
+        if !altitude.is_finite() || !(0.0..=8.0).contains(&mach) {
+            return Err("invalid airdata query");
+        }
+        let mut sample = [0.; 5];
+        // SAFETY: a live read-only model and exactly five writable floats.
+        unsafe { sys::sky_airdata(self.handle.as_ptr(), altitude, mach, sample.as_mut_ptr()) }
+        Ok(sample)
+    }
     pub fn hold(&mut self, on: bool) {
         // SAFETY: exclusive live handle and a scalar flag.
         unsafe { sys::sky_hold(self.handle.as_ptr(), on.into()) }

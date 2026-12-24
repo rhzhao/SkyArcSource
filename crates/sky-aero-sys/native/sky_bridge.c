@@ -2,6 +2,7 @@
 // Each aircraft, including its filter history, is independent.
 #include "sky_bridge.h"
 #include "AeroPhysicsCore.h"
+#include "airmass.h"
 #include <math.h>
 #include <stdlib.h>
 
@@ -143,7 +144,23 @@ void sky_body(SkyAero *p, const float state[SKY_CHANNELS]){
     for(int i=0;i<2;i++)p->model.thrusters[i].currentSpool=state[14];
 }
 float sky_density(const SkyAero *p,float y){
-    return aero_atmosphere_isa_with_offset(y,p->model.isaTempOffsetK,simd_make_float3(0,0,0)).densityKgM3;
+    return sky_local_air(&p->model, y).densityKgM3;
+}
+void sky_environment(SkyAero *p, float east, float up, float south, float humidity) {
+    p->model.ambientWindWorld = simd_make_float3(east, up, south);
+    p->model.skyHumidity = humidity;
+}
+void sky_cold_start(SkyAero *p) {
+    p->model.skyStarterTick = 1;
+}
+void sky_airdata(const SkyAero *p, float altitude, float mach, float out[5]) {
+    AeroAtmosphereState a = sky_local_air(&p->model, altitude);
+    out[0] = a.temperatureK;
+    out[1] = a.pressurePa;
+    out[2] = a.densityKgM3;
+    out[3] = a.speedOfSoundMps;
+    out[4] = a.skySectionFlow ? sky_calibrated_speed(mach, a.pressurePa)
+                              : aero_airdata_calibrated_airspeed_mps(mach, a.pressurePa);
 }
 void sky_fuel(SkyAero *p,float fraction){aero_aircraft_set_fuel_fraction(&p->model,fraction);}
 void sky_temperature(SkyAero *p,float delta){p->model.isaTempOffsetK=delta;p->tracking=0;}

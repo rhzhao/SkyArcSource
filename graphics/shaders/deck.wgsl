@@ -2,7 +2,7 @@
 // is a separate transparent surface. No screen-space helmet overlay.
 fn deck_vertex(p:vec3f,n:vec3f,paint:vec4f,part:f32)->Surface{
  let l=(g.body*vec4f(p+g.seat.xyz,0.)).xyz;
- return Surface(g.vp*vec4f(l,1.),l,(g.body*vec4f(n,0.)).xyz,paint,p,part);
+ return Surface(g.vp*vec4f(l,1.),l,(g.body*vec4f(n,0.)).xyz,paint,p,part,vec2f(0.));
 }
 @vertex fn deck_vs(v:MeshIn)->Surface{
  var p=v.p;
@@ -68,7 +68,7 @@ fn display(u:vec2f,id:f32)->vec3f{
     c+=mint*(1.-smoothstep(.001,.012,abs(r-.69)))*.37;
     c+=cyan*(1.-smoothstep(.003,.017,abs(r-.35)))*.17;
     let airfield=g.pavement[0];
-    let offset=abs(map-airfield.xy);
+    let offset=min(abs(map-airfield.xy),abs(map-airfield.xy+vec2f(g.parallel_field.x,0.)));
     c+=amber*(1.-smoothstep(58.,158.,offset.x))*(1.-smoothstep(airfield.w,airfield.w+80.,offset.y));
     c+=mint*line2(u,vec2f(.0,.15),vec2f(.0,.64),.013)*.8;
     c+=white*max(cross,line2(u,vec2f(.0,.13),vec2f(.0,-.18),.021));
@@ -220,7 +220,9 @@ fn standby(p:vec2f,right:bool)->vec3f{
     let coat=(.12+bezel)*(.06+.84*pow(1.-sat(dot(n,eye)),3.));
     let sky=min(skyBase(reflect(-eye,n)),vec3f(1.));
     let screen=display(u,id);
-    return tonemap(screen*1.25*g.page.w+coat*sky*.62);
+    let lens=1.-.14*bezel-.06*dot(u,u);
+    let edgeLight=vec3f(.014,.074,.077)*g.page.w*bezel*(.43+.49*u.y);
+    return tonemap(screen*1.32*g.page.w*lens+coat*sky*.53+edgeLight);
  }
  if id==25.||id==26.{
     let uv=(p.xy-vec2f(select(-.224,.224,id==26.),-.548))/.052;
@@ -241,7 +243,7 @@ fn standby(p:vec2f,right:bool)->vec3f{
  let wave=rotate(brush,.72)*1580.;
  let threads=cos(wave.x)*sin(wave.y);
  let weave=1.-smoothstep(.064,.19,abs(rough-.56));
- let metal=1.-smoothstep(.27,.55,rough);
+ let metal=.67+.32*(1.-smoothstep(.24,.63,rough));
  let fibre=.91+.17*noise(brush*422.)+weave*threads*.185*grain;
  let linear=1.+grain*.23*metal*(noise(brush*vec2f(23.,700.))-.5);
  let reach=deck_light(p);
@@ -249,12 +251,29 @@ fn standby(p:vec2f,right:bool)->vec3f{
  let rim=pow(1.-sat(dot(n,eye)),3.);
  let environment=reflect(-eye,n);
  let light=skyBase(environment);
- let lacquer=metal*(.26+.74*rim);
- var c=s.paint.rgb*fibre*linear*(vec3f(.168,.212,.25)*(.74+.76*top)+sunColor()*(.4+.54*top)*sun);
+ let lacquer=metal*(.31+.69*rim);
+ let steel=mix(vec3f(dot(s.paint.rgb,vec3f(.21,.72,.07))),s.paint.rgb,.17);
+ var c=steel*fibre*linear*(vec3f(.168,.212,.25)*(.74+.76*top)+sunColor()*(.4+.54*top)*sun);
  c+=vec3f(.016,.026,.033)*rim+sunColor()*reach*pow(glint,mix(36.,192.,metal))*(.038+.29*metal);
- c+=min(light,vec3f(1.4))*(lacquer*.37+.009*weave)*(1.-.76*rough);
+ var env=light;
+ // Trace only polished, outward-facing trim. Opaque panels and the three
+ // instruments above never issue a ray or inherit this surface treatment.
+ if g.optics.x>.5 && rough<.51 && dot(environment,g.body[1].xyz)>.14 && (rim>.08 || rough<.34) {
+    let origin=g.origin.xyz+s.p+.12*n;
+    if at_night() {
+        env+=night_air_reflection(origin,n,environment,.34)*.85;
+    } else {
+        let hit=city_ray(origin,environment,620.);
+        if hit.d<620. {
+            let incident=.16+.69*sat(dot(hit.face,g.sun.xyz));
+            env=mix(light,hit.color.rgb*incident,1.-smoothstep(410.,620.,hit.d));
+        }
+    }
+ }
+ let brushed=mix(vec3f(dot(env,vec3f(.21,.72,.07))),env,.34);
+ c+=min(brushed,vec3f(1.4))*(lacquer*.48+.009*weave)*(1.-.85*rough)*linear;
  c+=vec3f(.009,.021,.019)*g.page.w*sat(1.-abs(p.z+.56)*5.)*sat(-p.y*4.);
- return tonemap(c);
+ return tonemap(c*select(vec3f(1.),vec3f(.21,.31,.49),at_night()));
 }
 @vertex fn glass_vs(@builtin(vertex_index) id:u32)->Surface{
  let uv=corner(id%6u);
@@ -296,8 +315,15 @@ fn standby(p:vec2f,right:bool)->vec3f{
  let edge=smoothstep(.957,.997,max(abs(s.paint.x),abs(s.paint.y)));
  let tint=mix(vec3f(.005,.041,.061),vec3f(.216,.486,.513),edge*.49);
  // Premultiplied transmission plus light from the optical projector.
- let opacity=.125+.088*k+shade*.253+edge*.18;
- return vec4f(tint*opacity+vec3f(.12,1.,.56)*g.page.w*d,opacity+(1.-opacity)*d*.68);
+ // Preserve the central flight view. Tint only the readout rectangles
+ // when bright sky or cloud fills the lens behind them.
+ let outlook=normalize(s.p-g.eye.xyz);
+ let sky=sat(.83+outlook.y*.74)*(.37+.63*g.sun.w);
+ let surround=abs(abs(q.x)-.637);
+ let field=(1.-smoothstep(.147,.207,surround))*(1.-smoothstep(.122,.19,abs(q.y+.343)));
+ let opacity=.112+.078*k+max(field*.76,shade)*(.27+.26*sky)+edge*.18;
+ let projector=vec3f(.055,1.,.39)*g.page.w*(1.+.115*sky);
+ return vec4f(tint*opacity+projector*d,opacity+(1.-opacity)*d*.94);
 }
 
 // A curved outer windscreen with transparent depth-tested highlights. All
@@ -326,7 +352,8 @@ fn standby(p:vec2f,right:bool)->vec3f{
  let sea=(1.-smoothstep(1.,19.,outside.y))*(1.-smoothstep(-.3,1.,bed(outside.xz)));
  var wet=sea*.46;
  if outside.y>LOW && outside.y<HIGH {wet=max(wet,field(outside));}
- wet*=smoothstep(12.,86.,g.panel.x);
+ let drizzle=smoothstep(1.2,1.99,g.climate.x)*(1.-smoothstep(1180.,1980.,outside.y));
+ wet=max(wet*smoothstep(12.,86.,g.panel.x),drizzle*.78);
  let pane=smoothstep(-.115,-.064,s.local.y);
  let fresnel=vec3f(.22,.45,.68)*min(sky,vec3f(1.))*(.05+.28*rim);
  var c=fresnel+sun*sunColor();
@@ -344,7 +371,9 @@ fn standby(p:vec2f,right:bool)->vec3f{
     let r=length(bead)/(.038+.102*seed);
     let k=smoothstep(.82-.48*wet,1.,seed)*smoothstep(.17,.86,angle)*(1.-smoothstep(1.12,1.48,angle));
     let spark=smoothstep(-.08,.05,bead.y)*exp(-9.*abs(r-.78))+.7*exp(-69.*dot(bead-.023,bead-.023));
-    c+=k*vec3f(.65,.84,1.)*spark*.43;
+    let streak=exp(-89.*abs(bead.y))*smoothstep(-.35,-.18,bead.x)*(1.-smoothstep(-.17,.04,bead.x));
+    let spread=.66+.34*sin(g.eye.w*2.1+seed*9.);
+    c+=k*vec3f(.65,.84,1.)*(spark*.43+.16*drizzle*streak*spread);
     alpha+=k*.295*(1.-smoothstep(.68,1.21,r));
  }
  return vec4f(c,alpha)*pane;

@@ -44,13 +44,19 @@ echo "本轮结果保存在 $out"
 python3 tools/handling.py "$solver" "$out/legacy-handling.csv"
 if [ "$bundle" -ne 1 ]; then cargo run --example flight_audit --locked --release -- "$out/flight.csv"; fi
 if [ "$blender" -eq 1 ]; then
-    mkdir -p "$out/graphics/tools"
+    mkdir -p "$out/graphics/tools" "$out/graphics/assets"
     cp graphics/tools/airframe.py graphics/tools/levels.py graphics/tools/cabin.py graphics/tools/exterior.py "$out/graphics/tools/"
     blender --background graphics/Arc07.blend --python-exit-code 1 --python "$out/graphics/tools/airframe.py" -- --export
     blender --background graphics/Arc07.blend --python-exit-code 1 --python "$out/graphics/tools/levels.py"
     blender --background graphics/Arc07-Cockpit.blend --python-exit-code 1 --python "$out/graphics/tools/cabin.py" -- --export
     blender --background graphics/Arc07.blend --python-exit-code 1 --python "$out/graphics/tools/exterior.py" -- --export
-    for asset in outfit.mesh arc09.mesh arc09.json arc09-lod1.mesh arc09-lod1.json arc09-lod2.mesh arc09-lod2.json cabin.mesh; do
+    for pair in Airport:apron Grove:grove Marina:marina SkyArcFleet:fleet; do
+        script=${pair#*:}.py
+        cp "graphics/tools/$script" "$out/graphics/tools/"
+        blender --background "graphics/${pair%:*}.blend" --python-exit-code 1 --python "$out/graphics/tools/$script" -- --export
+    done
+    for asset in outfit.mesh arc09.mesh arc09.json arc09-lod1.mesh arc09-lod1.json arc09-lod2.mesh arc09-lod2.json cabin.mesh \
+                 apron.bin grove.rgba8 marina.mesh marina.json fleet-liner.mesh fleet-rescue.mesh fleet-wing.mesh fleet.json; do
         cmp "graphics/assets/$asset" "$out/graphics/assets/$asset"
     done
     echo 'Blender 再导出与内置模型逐字节相同。'

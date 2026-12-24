@@ -4,6 +4,7 @@ mod assist;
 pub mod clock;
 mod input;
 pub mod sea;
+mod weather;
 use assist::{length, smooth, unit, Quat, Turn, Vec3};
 pub use input::{Event, PilotInput};
 use input::{Keyboard, Throttle};
@@ -71,6 +72,7 @@ pub struct Flight {
     hold: bool,
     lever: Throttle,
     keys: Keyboard,
+    fast_stick: [f64; 2],
     turn: Turn,
     bank: f64,
     heading: f64,
@@ -79,6 +81,7 @@ pub struct Flight {
     rollout: f64,
     air_time: f64,
     took_off: bool,
+    weather: weather::Weather,
 }
 impl Flight {
     pub fn new(start: Start) -> Result<Self> {
@@ -111,6 +114,7 @@ impl Flight {
             gear_auto: false,
             lever,
             keys: Keyboard::default(),
+            fast_stick: [0.; 2],
             turn: Turn::default(),
             bank: 0.,
             heading: (l.heading_deg as f64).to_radians(),
@@ -119,7 +123,27 @@ impl Flight {
             rollout: 0.,
             air_time: 0.,
             took_off: !l.grounded,
+            weather: Default::default(),
         })
+    }
+    /// 0 calm, 1 sea breeze, 2 gusts. Applies gradually at 120 Hz.
+    pub fn set_weather(&mut self, level: u8) {
+        self.weather.level = level.min(2);
+    }
+    pub fn wind(&self) -> [f32; 3] {
+        self.weather.wind
+    }
+    /// Initiate the six-second game starter only on a parked, fuelled aircraft.
+    pub fn cold_start(&mut self) -> bool {
+        if self.tick != 0
+            || !self.grounded
+            || self.state[54] < 1.
+            || length(velocities(&self.state)) > 0.1
+        {
+            return false;
+        }
+        self.plane.cold_start();
+        true
     }
     pub fn profile(&self) -> Profile {
         self.mode
@@ -127,6 +151,7 @@ impl Flight {
     pub fn set_profile(&mut self, mode: Profile) {
         if self.mode != mode {
             self.mode = mode;
+            self.fast_stick = [0.; 2];
             self.turn = Turn::default();
             self.plane.handling(mode);
         }
@@ -177,15 +202,20 @@ impl Flight {
         {
             return Err("invalid pilot input");
         }
-        let above =
-            self.state[1] as f64 - sky_world::floor(self.state[0] as f64, self.state[2] as f64);
+        let above = self.state[1] as f64
+            - sky_world::relief::floor(self.state[0] as f64, self.state[2] as f64);
         self.pilot_event(input.event, above)?;
         let [pitch, roll, yaw] = self.keys.sample(input);
         if input.throttle_rate != 0. && self.hold {
             self.set_hold(false);
         }
         self.lever.advance(input.throttle_rate);
-        let speed = length(velocities(&self.state));
+        let humidity = self.weather.advance(self.tick, &self.state[..3], above);
+        let wind = self.weather.wind;
+        self.plane.environment(wind, humidity)?;
+        let relative =
+            |s: &Snapshot| std::array::from_fn(|i| f64::from(s[3 + i]) - f64::from(wind[i]));
+        let speed = length(relative(&self.state));
         if self.gear_auto {
             if above > 85. {
                 self.gear = false;
@@ -208,6 +238,15 @@ impl Flight {
             0.
         };
         let (mut cmd, extra) = assist::pitch_command(pitch, speed, density, air, self.sas);
+        // Keep the signed replay inputs untouched. Live control shaping
+        // precedes integration, without clamping the resulting attitude.
+        let (cmd_in, roll_in) = if self.mode != Profile::Legacy && self.sas {
+            assist::live_stick(&mut self.fast_stick, cmd, roll, self.state[16].into(), air)
+        } else {
+            self.fast_stick = [cmd, roll];
+            (cmd, roll)
+        };
+        cmd = cmd_in;
         // A short, interruptible, game-only round-out on approach.
         if self.mode == Profile::Arcade
             && self.gear
@@ -224,7 +263,7 @@ impl Flight {
         }
         let mut state = self.plane.step(Command {
             pitch: cmd as f32,
-            roll: roll as f32,
+            roll: roll_in as f32,
             yaw: yaw as f32,
             throttle: self.lever.command(),
             gear: self.gear,
@@ -247,9 +286,16 @@ impl Flight {
             scale,
             self.state[46] as f64,
             orientation(&state),
-            velocities(&state),
+            relative(&state),
         ) {
-            state[3..6].copy_from_slice(&corrected.velocity.map(|v| v as f32));
+            // Legacy turns rotate the air-relative velocity, never the wind.
+            for (i, v) in corrected.velocity.into_iter().enumerate() {
+                state[3 + i] = if wind[i] == 0. {
+                    v as f32
+                } else {
+                    (v + f64::from(wind[i])) as f32
+                };
+            }
             state[9..13].copy_from_slice(&corrected.q.map(|v| v as f32));
             self.plane.apply_motion(&state)?;
             side_g = corrected.side_g;
@@ -275,7 +321,7 @@ impl Flight {
         let v = velocities(&state);
         let speed = length(v);
         let (px, pz) = (state[0] as f64, state[2] as f64);
-        let bed = sky_world::ground(px, pz);
+        let bed = sky_world::relief::surface(px, pz);
         let agl = state[1] as f64 - bed.max(sky_world::water(px, pz));
         self.state = state;
         self.tick += 1;
@@ -326,7 +372,7 @@ impl Flight {
         } else {
             sky_world::pavement(s[0], s[2]) != sky_world::Pavement::Outside
         };
-        if s[0].abs().max(s[2].abs()) > 15400. {
+        if f64::from(s[0].abs().max(s[2].abs())) > sky_world::HALF_EXTENT - 32. {
             self.end = End::Outside;
             return;
         }
@@ -336,12 +382,13 @@ impl Flight {
             return;
         }
         if self.grounded && !on_strip {
-            self.end =
-                if sky_world::ground(xyz[0], xyz[2]) <= sky_world::water(xyz[0], xyz[2]) + 0.001 {
-                    End::Water
-                } else {
-                    End::Ground
-                };
+            self.end = if sky_world::relief::surface(xyz[0], xyz[2])
+                <= sky_world::water(xyz[0], xyz[2]) + 0.001
+            {
+                End::Water
+            } else {
+                End::Ground
+            };
             return;
         }
         if self.grounded {
@@ -372,5 +419,6 @@ impl Flight {
     }
 }
 fn runway(s: &Snapshot) -> bool {
-    (s[0] - 1160.).abs() <= 59. && (s[2] - 6200.).abs() <= 1630.
+    ((s[0] - 1160.).abs() <= 59. && (s[2] - 6200.).abs() <= 1630.)
+        || sky_world::pavement(s[0], s[2]) == sky_world::Pavement::Strip
 }

@@ -108,7 +108,7 @@ def fingerprint():
                  HERE / "SkyArc.xcodeproj/project.pbxproj",HERE / "compile-engine.sh"]:
         for p in (sorted(item.rglob("*")) if item.is_dir() else [item]):
             if p.is_file() and p.suffix in (".rs",".toml",".lock",".wgsl",".mesh",".c",".h",
-                ".swift",".pbxproj",".sh",".u16",".rg8",".csv",".bin",".png",".json"):
+                ".z",".lights",".swift",".pbxproj",".sh",".u16",".rg8",".csv",".bin",".png",".json",".txt",".mask",".rgba8",".metal",".dat",".wgslinc",".plist"):
                 digest.update(str(p.relative_to(ROOT)).encode())
                 digest.update(p.read_bytes())
     return digest.hexdigest()
@@ -128,10 +128,63 @@ def validate(app, udid):
         raise RuntimeError("当前描述文件还没有包括这台 Duo。")
 
 
+def app_build(app):
+    info=plistlib.loads((app/"Info.plist").read_bytes())
+    if info["CFBundleIdentifier"]!=BUNDLE:
+        raise RuntimeError("安装包标识不符")
+    return str(info["CFBundleVersion"])
+
+
+def device_build(device):
+    raw=output("xcrun","devicectl","device","info","apps","--device",device,
+               "--bundle-id",BUNDLE,"--include-default-apps","--timeout","12",
+               "--quiet","--json-output","-")
+    apps=json.loads(raw)["result"]["apps"]
+    if apps==[]:
+        return None
+    if len(apps)!=1 or apps[0].get("bundleIdentifier")!=BUNDLE:
+        raise RuntimeError("无法唯一核对 SkyArc 安装记录")
+    # Never use the marketing version (e.g. 0.9.6) as proof of a new build.
+    row=apps[0]
+    for key in ("bundleVersion","CFBundleVersion","buildVersion","version"):
+        value=str(row.get(key,""))
+        if value.isdigit():
+            return value
+    raise RuntimeError("设备未返回可核验的 SkyArc 构建号")
+
+
+def install_update(device):
+    old=device_build(device)
+    expected=app_build(APP)
+    if not expected.isdigit() or (old is not None and int(expected)<=int(old)):
+        raise RuntimeError(f"设备已有 {old}，待安装为 {expected}，请递增构建号后重新编译。未覆盖或卸载。")
+    subprocess.run(["xcrun","devicectl","device","install","app","--device",device,APP],
+                   check=True,stdout=subprocess.PIPE)
+    actual=None
+    for attempt in range(5):
+        if attempt:
+            time.sleep(2)
+        try:
+            actual=device_build(device)
+        except (subprocess.CalledProcessError,ValueError,KeyError,RuntimeError):
+            continue
+        if actual==expected:
+            print(f"{BUNDLE} 设备端回读 {old or '未安装'} → {actual}，构建号一致。",flush=True)
+            return
+    raise RuntimeError(f"未能确认更新，期望构建 {expected}，设备回读 {actual or '未知'}。")
+
+
 def build(udid=None):
     stamp=OUTPUT/"source.sha256"
     digest=fingerprint()
-    if stamp.exists() and stamp.read_text()==digest and APP.is_dir():
+    project=(HERE/"SkyArc.xcodeproj/project.pbxproj").read_text()
+    builds=set(re.findall(r'CURRENT_PROJECT_VERSION\[sdk=iphone\*\]" = (\d+);',project))
+    if len(builds)!=1:
+        raise RuntimeError("iOS 项目构建号缺失或配置不一致。")
+    version=builds.pop()
+    def identity():
+        return digest+" "+hashlib.sha256((APP/"SkyArc").read_bytes()).hexdigest()
+    if APP.is_dir() and (APP/"SkyArc").exists() and stamp.exists() and stamp.read_text()==identity() and app_build(APP)==version:
         try:
             validate(APP,udid)
             print("已核对本地签名与构建版本。",flush=True)
@@ -141,7 +194,7 @@ def build(udid=None):
     print("正在用 Xcode 为 iPhone 签名并编译。",flush=True)
     cmd=["xcodebuild","-project",HERE/"SkyArc.xcodeproj","-scheme","SkyArc","-configuration","Release",
          "-destination","id="+udid if udid else "generic/platform=iOS","-derivedDataPath",OUTPUT/"xcode",
-         "-allowProvisioningUpdates","DEVELOPMENT_TEAM="+signing_team(),"CURRENT_PROJECT_VERSION=95"]
+         "-allowProvisioningUpdates","DEVELOPMENT_TEAM="+signing_team()]
     if udid:
         cmd.append("-allowProvisioningDeviceRegistration")
     for k in ("CARGO_TARGET_DIR","CARGO_HOME","RUSTUP_HOME"):
@@ -152,7 +205,9 @@ def build(udid=None):
     if result.returncode:
         raise RuntimeError("Xcode 编译或签名失败，详见 "+str(OUTPUT/"build.log"))
     validate(APP,udid)
-    stamp.write_text(digest)
+    if app_build(APP)!=version or fingerprint()!=digest:
+        raise RuntimeError("构建期间源码发生变化或成品版本与项目不符。")
+    stamp.write_text(identity())
     print("iOS 开发版已通过签名校验。",flush=True)
 
 
@@ -207,6 +262,7 @@ def main():
     opts=parser.add_mutually_exclusive_group()
     opts.add_argument("--prepare",action="store_true")
     opts.add_argument("--check",action="store_true")
+    opts.add_argument("--install-only", action="store_true", help="只更新 Duo 应用，不启动或测试")
     opts.add_argument("--verify-installed", action="store_true",
                       help="运行已安装的 SkyArc 并检查真机回放，无需重装")
     opts.add_argument("--wait", type=int, default=0, metavar="SECONDS",
@@ -226,7 +282,10 @@ def main():
         build(udid)
         if duo()!=(device,udid):
             raise RuntimeError("设备发生变化，未安装。")
-        subprocess.run(["xcrun","devicectl","device","install","app","--device",device,APP],check=True)
+        install_update(device)
+    if args.install_only:
+        print("已安装。未启动游戏或执行真机测试。")
+        return
     verify(device)
     print("已重新打开 SkyArc，可以触控试飞。")
 

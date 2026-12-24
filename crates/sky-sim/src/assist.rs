@@ -25,6 +25,26 @@ pub fn smooth(lo: f64, hi: f64, x: f64) -> f64 {
     let t = ((x - lo) / (hi - lo)).clamp(0., 1.);
     t * t * (3. - 2. * t)
 }
+/// Gamepad response for the two live modes. A continuous speed blend
+/// leaves small airport corrections alone and reserves stick travel at speed.
+/// These are game design choices, not manufacturer control laws.
+pub fn live_stick(prev: &mut [f64; 2], pitch: f64, roll: f64, mach: f64, air: f64) -> (f64, f64) {
+    let fast = air * smooth(0.72, 1.32, mach);
+    let high = air * smooth(0.65, 0.96, mach);
+    let p = pitch * (1. - high * (0.76 - 0.39 * pitch.abs()));
+    let r = roll * (1. - 0.18 * high - 0.19 * fast);
+    // Smooth sudden changes of input rather than rotating the camera or
+    // body after the physics step. On release return control promptly.
+    for (state, goal) in prev.iter_mut().zip([p, r]) {
+        let time = if goal.abs() < state.abs() || *state * goal < 0. {
+            0.03
+        } else {
+            0.115
+        };
+        *state += (goal - *state) * crate::DT / (crate::DT + high * time);
+    }
+    (prev[0], prev[1])
+}
 pub fn pitch_command(p: f64, speed: f64, density: f64, air: f64, sas: bool) -> (f64, f64) {
     if p == 0. || air == 0. {
         return (p, 0.);

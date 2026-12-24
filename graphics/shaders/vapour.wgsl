@@ -3,6 +3,14 @@
 fn condensate(p:vec3f)->f32 {
  let pulse=g.pulse;
  let z=p.z;let x=abs(p.x);let t=g.eye.w;
+ // Skip the three 3-D noise lookups outside the exact support of
+ // the wing volume. A single welded pulse still needs the larger box.
+ let u=sat((x-1.15)/6.54);
+ let lip=-4.6+u*6.92;
+ let chord=(z-lip)/(7.87-6.41*u);
+ if pulse.x+pulse.y<=.005 && (x<=.72 || x>8.30 || chord< -.13 || chord>1.31) {
+    return 0.;
+ }
  let a=vec3f(p.xy,z-t*10.);
  let ripple=noise3(a*.53+pulse.w);
  let grit=noise3(a*1.39+ripple);
@@ -32,15 +40,29 @@ fn condensate(p:vec3f)->f32 {
     d+=pulse.y*smoothstep(-2.,1.,plume)*(1.-smoothstep(1.,6.,plume))*(1.-smoothstep(.14,1.93,shell))*smoothstep(-.035,.29,vapor)*.35;
  }
  if g.aero.x>.006{
-    let u=sat((x-1.15)/6.54);
-    let lip=-4.6+u*6.92;
-    let chord=(z-lip)/(7.87-6.41*u);
-    let section=smoothstep(-.13,.17,chord)*(1.-smoothstep(.44,1.31,chord));
+
+    // Two shoulder arches open into short, swept fans. The lateral
+    // displacement separates left and right without moving the solid wing.
+    let wing=sat(g.aero.x);
+    let side=select(-1.,1.,p.x>0.);
     let top=select(-1.,1.,g.engine.w>=0.);
-    let surface_y=(.39-.59*u)+top*(.18+.48*section+vapor*.93);
-    let layer=abs(p.y-surface_y);
-    let span=smoothstep(.72,2.15,x)*(1.-smoothstep(6.43,7.74,x+vapor));
-    d+=g.aero.x*section*span*(1.-smoothstep(.12,.81+vapor*.49,layer))*(.72+.86*vapor);
+    let phase=side*1.73+z*1.29-t*5.7;
+    let skew=side*clamp(g.aero.z*1.4+g.controls.y*.17,-.26,.26);
+    let q=chord+.035*sin(phase)+vapor*.17;
+    let span=smoothstep(1.04,1.97,x)*(1.-smoothstep(5.33,7.73,x+vapor*.84));
+    let fan=smoothstep(-.067,.125,q)*(1.-smoothstep(.22+.19*wing,.5+.57*wing,q));
+    let rise=smoothstep(-.03,.35,q);
+    let dx=x-(2.12+1.55*rise+.38*q+skew);
+    let arch=exp(-.43*dx*dx);
+    let thickness=.14+(.33+.57*arch)*wing;
+    let base=(p.y-(.39-.59*u))*top;
+    let lift=.146+.09*wing+rise*wing*(.29+.84*arch);
+    let center=lift+vapor*(.21+.69*rise)+.092*sin(phase)*rise;
+    let falloff=1.-smoothstep(.057,thickness,abs(base-center));
+    let fringe=smoothstep(-.15,.17,vapor+.19-.42*q+.17*arch-.095*u);
+    let striae=.5+.5*cos((base-lift)*6.+u*8.+vapor*5.);
+    let ridge=(1.-smoothstep(.045,.36,abs(base-.22-.19*rise)))*(1.-smoothstep(.07,.31,abs(q-.1)));
+    d+=wing*span*(1.+skew)*(fan*falloff*(.12+1.51*fringe+vapor+.15*striae)+.53*ridge);
  }
  return max(0.,d);
 }
@@ -66,13 +88,22 @@ fn mist_volume(rd:vec3f,stop:f32,px:vec2f)->MistPixel{
  let offset=.18+.64*textureSampleLevel(noise_tex,repeat_samp,(floor(px)+.5)/256.,0.).r;
  var p=eye+v*(start+dt*offset);
  var remain=1.;var col=vec3f(0.);
+ let to_sun=(basis*vec4f(g.sun.xyz,0.)).xyz;
  let glare=pow(sat(dot(rd,g.sun.xyz)),5.);
  for (var i=0;i<steps;i++){
     let d=condensate(p);
     if d>.003{
-       let extinction=1.-exp(-d*dt*1.19);
-       let light=sat(.39+p.y*.056+.52*glare+.14*(1.-d));
-       let c=mix(vec3f(.32,.43,.59),vec3f(1.45,1.51,1.54)*sunColor(),light);
+       // Rim scatter follows the actual direction of the sun. Dense
+       // pockets under a lifting surface dim before the thin outer strands.
+
+       let face=dot(normalize(vec3f(p.xy,.34)),to_sun);
+       let silhouette=smoothstep(.04,.31,d)*(1.-smoothstep(.32,.79,d));
+       let moist=1.+.127*g.climate.x;
+       let extinction=1.-exp(-d*dt*1.15*moist);
+       let selfShade=select(0.,.105*sat(d)*sat(1.2-p.y*.53),wing_only);
+       let light=sat(.36+p.y*.043+.42*glare+.197*(1.-d)+.162*face-selfShade);
+       let c=mix(vec3f(.261,.343,.46),vec3f(1.37,1.45,1.52)*sunColor(),light)
+           +sunColor()*(.24+.37*glare)*silhouette*sat(face);
        col+=c*remain*extinction;
        remain*=1.-extinction;
     }
@@ -80,7 +111,7 @@ fn mist_volume(rd:vec3f,stop:f32,px:vec2f)->MistPixel{
     if remain<.025{break;}
  }
  let clip=g.vp*vec4f(g.eye.xyz+rd*end,1.);
- return MistPixel(vec4f(col/max(.00001,1.-remain),1.-remain),sat(clip.z/clip.w));
+ return MistPixel(vec4f(select(col/max(.00001,1.-remain),NIGHT_CLOUD*(.85+.45*remain),at_night()),1.-remain),sat(clip.z/clip.w));
 }
 @fragment fn mist_fs(input:Quad)->MistPixel{
  let fog=mist_volume(ray_direction(input.uv),1e4,input.clip.xy);
@@ -104,7 +135,12 @@ struct Eddy{
 @fragment fn eddy_fs(s:Eddy)->@location(0) vec4f{
  let n=noise(vec2f(s.gain.y*.72,s.uv.y*1.3+g.eye.w));
  let edge=abs(s.uv.y+.21*(n-.5));
- let depth=exp(-4.3*edge*edge)*(1.-smoothstep(.57,1.,abs(s.uv.x))*.58);
+ let roll=s.gain.y*1.17-g.eye.w*3.2;
+ let curl=.49*sin(roll+2.68*n);
+ let braid=exp(-31.*sq(s.uv.y-curl));
+ let shear=exp(-16.*sq(s.uv.y+.64*curl));
+ let depth=(.70*exp(-4.3*edge*edge)+.27*braid+.16*shear)*(1.-smoothstep(.57,1.,abs(s.uv.x))*.58);
+
  let light=mix(vec3f(.66,.78,.86),sunColor()*1.18,.5+.35*n);
- return vec4f(light,sat(s.gain.x*depth*(.62+.59*n)));
+ return vec4f(select(light,tonemap(NIGHT_CLOUD*(1.+.5*n)).rgb,at_night()),sat(s.gain.x*depth*(.62+.59*n)));
 }

@@ -1,6 +1,12 @@
+#[cfg(all(test, target_os = "macos"))]
+mod cloud_bench;
+mod crowns;
+mod flight_rays;
 mod stream;
+mod surf;
+mod traffic;
 use crate::{
-    session::{point, velocity, Session},
+    session::{point, velocity, Sample, Session},
     world::{self, Mesh, Tile, Vertex},
 };
 use bytemuck::{Pod, Zeroable};
@@ -12,12 +18,79 @@ use winit::window::Window;
 const SCENE: &str = concat!(
     include_str!("../shaders/waves.wgsl"),
     include_str!("../shaders/common.wgsl"),
+    include_str!("../shaders/radiance.wgsl"),
+    include_str!("../shaders/grove.wgsl"),
+    include_str!("../shaders/city_rays.wgsl"),
+    include_str!("../shaders/reflections.wgsl"),
+    include_str!("../shaders/sun.wgsl"),
+    include_str!("../shaders/district.wgsl"),
     include_str!("../shaders/vapour.wgsl"),
     include_str!("../shaders/air.wgsl"),
     include_str!("../shaders/scene.wgsl"),
+    include_str!("../shaders/traffic.wgsl"),
     include_str!("../shaders/spray.wgsl"),
     include_str!("../shaders/deck.wgsl")
 );
+fn mirror_weight(height: f32, night: bool, rays: bool) -> f32 {
+    // Day rays already resolve local geometry. Night and fallback keep
+    // the planar texture longer because it carries the city lights.
+    let (start, end) = if night {
+        (540., 1050.)
+    } else if rays {
+        (105., 200.)
+    } else {
+        (1180., 1900.)
+    };
+    let a = ((end - height) / (end - start)).clamp(0., 1.);
+    a * a * (3. - 2. * a)
+}
+
+#[test]
+fn mirror_fades_before_the_pass_stops() {
+    for night in [true, false] {
+        for rays in [true, false] {
+            let w = |h| mirror_weight(h, night, rays);
+            assert_eq!(w(0.), 1.);
+            assert_eq!(w(2171.), 0.);
+            for h in 0..2200 {
+                assert!((0.0..0.017).contains(&(w(h as f32) - w(h as f32 + 1.))));
+            }
+        }
+    }
+}
+
+// Isolated A/B probes are only available on simulator profile launches.
+// Compile out the chosen operation instead of branching on every fragment.
+fn scene_source() -> std::borrow::Cow<'static, str> {
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    if std::env::args().any(|a| a == "--profile-simulator") {
+        let mut shader = SCENE.to_owned();
+        for (key, name, value) in [
+            ("--skip-town", "town_sun", "1."),
+            ("--skip-facades", "city_reflection", "background"),
+            ("--skip-ridges", "ridge_eclipse", "0."),
+            ("--skip-crowns", "canopy_visibility", "1."),
+            ("--skip-rays", "scene_ray", "Bounce(12600.,vec3f(0.),0.)"),
+            ("--skip-gi", "terrain_irradiance", "vec3f(0.)"),
+            ("--skip-plane", "solar_depth", "1."),
+        ] {
+            if std::env::args().any(|a| a == key) {
+                let start = shader.find(&format!("fn {name}(")).unwrap();
+                let body = start + shader[start..].find('{').unwrap() + 1;
+                let end = body + shader[body..].find("\n}").unwrap();
+                shader.replace_range(body..end, &format!("return {value};"));
+            }
+        }
+        if std::env::args().any(|a| a == "--skip-gi") {
+            shader = shader.replace(
+                "if g.optics.x>.5 && g.origin.w<.5 && dist<1550. && n.y<.9",
+                "if false",
+            );
+        }
+        return shader.into();
+    }
+    SCENE.into()
+}
 pub const OUTPUT: w::TextureFormat = w::TextureFormat::Rgba8UnormSrgb;
 const DEPTH: w::TextureFormat = w::TextureFormat::Depth32Float;
 #[repr(C)]
@@ -32,6 +105,8 @@ struct Uniforms {
     origin: [f32; 4],
     sun: [f32; 4],
     controls: [f32; 4],
+    tail: [f32; 4],
+    flap: [f32; 4],
     power: [f32; 4],
     gear: [f32; 4],
     size: [f32; 4],
@@ -46,6 +121,11 @@ struct Uniforms {
     tanks: [f32; 4],
     pulse: [f32; 4],
     aero: [f32; 4],
+    climate: [f32; 4],
+    optics: [f32; 4],
+    atmosphere: [f32; 4],
+    canopy_origin: [f32; 4],
+    parallel_field: [f32; 4],
 }
 pub struct Gpu {
     pub device: w::Device,
@@ -72,7 +152,7 @@ impl Gpu {
         let surface = window.map(|win| instance.create_surface(win).unwrap());
         Self::connect(instance, surface, size).await
     }
-    #[cfg(any(target_os = "ios", target_os = "visionos"))]
+    #[cfg(target_vendor="apple")]
     pub(crate) unsafe fn apple(layer: *mut std::ffi::c_void, size: [u32; 2]) -> Self {
         let instance = Self::instance();
         // SAFETY: UIView owns this CAMetalLayer throughout the bound session.
@@ -166,9 +246,122 @@ fn array<T: Pod>(d: &w::Device, label: &str, data: &[T], usage: w::BufferUsages)
         usage,
     })
 }
+// Most visible survey tiles share a contiguous interval of the same
+// index buffer. Emit a single command for each run, respecting every gap.
+fn runs<'a>(
+    tiles: &'a [Tile],
+    mut accept: impl FnMut(&'a Tile) -> bool,
+    mut draw: impl FnMut(Range<u32>),
+) {
+    let mut range = 0..0;
+    for t in tiles.iter().filter(|t| accept(t)) {
+        if range.end != t.far.start {
+            if !range.is_empty() {
+                draw(range);
+            }
+            range = t.far.clone();
+        } else {
+            range.end = t.far.end;
+        }
+    }
+    if !range.is_empty() {
+        draw(range);
+    }
+}
+// Static world positions, road UVs and boat offsets keep their full bits.
+// 28 B per vertex vs 44 B in the editor. The last signed byte stores the
+// material family. A zero normal requests reconstruction on a flat facet.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SurveyVertex {
+    xyz: [f32; 3],
+    normal_class: [i8; 4],
+    u: f32,
+    vw: [i16; 2],
+    info: f32,
+}
+impl SurveyVertex {
+    fn quantize(v: &Vertex) -> Self {
+        let [nx, ny, nz] = if v.n == [0.6, -0.8, 0.] {
+            [0; 3]
+        } else {
+            v.n.map(|k| (k * 127.).round() as i8)
+        };
+        let class = if v.part == 3.5 { 127 } else { v.part as i8 };
+        let [u, v1, w, info] = v.paint;
+        let vw = [v1, w].map(|f| (f * 1024.).round() as i16);
+        Self {
+            xyz: v.p,
+            normal_class: [nx, ny, nz, class],
+            u,
+            vw,
+            info,
+        }
+    }
+}
+fn static_buffer(d: &w::Device, src: &[Vertex]) -> w::Buffer {
+    let buffer = d.create_buffer(&w::BufferDescriptor {
+        size: (src.len() * std::mem::size_of::<SurveyVertex>()) as u64,
+        label: Some("World survey"),
+        usage: w::BufferUsages::VERTEX,
+        mapped_at_creation: true,
+    });
+    {
+        let mut mapped = buffer.slice(..).get_mapped_range_mut();
+        let output: &mut [SurveyVertex] = bytemuck::cast_slice_mut(&mut mapped);
+        for (target, vertex) in output.iter_mut().zip(src) {
+            *target = SurveyVertex::quantize(vertex);
+        }
+    }
+    buffer.unmap();
+    buffer
+}
+
+// A positive-w convex box is conservatively bounded by its projected
+// corners. Fall back to the entire screen if it crosses the eye plane.
+fn mist_crop(clip: Mat4, dim: [u32; 2], wing_only: bool) -> Option<[u32; 4]> {
+    let (low, high) = if wing_only {
+        (Vec3::new(-8.52, -2.8, -5.66), Vec3::new(8.52, 3.18, 5.87))
+    } else {
+        (
+            Vec3::new(-10.01, -8.51, -6.31),
+            Vec3::new(10.01, 8.51, 15.01),
+        )
+    };
+    let size = glam::Vec2::new(dim[0] as f32, dim[1] as f32);
+    let (mut ll, mut ur) = (size, glam::Vec2::ZERO);
+    for i in 0..8u32 {
+        let p = Vec3::new(
+            if i & 1 == 0 { low.x } else { high.x },
+            if i & 2 == 0 { low.y } else { high.y },
+            if i & 4 == 0 { low.z } else { high.z },
+        );
+        let h = clip * p.extend(1.);
+        if h.w <= 0.00001 {
+            return Some([0, 0, dim[0], dim[1]]);
+        }
+        let xy = glam::Vec2::new(h.x, -h.y);
+        let uv = (xy * (0.5 / h.w) + glam::Vec2::splat(0.5)) * size;
+        ll = ll.min(uv);
+        ur = ur.max(uv);
+    }
+    let start = (ll.floor() - glam::Vec2::ONE)
+        .clamp(glam::Vec2::ZERO, size)
+        .as_uvec2();
+    let end = (ur.ceil() + glam::Vec2::ONE)
+        .clamp(glam::Vec2::ZERO, size)
+        .as_uvec2();
+    if end.x <= start.x || end.y <= start.y {
+        return None;
+    }
+    Some([start.x, start.y, end.x - start.x, end.y - start.y])
+}
+
 struct Geometry {
+    stems: Vec<[f32; 4]>,
     v: w::Buffer,
     i: w::Buffer,
+    index_format: w::IndexFormat,
     len: u32,
     cut: u32,
     glass_start: u32,
@@ -179,9 +372,31 @@ struct Geometry {
 }
 impl Geometry {
     fn upload(d: &w::Device, m: Mesh) -> Self {
+        let v = if !m.tiles.is_empty() || !m.scenery.is_empty() {
+            static_buffer(d, &m.vertices)
+        } else {
+            array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX)
+        };
+        let stems = crowns::stems(&m);
+        let small = m.vertices.len() <= 65536;
+        drop(m.vertices);
+        let (i, index_format) = if small {
+            let indices: Vec<u16> = m.indices.iter().map(|&idx| idx as u16).collect();
+            (
+                array(d, "local indices", &indices, w::BufferUsages::INDEX),
+                w::IndexFormat::Uint16,
+            )
+        } else {
+            (
+                array(d, "indices", &m.indices, w::BufferUsages::INDEX),
+                w::IndexFormat::Uint32,
+            )
+        };
         Self {
-            v: array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX),
-            i: array(d, "indices", &m.indices, w::BufferUsages::INDEX),
+            v,
+            i,
+            index_format,
+            stems,
             len: m.indices.len() as u32,
             cut: m.cut,
             glass_start: m.glass_start,
@@ -193,7 +408,7 @@ impl Geometry {
     }
     fn bind(&self, p: &mut w::RenderPass) {
         p.set_vertex_buffer(0, self.v.slice(..));
-        p.set_index_buffer(self.i.slice(..), w::IndexFormat::Uint32);
+        p.set_index_buffer(self.i.slice(..), self.index_format);
     }
     fn draw(&self, p: &mut w::RenderPass, ix: Range<u32>) {
         self.bind(p);
@@ -202,33 +417,65 @@ impl Geometry {
         }
     }
 }
+// The airport BVH and terrain maps are identical for every district combination.
+// Keep both views bound to the same new reflection grid on each layer change.
+struct SceneBindings {
+    base:w::BindGroupLayout,
+    map:w::TextureView,
+    sampler:w::Sampler,
+    height:w::TextureView,
+    letters:w::TextureView,
+    grove:w::TextureView,
+    flight_bvh:w::Buffer,
+    ridge_mask:w::TextureView,
+}
+impl SceneBindings {
+    fn group(&self,d:&w::Device,frame:&w::Buffer,blocks:&w::Buffer,crowns:&w::Buffer)->w::BindGroup{
+        use w::BindingResource::{Sampler,TextureView};
+        bind(d,&self.base,&[
+            frame.as_entire_binding(),TextureView(&self.map),Sampler(&self.sampler),
+            TextureView(&self.height),TextureView(&self.letters),TextureView(&self.grove),
+            blocks.as_entire_binding(),self.flight_bvh.as_entire_binding(),
+            crowns.as_entire_binding(),TextureView(&self.ridge_mask),
+        ])
+    }
+}
 pub struct Renderer {
-    post: crate::post::Post,
+    pub(crate) post: crate::post::Post,
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    pub(crate) world_triangles: std::cell::Cell<u64>,
     dim: [u32; 2],
     samples: u32,
     msaa: Option<w::TextureView>,
     depth: w::TextureView,
+    street: Vec<[f32; 4]>,
+    avenues: Option<w::Buffer>,
+    crown_cache: crowns::Cache,
+    crowns: w::Buffer,
     shadow: w::TextureView,
     district: w::TextureView,
+    solar_pipe: w::RenderPipeline,
     district_pipe: w::RenderPipeline,
-    shadow_cell: std::cell::Cell<Option<(i32, i32, bool)>>,
+    shadow_cell: std::cell::Cell<Option<(i32, i32, TimeOfDay)>>,
     weather: w::TextureView,
     shadow_layout: w::BindGroupLayout,
     compare: w::Sampler,
     clouds: w::RenderPipeline,
     uniforms: w::Buffer,
     instances: w::Buffer,
+    coast: std::cell::RefCell<surf::Coast>,
     eddies: w::Buffer,
     eddy_pipe: w::RenderPipeline,
     mist_pipe: w::RenderPipeline,
     land: Geometry,
+    places: Vec<Geometry>,
     terrain: std::cell::RefCell<stream::Stream>,
-    plane: Geometry,
-    outfit: Geometry,
+    plane: Option<Geometry>,
+    outfit: Option<Geometry>,
     canopy: w::RenderPipeline,
-    medium: Geometry,
+    medium: Option<Geometry>,
     proxy: Geometry,
-    deck: Geometry,
+    deck: Option<Geometry>,
     deck_pipe: w::RenderPipeline,
     glass_pipe: w::RenderPipeline,
     windscreen: w::RenderPipeline,
@@ -246,21 +493,89 @@ pub struct Renderer {
     sky_pipe: w::RenderPipeline,
     air_pipe: w::RenderPipeline,
     land_pipe: w::RenderPipeline,
+    place_pipe: w::RenderPipeline,
+    ridge_pipe: w::RenderPipeline,
+    mirror_ridge: w::RenderPipeline,
     trees: w::RenderPipeline,
     sea_pipe: w::RenderPipeline,
     shade_pipe: w::RenderPipeline,
     plume_pipe: w::RenderPipeline,
     crest_pipe: w::RenderPipeline,
     spray_pipe: w::RenderPipeline,
+    traffic: Option<traffic::Traffic>,
+    beacons: w::Buffer,
+    beacon_pipe: w::RenderPipeline,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeOfDay {
+    Day,
+    Dusk,
+    Sunset,
+    Night,
+}
+impl TimeOfDay {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Day => Self::Dusk,
+            Self::Dusk => Self::Sunset,
+            Self::Sunset => Self::Night,
+            Self::Night => Self::Day,
+        }
+    }
+    pub fn daylight(self) -> bool {
+        self == Self::Day
+    }
+    fn bake(self) -> world::lighting::Bake {
+        use world::lighting::Bake;
+        match self {
+            Self::Night => Bake::Night,
+            Self::Sunset => Bake::Sunset,
+            _ => Bake::Sun(self.daylight()),
+        }
+    }
+    fn sun(self) -> Vec3 {
+        self.bake().direction(self.daylight())
+    }
+    fn intensity(self) -> f32 {
+        match self {
+            Self::Day => 1.,
+            Self::Dusk => 0.24,
+            Self::Sunset => 0.12,
+            Self::Night => 0.,
+        }
+    }
+}
+impl From<bool> for TimeOfDay {
+    fn from(day: bool) -> Self {
+        if day {
+            Self::Day
+        } else {
+            Self::Dusk
+        }
+    }
+}
+#[test]
+fn daylight_cycle_reaches_an_unlit_night_and_resets() {
+    let dusk = TimeOfDay::Day.next();
+    assert_eq!(dusk, TimeOfDay::Dusk);
+    let sunset = dusk.next();
+    assert_eq!(sunset, TimeOfDay::Sunset);
+    assert!(sunset.sun().y > 0. && sunset.sun().y < dusk.sun().y);
+    assert!(sunset.bake().needs(false) && !sunset.bake().needs(true));
+    assert_eq!(sunset.next().intensity(), 0.);
+    assert_eq!(sunset.next().next(), TimeOfDay::Day);
+}
+
 #[derive(Clone, Copy)]
 pub struct Settings {
     pub camera: u8,
     pub panel: crate::panel::Panel,
     pub orbit: f32,
     pub look: f32,
-    pub day: bool,
+    pub time_of_day: TimeOfDay,
     pub fx: bool,
+    pub economy: bool,
+    pub map_fov: f32,
     pub tracked: Option<(sky_view::Eye, Mat4)>,
 }
 impl Default for Settings {
@@ -270,8 +585,10 @@ impl Default for Settings {
             panel: Default::default(),
             orbit: 0.,
             look: 0.,
-            day: false,
+            time_of_day: TimeOfDay::Dusk,
             fx: true,
+            economy: false,
+            map_fov: 60f32.to_radians(),
             tracked: None,
         }
     }
@@ -285,13 +602,16 @@ fn targets(gpu: &Gpu, size: [u32; 2], samples: u32) -> (Option<w::TextureView>, 
     )
 }
 fn bytes_map(gpu: &Gpu, size: u32, format: w::TextureFormat, data: &[u8]) -> w::TextureView {
+    rect_map(gpu, [size, size], format, data)
+}
+fn rect_map(gpu: &Gpu, [width, height]: [u32; 2], format: w::TextureFormat, data: &[u8]) -> w::TextureView {
     view(&gpu.device.create_texture_with_data(
         &gpu.queue,
         &w::TextureDescriptor {
             label: Some("terrain and noise"),
             size: w::Extent3d {
-                width: size,
-                height: size,
+                width,
+                height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -409,15 +729,28 @@ fn weather_target(
 }
 impl Renderer {
     pub fn new(gpu: &Gpu, size: [u32; 2], samples: u32) -> Self {
+        Self::build(gpu, size, samples, world::lighting::Bake::Survey, false,None)
+    }
+    pub fn for_period(gpu: &Gpu, size: [u32; 2], samples: u32, period: TimeOfDay) -> Self {
+        Self::for_vehicle(gpu, size, samples, period, false)
+    }
+    pub fn for_vehicle(gpu: &Gpu, size: [u32; 2], samples: u32, period: TimeOfDay, drone: bool) -> Self {
+        Self::build(gpu, size, samples, period.bake(), drone,None)
+    }
+    pub(crate) fn atlas(gpu:&Gpu,size:[u32;2],period:TimeOfDay)->Self{
+        Self::build(gpu,size,1,period.bake(),false,Some(127))
+    }
+    fn build(gpu: &Gpu, size: [u32; 2], samples: u32, bake: world::lighting::Bake, drone: bool, atlas:Option<u8>) -> Self {
+        let night_only = bake == world::lighting::Bake::Night;
         let d = &gpu.device;
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Arc daylight"),
-            source: w::ShaderSource::Wgsl(SCENE.into()),
+            source: w::ShaderSource::Wgsl(scene_source()),
         });
         let (msaa, depth) = targets(gpu, size, samples);
         let shadow = view(&attachment(
             d,
-            [1536; 2],
+            [if night_only { 1 } else { 512 }; 2],
             DEPTH,
             1,
             w::TextureUsages::TEXTURE_BINDING,
@@ -431,22 +764,56 @@ impl Renderer {
         let instances = array(
             d,
             "history",
-            &[[0f32; 12]; 302],
+            &[[0f32; 12]; 302 + surf::LIMIT],
             w::BufferUsages::VERTEX | w::BufferUsages::COPY_DST,
         );
-        let plane = Geometry::upload(d, world::aircraft());
-        let (terrain, heights) = world::terrain();
+        // The small quad uses one mesh for both the exterior and shadow passes.
+        let plane = (!drone && atlas.is_none()).then(|| Geometry::upload(d, world::aircraft()));
+        let outfit = (!drone && atlas.is_none()).then(world::outfit);
+        let proxy = if atlas.is_some(){Mesh::default()}else{outfit.as_ref().map_or_else(world::quad::model, world::aircraft_proxy)};
+        let mut city = world::map_settlements(true,bake,atlas);
+        let mut places = Vec::new();
+        #[cfg(not(feature = "survey143"))]
+        if atlas.is_some() {
+            world::kovik::districts(&mut city, |page| places.push(Geometry::upload(d, page)));
+        }
+        let lights = std::mem::take(&mut city.lights);
+        let trees = flight_rays::trees(&proxy, &city);
+        let flight_bvh = array(
+            d,
+            "Aircraft reflection trees",
+            &trees,
+            w::BufferUsages::STORAGE,
+        );
+        drop(trees);
+        let (terrain, heights) = world::terrain_for(bake);
+        // Reuse the survey's fixed-sun channel at the reflected point, not
+        // at the water pixel. Other periods bind a single unshadowed texel.
+        let ridge_mask = if bake == world::lighting::Bake::Sunset {
+            let data = world::lighting::reflected_ridges(&terrain.vertices);
+            bytes_map(gpu, world::lighting::RIDGE_SIDE as u32, w::TextureFormat::R8Unorm, &data)
+        } else {
+            bytes_map(gpu, 1, w::TextureFormat::R8Unorm, &[0])
+        };
         let land = Geometry::upload(d, terrain);
+        let (blocks,street,avenues,base)=Self::upload_city(d,city);
+        places.insert(0, base);
         let (indices, patches) = world::water::grid();
         let grid = array(d, "water rings", &indices, w::BufferUsages::INDEX);
         let height = bytes_map(
             gpu,
-            1025,
+            world::NODES as u32,
             w::TextureFormat::R32Float,
             bytemuck::cast_slice(heights),
         );
         let seed = crate::vapour::seed();
         let letters = crate::hud::instrument_font(gpu);
+        let grove = bytes_map(
+            gpu,
+            1024,
+            w::TextureFormat::Rgba8Unorm,
+            include_bytes!("../assets/grove.rgba8"),
+        );
         let noise: Vec<u8> = (0..65536)
             .flat_map(|i| {
                 [
@@ -469,6 +836,12 @@ impl Renderer {
             min_filter: w::FilterMode::Linear,
             ..Default::default()
         });
+        let crowns = d.create_buffer(&w::BufferDescriptor {
+            label: Some("Sun ray crown index"),
+            size: if night_only { 16 } else { (crowns::WORDS * 16) as u64 },
+            usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let base = group_layout(
             d,
             &[
@@ -481,43 +854,41 @@ impl Renderer {
                 w::BindingType::Sampler(w::SamplerBindingType::Filtering),
                 tex(w::TextureSampleType::Float { filterable: false }),
                 tex(w::TextureSampleType::Float { filterable: true }),
+                tex(w::TextureSampleType::Float { filterable: true }),
+                w::BindingType::Buffer {
+                    ty: w::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                w::BindingType::Buffer {
+                    ty: w::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                w::BindingType::Buffer {
+                    ty: w::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                tex(w::TextureSampleType::Float { filterable: true }),
             ],
         );
-        use w::BindingResource::{Sampler, TextureView};
-        let group = bind(
-            d,
-            &base,
-            &[
-                uniforms.as_entire_binding(),
-                TextureView(&map),
-                Sampler(&sampler),
-                TextureView(&height),
-                TextureView(&letters),
-            ],
-        );
+        let shared=SceneBindings { base,map,sampler,height,letters,grove,flight_bvh,ridge_mask };
+        let base=&shared.base;
+        let group=shared.group(d,&uniforms,&blocks,&crowns);
         let mirror_buf = array(
             d,
             "reflection frame",
             &[Uniforms::zeroed()],
             w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
         );
-        let mirror_frame = bind(
-            d,
-            &base,
-            &[
-                mirror_buf.as_entire_binding(),
-                TextureView(&map),
-                Sampler(&sampler),
-                TextureView(&height),
-                TextureView(&letters),
-            ],
-        );
+        let mirror_frame=shared.group(d,&mirror_buf,&blocks,&crowns);
         let mirror_layout =
             group_layout(d, &[tex(w::TextureSampleType::Float { filterable: true })]);
         let (mirror, mirror_depth, mirror_group) = mirrored(gpu, size, &mirror_layout);
         let district = view(&attachment(
             d,
-            [2048; 2],
+            [if night_only { 1 } else { 2048 }; 2],
             DEPTH,
             1,
             w::TextureUsages::TEXTURE_BINDING,
@@ -534,7 +905,7 @@ impl Renderer {
         let (weather, shadow_group) = weather_target(d, size, &sh, &shadow, &compare, &district);
         let general = d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[&base, &sh],
+            bind_group_layouts: &[base, &sh],
             push_constant_ranges: &[],
         });
         let light = d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
@@ -544,13 +915,23 @@ impl Renderer {
         });
         let water = d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[&base, &sh, &mirror_layout],
+            bind_group_layouts: &[base, &sh, &mirror_layout],
             push_constant_ranges: &[],
         });
         let packed = [w::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
             step_mode: w::VertexStepMode::Vertex,
             attributes: &w::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x4,3=>Float32],
+        }];
+        let survey = [w::VertexBufferLayout {
+            array_stride: std::mem::size_of::<SurveyVertex>() as u64,
+            step_mode: w::VertexStepMode::Vertex,
+            attributes: &w::vertex_attr_array![0=>Float32x3,1=>Sint8x4,2=>Float32,3=>Sint16x2,4=>Float32],
+        }];
+        let (town_vs, town_layout) = ("settlement_vs", &survey[..]);
+        let stems = [w::VertexBufferLayout {
+            step_mode: w::VertexStepMode::Instance,
+            ..packed[0].clone()
         }];
         let trail = [w::VertexBufferLayout {
             array_stride: 48,
@@ -567,7 +948,7 @@ impl Renderer {
         ];
         let make =
             |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool, samples: u32| {
-                let shade = fs.is_empty();
+                let shade = fs.is_empty() || fs == "solar_depth";
                 let sky_volume = fs == "cloud_fs";
                 let targets = [Some(w::ColorTargetState {
                     format: if sky_volume {
@@ -575,7 +956,16 @@ impl Renderer {
                     } else {
                         gpu.format
                     },
-                    blend: if fs == "glass_fs" || fs == "windscreen_fs" {
+                    blend: if fs == "plume_fs" {
+                        Some(w::BlendState {
+                            color: w::BlendComponent {
+                                src_factor: w::BlendFactor::One,
+                                dst_factor: w::BlendFactor::One,
+                                operation: w::BlendOperation::Add,
+                            },
+                            alpha: w::BlendComponent::OVER,
+                        })
+                    } else if fs == "glass_fs" || fs == "windscreen_fs" {
                         Some(w::BlendState::PREMULTIPLIED_ALPHA_BLENDING)
                     } else if alpha {
                         Some(w::BlendState::ALPHA_BLENDING)
@@ -599,10 +989,10 @@ impl Renderer {
                         buffers,
                         compilation_options: Default::default(),
                     },
-                    fragment: (!shade).then_some(w::FragmentState {
+                    fragment: (!fs.is_empty()).then_some(w::FragmentState {
                         module: &shader,
                         entry_point: Some(fs),
-                        targets: &targets,
+                        targets: if shade { &[] } else { &targets },
                         compilation_options: Default::default(),
                     }),
                     primitive: w::PrimitiveState {
@@ -616,7 +1006,7 @@ impl Renderer {
                     },
                     depth_stencil: (!sky_volume).then_some(w::DepthStencilState {
                         format: DEPTH,
-                        depth_write_enabled: !alpha && vs != "sky_vs",
+                        depth_write_enabled: shade || (!alpha && vs != "sky_vs"),
                         depth_compare: if shade {
                             w::CompareFunction::LessEqual
                         } else {
@@ -633,29 +1023,58 @@ impl Renderer {
                     cache: None,
                 })
             };
-        let clouds = make("sky_vs", "cloud_fs", &[], false, 1);
-        let reflected = [
-            make("air_vs", "air_fs", &packed, false, 1),
-            make("land_vs", "mirror_land_fs", &packed, false, 1),
-            make("sky_vs", "sky_fs", &[], false, 1),
-        ];
         let pipe = |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool| {
             make(vs, fs, buffers, alpha, samples)
         };
-        let canopy = pipe("air_vs", "canopy_fs", &packed, true);
-        let deck_pipe = pipe("deck_vs", "deck_fs", &packed, false);
+        // Construct the independent, expensive terrain and water pipelines
+        // concurrently on first open. Leave the frame loop single-threaded.
+        let (clouds, reflected, land_pipe, place_pipe, deck_pipe, sea_pipe) =
+            std::thread::scope(|scope| {
+                let land = scope.spawn(|| pipe("land_vs", "land_fs", &packed, false));
+                let town = scope.spawn(|| pipe(town_vs, "land_fs", town_layout, false));
+                let water = scope.spawn(|| {
+                    (
+                        pipe("deck_vs", "deck_fs", &packed, false),
+                        pipe("sea_vs", "sea_fs", &[], false),
+                    )
+                });
+                let clouds = make("sky_vs", "cloud_fs", &[], false, 1);
+                let reflected = [
+                    make("air_vs", "air_fs", &packed, false, 1),
+                    make(town_vs, "mirror_land_fs", town_layout, false, 1),
+                    make("sky_vs", "sky_fs", &[], false, 1),
+                ];
+                let (deck, sea) = water.join().unwrap();
+                (
+                    clouds,
+                    reflected,
+                    land.join().unwrap(),
+                    town.join().unwrap(),
+                    deck,
+                    sea,
+                )
+            });
+        let canopy = pipe("air_vs", if drone { "rotor_fs" } else { "canopy_fs" }, &packed, true);
         let glass_pipe = pipe("glass_vs", "glass_fs", &[], true);
         let windscreen = pipe("windscreen_vs", "windscreen_fs", &[], true);
-        let sky_pipe = pipe("sky_vs", "sky_fs", &[], false);
-        let land_pipe = pipe("land_vs", "land_fs", &packed, false);
-        let air_pipe = pipe("air_vs", "air_fs", &packed, false);
-        let sea_pipe = pipe("sea_vs", "sea_fs", &[], false);
+        // The reflection and primary views use the same target format,
+        // vertex layouts and depth state. Only MSAA requires distinct PSOs.
+        let (air_pipe, sky_pipe) = if samples == 1 {
+            (reflected[0].clone(), reflected[2].clone())
+        } else {
+            (
+                pipe("air_vs", "air_fs", &packed, false),
+                pipe("sky_vs", "sky_fs", &[], false),
+            )
+        };
         let shade_pipe = pipe("shadow_vs", "", &packed, false);
         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
-        let plume_pipe = pipe("plume_vs", "spray_fs", &[], true);
+        let plume_pipe = pipe("plume_vs", "plume_fs", &[], true);
         Self {
             post: crate::post::Post::new(gpu, size),
+                    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+            world_triangles: std::cell::Cell::new(0),
             mirror,
             mirror_depth,
             mirror_buf,
@@ -668,12 +1087,17 @@ impl Renderer {
             msaa,
             depth,
             shadow,
+            crowns,
+            street,
+            avenues,
+            crown_cache: Default::default(),
             weather,
             compare,
             shadow_layout: sh,
             clouds,
             uniforms,
             instances,
+            coast: Default::default(),
             eddies: d.create_buffer(&w::BufferDescriptor {
                 label: Some("Historical wing trails"),
                 size: (crate::vapour::CAP * 48) as u64,
@@ -683,19 +1107,17 @@ impl Renderer {
             eddy_pipe: pipe("eddy_vs", "eddy_fs", &trail, true),
             mist_pipe: pipe("sky_vs", "mist_fs", &[], true),
             land,
-            terrain: std::cell::RefCell::new(stream::Stream::new()),
+            places,
+            terrain: std::cell::RefCell::new(stream::Stream::new(bake,atlas)),
             plane,
-            outfit: Geometry::upload(d, world::decode(include_bytes!("../assets/outfit.mesh"))),
+            outfit: outfit.map(|mesh| Geometry::upload(d, mesh)),
             canopy,
-            medium: Geometry::upload(
+            medium: (!drone && atlas.is_none()).then(|| Geometry::upload(
                 d,
                 world::decode(include_bytes!("../assets/arc09-lod1.mesh")),
-            ),
-            proxy: Geometry::upload(
-                d,
-                world::decode(include_bytes!("../assets/arc09-lod2.mesh")),
-            ),
-            deck: Geometry::upload(d, world::decode(include_bytes!("../assets/cabin.mesh"))),
+            )),
+            proxy: Geometry::upload(d, proxy),
+            deck: (!drone && atlas.is_none()).then(|| Geometry::upload(d, world::decode(include_bytes!("../assets/cabin.mesh")))),
             deck_pipe,
             glass_pipe,
             windscreen,
@@ -706,16 +1128,84 @@ impl Renderer {
             sky_pipe,
             air_pipe,
             land_pipe,
-            trees: pipe("land_vs", "tree_fs", &packed, false),
+            place_pipe,
+            ridge_pipe: pipe("ridge_vs", "ridge_fs", &survey, false),
+            mirror_ridge: make("ridge_vs", "mirror_ridge_fs", &survey, false, 1),
+            trees: pipe("grove_vs", "tree_fs", &stems, false),
             sea_pipe,
             shade_pipe,
             district,
             shadow_cell: std::cell::Cell::new(None),
-            district_pipe: pipe("district_vs", "", &packed, false),
+            solar_pipe: pipe("sky_vs", "solar_depth", &[], false),
+            district_pipe: pipe("district_vs", "", &survey, false),
             plume_pipe,
             crest_pipe,
             spray_pipe,
+            traffic: atlas.is_none().then(|| traffic::Traffic::new(atlas,
+                d,
+                pipe(
+                    "traffic_vs",
+                    "traffic_fs",
+                    &[
+                        w::VertexBufferLayout {
+                            array_stride: 40,
+                            step_mode: w::VertexStepMode::Vertex,
+                            attributes: &w::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x4],
+                        },
+                        w::VertexBufferLayout {
+                            array_stride: 44,
+                            step_mode: w::VertexStepMode::Instance,
+                            attributes: &w::vertex_attr_array![3=>Float32x3,4=>Float32x4,5=>Float32x3],
+                        },
+                    ],
+                    false,
+                ),
+                pipe(
+                    "headlights_vs",
+                    "headlights_fs",
+                    &[w::VertexBufferLayout {
+                        array_stride: 44,
+                        step_mode: w::VertexStepMode::Instance,
+                        attributes: &w::vertex_attr_array![0=>Float32x3,1=>Float32x4,2=>Float32x3,3=>Float32],
+                    }],
+                    true,
+                ),
+            )),
+            beacons: array(
+                d,
+                "Rooftop lamp centres",
+                if atlas.is_some(){bytemuck::cast_slice(&lights)}else{world::beacon_data()},
+                w::BufferUsages::VERTEX,
+            ),
+            beacon_pipe: pipe(
+                "obstruction_vs",
+                "obstruction_fs",
+                &[w::VertexBufferLayout {
+                    array_stride: 16,
+                    step_mode: w::VertexStepMode::Instance,
+                    attributes: &w::vertex_attr_array![0=>Float32x4],
+                }],
+                true,
+            ),
         }
+    }
+    fn upload_city(d:&w::Device,city:Mesh)->(w::Buffer,Vec<[f32;4]>,Option<w::Buffer>,Geometry){
+        let blocks = array(
+            d,
+            "City reflection grid",
+            &city.reflection_grid(),
+            w::BufferUsages::STORAGE,
+        );
+        let street = crowns::pack(&city.street_trees);
+        let avenues = (!street.is_empty()).then(|| {
+            array(
+                d,
+                "Street canopies",
+                &city.street_trees,
+                w::BufferUsages::VERTEX,
+            )
+        });
+        (blocks,street,avenues,Geometry::upload(d, city))
     }
     pub fn resize(&mut self, gpu: &Gpu, size: [u32; 2]) {
         self.post.resize(gpu, size);
@@ -732,12 +1222,47 @@ impl Renderer {
             mirrored(gpu, size, &self.mirror_layout);
         (self.msaa, self.depth) = targets(gpu, size, self.samples);
     }
+    fn camera_frame(s: &Sample, settings: Settings, aspect: f32) -> (Vec3, Mat4) {
+        if settings.camera == 7 {
+            let base = sky_view::Eye::desktop(aspect);
+            let manual = settings.head();
+            // A runtime pose replaces mouse rotation. Never add camera sway
+            // or advance flight for the second eye.
+            settings
+                .tracked
+                .and_then(|(lens, pose)| lens.compose(s.q, pose))
+                .unwrap_or_else(|| base.compose(s.q, manual).unwrap())
+        } else {
+            s.camera_at(settings.camera, settings.orbit, settings.look, aspect)
+        }
+    }
+
     pub fn prime(&self, gpu: &Gpu, session: &Session) {
+        self.prime_view(gpu, session, 0);
+    }
+    pub fn prime_view(&self, gpu: &Gpu, session: &Session, camera: u8) {
         let s = session.sample();
+        let eye = if camera >= 8 {
+            s.camera(camera, 0., 1.).0
+        } else {
+            Vec3::ZERO
+        };
+        let (focus, velocity) = s.streaming_focus(camera, eye);
         self.terrain
             .borrow_mut()
-            .advance(&gpu.device, &self.land.tiles, s.p, s.v, true);
+            .advance(&gpu.device, &self.land.tiles, focus, velocity, true);
     }
+    pub(crate) fn map_pending(&self) -> bool {
+        self.terrain.borrow().unsettled()
+    }
+
+    // While the camera rests, service tile completions without a full render pass.
+    pub(crate) fn pump_map(&self, gpu: &Gpu, position: Vec3) -> bool {
+        let mut stream = self.terrain.borrow_mut();
+        stream.advance(&gpu.device, &self.land.tiles, position, Vec3::ZERO, false);
+        stream.unsettled()
+    }
+
     pub fn stats(&self) -> String {
         self.terrain.borrow().stats()
     }
@@ -770,29 +1295,46 @@ impl Renderer {
         settings: Settings,
         overlay: Option<(&crate::hud::Hud, u32)>,
     ) {
+        self.draw_scene(gpu,encoder,targets,Some(session),session.sample(),settings,overlay);
+    }
+    pub(crate) fn draw_map(&self,gpu:&Gpu,encoder:&mut w::CommandEncoder,output:&w::TextureView,pose:Sample,settings:Settings,pick_depth:Option<&w::TextureView>) {
+        self.draw_scene(gpu,encoder,(output,pick_depth,true),None,pose,settings,None);
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn draw_scene(&self,gpu:&Gpu,encoder:&mut w::CommandEncoder,
+        targets:(&w::TextureView,Option<&w::TextureView>,bool),session:Option<&Session>,s:Sample,
+        settings:Settings,overlay:Option<(&crate::hud::Hud,u32)>) {
         let (output, spatial_depth, advance_terrain) = targets;
         let target = &self.post.target;
-        let s = session.sample();
-        // Freeze tile residency across a stereo pair and any companion display.
-        if advance_terrain {
-            self.terrain
-                .borrow_mut()
-                .advance(&gpu.device, &self.land.tiles, s.p, s.v, false);
-        }
-        let terrain = self.terrain.borrow();
+
         let aspect = self.dim[0] as f32 / self.dim[1] as f32;
         let cabin = settings.camera == 7;
-        let (eye, vp) = if cabin {
-            let base = sky_view::Eye::desktop(aspect);
-            let manual = settings.head();
-            // A runtime pose replaces mouse rotation. Never add camera sway
-            // or advance flight for the second eye.
-            settings
-                .tracked
-                .and_then(|(lens, pose)| lens.compose(s.q, pose))
-                .unwrap_or_else(|| base.compose(s.q, manual).unwrap())
+        let (eye,vp)=if session.is_some(){Self::camera_frame(&s,settings,aspect)}else{
+            let rotation=glam::Quat::from_rotation_y(-settings.orbit)*glam::Quat::from_rotation_x(settings.look);
+            (Vec3::ZERO,Mat4::perspective_infinite_reverse_rh(settings.map_fov,aspect,0.15)*Mat4::from_quat(rotation.conjugate()))
+        };
+        let map = session.is_none();
+        let preview = map && !settings.fx;
+        let rays = session.is_none_or(|v| v.rays) && !settings.economy && !preview;
+        let district_shadows = map || !rays;
+        // Freeze tile residency across a stereo pair and any companion display.
+        let (focus, drift) = s.streaming_focus(settings.camera, eye);
+        if advance_terrain {
+            self.terrain.borrow_mut().advance(&gpu.device, &self.land.tiles, focus, drift, false);
+        }
+        let terrain = self.terrain.borrow();
+        let night = settings.time_of_day == TimeOfDay::Night;
+        let crown_origin = if night || settings.economy || preview {
+            glam::Vec2::ZERO
         } else {
-            s.camera(settings.camera, settings.orbit, aspect)
+            self.crown_cache.update(
+                &terrain,
+                &self.street,
+                focus,
+                settings.time_of_day,
+                &gpu.queue,
+                &self.crowns,
+            )
         };
         // Frustum side planes in local coordinates. Off-axis lenses and
         // mirrored cameras have different planes, even with a shared pose.
@@ -806,24 +1348,51 @@ impl Renderer {
             ]
             .map(|a| a / a.truncate().length().max(1e-5))
         };
+        let visibility = session.map_or(0.,Session::visibility_m);
+        let cutoff = if visibility > 0. {
+            visibility * 1.35
+        } else {
+            f32::INFINITY
+        };
         let in_view = |sides: &[glam::Vec4; 4], tile: &Tile| {
             let center = (tile.center - s.p).extend(1.);
-            sides.iter().all(|plane| plane.dot(center) >= -tile.radius)
+            (tile.center - s.p - eye).length_squared() <= (cutoff + tile.radius).powi(2)
+                && sides.iter().all(|plane| plane.dot(center) >= -tile.radius)
+        };
+        let near_enough = |t: &Tile, ratio: f32| {
+            (t.center - s.p - eye).length_squared() <= (t.reach * ratio + t.radius).powi(2)
         };
         let main_planes = planes(vp);
-        let f = session.cur();
-        let sun = world::lighting::light(settings.day);
-        let light = Mat4::orthographic_rh(-18., 18., -18., 18., 0.01, 175.)
+        // The normal non-RT fallback draws a second scene out to 1.9 km.
+        // Economy uses the analytic water shading without a mirror pass.
+        let mirror_mix = if settings.economy || preview { 0. } else { mirror_weight(s.p.y + eye.y, night, rays) };
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        let mirror_mix = if std::env::args().any(|a| a == "--profile-simulator")
+            && std::env::args().any(|a| a == "--skip-mirror")
+        {
+            0.
+        } else {
+            mirror_mix
+        };
+        let empty=sky_sim::Frame{tick:0,side_g:0.,state:[0.;76],extra:[0.;20],end:sky_sim::End::Flying};
+        let f = session.map_or(&empty,Session::cur);
+        let quad=session.is_some_and(Session::is_quad);
+        let sun = settings.time_of_day.sun();
+        let light = Mat4::orthographic_rh(-12., 12., -12., 12., 0.01, 2250.)
             * Mat4::look_at_rh(sun * 32., Vec3::ZERO, Vec3::Y);
         // Quantise the light-space centre to one texel (2 m). Motion
         // between grid crossings must not resample stationary hangars.
         let light_basis = Mat4::look_to_rh(Vec3::ZERO, -sun, Vec3::Y);
         let cell = (
-            (s.p.x / 192.).round() as i32,
-            (s.p.z / 192.).round() as i32,
-            settings.day,
+            (focus.x / 192.).round() as i32,
+            (focus.z / 192.).round() as i32,
+            settings.time_of_day,
         );
-        let changed = self.shadow_cell.replace(Some(cell)) != Some(cell);
+        // Map mode shares a detailed raster shadow across quality modes and gestures.
+        let changed = self
+            .shadow_cell
+            .replace((district_shadows && !night).then_some(cell))
+            != Some(cell);
         let aim = light_basis.transform_vector3(Vec3::new(
             cell.0 as f32 * 192.,
             35.,
@@ -834,13 +1403,13 @@ impl Renderer {
             * Mat4::from_translation(shift)
             * light_basis;
         let direction = s.v.normalize_or_zero();
-        let mist = if settings.fx && !cabin {
-            *session.mist.back().unwrap()
+        let mist = if session.is_some() && settings.fx && !cabin && !quad {
+            *session.unwrap().mist.back().unwrap()
         } else {
             Default::default()
         };
-        let trails = if settings.fx && !cabin {
-            crate::vapour::segments(session, s)
+        let trails = if session.is_some() && settings.fx && !cabin && !quad {
+            crate::vapour::segments(session.unwrap(), s)
         } else {
             Vec::new()
         };
@@ -855,6 +1424,26 @@ impl Renderer {
             pulse: [mist.strength, mist.shed, mist.breakup, mist.phase],
             aero: [mist.wing, f.state[18], f.state[19], s.v.y],
             pavement: sky_world::FIELD,
+            parallel_field: sky_world::PARALLEL,
+            climate: [
+                session.map_or(0.,|v|v.weather as f32),
+                session.map_or(0.,|v|v.wind()[0]),
+                session.map_or(0.,|v|v.wind()[2]),
+                f.state[26],
+            ],
+            atmosphere: [
+                visibility,
+                u8::from(settings.time_of_day == TimeOfDay::Sunset) as f32,
+                if night || settings.economy || preview { 0. } else { world::lighting::eclipse(s.p, sun) },
+                mirror_mix,
+            ],
+            optics: [
+                // -1: economy, 0: manual RT off, 1: scene rays.
+                if settings.economy || preview { -1. } else { u8::from(rays) as f32 },
+                u8::from(cfg!(target_os = "ios")) as f32,
+                session.map_or(0.,|v|v.cloud_drift[0]),
+                session.map_or(0.,|v|v.cloud_drift[1]),
+            ],
             flight: [
                 s.p.y,
                 f.extra[7] as f32,
@@ -883,17 +1472,20 @@ impl Renderer {
             district: district.to_cols_array(),
             eye: eye.extend(s.time).to_array(),
             origin: s.p.extend(0.).to_array(),
-            sun: sun.extend(if settings.day { 1. } else { 0.24 }).to_array(),
+            canopy_origin: [crown_origin.x, crown_origin.y, u8::from(map) as f32, 0.],
+            sun: sun.extend(settings.time_of_day.intensity()).to_array(),
             controls: s.act,
-            power: s.power,
+            flap: [s.flap[0], s.flap[1], 0., u8::from(quad) as f32],
+            tail: [s.tail[0], s.tail[1], -0.012, 5.52],
+            power: visual_power(s.power, f.extra[0] as f32),
             gear: s.wheel,
             size: [
                 self.dim[0] as f32,
                 self.dim[1] as f32,
-                if session.live { 1. } else { 0. },
-                if session.live && session.finished() {
+                if session.is_some_and(|v|v.live) { 1. } else { 0. },
+                if session.is_some_and(|v| v.live && v.finished()) {
                     2.
-                } else if session.paused {
+                } else if session.is_some_and(|v|v.paused) {
                     1.
                 } else {
                     0.
@@ -903,9 +1495,9 @@ impl Renderer {
         };
         gpu.queue
             .write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
-        let mut history = [[0f32; 12]; 302];
+        let mut history = [[0f32; 12]; 302 + surf::LIMIT];
         let mut count = 0;
-        for f in &session.frames {
+        for f in session.into_iter().flat_map(|v| &v.frames) {
             if f.extra[14] <= 0. || f.tick as f32 > s.time * 120. + 0.001 {
                 continue;
             }
@@ -928,14 +1520,27 @@ impl Renderer {
             ];
             count += 1;
         }
-        if count > 0 {
-            gpu.queue
-                .write_buffer(&self.instances, 0, bytemuck::cast_slice(&history[..count]));
+        let mut spray_count = count;
+        if settings.fx && settings.time_of_day == TimeOfDay::Sunset {
+            spray_count += self.coast.borrow_mut().gather(
+                s.p + eye,
+                s.p,
+                &mut history[count..count + surf::LIMIT],
+            );
         }
-        let plane = if eye.length() > 37. && self.samples == 1 {
-            &self.medium
+        if settings.fx && spray_count > 0 {
+            gpu.queue
+                .write_buffer(&self.instances, 0, bytemuck::cast_slice(&history[..spray_count]));
+        }
+        // Keep projected detail for wide close-ups. Ground observation posts
+        // often look entirely away from the sim aircraft. Do not submit
+        // its body, glazing or exhaust there. Shadows and reflections retain
+        // their own view and the light proxy even when the aircraft is offscreen.
+        let air_visible = session.is_some() && !(quad && settings.camera == 0) && main_planes.iter().all(|a| a.w >= -15.);
+        let plane = if eye.length() > 108. || (eye.length() > 37. && self.samples == 1) {
+            self.medium.as_ref().unwrap_or(&self.proxy)
         } else {
-            &self.plane
+            self.plane.as_ref().unwrap_or(&self.proxy)
         };
         let end = if s.act[3] > 0.01 {
             plane.len
@@ -976,7 +1581,7 @@ impl Renderer {
             (false, &self.shadow, &self.shade_pipe),
             (true, &self.district, &self.district_pipe),
         ] {
-            if is_scene && !changed {
+            if night || (is_scene && (!district_shadows || !changed)) || (!is_scene && map) {
                 continue;
             }
             let mut p = encoder.begin_render_pass(&w::RenderPassDescriptor {
@@ -990,12 +1595,26 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            if rays && !is_scene {
+                p.set_pipeline(&self.solar_pipe);
+                p.set_bind_group(0, &self.group, &[]);
+                p.draw(0..3, 0..1);
+                continue;
+            }
             p.set_pipeline(pipe);
             p.set_bind_group(0, &self.group, &[]);
             if is_scene {
-                self.land.draw(&mut p, self.land.casters.clone());
+                let light_planes = planes(district);
+                for page in &self.places {
+                    page.bind(&mut p);
+                    runs(
+                        &page.scenery,
+                        |t| page.casters.contains(&t.far.start) && in_view(&light_planes, t),
+                        |ix| p.draw_indexed(ix, 0, 0..1),
+                    );
+                }
             } else {
-                self.proxy.draw(&mut p, 0..proxy_end);
+                if proxy_end>0{self.proxy.draw(&mut p, 0..proxy_end);}
             }
         }
         let reflect = Mat4::from_translation(Vec3::Y * (-2. * s.p.y))
@@ -1007,7 +1626,7 @@ impl Renderer {
         rev.origin[3] = 1.;
         gpu.queue
             .write_buffer(&self.mirror_buf, 0, bytemuck::bytes_of(&rev));
-        if s.p.y < 1900. {
+        if mirror_mix > 0. {
             let mut r = encoder.begin_render_pass(&w::RenderPassDescriptor {
                 label: Some("planar reflection"),
                 color_attachments: &[Some(w::RenderPassColorAttachment {
@@ -1029,20 +1648,31 @@ impl Renderer {
             r.set_bind_group(0, &self.mirror_frame, &[]);
             r.set_bind_group(1, &self.shadow_group, &[]);
             r.set_pipeline(&self.reflected[0]);
-            self.proxy.draw(&mut r, 0..proxy_end);
-            r.set_pipeline(&self.reflected[1]);
-            self.land.bind(&mut r);
             let reflection_planes = planes(vp * reflect);
-            for t in &self.land.scenery {
-                if in_view(&reflection_planes, t) {
-                    r.draw_indexed(t.far.clone(), 0, 0..1);
-                }
+            if !rays && reflection_planes.iter().all(|a| a.w >= -15.) {
+                if proxy_end>0{self.proxy.draw(&mut r, 0..proxy_end);}
             }
-            for t in &self.land.tiles {
-                if in_view(&reflection_planes, t) {
-                    r.draw_indexed(t.far.clone(), 0, 0..1);
-                }
+            r.set_pipeline(&self.reflected[1]);
+            for page in &self.places {
+                page.bind(&mut r);
+                runs(
+                    &page.scenery,
+                    |t| in_view(&reflection_planes, t) && near_enough(t, 0.18),
+                    |ix| r.draw_indexed(ix, 0, 0..1),
+                );
             }
+            r.set_pipeline(&self.mirror_ridge);
+            self.land.bind(&mut r);
+            runs(
+                &self.land.scenery,
+                |t| in_view(&reflection_planes, t),
+                |ix| r.draw_indexed(ix, 0, 0..1),
+            );
+            runs(
+                &self.land.tiles,
+                |t| in_view(&reflection_planes, t),
+                |ix| r.draw_indexed(ix, 0, 0..1),
+            );
             r.set_pipeline(&self.reflected[2]);
             r.draw(0..3, 0..1);
         }
@@ -1080,38 +1710,81 @@ impl Renderer {
         p.set_pipeline(&self.air_pipe);
         if cabin {
             // The internal camera sees the outside airframe beyond the tub.
-            self.medium.draw(&mut p, 0..self.medium.glass_start);
+            let medium = self.medium.as_ref().unwrap();
+            medium.draw(&mut p, 0..medium.glass_start);
             p.set_pipeline(&self.deck_pipe);
-            self.deck.draw(&mut p, 0..self.deck.len)
-        } else {
+            let deck = self.deck.as_ref().unwrap();
+            deck.draw(&mut p, 0..deck.len)
+        } else if air_visible && quad {
+            if proxy_end>0{self.proxy.draw(&mut p, 0..proxy_end);}
+        } else if air_visible {
             plane.draw(&mut p, 0..plane.glass_start);
             if end > plane.cut {
                 p.draw_indexed(plane.cut..end, 0, 0..1);
             }
-            self.outfit.draw(&mut p, 0..self.outfit.len);
+            if let Some(outfit) = &self.outfit { outfit.draw(&mut p, 0..outfit.len); }
         }
-        p.set_pipeline(&self.land_pipe);
-        self.land.bind(&mut p);
-        for t in &self.land.scenery {
-            if in_view(&main_planes, t) {
-                p.draw_indexed(t.far.clone(), 0, 0..1);
-            }
+        p.set_pipeline(&self.place_pipe);
+        // The simulator counts actual indexed submissions, excluding effects,
+        // aircraft, billboards, shadow and mirror work.
+        let mut submitted = 0u64;
+        // Retain every shell, road and nearby detail during navigation. Restore
+        // distant glazing and trim on the first settled frame (also for picking).
+        let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
+        for page in &self.places {
+            page.bind(&mut p);
+            runs(
+                &page.scenery,
+                |t| in_view(&main_planes, t) && near_enough(t, detail_range),
+                |ix| {
+                    submitted += ix.len() as u64;
+                    p.draw_indexed(ix, 0, 0..1)
+                },
+            );
         }
 
-        let visible = |tile: &Tile| in_view(&main_planes, tile);
-        let fine = |tile: &Tile| {
-            (tile.center - s.p).length() < stream::DETAIL && terrain.active.contains_key(&tile.id)
-        };
-        for tile in &self.land.tiles {
-            if visible(tile) && !fine(tile) {
-                p.draw_indexed(tile.far.clone(), 0, 0..1);
-            }
+        if let Some(traffic) = &self.traffic {
+            submitted += traffic.draw(&mut p, &gpu.queue, s.p + eye, s.time, &main_planes, cutoff);
         }
-        for tile in &self.land.tiles {
-            if visible(tile) && fine(tile) {
-                let m = &terrain.active[&tile.id];
-                m.draw(&mut p, 0..m.cut);
-            }
+        let visible = |tile: &Tile| in_view(&main_planes, tile);
+        let fine =
+            |tile: &Tile| (tile.center - focus).length_squared() < stream::DETAIL * stream::DETAIL;
+        // The two foreground passes share this same ordered list of tiny
+        // resident tiles. Never traverse the full map once per forest pass.
+        let mut near = [None; stream::SLOTS];
+        let mut active_count = 0;
+        p.set_pipeline(&self.ridge_pipe);
+        self.land.bind(&mut p);
+        runs(
+            &self.land.scenery,
+            |t| in_view(&main_planes, t),
+            |ix| { submitted += ix.len() as u64; p.draw_indexed(ix, 0, 0..1) },
+        );
+        runs(
+            &self.land.tiles,
+            |t| {
+                if !visible(t) {
+                    return false;
+                }
+                if !fine(t) {
+                    return true;
+                }
+                let Some(mesh) = terrain.active.get(&t.id) else {
+                    return true;
+                };
+                near[active_count] = Some((t, mesh));
+                active_count += 1;
+                false
+            },
+            |ix| {
+                submitted += ix.len() as u64;
+                p.draw_indexed(ix, 0, 0..1)
+            },
+        );
+        p.set_pipeline(&self.land_pipe);
+        for (_, m) in near[..active_count].iter().flatten() {
+            submitted += m.cut as u64;
+            m.draw(&mut p, 0..m.cut);
         }
         p.set_pipeline(&self.sea_pipe);
         p.set_bind_group(2, &self.mirror_group, &[]);
@@ -1120,43 +1793,92 @@ impl Renderer {
             &self.water,
             Vec3::new(eye.x, -s.p.y, eye.z),
             &main_planes,
-            |range| p.draw_indexed(range, 0, 0..1),
+            cutoff,
+            |range| {
+                submitted += range.len() as u64;
+                p.draw_indexed(range, 0, 0..1)
+            },
         );
+        if night {
+            if let Some(traffic) = &self.traffic { traffic.lights(&mut p); }
+        }
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        self.world_triangles.set(submitted / 3);
+        let _ = submitted;
         // Keep cutout foliage separate from opaque terrain so the GPU can
         // reject covered fragments before they sample shadows or clouds.
         p.set_pipeline(&self.trees);
-        for tile in &self.land.tiles {
-            if visible(tile) && fine(tile) {
-                let m = &terrain.active[&tile.id];
-                if m.len > m.cut {
-                    m.draw(&mut p, m.cut..m.len);
+        if let Some(avenues) = &self.avenues {
+            p.set_vertex_buffer(0, avenues.slice(..));
+            p.draw(0..24, 0..self.street.len() as u32);
+        }
+        for (tile, m) in near[..active_count].iter().flatten() {
+            let stride = std::mem::size_of::<Vertex>() as u64;
+            let start = u64::from(m.glass_start) * stride;
+            if m.v.size() > start {
+                let count = ((m.v.size() - start) / stride) as u32;
+                let (vertices, instances) = world::grove::ranges(
+                    count,
+                    m.casters.clone(),
+                    tile.center - s.p - eye,
+                    tile.radius,
+                );
+                if instances.is_empty() {
+                    continue;
                 }
+                p.set_vertex_buffer(0, m.v.slice(start..));
+                p.draw(vertices, instances);
             }
         }
         p.set_pipeline(&self.sky_pipe);
         p.draw(0..3, 0..1);
+        // Depth-tested against the complete opaque city, before smoke and glazing.
+        p.set_pipeline(&self.beacon_pipe);
+        p.set_vertex_buffer(0, self.beacons.slice(..));
+        p.draw(0..6, 0..(self.beacons.size() / 16) as u32);
         if settings.fx && count > 0 {
             p.set_pipeline(&self.crest_pipe);
             p.set_vertex_buffer(0, self.instances.slice(..));
             p.set_vertex_buffer(1, self.instances.slice(48..));
-            p.draw(0..144, 0..count as u32 - 1);
+            // The crest is transparent after 0.63 s, but the mist lasts
+            // over two seconds. Leave one preceding sample for interpolation.
+            let first = history[..count]
+                .partition_point(|v| s.time - v[7] > 0.64)
+                .saturating_sub(1);
+            if first + 1 < count {
+                p.draw(0..144, first as u32..count as u32 - 1);
+            }
+        }
+        if settings.fx && spray_count > 0 {
             p.set_pipeline(&self.spray_pipe);
-            p.draw(0..6 * 2 * 37, 0..count as u32);
+            p.set_vertex_buffer(0, self.instances.slice(..));
+            p.draw(0..6 * 2 * 37, 0..spray_count as u32);
         }
-        if !cabin {
+        if !cabin && air_visible {
             p.set_pipeline(&self.canopy);
-            plane.draw(&mut p, plane.glass_start..plane.cut);
+            let transparent = if quad { plane.cut..plane.len } else { plane.glass_start..plane.cut };
+            plane.draw(&mut p, transparent);
         }
-        p.set_pipeline(&self.plume_pipe);
-        p.draw(0..6 * 80, 0..1);
+        if air_visible && !cabin && u.power[2] > 0.001 {
+            p.set_pipeline(&self.plume_pipe);
+            p.draw(0..6 * 6 * 2, 0..1);
+        }
         if !trails.is_empty() {
             p.set_pipeline(&self.eddy_pipe);
             p.set_vertex_buffer(0, self.eddies.slice(..));
             p.draw(0..6, 0..trails.len() as u32);
         }
         if mist.strength.max(mist.shed).max(mist.wing) > 0.007 {
-            p.set_pipeline(&self.mist_pipe);
-            p.draw(0..3, 0..1);
+            if let Some([x, y, w, h]) = mist_crop(
+                vp * Mat4::from_quat(s.q),
+                self.dim,
+                mist.strength + mist.shed <= 0.005,
+            ) {
+                p.set_scissor_rect(x, y, w, h);
+                p.set_pipeline(&self.mist_pipe);
+                p.draw(0..3, 0..1);
+                p.set_scissor_rect(0, 0, self.dim[0], self.dim[1]);
+            }
         }
         if cabin {
             p.set_pipeline(&self.windscreen);
@@ -1184,4 +1906,89 @@ fn shaders_are_valid_even_without_a_gpu() {
         .validate(&module)
         .unwrap();
     }
+}
+
+#[cfg(test)]
+mod static_upload_tests {
+    use super::*;
+
+    #[test]
+    fn packed_vertices_preserve_survey_positions_and_custom_materials() {
+        assert_eq!(std::mem::size_of::<SurveyVertex>(), 28);
+        for (part, tag) in [(3.5, 127), (85., 85), (83., 83), (93., 93)] {
+            let v = Vertex {
+                p: [24339.074, 99.29, -17820.],
+                n: [0.6, -0.8, 0.],
+                paint: [7545.564, -4.391, 19.6, 16777215.],
+                part,
+            };
+            let p = SurveyVertex::quantize(&v);
+            assert_eq!(p.xyz, v.p);
+            assert_eq!(p.normal_class, [0, 0, 0, tag]);
+            assert_eq!(p.info, v.paint[3]);
+            assert_eq!(p.u, v.paint[0]);
+            for i in 0..2 {
+                assert!((f32::from(p.vw[i]) / 1024. - v.paint[i + 1]).abs() <= 0.00049);
+            }
+        }
+    }
+
+    #[test]
+    fn expanding_mist_keeps_the_near_plane_and_both_wings() {
+        let vp = Mat4::perspective_infinite_reverse_rh(0.9, 1.8, 0.1);
+        let size = [1728, 960];
+        assert_eq!(mist_crop(vp, size, true), Some([0, 0, 1728, 960]));
+        let far = vp * Mat4::from_translation(Vec3::new(0., 0., -54.));
+        let [x, y, w, h] = mist_crop(far, size, true).unwrap();
+        assert!(w < 1100 && h < 400);
+        for p in [Vec3::new(-8.51, -2.79, -5.65), Vec3::new(8.51, 3.17, 5.86)] {
+            let q = far.project_point3(p);
+            let u = ((1. + q.x) * 864.) as u32;
+            let v = ((1. - q.y) * 480.) as u32;
+            assert!((x..x + w).contains(&u) && (y..y + h).contains(&v));
+        }
+    }
+    #[test]
+    fn merged_draws_preserve_an_invisible_gap() {
+        let tiles: Vec<_> = (0..6usize)
+            .map(|id| Tile {
+                id,
+                center: Vec3::ZERO,
+                radius: 1.,
+                reach: 100.,
+                far: (id * 6) as u32..(id * 6 + 6) as u32,
+            })
+            .collect();
+        let mut kept = vec![];
+        runs(&tiles, |t| t.id != 2 && t.id != 5, |r| kept.push(r));
+        assert_eq!(kept, vec![0..12, 18..30]);
+    }
+}
+
+// Suppress the residual spool signal when leaving the boost detent.
+// A single value drives the material, reflection proxy and plume draw.
+fn visual_power(mut power: [f32;4], lever: f32) -> [f32;4] {
+    power[2] = if lever > 1. { power[2].clamp(0., 1.) } else { 0. };
+    power
+}
+
+#[test]
+fn dry_throttle_has_no_emission_even_after_boost() {
+    let p = [200., 1., 0.75, 40.];
+    for t in [0., 0.29, 0.9, 1.] {
+        assert_eq!(visual_power(p,t), [200.,1.,0.,40.]);
+    }
+    assert_eq!(visual_power(p,1.2), p);
+}
+
+#[test]
+fn quad_separates_translucent_rotors_and_has_no_tree_instances() {
+    let mesh = world::quad::model();
+    assert!(crowns::stems(&mesh).is_empty());
+    assert_eq!(mesh.indices.len() - mesh.cut as usize, 4 * 6);
+    let mut rotors = [0; 4];
+    for v in mesh.vertices.iter().filter(|v| v.part == 21.) {
+        rotors[(v.p[0] > 0.) as usize + 2 * (v.p[2] > 0.) as usize] += 1;
+    }
+    assert!(rotors.iter().all(|&n| n > 0 && n == rotors[0]));
 }

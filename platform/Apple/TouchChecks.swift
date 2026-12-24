@@ -6,22 +6,29 @@ import CoreGraphics
   static func main() {
     for d: CGFloat in [98, 112, 148, 178] {
       let half = d / 2
+      let center = CGPoint(x: half, y: half)
+      for anchor in [CGPoint.zero, CGPoint(x: 171,y: 193), CGPoint(x: 375,y: 8)] {
+        precondition(TouchResponse.stick(anchor, from: anchor, diameter: d) == .zero)
+        let moved = CGPoint(x: anchor.x + d * 0.4, y: anchor.y)
+        let roll = TouchResponse.stick(moved, from: anchor, diameter: d)
+        precondition(roll.width > 0.999 && roll.height == 0)
+      }
       let core = CGPoint(x: half + 1, y: half - 1)
-      precondition(TouchResponse.stick(core, diameter: d) == .zero)
+      precondition(TouchResponse.stick(core, from: center, diameter: d) == .zero)
       for a in 0..<72 {
         let theta = CGFloat(a) * CGFloat.pi / 36
         var last: CGFloat = 0
         for i in 0...60 {
           let r = CGFloat(i) * d / 100
           let u = TouchResponse.stick(
-            CGPoint(x: half + r * cos(theta), y: half + r * sin(theta)), diameter: d)
+            CGPoint(x: half + r * cos(theta), y: half + r * sin(theta)), from: center, diameter: d)
           let gain = hypot(u.width, u.height)
           precondition(gain <= 1.0001 && gain + 0.0001 >= last)
           last = gain
         }
         precondition(last > 0.999)
       }
-      precondition(TouchResponse.stick(CGPoint(x: half, y: d), diameter: d).height > 0.99)
+      precondition(TouchResponse.stick(CGPoint(x: half, y: d), from: center, diameter: d).height > 0.99)
       precondition(TouchResponse.yaw(half, width: d) == 0)
       precondition(TouchResponse.yaw(0, width: d) == -1 && TouchResponse.yaw(d, width: d) == 1)
       precondition(TouchResponse.power(d / 6 + 3, height: d) == 1)
@@ -65,16 +72,17 @@ import CoreGraphics
       ] {
         let layout = TouchLayout(area, fold: split, large: large)
         let low = area.height - layout.bottom
-        let top = low - layout.pads - 54
-        let stick = CGRect(
-          x: area.width - layout.padRight - layout.pads, y: top, width: layout.pads,
-          height: layout.pads + 54)
-        let height =
-          layout.throttle + (layout.stackPower ? 160.0 : (layout.gearBeside ? 55.0 : 107.0))
-        let power = CGRect(
-          x: layout.padLeft, y: low - height, width: layout.stackPower ? 64 : 130, height: height)
-        precondition(layout.avoidsFold(stick) && layout.avoidsFold(power))
-        precondition(!stick.intersects(power))
+        for left in [true,false] {
+          let stick = layout.stickZone(left: left)
+          let height = layout.throttle + 54 + (layout.stackPower ? 160.0 : (layout.gearBeside ? 56.0 : 108.0))
+          let width = max(130, layout.pads)
+          let power = CGRect(
+            x: left ? area.width - layout.padRight - width : layout.padLeft,
+            y: low - height, width: width, height: height)
+          precondition(layout.avoidsFold(stick) && layout.avoidsFold(power))
+          precondition(!stick.intersects(power) && stick.height >= layout.pads)
+          precondition(stick.width >= layout.pads && stick.minY > layout.top + 46)
+        }
       }
     }
     print(

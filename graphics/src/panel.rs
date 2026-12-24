@@ -31,6 +31,33 @@ impl Settings {
     pub fn head(self) -> Mat4 {
         Mat4::from_rotation_y(-self.orbit) * Mat4::from_rotation_x(self.look - 0.081)
     }
+    /// Interactive exterior views: 0 original framing, 1 free chase.
+    /// Other indices are reserved for survey points and offline captures.
+    pub fn toggle_exterior(&mut self) {
+        self.camera = if self.camera == 1 { 0 } else { 1 };
+        self.center();
+    }
+    pub fn pan_vehicle(&mut self, quad: bool, dx: f32, dy: f32) {
+        if quad && self.camera == 0 {
+            self.look = (self.look + dy).clamp(-1.39, 0.67);
+            self.orbit = (self.orbit + dx).clamp(-1.57, 1.57);
+        } else {
+            self.pan_view(dx, dy);
+        }
+    }
+    pub fn pan_view(&mut self, dx: f32, dy: f32) {
+        match self.camera {
+            1 => {
+                self.orbit = (self.orbit - dx) % std::f32::consts::TAU;
+                self.look = (self.look + dy).clamp(-1.515, 1.115);
+            }
+            7 => {
+                self.orbit = (self.orbit + dx).clamp(-1.61, 1.61);
+                self.look = (self.look + dy).clamp(-1.07, 0.93);
+            }
+            _ => (),
+        }
+    }
     pub fn center(&mut self) {
         self.orbit = 0.;
         self.look = 0.;
@@ -100,6 +127,18 @@ pub extern "C" fn arcvr_action(ox: f32, oy: f32, oz: f32, dx: f32, dy: f32, dz: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn horizontal_drag_reverses_only_in_free_chase() {
+        for (camera, expected) in [(1, -0.4), (7, 0.4), (0, 0.)] {
+            let mut view = Settings { camera, ..Default::default() };
+            view.center();
+            view.pan_view(0.4, 0.2);
+            assert_eq!(view.orbit, expected);
+            assert_eq!(view.look, if camera == 0 { 0. } else { 0.2 });
+            view.pan_view(-0.4, -0.2);
+            assert_eq!((view.orbit, view.look), (0., 0.));
+        }
+    }
     #[test]
     fn leaning_pilot_routes_input_to_the_same_controls() {
         for p in [

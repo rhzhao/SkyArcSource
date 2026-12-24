@@ -21,7 +21,7 @@ pub fn seed() -> &'static [u8] {
     })
 }
 // Match common.wgsl's repeat addressing, including the second noise channel.
-fn noise(p: Vec3) -> f32 {
+pub(crate) fn noise(p: Vec3) -> f32 {
     let table = seed();
     let i = p.floor();
     let f = p - i;
@@ -75,8 +75,18 @@ pub struct Pulse {
     duration: f32,
     sample: Mist,
 }
+// A visual weather field, not a thermodynamic measurement. Coastal fog
+// remains possible below cloud base. Inland dry pockets disperse the mist.
+fn ambient_wetness(p: Vec3, weather: u8, water: f32) -> f32 {
+    let field = noise(p * Vec3::new(0.00038, 0.00016, 0.00038));
+    let dry = ramp(0.24, 0.77, field) * ramp(1100., 4200., p.x.abs());
+    let clear = 0.79 - 0.60 * dry;
+    let ambient = clear + (0.90 - clear) * (0.48 * weather.min(2) as f32);
+    ambient + (1. - ambient) * water
+}
+
 impl Pulse {
-    pub fn step(&mut self, f: &Frame) -> Mist {
+    pub fn step(&mut self, f: &Frame, weather: u8) -> Mist {
         let p = point(f);
         let time = f.tick as f32 / 120.;
         if f.state[27] > 0.5 {
@@ -92,7 +102,7 @@ impl Pulse {
             .last
             .map_or((0., mach, 0.), |(t, m, v)| (time - t, m, p.distance(v)));
         let water = cloud(p, time);
-        let humidity = 0.79 + 0.21 * water;
+        let humidity = ambient_wetness(p, weather, water);
         let wet = ramp(0.24, 0.93, humidity);
         let attached = wet
             * ramp(42., 98., speed)
@@ -150,7 +160,7 @@ impl Pulse {
                 .max(0.39 * water);
         let flow =
             ramp(39., 100., speed) * (1. - ramp(0.65, 1.42, a)) * (1. - ramp(0.28, 1.3, slip));
-        let humid = flow * (0.03 + 0.97 * ramp(0.13, 0.89, humidity));
+        let humid = flow * ramp(0.28, 0.87, humidity);
         s.wet = flow * ramp(0.005, 0.83, water);
         s.tip = s
             .wet
@@ -202,7 +212,12 @@ pub fn segments(session: &Session, s: Sample) -> Vec<[f32; 12]> {
                     0.12 + 0.009 * d + 0.23 * m.wet,
                     0.68 + 0.97 * m.wet,
                 ),
-                2 => (28., m.root * 0.43, 0.19 + 0.026 * d, 0.24),
+                2 => (
+                    34.,
+                    m.root * (0.26 + 0.37 * m.wing) * (0.74 + 0.26 * (m.distance * 0.43 + side).sin()),
+                    0.18 + 0.039 * d,
+                    0.26,
+                ),
                 _ => (97., m.shed * 0.27, 0.68 + 0.022 * d, 0.51),
             };
             if d > limit {
@@ -216,11 +231,12 @@ pub fn segments(session: &Session, s: Sample) -> Vec<[f32; 12]> {
             let radius = match lane {
                 0 => 0.19 + 0.23 * m.wet,
                 1 => 0.73 + 0.89 * m.wet,
+                2 => 0.26 + 0.88 * m.wing * ramp(3., 18., d),
                 _ => 0.26,
             } * ramp(0., if lane == 2 { 6. } else { 16. }, d);
             let (x, y, z) = match lane {
                 2 => (
-                    2.081 + 0.84 * (1. - (-d * 0.18).exp()),
+                    2.081 + (0.84 + 1.3 * m.wing) * (1. - (-d * 0.18).exp()),
                     0.107 + 0.28 * lift * ramp(0., 5., d),
                     -3.405,
                 ),
@@ -261,6 +277,17 @@ pub fn segments(session: &Session, s: Sample) -> Vec<[f32; 12]> {
 mod tests {
     use super::*;
     #[test]
+    fn inland_dry_air_and_clouds_separate() {
+        let dry = (5..20)
+            .map(|i| Vec3::new(i as f32 * 1000., 500., 1500.))
+            .map(|p| ambient_wetness(p, 0, 0.))
+            .fold(1f32, f32::min);
+        assert!(dry < 0.38);
+        let p = Vec3::new(6500., 500., 1500.);
+        assert!(ambient_wetness(p, 2, 0.) > ambient_wetness(p, 0, 0.));
+        assert_eq!(ambient_wetness(p, 0, 1.), 1.);
+    }
+    #[test]
     fn crossing_and_sustained_mach_are_distinct() {
         let mut s = Session::new(11, false);
         s.seek(250);
@@ -268,14 +295,14 @@ mod tests {
         assert!(m.strength > 0.84);
         let mut pulse = Pulse::default();
         for f in &s.frames {
-            pulse.step(f);
+            pulse.step(f, 0);
         }
         let mut f = s.frames.pop_back().unwrap();
         f.state[16] = 1.;
         for i in 0..400 {
             f.tick += 1;
             f.state[16] = if i % 2 == 0 { 1.012 } else { 0.987 };
-            let z = pulse.step(&f);
+            let z = pulse.step(&f, 0);
             assert_eq!(z.seq, 1);
             if i > 150 {
                 assert_eq!(z.strength + z.shed, 0.);
@@ -284,12 +311,12 @@ mod tests {
         for v in [1.08, 1.02, 1.008] {
             f.tick += 1;
             f.state[16] = v;
-            pulse.step(&f);
+            pulse.step(&f, 0);
         }
         assert_eq!(pulse.sample.seq, 2);
         f.tick += 1;
         f.state[27] = 1.;
-        assert_eq!(pulse.step(&f).seq, 0);
+        assert_eq!(pulse.step(&f, 0).seq, 0);
     }
     #[test]
     fn seek_pause_and_shed_are_deterministic() {

@@ -145,6 +145,9 @@ def export():
         n=normals@np.linalg.inv(m[:3,:3])@MIRROR.T
         n/=np.maximum(np.linalg.norm(n,axis=1,keepdims=True),1e-9)
         v=np.column_stack([p,n,col,np.full(len(p),obj['channel'])]).astype('<f4')
+        if obj['channel']==0:
+            import runpy
+            runpy.run_path(str(ROOT/'graphics/tools/stabilators.py'))['tag'](v,idx)
         assert np.isfinite(v).all() and idx.max()<len(v)
         parts.append(dict(name=obj.name,id=obj['channel'],vertices=len(v),triangles=len(idx)))
         payload.extend(struct.pack('<3I',obj['channel'],len(v),idx.size))

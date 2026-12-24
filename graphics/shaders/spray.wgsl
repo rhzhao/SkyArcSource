@@ -15,7 +15,34 @@ fn billboard(center:vec3f,uv:vec2f,sz:vec2f,angle:f32,tint:vec4f,brush:vec2f)->P
  let off=rotate(uv*sz,angle)*vec2f(g.size.y/g.size.x,1.)*k;
  return Particle(a+vec4f(off,0.,0.),uv,tint,brush);
 }
+// Short, staggered fans along the shoreline. Use the same depth phase as
+// the advancing lip, then let each droplet follow a ballistic arc.
+fn shore_spray(v:TrailIn,vid:u32)->Particle{
+ let id=f32(vid/6u);
+ let lake=v.flow.x;
+ let axis=v.track.xy;
+ let along=vec2f(-axis.y,axis.x);
+ let seed=dot(v.track.zw,vec2f(.41,.37))+id*.91;
+ let a=hash(seed);let b=hash(seed+4.2);let c=hash(seed+7.4);
+ let k=mix(1.,.60,lake);
+ let lateral=along*((a-.5)*15.);
+ let pos=v.track.zw+lateral;
+ let phase=wash_phase(pos,g.eye.w,lake);
+ let t=fract(phase-.45-.08*b)/mix(.294,.412,lake);
+ let speed=(2.8+3.2*b)*k*(.69+.31*v.flow.y);
+ let foglet=id<17.;
+ let y=.06+t*(speed-4.905*t)*select(1.,.55,foglet);
+ let offset=lateral+axis*((t*(1.9+2.8*c)-2.8)*k)+along*((a-.5)*1.6*t);
+ let p=v.anchor.xyz+vec3f(offset.x,y,offset.y);
+ let range=length(p-g.eye.xyz);
+ let fade=smoothstep(.0,.095,t)*(1.-smoothstep(.54,1.,t*5.2/speed))*(1.-smoothstep(44.,128.,range));
+ let size=select(vec2f(.027,.056)*(.5+c),vec2f(1.53,.48)*(.86+c+t),foglet)*k;
+ let alpha=fade*select(.89,.27,foglet);
+ let tint=mix(vec3f(.48,.39,.59),vec3f(.98,.74,.70),sat(y*.54+.21*b))*sqrt(water_light(v.flow.z));
+ return billboard(p,corner(vid%6u),select(vec2f(0.),size,alpha>.001),(a-.5)*.5,vec4f(tint,alpha),vec2f(select(0.,1.,foglet),seed));
+}
 @vertex fn spray_vs(v:TrailIn,@builtin(vertex_index) vid:u32)->Particle{
+ if v.anchor.w<0.{return shore_spray(v,vid);}
  let id=vid/6u;
  let sign_x=select(-1.,1.,id%2u==1u);
  let k=select(v.flow.x,v.flow.y,sign_x>0.);
@@ -56,26 +83,87 @@ fn billboard(center:vec3f,uv:vec2f,sz:vec2f,angle:f32,tint:vec4f,brush:vec2f)->P
    alpha*=1.91*(1.-smoothstep(.22,.95,age));detail=0.;
  }else{
    // A soft, widening fine-mist volume. Do not leave a persistent centre streak.
-   height=(.27+height*.75+4.12*b*age);
+   height=(.31+height*.83+4.41*b*age+pow(age,1.32)*(.44+.55*g.climate.x));
    side+=age*(4.*d-2.);
    dim=vec2f(1.23+age*4.85,1.2+age*3.);
    alpha*=.21*(1.-smoothstep(.065,2.35,age))*exp(-age*1.74);
  }
  let drift=v.track.xy*(c*5.6-2.8+age*(7.+5.*d))+u*(side*sign_x+v.flow.z*age*8.);
- let p=v.anchor.xyz+vec3f(drift.x,height+(a-.5)*.63,drift.y);
+ // Wind displaces the slow mist more than the ballistic droplets.
+ let sail=select(.14,.88,j>=29u);
+ let breeze=vec2f(1.,-.47)*age*age*(.84+2.4*g.climate.x)*sail;
+ let local=drift+breeze;
+ let p=v.anchor.xyz+vec3f(local.x,height+(a-.5)*.63,local.y);
  if alpha<.001||height< -.3||age>2.44{alpha=0.;dim=vec2f(0.);}
- return billboard(p,corner(vid%6u),dim,spin,vec4f(mix(vec3f(.633,.77,.89),vec3f(.99,.933,.806),sat(height*.15)),alpha),vec2f(detail,c*27.));
+ return billboard(p,corner(vid%6u),dim,spin,vec4f(mix(vec3f(.633,.77,.89),vec3f(.99,.933,.806),sat(height*.15))*select(1.,.073,at_night()),alpha),vec2f(detail,c*27.));
 }
-@vertex fn plume_vs(@builtin(vertex_index) vid:u32)->Particle{
- let j=vid/6u;
- let z=f32(j/2u)/40.;
- let s=select(-1.,1.,j%2u==1u);
+// Draw the front faces of two local volumes. The ray integral preserves
+// the flattened silhouette at every camera angle, including directly aft.
+struct Flame {
+ @builtin(position) clip:vec4f,
+ @location(0) q:vec3f,
+ @location(1) eye:vec3f,
+ @location(2) side:f32,
+}
+fn flame_extent()->vec3f {return vec3f(1.14,.85,.68+3.55*g.power.z);}
+@vertex fn plume_vs(@builtin(vertex_index) vid:u32)->Flame{
+ let side=select(-1.,1.,vid>=36u);
+ let face=(vid/6u)%6u;
+ let axis=face/2u;
+ let sign_dir=select(-1.,1.,face%2u==1u);
+ let size=flame_extent();
+ let center=vec3f(0.,0.,size.z);
+ let basis=mat3x3f(arcJetTurn(vec3f(1.,0.,0.),side,1.),
+                   arcJetTurn(vec3f(0.,1.,0.),side,1.),
+                   arcJetTurn(vec3f(0.,0.,1.),side,1.));
+ let pin=arcSocket(side)+basis*vec3f(0.,0.,.60);
+ let eye=transpose(basis)*((transpose(g.body)*vec4f(g.eye.xyz,0.)).xyz-pin);
+ let uv=corner(vid%6u);
+ var q=center;
+ q[axis]+=sign_dir*size[axis];
+ q[(axis+1u)%3u]+=uv.x*size[(axis+1u)%3u];
+ q[(axis+2u)%3u]+=uv.y*size[(axis+2u)%3u];
+ let world=g.body*vec4f(pin+basis*q,1.);
+ var clip=g.vp*vec4f(world.xyz,1.);
+ if (eye[axis]-center[axis])*sign_dir<=size[axis] {clip=vec4f(0.,0.,-1.,1.);}
+ return Flame(clip,q,eye,side);
+}
+@fragment fn plume_fs(f:Flame)->@location(0) vec4f{
+ let v=normalize(f.q-f.eye);
+ let sz=flame_extent();
+ let end=sz*sign(v)+vec3f(0.,0.,sz.z);
+ let far=select(vec3f(1e4),(end-f.q)/select(vec3f(1.),v,abs(v)>vec3f(.00001)),abs(v)>vec3f(.00001));
+ let segment=max(0.,min(far.x,min(far.y,far.z)));
+ // Short side views cross much less volume than a view up the plume.
+ let samples=i32(clamp(ceil(segment*4.),9.,24.));
+ let dt=segment/f32(samples);
  let b=g.power.z;
- let p=vec3f(s,0.,7.09+z*(.9+7.*b));
- let size=.65*(1.-z*.88)+.026*sin(34.*z-g.eye.w*40.);
- let tint=mix(vec3f(1.,.32,.076),vec3f(.27,.44,.99),smoothstep(.0,.78,z));
- let a=(1.-z)*(.007*g.power.y+.43*b*(.63+.28*sin(z*39.+g.eye.w*9.)));
- return billboard((g.body*vec4f(p,1.)).xyz,corner(vid%6u),vec2f(size),0.,vec4f(tint,a),vec2f(0.));
+ let time=g.eye.w;
+ let phase=f.side*2.41+time*8.1;
+ var color=vec3f(0.);
+ for(var i=0;i<samples;i++){
+    let p=f.q+v*(f32(i)+.5)*dt;
+    let u=p.z/(2.*sz.z);
+    let phase_z=p.z*4.3-phase;
+    let bend=vec2f(sin(phase_z*.53),cos(phase_z*.77))*u*u*.115;
+    let baseRadius=length(p.xy);
+    if baseRadius>.99 {continue;}
+    let noiseA=noise3(vec3f(p.xy*6.4,p.z*1.96-time*8.)+f.side*6.);
+    let rad=(p.xy+bend)/vec2f(.65-.225*u,.197+.20*u);
+    let r=mix(max(abs(rad.x),abs(rad.y)),length(rad),smoothstep(0.,.48,u));
+    let pulse=.72+.28*cos(p.z*5.1+.22*sin(phase)+p.z*p.z*.32);
+    let d=r+(.11+.43*u)*(noiseA-.5);
+    let core=1.-smoothstep(.07,.72*pulse,d);
+    let fringe=1.-smoothstep(.53,1.18,d);
+    let streak=noise(vec2f(p.x*14.+p.z*.21,p.y*16.+phase*.41));
+    let decay=(1.-smoothstep(.04,1.,u))*(.39+.91*noiseA)*(.59+.82*streak);
+    let fire=mix(vec3f(1.,.182,.026),vec3f(.59,.18,.27),smoothstep(.09,.72,u));
+    let glints=1.-smoothstep(.032,.24,abs(d-.71*pulse));
+    let light=fire*(fringe*.19+.24*glints*pulse)+vec3f(1.,.72,.43)*core*pulse;
+    color+=light*decay*dt;
+ }
+ let scale=select(.262,1.22,at_night());
+ return vec4f(1.-exp(-color*b*scale),0.);
 }
 @fragment fn spray_fs(v:Particle)->@location(0) vec4f{
  let r=dot(v.uv,v.uv);
@@ -112,7 +200,32 @@ struct Crest{@builtin(position) pos:vec4f,@location(0) st:vec3f,@location(1) amp
  let t=v.st.y;
  let k=1.-smoothstep(.72,1.15,t+.38*(.48-n));
  let white=smoothstep(.1,.78,t)*(.28+.8*n);
- let c=mix(vec3f(.022,.167,.232),vec3f(.855,.922,.92),white);
+ let sunlight=sat(dot(normalize(vec3f(.23,1.,t-.4)),g.sun.xyz));
+ let thin=smoothstep(.53,.99,t);
+ let backlit=mix(vec3f(.263,.418,.476),vec3f(.84,.897,.916)*sunColor(),.45+.51*sunlight);
+ let c=mix(vec3f(.022,.167,.232),backlit,white)+thin*vec3f(.049,.068,.076);
  let a=v.amp.x*(.075+.59*smoothstep(.37,.75,n))*k*smoothstep(.0,.19,t);
- return vec4f(c,a);
+ return vec4f(c*select(1.,.11,at_night()),a);
+}
+
+// Camera-facing red obstruction lights. Phase is shared by a building's
+// corners. Lamp time is replay time so pause, seek and replay stay identical.
+@vertex fn obstruction_vs(@location(0) lamp:vec4f,@builtin(vertex_index) vid:u32)->Particle{
+ let centre=lamp.xyz+vec3f(0.,1.07,0.)-g.origin.xyz;
+ let d=length(centre-g.eye.xyz);
+ let phase=fract(g.eye.w*.72+lamp.w);
+ let flash=1.-smoothstep(.055,.17,abs(phase-.5));
+ let energy=select(mix(.39,.085,g.sun.w)+flash,.114+.66*flash,at_night());
+ let fade=1.-smoothstep(2100.,4350.,d);
+ let clip=g.vp*vec4f(centre,1.);
+ let f=length(vec3f(g.vp[0].y,g.vp[1].y,g.vp[2].y));
+ let radius=max(.54,clip.w*select(mix(15.,10.,g.sun.w),8.,at_night())/(f*g.size.y));
+ return billboard(centre,corner(vid),vec2f(radius),0.,vec4f(1.,.016,.004,energy*fade),vec2f(flash,0.));
+}
+@fragment fn obstruction_fs(v:Particle)->@location(0) vec4f{
+ let r=dot(v.uv,v.uv);
+ let core=exp(-19.*r);
+ let halo=exp(-5.3*r);
+ let alpha=sat((1.62*core+.39*halo)*v.tint.a);
+ return vec4f(v.tint.rgb+vec3f(0.,.145,.042)*core*v.brush.x,alpha);
 }

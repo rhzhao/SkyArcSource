@@ -103,9 +103,9 @@ def exercise_driver(results):
         assert (Path(tmp) / "device-flight.csv").read_bytes() == results.read_bytes()
 
 
-for screen in ("outer", "inner"):
-    exercise_driver(here.parents[1] / "reports" / "duo" / (screen + ".csv"))
-print("PASS • mocked device launches and read-back with both 121-frame simulator recordings")
+# The two early recordings predate the RT switches and two-camera contract.
+exercise_driver(here / "fixtures" / "duo-replay.csv")
+print("PASS • mocked device launches and read-back with 121-frame simulator recording and RT toggles")
 
 
 def exercise_first_launch():
@@ -124,3 +124,29 @@ def exercise_first_launch():
 
 exercise_first_launch()
 print("PASS • trust, lock and connection errors stop before telemetry or relaunch")
+
+def exercise_update():
+    import json
+    driver=runpy.run_path(str(here/"install-duo.py"))["install_update"]
+    scope=driver.__globals__
+    scope["app_build"]=lambda _: "110"
+    def app(value):
+        row=dict(bundleIdentifier=scope["BUNDLE"],bundleVersion=value,version="0.9.6")
+        return json.dumps({"result":{"apps":[] if value is None else [row]}})
+    for versions,success in [([None,110],True),([109,109,110],True),
+                             ([109]*6,False),([110],False),([111],False),
+                             ([109]+[None]*5,False),([109]+["0.9.6"]*5,False)]:
+        values=iter(versions)
+        scope["output"]=lambda *args: app(next(values))
+        with patch("time.sleep"),patch("subprocess.run") as run,contextlib.redirect_stdout(io.StringIO()):
+            try:
+                driver("mock-duo")
+                assert success
+            except RuntimeError:
+                assert not success
+            assert run.call_count==int(len(versions)>1)
+            if run.called:
+                assert run.call_args.args[0][3:5]==["install","app"]
+
+exercise_update()
+print("PASS • fresh, replacement, stale, delayed, missing, ambiguous and downgrade readbacks")

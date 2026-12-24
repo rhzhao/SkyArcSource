@@ -56,8 +56,33 @@ impl Draw {
             items: Vec::with_capacity(400),
         };
         let f = s.cur();
+        if s.is_quad() {
+            let mode = if s.paused { "PAUSED" } else if settings.camera == 0 { "GIMBAL" } else { "FOLLOW" };
+            d.glyph([22., 22., 530., 68.], PANEL, -1.);
+            d.label(36., 35., SEA, &format!("Q4  {}   {:.1} M/S   {:.1} M AGL   {} FPS", mode, f.extra[6], f.extra[7], fps));
+            d.label(36., 62., WHITE, "WASD MOVE   QE TURN   SHIFT CTRL LIFT   C CAMERA");
+            return d;
+        }
         let state = f.channels();
         let color = if s.live { SEA } else { AMBER };
+        let weather = ["CLEAR", "SEA MIST", "GUSTS"][s.weather as usize];
+        let effect = if s.rays { "GI" } else { "DIRECT" };
+        let wind = s.wind();
+        if s.visibility > 0 || s.weather > 0 || !s.rays || s.demo >= 14 {
+            d.glyph([22., 94., 380., 28.], [0.01, 0.035, 0.055, 0.72], -1.);
+            d.label(
+                33.,
+                102.,
+                SEA,
+                &format!(
+                    "{}  {:.1} M/S   {}  {}",
+                    weather,
+                    wind[0].hypot(wind[2]),
+                    effect,
+                    ["AUTO", "16 KM", "8 KM", "3.5 KM"][s.visibility.min(3) as usize]
+                ),
+            );
+        }
         if settings.camera == 7 {
             let status = if s.paused {
                 "PAUSED"
@@ -140,7 +165,11 @@ impl Draw {
             &format!(
                 "CAM 0{}   {}",
                 settings.camera + 1,
-                if settings.day {
+                if settings.time_of_day == crate::gpu::TimeOfDay::Night {
+                    "NIGHT"
+                } else if settings.time_of_day == crate::gpu::TimeOfDay::Sunset {
+                    "SUNSET"
+                } else if settings.time_of_day.daylight() {
                     "DAYLIGHT"
                 } else {
                     "GOLDEN HOUR"

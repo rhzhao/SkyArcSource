@@ -44,7 +44,7 @@ pub fn contact([x, y, z]: Vec3, agl: f64, q: Quat) -> Option<bool> {
     }
     for p in PROBES {
         let [dx, dy, dz] = rotate(q, p);
-        let floor = sky_world::floor(x + dx, z + dz);
+        let floor = sky_world::relief::floor(x + dx, z + dz);
         if y + dy <= floor {
             return Some(floor <= sky_world::water(x + dx, z + dz) + 0.001);
         }

@@ -9,8 +9,18 @@ scenes=[
     ("285-iphone-flightdeck",1,488,7,[]),
     ("286-iphone-chase",13,265,1,[]),
     ("287-iphone-controls",5,175,7,["--console","--dusk"]),
-    ("290-iphone-waterfront",14,821,3,[]),
+    ("290-iphone-waterfront",14,821,1,[]),
 ]
+northern_scenes = [
+    ("304-duo-pier", 15, 388, 1, []),
+    ("305-duo-start", 16, 550, 0, []),
+    ("313-approach-duo", 16, 1850, 7, ["--console"]),
+    ("314-forest-duo", 17, 703, 1, []),
+    ("343-duo-lake", 19, 585, 19, ["--station", 19]),
+    ("344-duo-market", 15, 821, 16, ["--station", 16]),
+    ("345-duo-lift", 19, 705, 22, ["--station", 22]),
+]
+
 def run(*args):
     return subprocess.check_output(["xcrun","simctl",*map(str,args)],text=True,timeout=90).strip()
 
@@ -36,7 +46,7 @@ def validate(out):
     # The Duo outer screen is 2034 pixels across, below the fine cap.
     # Only the 3D layer is scaled. Verify against the active native display.
     native=int(os.environ.get("SKYARC_SCREEN_WIDTH","2112"))
-    assert [rows[i][1] for i in (2,42,55)]==[min(native,cap) for cap in (1536,2112,1248)]
+    assert [rows[i][1] for i in (2,42,55)]==[min(native,cap) for cap in (1536,2112,1536)]
     assert all(r[1]>r[2]>0 and r[1]%2==r[2]%2==0 for r in rows.values())
     assert rows[80][4]>488 and all(rows[i][0] for i in range(68,81))
     print("Pause: four draws over 67 callbacks including tap and two resolution changes, resume passed.")
@@ -45,15 +55,17 @@ if __name__=="__main__":
     ap=argparse.ArgumentParser()
     ap.add_argument('output',type=Path)
     ap.add_argument('--app',type=Path)
-    ap.add_argument('--gallery',action="store_true")
+    gallery = ap.add_mutually_exclusive_group()
+    gallery.add_argument('--gallery',action="store_true")
+    gallery.add_argument('--north',action="store_true", help="Capture the seven northern route views")
     args=ap.parse_args()
     args.output.mkdir(parents=True,exist_ok=True)
     if args.app:
         run("install",dev,args.app.resolve())
     try:
         validate(args.output)
-        if args.gallery:
-            for name,scene,tick,cam,flags in scenes:
+        if args.gallery or args.north:
+            for name,scene,tick,cam,flags in (northern_scenes if args.north else scenes):
                 log=launch("--capture","--fine","--preset",scene,"--seek",tick,*flags)
                 assert log==f"{tick} {cam} {scene}",(name,log)
                 time.sleep(1.4)

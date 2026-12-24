@@ -47,6 +47,8 @@ fn main() {
         .compiler("clang")
         .std("c17")
         .include(dir.join("include"))
+        .include("native")
+        .file("native/airmass.c")
         .flag("-ffp-contract=off")
         .flag("-fno-fast-math")
         .opt_level(3)

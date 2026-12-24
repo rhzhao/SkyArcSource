@@ -92,11 +92,12 @@ impl Stereo {
         let eyes = std::array::from_fn(|_| Target::new(&gpu, size));
         let opt = Settings {
             camera: 7,
-            day: true,
+            time_of_day: true.into(),
             ..Default::default()
         };
         Self {
             game: Game {
+                first: false,
                 renderer,
                 session,
                 opt,

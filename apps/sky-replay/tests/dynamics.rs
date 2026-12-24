@@ -62,7 +62,7 @@ fn takeoff_roundout_and_stop() {
 }
 #[test]
 fn taxi_both_sides_and_stop() {
-    for x in [1044, 1276] {
+    for x in [744, 976, 1044, 1276] {
         let src=format!("skyarc-1,3,1440,{x},25.84,7000,0,0,0,24,1,0,1\n0,0,0,0,plus,-\n300,0,0,0,minus,-\n540,0,0,0,B,-");
         let h = run(&src, Profile::Sim);
         assert_eq!(h.len(), 1440);

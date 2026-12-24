@@ -20,6 +20,20 @@ struct TouchLayout: Equatable {
   let divider: CGRect?
   let large: Bool
 
+  // Keep the touch surface fixed while the visual stick follows the thumb.
+  func stickZone(left: Bool) -> CGRect {
+    let half = area.width * 0.5
+    var y = max(top + 56, area.height / 3)
+    var edge = half
+    if let divider {
+      if divided { edge = left ? min(half, divider.minX - 6) : max(half, divider.maxX + 6) }
+      else { y = max(y, divider.maxY + 7) }
+    }
+    let x = left ? padLeft : edge
+    let end = left ? edge : area.width - padRight
+    return CGRect(x: x, y: y, width: max(1, end - x), height: max(1, area.height - bottom - y))
+  }
+
   // Vertical bounds respect the Home indicator. On 27.1+ the horizontal
   // space is measured separately for the toolbar and for the lower controls.
   init(
@@ -60,16 +74,16 @@ struct TouchLayout: Equatable {
     slim = available < 463 || half < 208
     let topOfPads = max(above + 52, horizontal.map { $0.maxY + 7 } ?? 0)
     let room = area.height - bottom - topOfPads
-    // 44 points for rudder, 8 points between its strip and the stick.
+    // Rudder lives under the throttle. Reserve its row before stacking buttons.
     let desired = min(
       large ? 178 : 148, area.width * (large ? 0.215 : 0.164),
       max(100, area.height * (large ? 0.39 : 0.329)))
-    pads = max(82, min(half - 2, desired, room - 52))
-    gearBeside = room < 219 || area.height < 328
-    stackPower = room >= 295
-    let overhead: CGFloat = gearBeside ? 55 : (stackPower ? 160 : 107)
+    pads = max(82, min(half - 2, desired, room))
+    gearBeside = room < 273 || area.height < 382
+    stackPower = room >= 382
+    let overhead: CGFloat = 54 + (gearBeside ? 56 : (stackPower ? 160 : 108))
     throttle = max(64, min(max(94, pads * 0.93), room - overhead))
-    let padStart = area.height - bottom - max(pads + 54, throttle + overhead)
+    let padStart = min(area.height / 3, area.height - bottom - (throttle + overhead))
     // A corner camera blocks the toolbar only. Reclaim free space
     // below it for the grip rather than covering live instruments.
     // With the landscape-right corner camera, the leading-only inset
@@ -94,9 +108,9 @@ struct TouchLayout: Equatable {
 enum TouchResponse {
   // A continuous radial dead zone keeps pitch and roll isotropic and
   // keeps full deflection reachable. iOS positive y = pull back.
-  static func stick(_ point: CGPoint, diameter: CGFloat) -> CGSize {
-    let x = point.x - diameter / 2
-    let y = point.y - diameter / 2
+  static func stick(_ point: CGPoint, from center: CGPoint, diameter: CGFloat) -> CGSize {
+    let x = point.x - center.x
+    let y = point.y - center.y
     let r = hypot(x, y)
     let range = max(1, diameter * 0.355)
     let dead = max(3, range * 0.082)
@@ -154,6 +168,8 @@ struct FingerArea: UIViewRepresentable {
   enum Phase { case down, move, release, cancel }
   struct Sample {
     let phase: Phase
+    let origin: CGPoint
+    let windowPoint: CGPoint
     let point: CGPoint
     let delta: CGSize
     let dragged: Bool
@@ -189,7 +205,7 @@ struct FingerArea: UIViewRepresentable {
       guard let t = touches.first else { return }
       let p = t.location(in: self)
       guard contact.begin(ObjectIdentifier(t), at: p) else { return }
-      receive?(Sample(phase: .down, point: p, delta: .zero, dragged: false, size: bounds.size))
+      receive?(Sample(phase: .down, origin: p, windowPoint: t.location(in: nil), point: p, delta: .zero, dragged: false, size: bounds.size))
     }
     private func send(_ phase: Phase, _ touches: Set<UITouch>) {
       for t in touches {
@@ -198,7 +214,7 @@ struct FingerArea: UIViewRepresentable {
         guard let diff = contact.move(id, to: p) else { continue }
         if phase == .cancel || phase == .release { _ = contact.finish(id) }
         receive?(
-          Sample(phase: phase, point: p, delta: diff, dragged: contact.dragged, size: bounds.size)
+          Sample(phase: phase, origin: contact.start, windowPoint: t.location(in: nil), point: p, delta: diff, dragged: contact.dragged, size: bounds.size)
         )
       }
     }

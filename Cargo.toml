@@ -16,3 +16,5 @@ strip = "debuginfo"
 # objc 0.2.7 predates visionOS. Use the Apple message ABI on Apple targets.
 [patch.crates-io]
 objc = {path="vendor/objc-0.2.7"}
+# Sample the Metal submission for the on-device iOS performance HUD.
+wgpu-hal = {path="vendor/wgpu-hal-24.0.4"}

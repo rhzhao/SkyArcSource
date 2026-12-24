@@ -7,6 +7,7 @@ pub type Result<T> = std::result::Result<T, String>;
 pub struct Scenario {
     pub route: u32,
     pub start: Start,
+    pub cold: bool,
     pub inputs: Vec<PilotInput>,
 }
 fn number<T: FromStr>(s: &str) -> Result<T> {
@@ -57,7 +58,7 @@ impl Scenario {
     pub fn parse(source: &str) -> Result<Self> {
         let mut lines = source.lines();
         let h: Vec<_> = lines.next().ok_or("missing header")?.split(',').collect();
-        if h.len() != 13 || h[0] != "skyarc-1" {
+        if h.len() != 13 || !matches!(h[0], "skyarc-1" | "skyarc-cold-1") {
             return Err("bad skyarc-1 header".into());
         }
         let route = number(h[1])?;
@@ -108,14 +109,26 @@ impl Scenario {
             return Err("missing input at tick zero".into());
         }
         inputs.resize(n, held);
+        let cold = h[0] == "skyarc-cold-1";
+        if cold && !start.launch.grounded {
+            return Err("cold start requires a parked aircraft".into());
+        }
         Ok(Self {
+            cold,
             route,
             start,
             inputs,
         })
     }
-    pub fn simulate(&self) -> Result<Run> {
+    pub fn spawn(&self) -> Result<Flight> {
         let mut sim = Flight::new(self.start)?;
+        if self.cold && !sim.cold_start() {
+            return Err("cold start rejected".into());
+        }
+        Ok(sim)
+    }
+    pub fn simulate(&self) -> Result<Run> {
+        let mut sim = self.spawn()?;
         let mut frames = Vec::with_capacity(self.inputs.len());
         let mut costs = Vec::with_capacity(self.inputs.len());
         for (i, input) in self.inputs.iter().enumerate() {

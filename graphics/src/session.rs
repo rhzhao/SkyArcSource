@@ -1,9 +1,10 @@
+mod quad;
 use glam::{Mat4, Quat, Vec3};
 use sky_replay::Scenario;
 use sky_sim::{clock::StepClock, End, Event, Flight, Frame, PilotInput, Profile};
 use std::{collections::VecDeque, time::Duration};
 
-pub const DEMOS: [(&str, &str); 14] = [
+pub const DEMOS: [(&str, &str); 20] = [
     (
         "SEA RUN",
         include_str!("../../fixtures/inputs/00-skimming.csv"),
@@ -39,6 +40,12 @@ pub const DEMOS: [(&str, &str); 14] = [
     ("TRANSONIC", "skyarc-1,1,1440,137,850,9380,0,317,1.2,0,1,0,1\n0,0,0,0,-,-"),
     ("VORTEX", "skyarc-1,1,1080,137,1250,9380,0,276,0.72,0,1,0,1\n0,0,0,0,-,-\n96,0.6,0.35,0,-,-\n175,0.65,0,0,-,-\n504,0,0,0,-,-"),
     ("WATERFRONT", "skyarc-1,1,2160,1700,325,1090,0,178,0.292,0,1,0,1\n0,0,0,0,-,-"),
+    ("SOUTH SOUND", "skyarc-1,1,1640,3270,245,21590,0,137,0.293,0,1,0,1\n0,0,0,0,-,-"),
+    ("COLD START", include_str!("../../fixtures/lessons/cold.csv")),
+    ("WOODLAND", "skyarc-1,1,1260,2530,465,6940,0,165,0.31,0,1,0,1\n0,0,0,0,-,-"),
+    ("APRON", "skyarc-1,1,1350,1110,126,6860,0,125,0.29,0,1,0,1\n0,0,0,0,X,down\n340,0,0,0,-,-"),
+    ("ALPINE LAKE", "skyarc-1,1,1570,-8550,826,4850,90,134,0.345,0,1,0,1\n0,0,0,0,-,-"),
+    ("GLASS RUN", "skyarc-1,1,660,2237,200,-2570,0,133,0.285,0,1,0,1\n0,0,0,0,-,-"),
 ];
 pub fn point(f: &Frame) -> Vec3 {
     Vec3::from_slice(&f.state[..3])
@@ -67,7 +74,40 @@ fn transport(prev: Quat, front: Vec3) -> Quat {
     basis
 }
 
+// Integrate at the fixed 120 Hz flight rate. Work in the aircraft frame so
+// rolls, inverted flight and vertical loops never encounter a horizon clamp.
+fn follow_body(previous: Quat, body: Quat) -> Quat {
+    let error = body.conjugate() * previous;
+    let residual = if error.w < 0. { -error } else { error }.to_scaled_axis();
+    let lag = residual * (-1.0_f32 / (120. * 0.045)).exp();
+    (body * Quat::from_scaled_axis(lag.clamp_length_max(8.5_f32.to_radians()))).normalize()
+}
+
+// Animation follows player travel, independent of autopilot counter-trim.
+// A full pitch command moves the pair together; roll moves them oppositely.
+fn surface_angles([pitch, roll]: [f32; 2], trim: [f32; 2]) -> [f32; 2] {
+    let limit = 25f32.to_radians();
+    let weight = pitch.abs().max(roll.abs()).min(1.);
+    std::array::from_fn(|i| {
+        let mixed = [roll - pitch, -roll - pitch][i];
+        (mixed * limit + trim[i] * (1.-weight).powi(3)).clamp(-limit, limit)
+    })
+}
+
+#[test]
+fn surface_animation_has_full_authority_and_bounded_mix() {
+    let limit = 25f32.to_radians();
+    for s in [-1., 1.] {
+        assert_eq!(surface_angles([s,0.], [0.1;2]), [-s*limit;2]);
+        assert_eq!(surface_angles([0.,s], [0.1;2]), [s*limit,-s*limit]);
+        assert_eq!(surface_angles([s,s], [0.1;2]), [0.,-s*limit]);
+    }
+}
+
 pub struct Session {
+    quad: Option<quad::Quad>,
+    visual_stick: [[f32; 2]; 2],
+    chase: [Quat; 2],
     tracking: [Quat; 2],
     pulse: crate::vapour::Pulse,
     pub mist: VecDeque<crate::vapour::Mist>,
@@ -80,6 +120,10 @@ pub struct Session {
     pub blend: f32,
     pub wheel: f32,
     pub throttle_target: Option<f64>,
+    pub weather: u8,
+    pub rays: bool,
+    pub visibility: u8,
+    pub cloud_drift: [f32; 2],
     flight: Flight,
     scenario: Scenario,
     pub events: VecDeque<Event>,
@@ -97,6 +141,9 @@ impl Session {
         )
     }
     pub fn with_profile(demo: usize, live: bool, mode: Profile) -> Self {
+        Self::create(demo, live, mode, None)
+    }
+    fn create(demo: usize, live: bool, mode: Profile, quad: Option<quad::Quad>) -> Self {
         // The native landing lesson keeps the Web approach start, then
         // adds braking. P always restarts the unmodified recording.
         let source = if demo == 2 && mode != Profile::Legacy && !live {
@@ -104,13 +151,25 @@ impl Session {
         } else {
             DEMOS[demo].1
         };
+        #[cfg(target_os = "macos")]
+        let source = if live && demo == 0 {
+            crate::studio::launch().unwrap_or(source)
+        } else {
+            source
+        };
         let scenario = Scenario::parse(source).unwrap();
-        let mut flight = Flight::new(scenario.start).unwrap();
+        let mut flight = scenario.spawn().unwrap();
         flight.set_profile(mode);
+        let drone = quad.is_some();
         let mut s = Self {
+            quad,
+            weather: 0,
+            rays: true,
+            visibility: 0,
+            cloud_drift: [0.; 2],
             pulse: Default::default(),
-            mist: VecDeque::with_capacity(304),
-            frames: VecDeque::with_capacity(304),
+            mist: VecDeque::with_capacity(if drone { 0 } else { 304 }),
+            frames: VecDeque::with_capacity(if drone { 2 } else { 304 }),
             demo,
             live,
             paused: false,
@@ -120,12 +179,53 @@ impl Session {
             wheel: 0.,
             throttle_target: None,
             flight,
+            visual_stick: [[0.; 2]; 2],
+            chase: [Quat::IDENTITY; 2],
             tracking: [Quat::from_rotation_y(-scenario.start.launch.heading_deg.to_radians()); 2],
             scenario,
             events: VecDeque::new(),
         };
         s.tick(Default::default());
         s
+    }
+    /// Fog distance in metres. Zero preserves the weather-driven default.
+    pub fn visibility_m(&self) -> f32 {
+        [0., 16000., 8000., 3500.][self.visibility.min(3) as usize]
+    }
+    pub fn set_weather(&mut self, level: u8) {
+        self.weather = level.min(2);
+        self.flight.set_weather(self.weather);
+    }
+    pub fn wind(&self) -> [f32; 3] {
+        self.flight.wind()
+    }
+    pub fn reload(&mut self, mut other: Self) {
+        other.set_weather(self.weather);
+        other.rays = self.rays;
+        other.visibility = self.visibility;
+        *self = other;
+    }
+    pub fn stations(&self) -> &'static [u8] {
+        match self.demo {
+            14 => &[8, 11, 12, 20],
+            13 => &[
+                9, 15, 25, 26, 27, 28, 29, 30, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
+                45, 48, 49, 50, 51, 67, 66, 70, 71, 72, 73, 74, 77, 78, 79, 80, 82, 83, 84,
+            ],
+            15 => &[14],
+            17 | 1 | 2 => &[10, 13, 62, 63, 68, 69, 75, 76, 81],
+            18 => &[
+                18, 19, 21, 22, 23, 24, 46, 47, 52, 53, 54, 55, 56, 57, 58, 59,
+            ],
+            _ => &[],
+        }
+    }
+    pub fn station(&self, current: u8) -> u8 {
+        let list = self.stations();
+        list.iter().position(|c| *c == current).map_or_else(
+            || list.first().copied().unwrap_or(0),
+            |i| list.get(i + 1).copied().unwrap_or(0),
+        )
     }
     pub fn profile(&self) -> Profile {
         self.flight.profile()
@@ -165,6 +265,17 @@ impl Session {
         }
     }
     pub fn tick(&mut self, mut input: PilotInput) {
+        if let Some(drone) = &mut self.quad {
+            let tick = self.frames.back().map_or(1, |f| f.tick+1);
+            let (frame, heading) = drone.step(input, tick);
+            self.tracking = if self.frames.is_empty() { [heading;2] } else { [self.tracking[1],heading] };
+            if self.frames.len() == 2 { self.frames.pop_front(); }
+            self.frames.push_back(frame);
+            let [wx, _, wz] = self.wind();
+            self.cloud_drift[0] += wx / 120.;
+            self.cloud_drift[1] += wz / 120.;
+            return;
+        }
         let index = self.frames.back().map_or(0, |f| f.tick as usize);
         if !self.live {
             input = self.scenario.inputs[index]
@@ -174,6 +285,11 @@ impl Session {
                 input.throttle_rate = ((target - f.extra[0]) * 120.).clamp(-2.4, 2.4);
             }
         }
+        self.visual_stick[0] = self.visual_stick[1];
+        for (axis, value) in self.visual_stick[1].iter_mut().enumerate() {
+            let goal = (input.axes[axis] as f32 + input.keys[axis] as f32).clamp(-1.,1.);
+            *value += (goal - *value).clamp(-0.085,0.085);
+        }
         let f = self.flight.step(input).expect("flight integration");
         if f.state[27] > 0.5 {
             self.wheel += f.extra[6] as f32 / 120.;
@@ -182,13 +298,22 @@ impl Session {
             self.frames.pop_front();
             self.mist.pop_front();
         }
-        let next = transport(self.tracking[1], attitude(&f) * Vec3::NEG_Z);
+        let body = attitude(&f);
+        self.chase = if self.frames.is_empty() {
+            [body; 2]
+        } else {
+            [self.chase[1], follow_body(self.chase[1], body)]
+        };
+        let next = transport(self.tracking[1], body * Vec3::NEG_Z);
         self.tracking = if self.frames.is_empty() {
             [next, next]
         } else {
             [self.tracking[1], next]
         };
-        self.mist.push_back(self.pulse.step(&f));
+        let [wx, _, wz] = self.wind();
+        self.cloud_drift[0] += wx / 120.;
+        self.cloud_drift[1] += wz / 120.;
+        self.mist.push_back(self.pulse.step(&f, self.weather));
         self.frames.push_back(f);
     }
     pub fn update(&mut self, elapsed: Duration, input: PilotInput) {
@@ -205,7 +330,7 @@ impl Session {
                     break;
                 }
                 let (clock, blend) = (self.clock, self.blend);
-                *self = Self::with_profile(self.demo, false, self.profile());
+                self.reload(Self::with_profile(self.demo, false, self.profile()));
                 self.clock = clock;
                 self.blend = blend;
             } else {
@@ -218,8 +343,9 @@ impl Session {
         }
     }
     pub fn seek(&mut self, tick: u32) {
+        if self.is_quad() { return; }
         if self.cur().tick > tick {
-            *self = Self::with_profile(self.demo, false, self.profile())
+            self.reload(Self::with_profile(self.demo, false, self.profile()))
         }
         while self.cur().tick < tick && !self.finished() {
             self.tick(Default::default());
@@ -237,12 +363,18 @@ impl Session {
             .slerp(if qa.dot(qb) < 0. { -qb } else { qb }, t)
             .normalize();
         let p = point(a).lerp(point(b), t);
+        let [previous, current] = self.visual_stick;
+        let stick = std::array::from_fn(|i| previous[i] + t * (current[i]-previous[i]));
         Sample {
+            quad: self.is_quad(),
+            chase: self.chase[0].slerp(self.chase[1], t).normalize(),
             track: self.tracking[0].slerp(self.tracking[1], t).normalize(),
             p,
             q,
             v: velocity(a).lerp(velocity(b), t),
             time: (a.tick as f32 + (b.tick - a.tick) as f32 * t) / 120.,
+            tail: surface_angles(stick, [mix(39), mix(40)]),
+            flap: surface_angles(stick, [0.;2]),
             act: [mix(23), mix(24), mix(25), mix(13)],
             power: [velocity(b).length(), mix(14), mix(15), b.extra[7] as f32],
             wheel: [mix(28), mix(29), mix(30), self.wheel],
@@ -252,17 +384,131 @@ impl Session {
 
 #[derive(Clone, Copy)]
 pub struct Sample {
+    quad: bool,
     track: Quat,
+    chase: Quat,
     pub p: Vec3,
     pub q: Quat,
     pub v: Vec3,
     pub time: f32,
+    pub tail: [f32; 2],
+    pub flap: [f32; 2],
     pub act: [f32; 4],
     pub power: [f32; 4],
     pub wheel: [f32; 4],
 }
 impl Sample {
+    pub(crate) fn map(p:Vec3,time:f32)->Self{
+        Self{p,time,quad:false,track:Quat::IDENTITY,chase:Quat::IDENTITY,q:Quat::IDENTITY,v:Vec3::ZERO,tail:[0.;2],flap:[0.;2],act:[0.;4],power:[0.;4],wheel:[0.;4]}
+    }
+    // A fixed lookout must not lose its forest as the aircraft flies away.
+    pub(crate) fn streaming_focus(&self, camera: u8, eye: Vec3) -> (Vec3, Vec3) {
+        if camera >= 8 {
+            (self.p + eye, Vec3::ZERO)
+        } else {
+            (self.p, self.v)
+        }
+    }
     pub fn camera(&self, view: u8, orbit: f32, aspect: f32) -> (Vec3, Mat4) {
+        self.camera_at(view, orbit, 0., aspect)
+    }
+    pub fn camera_at(&self, view: u8, orbit: f32, elevation: f32, aspect: f32) -> (Vec3, Mat4) {
+        if self.quad { return self.quad_camera(view,orbit,elevation,aspect); }
+        // Survey the exact streamed scene with the same depth, shaders and weather.
+        let station = match view {
+            77 => Some(([490., 495., -1360.], [1040., 5., -1800.], 57.)),
+            78 => Some(([935., 280., -2290.], [1223., 20., -2546.], 57.)),
+            79 => Some(([1880., 855., -2110.], [2370., 70., -3120.], 64.)),
+            80 => Some(([4300., 1650., 4030.], [6900., 530., 1770.], 65.)),
+            81 => Some(([560., 1770., 10950.], [-3220., 460., 13658.], 58.)),
+            83 => Some(([96., 856., -2610.], [75., 6., -1875.], 65.)),
+            84 => Some(([-276., 118., -2420.], [-95., 6., -2185.], 54.)),
+            82 => Some(([3440., 1250., -12100.], [1938., 0., -15183.], 64.)),
+            75 => Some(([1202., 112., 8620.], [1158., 24., 8100.], 41.)),
+            76 => Some(([-4950., 2590., 9840.], [1010.,24.,6200.], 30.)),
+            68 => Some(([1165.,177.,7420.], [1396.,34.,7180.], 50.)),
+            69 => Some(([1290.,61.,7278.], [1365.,31.,7232.], 44.)),
+            72 => Some(([2325., 35., -3192.], [2355., 23., -3188.], 43.)),
+            73 => Some(([2247., 157., -3093.], [2178., 32., -3142.], 58.)),
+            74 => Some(([2511., 74., -3211.], [2462., 25., -3302.], 53.)),
+            71 => Some(([2490., 445., -3050.], [2390., 23., -3220.], 58.)),
+            70 => Some(([2110.,478.,-1430.], [2220.,514.,-3010.], 62.)),
+            66 => Some(([1383.,176.,-1997.],[1408.,28.,-1917.],52.)),
+            67 => Some(([1288.,65.,-2072.],[1316.,31.,-2112.],48.)),
+            65 => {
+                let h = sky_world::relief::surface(1226.33, -2130.14) as f32;
+                Some(([1278.,h+64.,-2076.], [1234.,h+2.,-2120.], 54.))
+            }
+            64 => {
+                let h = sky_world::relief::surface(1226.33, -2130.14) as f32;
+                Some(([1234.,h+23.,-2100.], [1223.,h+3.,-2122.], 54.))
+            }
+            62 => Some(([-1450., 2080., 4890.], [1010.,24.,6090.], 49.)),
+            63 => Some(([1090.,349.,7630.], [650.,24.,7250.], 49.)),
+            61 => Some(([3690., 12., 21583.], [3695., -1., 21575.], 51.)),
+            60 => Some(([3670., 92., 21545.], [3820., 4., 21570.], 49.)),
+            52 => Some(([5340., 1240., -6640.], [5070., 1100., -7345.], 56.)),
+            53 => Some(([4980., 1250., -520.], [5280., 350., -1860.], 53.)),
+            54 => Some(([5850., 735., -3540.], [5637., 590., -4207.], 43.)),
+            55 => Some(([8490., 1220., -3910.], [9048., 1040., -4722.], 43.)),
+            58 => Some(([6410., 1170., -1500.], [7070., 710., -2490.], 49.)),
+            59 => Some(([5350., 1340., -4070.], [5620., 685., -5000.], 52.)),
+            56 => Some(([5710., 3150., 1420.], [7270., 775., -2096.], 60.)),
+            57 => Some(([-14500., 1615., 3880.], [-12600., 980., -1980.], 52.)),
+            41 => Some(([2175., 128., -2397.], [2080., 63., -2580.], 51.)),
+            42 => Some(([2470., 132., -2394.], [2560., 66., -2530.], 48.)),
+            43 => Some(([2299., 262., -2940.], [2321., 156., -3190.], 54.)),
+            49 => Some(([2524., 37., -4399.], [2529., 28., -4426.], 44.)),
+            50 => Some(([3320., 36., -2034.], [3318., 29., -2007.], 48.)),
+            51 => Some(([2772., 145., -4260.], [2548., 28., -4392.], 48.)),
+            48 => Some(([2355., 54., -2461.], [2306., 23., -2521.], 50.)),
+            45 => Some(([2940., 171., -504.], [3055., 100., -723.], 44.)),
+            46 => Some(([12068., 1052., -7424.], [12320., 894., -7312.], 52.)),
+            47 => Some(([9320., 1590., -8020.], [10150., 1264., -7200.], 56.)),
+            44 => Some(([2512., 310., -2229.], [2255., 187., -3070.], 39.)),
+            32 => Some(([1888., 106., -2572.], [1929., 80., -2688.], 56.)),
+            33 => Some(([2693., 75., -1742.], [2610., 39., -1830.], 48.)),
+            34 => Some(([3170., 66., -2792.], [3127., 33., -2882.], 42.)),
+            35 => Some(([2072., 78., -3983.], [2036., 43., -4100.], 42.)),
+            36 => Some(([2519., 67., 3517.], [2588., 36., 3393.], 43.)),
+            37 => Some(([2780., 52., -64.], [2745., 36., -158.], 41.)),
+            38 => Some(([2831., 54., -69.], [2890., 22., -171.], 42.)),
+            39 => Some(([3271., 47., -90.], [3224., 22., -167.], 41.)),
+            40 => Some(([3511., 76., -44.], [3440., 32., -158.], 48.)),
+            25 => Some(([2174., 225., -2637.], [2314., 165., -2820.], 47.)),
+            26 => Some(([1942., 302., -2957.], [2060., 216., -3100.], 49.)),
+            27 => Some(([1788., 235., -3065.], [1620., 165., -3224.], 52.)),
+            28 => Some(([2867., 259., -2734.], [2763., 194., -2848.], 48.)),
+            29 => Some(([2827., 244., -3408.], [2703., 178., -3544.], 57.)),
+            30 => Some(([2010., 98., -2015.], [1934., 36., -2108.], 55.)),
+            8 => Some(([2390., 365., 21104.], [3370., 16., 20544.], 36.)),
+            9 => Some(([2080., 405., -1610.], [2300., 120., -3190.], 45.)),
+            10 => Some(([1256., 43., 6481.], [1320., 27., 6424.], 36.)),
+            11 => Some(([3190., 95., 20970.], [3040., 6., 20510.], 38.)),
+            12 => Some(([2690., 1170., 22600.], [3610., 160., 19500.], 48.)),
+            13 => Some(([703., 52., 6248.], [655., 26., 6151.], 44.)),
+            22 => Some(([-8300.2, 851.3, 6034.3], [-8320.71, 844.33, 6014.83], 26.)),
+            24 => Some(([-8250., 935., 6240.], [-8465., 838., 6376.], 36.)),
+            23 => Some(([-8091., 846., 5327.], [-8123., 842., 5465.], 32.)),
+            21 => Some(([-7958., 744., 4889.], [-7939., 738.9, 4909.], 35.)),
+            20 => Some(([3670., 8.9, 21626.], [3701., 1.25, 21572.], 32.)),
+            18 => Some(([-7988., 765., 4900.], [-7936., 746., 5006.], 40.)),
+            19 => Some(([-7800., 815., 4780.], [-7936., 746., 5010.], 43.)),
+            17 => Some(([2720., 38., 20601.], [3110., 2., 20522.], 27.)),
+            16 => Some(([2800., 58., 20540.], [3170., 8., 20544.], 42.)),
+            15 => Some(([2410., 77., -1515.], [2420., 49., -1845.], 51.)),
+            14 => Some(([1220., 34., 7550.], [1160., 26., 7600.], 21.)),
+            _ => None,
+        };
+        if let Some((pos, aim, degrees)) = station {
+            let eye = Vec3::from(pos) - self.p;
+            let proj =
+                Mat4::perspective_infinite_reverse_rh(f32::to_radians(degrees), aspect, 0.55);
+            return (
+                eye,
+                proj * Mat4::look_at_rh(eye, Vec3::from(aim) - self.p, Vec3::Y),
+            );
+        }
         let front = self.q * Vec3::NEG_Z;
         let dir = self.v.try_normalize().unwrap_or(front);
         let horizon = ((self.track * Vec3::Y).y - 0.5)
@@ -292,9 +538,23 @@ impl Sample {
                 39. + sea * 5.,
             ),
         };
-        let travel = if view >= 5 { Quat::IDENTITY } else { travel };
+        let travel = match view {
+            1 => self.chase,
+            5.. => Quat::IDENTITY,
+            _ => travel,
+        };
         let sky = travel * Vec3::Y;
         let mut eye = travel * Quat::from_rotation_y(orbit) * offset;
+        if view == 1 {
+            // Orbit on a sphere in the body-following frame. The focus
+            // never moves with azimuth, including at the +/- pi seam.
+            let angle = (0.235 + elevation).clamp(-1.28, 1.35);
+            let (sin, cos) = angle.sin_cos();
+            let (x, z) = orbit.sin_cos();
+            // Pull back as the planform fills the vertical field of view.
+            let radius = 29. + 13. * (sin.abs() - 0.24).max(0.);
+            eye = travel * (focus + Vec3::new(x * cos, sin, z * cos) * radius);
+        }
         let mut target = travel * focus;
         if view == 0 {
             eye.y -= horizon * dir.y * 16.;
@@ -306,7 +566,7 @@ impl Sample {
             target.y += horizon * front.y * 2.;
         }
         let world = self.p + eye;
-        let floor = sky_world::floor(world.x as f64, world.z as f64) as f32;
+        let floor = sky_world::relief::floor(world.x as f64, world.z as f64) as f32;
         eye.y = eye.y.max(floor + 1.3 - self.p.y);
         let up = if (target - eye).normalize().dot(sky).abs() > 0.997 {
             travel * Vec3::NEG_Z
@@ -322,6 +582,104 @@ impl Sample {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_controls_reach_both_animated_surfaces() {
+        for (pitch, roll) in [(1., 0.), (-1., 0.), (0., 1.), (0., -1.)] {
+            let mut session = Session::new(0, true);
+            for _ in 0..15 {
+                let mut input = PilotInput::default();
+                input.axes[0] = pitch;
+                input.axes[1] = roll;
+                session.tick(input);
+            }
+            let sample = session.sample();
+            let limit = 25f32.to_radians();
+            let expected = [(roll - pitch) as f32 * limit, (-roll - pitch) as f32 * limit];
+            assert_eq!(sample.tail, expected);
+            assert_eq!(sample.flap, expected);
+        }
+    }
+    #[test]
+    fn follow_through_rolls_and_loops() {
+        let mut s = Session::new(13, false).sample();
+        s.p.y = 8000.;
+        for axis in [Vec3::NEG_Z, Vec3::X, Vec3::Y, Vec3::ONE.normalize()] {
+            s.chase = Quat::IDENTITY;
+            for tick in 0..=420 {
+                let body = Quat::from_axis_angle(axis, (tick.min(360) as f32 * 2.).to_radians());
+                s.q = if tick % 2 == 0 { body } else { -body };
+                s.chase = follow_body(s.chase, s.q);
+                assert!(s.chase.angle_between(body).abs() < 8.51_f32.to_radians());
+                let (eye, vp) = s.camera(1, 0., 1.42);
+                assert!(vp.is_finite() && eye.is_finite());
+                let right = vp.project_point3(body * Vec3::X) - vp.project_point3(-body * Vec3::X);
+                let bank = right.y.atan2(right.x * 1.42);
+                assert!(bank.abs() < 10_f32.to_radians());
+                if tick == 420 {
+                    assert!(bank.abs() < 0.001);
+                }
+            }
+        }
+    }
+    #[test]
+    fn orbit_is_periodic() {
+        let sample = Session::new(13, false).sample();
+        for tilt in [-0.65, 0., 0.8] {
+            let at = |a| sample.camera_at(1, a, tilt, 1.4);
+            let (origin, _) = at(0.);
+            let mut prev = origin;
+            for degree in 1..=720 {
+                let (eye, vp) = at((degree as f32).to_radians());
+                assert!(eye.is_finite() && vp.is_finite());
+                assert!(eye.distance(prev) < 0.6);
+                if degree % 360 == 0 {
+                    assert!(eye.distance(origin) < 0.001);
+                }
+                if degree % 360 == 180 {
+                    assert!(eye.distance(origin) > 25.);
+                }
+                prev = eye;
+            }
+        }
+    }
+    #[test]
+    fn station_views_and_squalls_survive_rewind() {
+        for index in [1, 2, 13, 14, 15, 16, 17, 18] {
+            let mut sim = Session::new(index, false);
+            sim.set_weather(2);
+            sim.rays = false;
+            sim.visibility = 3;
+            sim.seek(930);
+            let pose = sim.cur().state;
+            let sky = sim.cloud_drift;
+            let mut v = sim.station(0);
+            let mut visited = std::collections::BTreeSet::new();
+            while v != 0 {
+                assert!(visited.insert(v));
+                let (eye, mat) = sim.sample().camera(v, 0., 16. / 9.);
+                assert!(eye.is_finite() && mat.is_finite() && eye.length() > 1.);
+                v = sim.station(v);
+            }
+            sim.seek(30);
+            sim.seek(930);
+            assert_eq!(sim.weather, 2);
+            assert!(!sim.rays);
+            assert_eq!(sim.visibility_m(), 3500.);
+            assert_eq!(pose, sim.cur().state);
+            assert_eq!(sky, sim.cloud_drift);
+        }
+    }
+    #[test]
+    fn stationary_views_stream_the_same_land_as_the_aircraft_moves() {
+        let mut s = Session::new(14, false).sample();
+        let (eye, _) = s.camera(8, 0., 1.);
+        let station = s.streaming_focus(8, eye);
+        assert_eq!(station.1, Vec3::ZERO);
+        s.p += Vec3::X * 9000.;
+        let (eye, _) = s.camera(8, 0., 1.);
+        assert!(s.streaming_focus(8, eye).0.distance(station.0) < 0.01);
+        assert_eq!(s.streaming_focus(3, eye), (s.p, s.v));
+    }
     #[test]
     fn camera_crosses_vertical_four_times_without_a_flip() {
         let mut p = Session::new(0, false).sample();
@@ -405,7 +763,10 @@ mod tests {
     fn every_preset_matches_the_offline_solver_and_all_cameras_stay_finite() {
         for (index, (name, _)) in DEMOS.iter().enumerate() {
             let mut s = Session::new(index, false);
-            let reference = s.scenario.simulate().unwrap();
+            let reference = s
+                .scenario
+                .simulate()
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
             for baseline in &reference.frames {
                 s.seek(baseline.tick);
                 assert_eq!(

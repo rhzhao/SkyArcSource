@@ -46,15 +46,18 @@ pub fn visible(
     patches: &[Patch],
     center: Vec3,
     planes: &[Vec4; 4],
+    cutoff: f32,
     mut draw: impl FnMut(Range<u32>),
 ) {
     let sides = planes.map(|s| (s, s.truncate().abs()));
     let mut start = None;
     for (i, patch) in patches.iter().enumerate() {
         let pos = (patch.center + center).extend(1.);
-        let inside = sides
-            .iter()
-            .all(|(side, n)| side.dot(pos) >= -n.dot(patch.extent));
+        let nearest = (patch.center.abs() - patch.extent).max(Vec3::ZERO);
+        let inside = nearest.length_squared() <= cutoff * cutoff
+            && sides
+                .iter()
+                .all(|(side, n)| side.dot(pos) >= -n.dot(patch.extent));
         let here = i as u32 * COUNT;
         if inside {
             start.get_or_insert(here);
@@ -75,7 +78,14 @@ mod tests {
         let (indices, patches) = grid();
         let mut cells = vec![false; (N * N) as usize];
         let mut all = Vec::new();
-        visible(&patches, Vec3::ZERO, &[Vec4::W; 4], |r| all.push(r));
+        visible(&patches, Vec3::ZERO, &[Vec4::W; 4], f32::INFINITY, |r| {
+            all.push(r)
+        });
+        let mut limited = 0;
+        visible(&patches, Vec3::ZERO, &[Vec4::W; 4], 4725., |r| {
+            limited += r.len()
+        });
+        assert!(limited > 0 && limited < indices.len());
         assert_eq!(all.len(), 1);
         assert_eq!(all[0], 0..N * N * 6);
         let mut kept = vec![false; patches.len()];
@@ -86,7 +96,7 @@ mod tests {
             Vec4::new(0., -1., -0.35, 0.),
         ];
         let center = Vec3::new(2.3, -6., -1.);
-        visible(&patches, center, &planes, |r| {
+        visible(&patches, center, &planes, f32::INFINITY, |r| {
             kept[(r.start / COUNT) as usize..(r.end / COUNT) as usize].fill(true)
         });
         assert!(kept.iter().filter(|x| **x).count() < patches.len() / 2);

@@ -2,14 +2,14 @@
   {
     "name": "Airframe",
     "id": 0,
-    "vertices": 21543,
+    "vertices": 21693,
     "triangles": 36499
   },
   {
     "name": "Trim",
     "id": 1,
-    "vertices": 14075,
-    "triangles": 22500
+    "vertices": 11866,
+    "triangles": 22499
   },
   {
     "name": "Canopy",

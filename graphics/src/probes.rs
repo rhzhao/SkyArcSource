@@ -108,7 +108,7 @@ pub fn spray(cap: &Capture, dir: &Path, width: u32) {
         state.seek(tick);
         let mut opt = Settings {
             camera: 6,
-            day: true,
+            time_of_day: true.into(),
             ..Default::default()
         };
         let a = cap.render(&state, opt);
@@ -187,7 +187,7 @@ pub fn stereo(cap: &Capture, dir: &Path, dim: [u32; 2]) {
             &s,
             Settings {
                 camera: 7,
-                day: true,
+                time_of_day: true.into(),
                 tracked: Some((lens, Mat4::from_rotation_x(-0.081))),
                 ..Default::default()
             },
@@ -250,7 +250,7 @@ pub fn visual_effects(cap: &Capture, dir: &Path, dim: [u32; 2]) {
         s.seek(tick);
         let mut opt = Settings {
             camera: cam,
-            day: true,
+            time_of_day: true.into(),
             ..Default::default()
         };
         let a = cap.render(&s, opt);

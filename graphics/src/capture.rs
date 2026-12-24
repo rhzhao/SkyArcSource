@@ -16,8 +16,17 @@ pub struct Capture {
 }
 impl Capture {
     pub fn new(dim: [u32; 2], msaa: u32) -> Self {
+        Self::create(dim, msaa, None)
+    }
+    pub fn for_period(dim: [u32; 2], msaa: u32, period: TimeOfDay) -> Self {
+        Self::create(dim, msaa, Some(period))
+    }
+    fn create(dim: [u32; 2], msaa: u32, period: Option<TimeOfDay>) -> Self {
         let gpu = pollster::block_on(Gpu::open(None, dim));
-        let renderer = Renderer::new(&gpu, dim, msaa);
+        let renderer = match period {
+            Some(time) => Renderer::for_period(&gpu, dim, msaa, time),
+            None => Renderer::new(&gpu, dim, msaa),
+        };
         let stride = (dim[0] * 4).div_ceil(256) * 256;
         let buffer = gpu.device.create_buffer(&w::BufferDescriptor {
             label: Some("pixel transfer"),
@@ -39,7 +48,7 @@ impl Capture {
         self.readback(s, opt, false)
     }
     fn readback(&self, s: &Session, opt: Settings, hud: bool) -> Vec<u8> {
-        self.renderer.prime(&self.gpu, s);
+        self.renderer.prime_view(&self.gpu, s, opt.camera);
         let d = &self.gpu.device;
         let mut enc = d.create_command_encoder(&Default::default());
         let color = self.target.create_view(&Default::default());
@@ -210,7 +219,7 @@ pub fn run(a: &[String]) {
             s.seek(tick);
             let mut opt = Settings {
                 camera,
-                day,
+                time_of_day: day.into(),
                 orbit,
                 look,
                 ..Default::default()
@@ -269,7 +278,115 @@ pub fn run(a: &[String]) {
                 Settings {
                     camera,
                     orbit,
-                    day: true,
+                    time_of_day: true.into(),
+                    ..Default::default()
+                },
+                &root.join(format!("{name}.png")),
+            );
+        }
+        return;
+    }
+    if a.iter().any(|v| v == "--fjord") {
+        for (name, demo, tick, camera, day, weather, orbit) in [
+            ("296-fjord", 14, 335, 8, true, 0, 0.),
+            ("297-waterfront", 13, 1820, 9, true, 0, 0.),
+            ("298-terminal", 17, 366, 10, true, 0, 0.),
+            ("299-arc07", 12, 188, 4, true, 0, -0.26),
+            ("300-approach", 15, 1630, 7, true, 0, 0.),
+            ("301-forest", 16, 665, 3, true, 0, 0.15),
+            ("302-bay-mist", 14, 335, 8, true, 1, 0.),
+            ("303-gusts", 14, 335, 8, true, 2, 0.),
+            ("309-south-coast", 14, 580, 11, true, 0, 0.),
+            ("310-islands", 14, 50, 12, false, 0, 0.),
+            ("311-apron", 17, 495, 13, true, 0, 0.),
+            ("312-departure", 15, 2000, 14, true, 0, 0.),
+            ("315-quayside", 13, 1820, 15, true, 0, 0.),
+            ("316-shore", 14, 828, 16, true, 0, 0.),
+            ("317-pine", 16, 341, 1, true, 0, -1.4),
+            ("318-landing", 2, 430, 2, true, 0, 0.6),
+            ("319-deck", 4, 177, 7, false, 0, -0.03),
+            ("320-wake", 0, 488, 1, true, 0, 0.27),
+            ("321-swell", 14, 690, 17, true, 0, 0.),
+            ("322-terrace", 18, 890, 19, true, 0, 0.),
+            ("323-lodge", 18, 890, 18, true, 0, 0.),
+            ("324-sail", 18, 485, 21, true, 0, 0.),
+            ("325-summit", 18, 440, 2, true, 0, -0.21),
+            ("326-coastal-road", 14, 505, 20, true, 0, 0.),
+            ("327-dusk", 4, 175, 0, false, 0, 0.21),
+            ("328-cockpit", 10, 450, 7, true, 0, 0.),
+            ("329-field", 1, 908, 0, true, 0, 0.12),
+            ("330-aerial", 5, 655, 1, true, 0, -0.3),
+            ("331-pulse", 11, 251, 2, true, 0, 0.15),
+            ("332-vortex", 12, 265, 1, true, 0, -0.09),
+            ("333-fogdesk", 15, 1410, 7, true, 2, 0.),
+            ("334-arc", 11, 310, 1, true, 0, 0.13),
+            ("335-lagoon", 0, 2546, 0, false, 0, -0.25),
+            ("336-nightline", 13, 1820, 9, false, 0, 0.),
+            ("337-reef", 14, 650, 20, false, 1, 0.),
+            ("338-westport", 18, 450, 19, false, 0, 0.),
+            ("339-overlook", 14, 915, 8, true, 0, 0.),
+            ("340-canopy", 0, 510, 7, true, 0, 0.),
+            ("341-lift", 18, 705, 22, true, 0, 0.),
+            ("342-cablecar", 18, 774, 23, true, 0, 0.),
+            ("889-sea", 0, 488, 1, true, 0, 0.27),
+            ("891-city", 13, 1820, 9, true, 0, 0.),
+            ("893-woods", 16, 665, 3, true, 0, 0.15),
+            ("895-cliff", 18, 550, 55, true, 0, 0.),
+            ("897-field", 1, 908, 0, true, 0, 0.12),
+            ("899-reef", 14, 650, 20, false, 0, 0.),
+            ("900-overhead", 0, 488, 3, true, 0, 0.),
+            ("901-reef-day", 14, 650, 20, true, 0, 0.),
+            ("902-market", 13, 1820, 30, true, 0, 0.),
+            ("903-forest", 18, 550, 60, true, 0, 0.),
+            ("904-hangars", 17, 366, 10, true, 0, 0.),
+            ("905-shoal", 14, 650, 61, true, 0, 0.),
+            ("941-terminal", 17, 366, 68, true, 0, 0.),
+            ("942-apron", 17, 366, 69, true, 0, 0.),
+            ("943-corner", 13, 920, 67, true, 0, 0.),
+            ("944-plaza", 13, 920, 66, true, 0, 0.),
+            ("945-city-night", 13, 1820, 70, false, 0, 0.),
+            ("946-field-night", 17, 366, 62, false, 0, 0.),
+            ("937-island", 18, 366, 62, true, 0, 0.),
+            ("938-hangars", 18, 366, 63, true, 0, 0.),
+            ("939-plaza", 13, 920, 66, true, 0, 0.),
+            ("940-corner", 13, 920, 67, true, 0, 0.),
+            ("933-airport", 18, 366, 62, true, 0, 0.),
+            ("934-taxiway", 18, 366, 63, true, 0, 0.),
+            ("935-parking", 13, 920, 64, true, 0, 0.),
+            ("936-shops", 13, 920, 65, true, 0, 0.),
+            ("931-loft", 13, 920, 64, true, 0, 0.),
+            ("932-clouds", 10, 530, 2, true, 1, -0.8),
+            ("906-street", 13, 1820, 37, true, 0, 0.),
+            ("880-valley", 18, 550, 56, true, 0, 0.),
+            ("881-east", 18, 550, 55, true, 0, 0.),
+            ("882-snow", 18, 550, 52, true, 0, 0.),
+            ("883-outlet", 18, 550, 54, true, 0, 0.),
+            ("884-east-lake", 18, 550, 58, true, 0, 0.),
+            ("885-west-lake", 18, 550, 59, true, 0, 0.),
+            ("886-merge", 18, 550, 53, true, 0, 0.),
+            ("887-folds", 18, 550, 57, true, 0, 0.),
+            ("346-station", 18, 550, 24, true, 0, 0.),
+        ] {
+            if let Some(pair) = a.windows(2).find(|v| v[0] == "--only") {
+                if !pair[1].split(',').any(|id| id == &name[..3]) {
+                    continue;
+                }
+            }
+            let mut s = Session::new(demo, false);
+            s.set_weather(weather);
+            s.rays = !a.iter().any(|v| v == "--no-rays");
+            s.seek(tick);
+            assert_eq!(s.cur().tick, tick, "incomplete {name}");
+            cap.shot(
+                &s,
+                Settings {
+                    camera,
+                    time_of_day: if name.ends_with("-night") {
+                        TimeOfDay::Night
+                    } else {
+                        day.into()
+                    },
+                    orbit,
                     ..Default::default()
                 },
                 &root.join(format!("{name}.png")),
@@ -278,7 +395,11 @@ pub fn run(a: &[String]) {
         return;
     }
     if a.iter().any(|v| v == "--review") {
-        cap.review(root, a.iter().any(|v| v == "--measure"));
+        cap.review(
+            root,
+            a.iter().any(|v| v == "--measure"),
+            a.iter().any(|v| v == "--extended"),
+        );
         return;
     }
     if a.iter().any(|q| q == "--check") {
@@ -303,7 +424,7 @@ pub fn run(a: &[String]) {
             s.seek(tick);
             let mut opt = Settings {
                 camera,
-                day,
+                time_of_day: day.into(),
                 orbit,
                 look,
                 ..Default::default()
@@ -339,7 +460,7 @@ pub fn run(a: &[String]) {
                     camera,
                     orbit,
                     look,
-                    day,
+                    time_of_day: day.into(),
                     ..Default::default()
                 },
                 &root.join(format!("{name}.png")),
@@ -363,7 +484,7 @@ pub fn run(a: &[String]) {
         s.seek(tick);
         let opt = Settings {
             camera,
-            day,
+            time_of_day: day.into(),
             ..Default::default()
         };
         cap.shot(&s, opt, &root.join(format!("{name}.png")));
@@ -372,7 +493,7 @@ pub fn run(a: &[String]) {
 impl Capture {
     // One harness for both revisions. Capture and disk writes are outside
     // the timed interval. One fence per frame measures completed work.
-    fn review(&self, root: &Path, measure: bool) {
+    fn review(&self, root: &Path, measure: bool, extended: bool) {
         let view = self.target.create_view(&Default::default());
         let mut rows = String::from("scene,tick,submit_us,completed_us\n");
         for (name, demo, tick, camera, day, orbit, look) in [
@@ -381,17 +502,31 @@ impl Capture {
             ("282-airframe", 12, 265, 1, true, -0.14, 0.),
             ("283-airfield", 1, 908, 0, true, 0.12, 0.),
             ("284-harbour", 4, 440, 2, true, 0., 0.),
+            ("city", 13, 1720, 9, true, 0., 0.),
+            ("shore", 14, 828, 16, true, 0., 0.),
+            ("south-sound", 14, 335, 8, true, 0., 0.),
+            ("valley", 16, 550, 3, true, 0., 0.),
+            ("terminal", 17, 371, 10, true, 0., 0.),
+            ("cold", 15, 1730, 0, true, 0., 0.),
         ] {
+            let original = name.starts_with('2');
+            if !extended && !original {
+                continue;
+            }
             let mut sim = Session::new(demo, false);
             sim.seek(tick);
             let opt = Settings {
                 camera,
-                day,
+                time_of_day: day.into(),
                 orbit,
                 look,
                 ..Default::default()
             };
-            self.shot(&sim, opt, &root.join(format!("{name}.png")));
+            if original {
+                self.shot(&sim, opt, &root.join(format!("{name}.png")));
+            } else {
+                self.renderer.prime_view(&self.gpu, &sim, camera);
+            }
             if !measure {
                 continue;
             }

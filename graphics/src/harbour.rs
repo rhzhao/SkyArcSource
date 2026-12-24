@@ -1,7 +1,10 @@
-//! The same seven Web assets are instanced into a static batch at load time.
+//! Seven legacy Web assets with the Blender fishing and passenger fleet.
 //! Blade positions stay local to the hub. The shader advances them in simulation time.
+mod marina;
 use crate::world::{Mesh, Vertex};
 use glam::{Quat, Vec3};
+#[cfg(test)]
+pub(crate) use marina::survey;
 pub fn populate(m: &mut Mesh) {
     let bytes = include_bytes!("../assets/harbour.mesh");
     let mut data = bytes.as_slice();
@@ -119,4 +122,5 @@ pub fn populate(m: &mut Mesh) {
             add(id, Vec3::new(x as f32, 0., z as f32), a, 5.);
         }
     }
+    marina::place(m);
 }
