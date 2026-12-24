@@ -148,18 +148,20 @@ impl Geometry {
             instances.len() as u64,
         );
     }
-    fn bytes(&self) -> u64 {
-        self.v.length() + self.i.length()
-    }
 }
 
-/// Resident size of a streamed tile, equal to [`Geometry::bytes`] after upload.
+/// Budget charge of a streamed tile. Dev also keeps a 16 B sun-ray record per
+/// tree. The hardware path has none, but charging for it keeps the same tiles
+/// resident in both renderers whenever the budget is the limit.
 fn cost(m: &Mesh) -> u64 {
     if m.indices.is_empty() {
         return 0;
     }
     let width = if m.vertices.len() <= 65536 { 2 } else { 4 };
-    m.vertices.len() as u64 * STRIDE + m.indices.len() as u64 * width
+    let trees = m.vertices.len().saturating_sub(m.glass_start as usize) as u64;
+    trees * 16
+        + m.vertices.len() as u64 * STRIDE
+        + (m.indices.len() as u64 * width).next_multiple_of(4)
 }
 // Geometry cost is deterministic per survey tile. Upon discovering an
 // oversized tile, replan in distance order on the next frame. Do not
@@ -225,7 +227,7 @@ impl Stream {
         }
         match Geometry::upload(d, m) {
             Ok(g) => {
-                self.bytes += g.bytes();
+                self.bytes += size;
                 self.active.insert(id, g);
             }
             // Out of memory: live within what is resident now. The next plan
@@ -269,9 +271,9 @@ impl Stream {
         for &(id, _) in &wanted {
             keep[id] = true;
         }
-        self.active.retain(|id, g| {
+        self.active.retain(|id, _| {
             if !keep[*id] {
-                self.bytes -= g.bytes();
+                self.bytes -= self.costs[*id].unwrap_or(0);
             }
             keep[*id]
         });
@@ -387,9 +389,12 @@ mod tests {
             for x in [0., 9000.] {
                 s.advance(&d, &tiles, Vec3::X * x, Vec3::ZERO, true);
                 assert!(!s.pending() && !s.active.is_empty());
-                let resident: u64 = s.active.values().map(Geometry::bytes).sum();
-                assert!(resident == s.bytes && resident <= LIMIT);
-                eprintln!("{} tiles, {resident} bytes", s.active.len());
+                let charged: u64 = s.active.keys().map(|&id| s.costs[id].unwrap()).sum();
+                let resident: u64 = (s.active.values())
+                    .map(|g| g.v.length() + g.i.length())
+                    .sum();
+                assert!(charged == s.bytes && charged <= LIMIT && resident <= charged);
+                eprintln!("{} tiles, {resident} of {charged} B", s.active.len());
             }
         });
     }
