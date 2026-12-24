@@ -42,6 +42,7 @@ def journal():
             lines.append('|'+codes.get(k,k)+' '+labels[k]+'|'+r['blocks']+'|'+between(r,'fps')+'|'+delta(r,'fps')+'|'+between(r,'p95_ms','.1f')+'|'+between(r,'worst_1s','.1f')+'|'+num(r,'min_delta_fps','+.2f')+' 至 '+num(r,'max_delta_fps','+.2f')+'|')
         lines.append('')
     section('功能成本','ABCDEFGH')
+    lines.append('G 的全部同热态组为 +1.79 FPS。优先采用[低漂移组](checks/proxy-order.csv)的 +1.23 FPS。紧跟 H 的三组基线均漂移超过 10%。E 和 M 都改变了水面与玻璃共享的反射调用关系，不能把差异全归给水面。\n')
     lines.append('I 只审阅了历史归档。手机没有安装 159。H 在多条通道里省去了着色，所示上限不对应可接受的画质。\n')
     section('实现效率 · J 复用 A，O 分为两项','AKLMNOP')
     lines.extend(['## 时段专用化 N · 六个机位','','|编号|主片元 ms|主顶点 ms|倒影片元 ms|倒影顶点 ms|FPS|P95 ms|最慢一秒|','|---|---:|---:|---:|---:|---:|---:|---:|'])
@@ -73,6 +74,10 @@ def journal():
         assert len(rr)==6
         name={'172':'上轮 172','174':'恢复 174','cold':'首次 A','return':'末尾 A'}.get(k,codes.get(k,k)+' '+labels.get(k,''))
         lines.append('|'+name+'|'+'|'.join(f"{fn(int(v[key]) for v in rr):,}" for key,fn in [('changed',sum),('max',max),('gt8',sum),('edge_gt8',sum)])+'|')
+    lines.extend(['','## M 与 E、D 的同坐标核对','','以 M 与 A 不同的 RGB 像素为准。第二列以后的计数都只检查这些坐标。最后一列依据 D 未变化的位置统计，不能由此判断具体材质。','',
+                  '|机位|M 变化|M 与 E 四通道相同|D 也变化|D 未变化|','|---|---:|---:|---:|---:|'])
+    for r in read(base/'checks/reflection-overlap.csv'):
+        lines.append('|'+r['id']+'|'+'|'.join(f'{int(r[k]):,}' for k in ('M_changed','M_equal_E_RGBA','M_in_D_changed','M_outside_D'))+'|')
     lines.extend(['','## 落日移动帧偏差','','表中为逐帧与末轮 A 的配对。最后一列用相邻帧误差差分估计变化，与真实闪烁程度不能画等号。','',
                   '|机位|实验|帧数|最大通道差|每帧差值超过 8 的像素数|相邻帧差分超过 8 的像素数|','|---|---|---:|---:|---|---|'])
     motion=read(base/'motion.csv')

@@ -35,6 +35,16 @@ def audit():
            'K':'kovik_pane,kovik_surface,kovik_rooms','L':'town_sun intersector','M':'reflectWater,water_radiance,sea_fs',
            'N':'at_night,period_has,sun.w,optics.xy','O':'land_radiance,windows,rooms','P':'land_radiance scope'}
     frames=read(base/'images.csv')
+    overlap=read(base/'checks/reflection-overlap.csv')
+    assert [r['id'] for r in overlap]==list(cams)
+    assert all(int(r['M_changed'])==int(r['M_equal_E_RGBA'])==
+               int(r['M_in_D_changed'])+int(r['M_outside_D']) for r in overlap)
+    assert all(r[k] in paths for r in overlap for k in 'ADEHM')
+    order=read(base/'checks/proxy-order.csv')
+    assert len(order)==6
+    for r in order:
+        match=next(t for t in timing if t['group']=='G' and t['id']==r['id'] and t['run']==r['run'])
+        assert match['X_minus_A_fps']==r['delta_fps'] and match['abs_A_drift_pct']==r['drift_pct']
     for i in cams:
         choice={r['variant']:r for r in frames if r['id']==i}
         assert int(choice['return']['changed'])==0
@@ -43,7 +53,10 @@ def audit():
             assert sample['id']==i
             def runs(pairs):
                 return span(r['run'] for r in pairs if r['id']==i and r['group']==arm and r['matched']=='1')
+            extra={'M':'checks/reflection-overlap.csv','E':'checks/reflection-overlap.csv',
+                   'G':'checks/proxy-order.csv' if i in ('07','21','35') else ''}.get(arm,'')
             evidence.append(dict(change='ISO173-'+codes.get(arm,arm)+'-'+i,object_id=names.get(arm,'A/J original full scene'),
+                indirect_dependency='scene_ray,city_reflection' if arm in 'ME' else '',crosscheck=extra,
                 owner='main',shot=i,period=(int(i)-1)//14,quality=1,before=sample['reference'],after=sample['file'],
                 method='hardware RT, 1536x1081 to 2853x2007',stages=runs(stages),timing=runs(timing),
                 diff_gt8=sample['gt8'],diff_max=sample['max'],rgb_equal=int(int(sample['changed'])==0),
