@@ -1,4 +1,5 @@
 use super::*;
+use sky_sim::ordnance;
 use sky_world::{battle, relief};
 use std::collections::HashMap;
 
@@ -10,10 +11,25 @@ const GUN_ENERGY: f32 = 0.055;
 const CONE: f32 = 60. * std::f32::consts::PI / 180.;
 const SEEKER: f32 = 75. * std::f32::consts::PI / 180.;
 const FUZE: f32 = 12.;
+/// Warhead of a ground missile and of a bomb. 1.5 fells an ordinary building.
+const WARHEAD: f32 = 1.5;
+const BOMB: f32 = 2.;
+/// A bomb bursting on open ground still hurts walls this close, less with distance.
+const SPLASH: f32 = 16.;
+/// Added to the speed of the aircraft when a ground missile leaves the rail.
+const KICK: f32 = 240.;
+/// Without a point a ground missile makes for one this far along the nose.
+const AHEAD: f32 = 30_000.;
+/// Seconds a ground missile or a bomb may fly.
+const GUIDED: f32 = 40.;
+const FALL: f32 = 90.;
+/// No bomb leaves the rack closer to the ground, or on the runway.
+const SAFE: f32 = 15.;
 /// Highest value the terrain survey can store.
 const PEAK: f32 = 3840.;
 
-/// Playfield flight model of one missile type.
+/// Playfield flight model of one air-to-air missile. Bombs and ground missiles fly
+/// by sky_sim::ordnance instead.
 struct Motor {
     boost: f32,
     thrust: f32,
@@ -33,15 +49,6 @@ fn motor(kind: Kind) -> Motor {
             turn: 350.,
             ttl: 13.,
             energy: 0.85,
-        },
-        Kind::Ground => Motor {
-            boost: 4.,
-            thrust: 90.,
-            top: 520.,
-            drag: 3.,
-            turn: 160.,
-            ttl: 22.,
-            energy: 1.5,
         },
         _ => Motor {
             boost: 8.,
@@ -109,9 +116,11 @@ impl Arsenal {
             events,
             wind,
             time,
+            wards,
             ..
         } = s;
-        shots.retain_mut(|shot| advance_shot(shot, planes, &flares, events, *wind, *time, dt));
+        let (wind, time) = (*wind, *time);
+        shots.retain_mut(|shot| advance_shot(shot, planes, &flares, wards, events, wind, time, dt));
     }
 
     /// Plane and shot ids share Projectile.target, so shots start above every plane slot.
@@ -151,12 +160,13 @@ impl Arsenal {
             }
         }
 
-        if let Some(kind @ (Kind::Radar | Kind::Infrared | Kind::Ground)) = command.launch {
+        if let Some(kind @ (Kind::Radar | Kind::Infrared | Kind::Ground | Kind::Bomb)) = command.launch {
             let ready = self.decks.entry(me.id).or_default().missile <= 0.;
             let stock = match kind {
                 Kind::Radar => me.fox > 0,
                 Kind::Infrared => me.ir > 0,
-                _ => true, // no ammunition field, limited by reload time
+                Kind::Bomb => me.bombs > 0,
+                _ => me.ag > 0,
             };
             let (near, far) = match kind {
                 Kind::Radar => (rules.radar_min, rules.radar_max),
@@ -173,26 +183,39 @@ impl Arsenal {
                         && (near..=far).contains(&to.length())
                         && me.pose.forward().angle_between(to) < CONE
                 });
-            if armed && ready && stock && valid {
+            let clear = kind != Kind::Bomb || !below(me.pose.p - Vec3::Y * SAFE);
+            if armed && ready && stock && valid && clear {
                 self.decks.entry(me.id).or_default().missile =
                     if kind == Kind::Ground { 2. } else { 0.6 };
                 match kind {
                     Kind::Radar => s.planes[k].fox -= 1,
                     Kind::Infrared => s.planes[k].ir -= 1,
-                    _ => {}
+                    Kind::Bomb => s.planes[k].bombs -= 1,
+                    _ => s.planes[k].ag -= 1,
                 }
                 let id = self.id();
                 let side = if id % 2 == 0 { 1. } else { -1. };
-                let v = me.pose.forward() * (me.pose.v.length() + 40.);
+                let speed = me.pose.v.length();
+                let v = match kind {
+                    Kind::Bomb => me.pose.v,
+                    Kind::Ground => me.pose.forward() * (speed + KICK),
+                    _ => me.pose.forward() * (speed + 40.),
+                };
+                // ordnance takes None for a bomb and Some for a missile, so a bomb
+                // never keeps the point of its command and a missile always has one.
+                let aim = (kind == Kind::Ground).then(|| {
+                    let given = command.aim.filter(|a| a.is_finite());
+                    given.unwrap_or(me.pose.p + me.pose.forward() * AHEAD)
+                });
                 let missile = Projectile {
                     id,
                     target: if homing(kind) { me.locked } else { None },
-                    aim: if kind == Kind::Ground {
-                        command.aim
-                    } else {
-                        None
+                    aim,
+                    ttl: match kind {
+                        Kind::Bomb => FALL,
+                        Kind::Ground => GUIDED,
+                        _ => motor(kind).ttl,
                     },
-                    ttl: motor(kind).ttl,
                     ..shot(&me, kind, Vec3::new(2.5 * side, -1.5, 0.), v)
                 };
                 launch_event(s, &missile);
@@ -368,7 +391,7 @@ fn below(p: Vec3) -> bool {
 }
 /// Fraction of a..b where it first meets land or water. Samples every 3 m, finer
 /// than the 16 m survey, so a ridge between two clear ends still counts.
-fn terrain(a: Vec3, b: Vec3) -> Option<f32> {
+pub(crate) fn terrain(a: Vec3, b: Vec3) -> Option<f32> {
     if below(a) {
         return Some(0.);
     }
@@ -414,12 +437,6 @@ fn steer(shot: &mut Projectile, planes: &[Plane], flares: &[(Id, Vec3, Vec3)], t
             }
             _ => shot.target = None, // no second look
         }
-    } else if let Some(aim) = shot.aim {
-        if (aim - shot.p).dot(nose) > 0. {
-            want = Some(aim - shot.p);
-        } else {
-            shot.aim = None;
-        }
     }
     let Some(want) = want.and_then(|w| w.try_normalize()) else {
         return;
@@ -441,15 +458,19 @@ fn advance_shot(
     shot: &mut Projectile,
     planes: &[Plane],
     flares: &[(Id, Vec3, Vec3)],
+    wards: &[Ward],
     events: &mut Vec<Event>,
     wind: Vec3,
     time: f32,
     dt: f32,
 ) -> bool {
+    let age = shot.age; // before this step
     shot.age += dt;
     if shot.age > shot.ttl {
         return false;
     }
+    let a = shot.p;
+    let mut end = None;
     let (energy, trail, pad) = match shot.kind {
         Kind::Gun => {
             shot.v.y -= G * dt;
@@ -459,6 +480,15 @@ fn advance_shot(
             shot.v = wind + (shot.v - wind) * (-1.2 * dt).exp();
             shot.v.y -= 8. * dt;
             (0., 25., 0.)
+        }
+        kind @ (Kind::Bomb | Kind::Ground) => {
+            let mut p = a;
+            ordnance::advance(&mut p, &mut shot.v, shot.aim, age, wind, dt);
+            end = Some(p);
+            match kind {
+                Kind::Bomb => (BOMB, 0., 0.5),
+                _ => (WARHEAD, 700., 1.5),
+            }
         }
         kind => {
             let m = motor(kind);
@@ -473,7 +503,7 @@ fn advance_shot(
             (m.energy, 700., 1.5)
         }
     };
-    let (a, b) = (shot.p, shot.p + shot.v * dt);
+    let b = end.unwrap_or(a + shot.v * dt);
 
     // Earliest contact on this step wins. t is the segment fraction.
     let mut contact: Option<(f32, Struck, f32)> = None;
@@ -486,7 +516,7 @@ fn advance_shot(
         offer(t, Struck::Ground, 1.);
     }
     if shot.kind != Kind::Flare {
-        if let Some(hit) = battle::hit(a, b) {
+        if let Some(hit) = battle::hit_live(a, b, wards) {
             offer(hit.t, Struck::Building(hit.id), 1.);
         }
         for plane in planes {
@@ -538,7 +568,7 @@ fn advance_shot(
         time,
         ..Event::default()
     };
-    let mut drift = Vec3::ZERO;
+    let (mut drift, mut open) = (Vec3::ZERO, false);
     match what {
         Struck::Plane(plane, local) => {
             event.kind = EventKind::Hit;
@@ -557,6 +587,7 @@ fn advance_shot(
         Struck::Ground => {
             event.kind = EventKind::Impact;
             events.push(event);
+            open = shot.kind == Kind::Bomb;
         }
         Struck::Flare => {}
     }
@@ -566,6 +597,17 @@ fn advance_shot(
             v: drift,
             ..event
         });
+    }
+    if open {
+        for (building, p, distance) in strike::splash(event.p, SPLASH, wards) {
+            events.push(Event {
+                kind: EventKind::BuildingHit,
+                p,
+                building,
+                energy: BOMB * (1. - 0.8 * distance / SPLASH),
+                ..event
+            });
+        }
     }
     false
 }
@@ -821,5 +863,297 @@ mod registered {
                 0
             );
         }
+    }
+}
+
+/// Bombs and ground missiles, flown with whatever sky_sim::ordnance provides.
+#[cfg(test)]
+mod ground {
+    use super::*;
+
+    fn factory() -> &'static battle::Building {
+        battle::buildings().iter().find(|b| b.id == 29).unwrap()
+    }
+    fn alone(pose: Pose) -> Snapshot {
+        Snapshot {
+            planes: vec![Plane {
+                pose,
+                ..Plane::default()
+            }],
+            ..Snapshot::default()
+        }
+    }
+    fn fly(pose: Pose, seconds: f32, command: impl FnMut(usize) -> Command) -> Snapshot {
+        play(alone(pose), seconds, command)
+    }
+    /// The player in steady flight. `command` is called on every tick.
+    fn play(
+        mut s: Snapshot,
+        seconds: f32,
+        mut command: impl FnMut(usize) -> Command,
+    ) -> Snapshot {
+        let mut arsenal = Arsenal::default();
+        for tick in 0..(seconds / DT) as usize {
+            s.time += DT;
+            let v = s.planes[0].pose.v;
+            s.planes[0].pose.p += v * DT;
+            let order = Order {
+                id: PLAYER,
+                command: command(tick),
+                ..Order::default()
+            };
+            arsenal.advance(&mut s, &[order], &Rules::default(), DT);
+        }
+        s
+    }
+    fn once(kind: Kind, aim: Option<Vec3>) -> impl FnMut(usize) -> Command {
+        move |tick| Command {
+            launch: (tick == 0).then_some(kind),
+            aim,
+            ..Command::default()
+        }
+    }
+    fn of(s: &Snapshot, kind: EventKind) -> Vec<Event> {
+        s.events.iter().filter(|e| e.kind == kind).copied().collect()
+    }
+    /// Level pose whose bomb falls through `at`.
+    fn release(at: Vec3, height: f32, v: Vec3) -> Pose {
+        let (mut p, mut u, mut age) = (Vec3::ZERO, v, 0.);
+        while p.y > -height {
+            ordnance::advance(&mut p, &mut u, None, age, Vec3::ZERO, DT);
+            age += DT;
+        }
+        Pose {
+            p: at - p,
+            q: Quat::from_rotation_arc(Vec3::NEG_Z, v.normalize()),
+            v,
+        }
+    }
+
+    #[test]
+    fn a_level_bomb_run_and_a_ground_missile_each_hit_the_factory_once() {
+        let b = factory();
+        let roof = b.center + Vec3::Y * b.half.y;
+        let run = release(roof, 700., Vec3::new(0., 0., -200.));
+        let wall = Pose {
+            p: b.center + Vec3::new(0., 500., 2800.),
+            v: Vec3::new(0., 0., -200.),
+            ..Pose::default()
+        };
+        // The bomb is given a point elsewhere and must ignore it.
+        for (pose, kind, aim) in [
+            (run, Kind::Bomb, Some(roof + Vec3::X * 900.)),
+            (wall, Kind::Ground, Some(b.center)),
+        ] {
+            let s = fly(pose, 30., once(kind, aim));
+            let hits = of(&s, EventKind::BuildingHit);
+            assert_eq!(hits.len(), 1, "{kind:?} {:?}", s.events);
+            assert_eq!((hits[0].building, hits[0].weapon), (29, kind));
+            assert!(hits[0].energy >= 1.5 && hits[0].source == PLAYER);
+            println!("{kind:?} after {:.1} s at {}", hits[0].time, hits[0].p);
+            let blasts = of(&s, EventKind::Explosion);
+            assert_eq!((blasts.len(), blasts[0].building), (1, 29));
+            assert_eq!(blasts[0].p, hits[0].p);
+            assert!(of(&s, EventKind::Impact).is_empty() && s.shots.is_empty());
+            let left = (s.planes[0].bombs, s.planes[0].ag);
+            assert_eq!(left, if kind == Kind::Bomb { (3, 4) } else { (4, 3) });
+        }
+    }
+
+    fn toward(from: Vec3, at: Vec3, speed: f32) -> Pose {
+        let dir = (at - from).normalize();
+        Pose {
+            p: from,
+            q: Quat::from_rotation_arc(Vec3::NEG_Z, dir),
+            v: dir * speed,
+        }
+    }
+
+    /// The player's own path: crosshair, Command.aim, flight, event. An air lock
+    /// held at the same time has no say in it.
+    #[test]
+    fn the_designated_building_is_the_one_a_missile_hits() {
+        for id in [29, 74] {
+            let b = battle::buildings().iter().find(|b| b.id == id).unwrap();
+            let mut flown = 0;
+            for k in 0..8 {
+                let (sin, cos) = (k as f32 * std::f32::consts::TAU / 8.).sin_cos();
+                let from = b.center + Vec3::new(sin, 0.25, -cos) * 2800.;
+                let mut start = alone(toward(from, b.center, 200.));
+                let (aim, seen) = strike::designate(start.planes[0].pose, &[]).unwrap();
+                if seen != id {
+                    continue; // something stands in front
+                }
+                start.planes.push(Plane {
+                    id: 5,
+                    team: Team::Red,
+                    pose: Pose {
+                        p: from + Vec3::Y * 1500. + (b.center - from).normalize() * 6000.,
+                        ..Pose::default()
+                    },
+                    ..Plane::default()
+                });
+                start.planes[0].locked = Some(5);
+                // Without a point the missile follows the nose to the same wall.
+                for given in [Some(aim), None] {
+                    let s = play(start.clone(), 12., once(Kind::Ground, given));
+                    let hits = of(&s, EventKind::BuildingHit);
+                    assert_eq!(hits.len(), 1, "{id} side {k}: {:?}", s.events);
+                    assert_eq!((hits[0].building, hits[0].weapon), (id, Kind::Ground));
+                    if given.is_some() {
+                        assert!(hits[0].p.distance(aim) < 5., "{} {aim}", hits[0].p);
+                    }
+                    let blasts = of(&s, EventKind::Explosion);
+                    assert_eq!((blasts.len(), blasts[0].building), (1, id));
+                    assert!(of(&s, EventKind::Hit).is_empty());
+                    assert!(of(&s, EventKind::Impact).is_empty());
+                    assert_eq!(of(&s, EventKind::Launch).len(), 1);
+                    let me = &s.planes[0];
+                    assert_eq!((me.ag, me.bombs, me.fox, me.ir), (3, 4, 4, 4));
+                    assert_eq!(me.locked, Some(5));
+                }
+                flown += 1;
+            }
+            println!("{id}: {flown} of 8 sides in sight");
+            assert!(flown >= 5, "{id}: {flown}");
+        }
+    }
+
+    /// Needs the 2-6 hit_live. Once 29 is down nothing may stop at its old walls.
+    #[test]
+    fn shots_and_crosshair_pass_where_a_fallen_building_stood() {
+        let b = factory();
+        let ruin = [Ward {
+            id: 29,
+            damage: 1.,
+            collapse: 1.,
+            seed: 0,
+        }];
+        let high = b.center + Vec3::Y * 0.7 * b.half.y;
+        let mut compared = 0;
+        for k in 0..8 {
+            let (sin, cos) = (k as f32 * std::f32::consts::TAU / 8.).sin_cos();
+            let pose = toward(high + Vec3::new(sin, 0.2, -cos) * 700., high, 200.);
+            let Some((wall, 29)) = strike::designate(pose, &[]) else {
+                continue;
+            };
+            compared += 1;
+            let after = strike::designate(pose, &ruin);
+            let lower = |p: Vec3| p.y < wall.y - 3.;
+            assert!(after.map_or(true, |(p, id)| id != 29 || lower(p)), "{after:?}");
+            for kind in [Kind::Ground, Kind::Gun] {
+                let shoot = |wards: &[Ward]| {
+                    let mut start = alone(pose);
+                    start.wards = wards.to_vec();
+                    of(&play(start, 6., once(kind, Some(wall))), EventKind::BuildingHit)
+                };
+                let before = shoot(&[]);
+                assert_eq!((before.len(), before[0].building), (1, 29), "{kind:?}");
+                assert!(before[0].p.distance(wall) < 8., "{kind:?} {}", before[0].p);
+                let after = shoot(&ruin);
+                let old = after.iter().find(|e| e.building == 29 && !lower(e.p));
+                assert!(old.is_none(), "{kind:?} stopped by thin air: {old:?}");
+            }
+        }
+        println!("{compared} of 8 sides compared");
+        assert!(compared >= 4);
+
+        // Straight from above both answer with 29, the ruin from further down.
+        let roof = b.center + Vec3::Y * b.half.y;
+        let run = release(roof, 700., Vec3::NEG_Y);
+        let [whole, heap] = [&[][..], &ruin[..]].map(|wards| {
+            let mut start = alone(run);
+            start.wards = wards.to_vec();
+            let s = play(start, 30., once(Kind::Bomb, None));
+            let hits = of(&s, EventKind::BuildingHit);
+            assert_eq!((hits.len(), hits[0].building), (1, 29), "{:?}", s.events);
+            hits[0].p.y
+        });
+        println!("bomb stops at {whole:.1} m on the roof, {heap:.1} m on the ruin");
+        assert!(heap < whole - 5.);
+    }
+
+    #[test]
+    fn a_bomb_beside_the_wall_hurts_it_and_one_in_a_field_hurts_nothing() {
+        let b = factory();
+        let drop = |x: f32, z: f32| {
+            let p = Vec3::new(x, 600., z);
+            fly(release(p - Vec3::Y * 500., 500., Vec3::NEG_Y), 30., once(Kind::Bomb, None))
+        };
+        // Open ground 6 m outside one of the four walls, found from above.
+        let (x, z) = (b.axis, b.axis.perp());
+        let at = [x, -x, z, -z]
+            .into_iter()
+            .map(|n| {
+                let r = if n.dot(x).abs() > 0.5 { b.half.x } else { b.half.z };
+                glam::Vec2::new(b.center.x, b.center.z) + n * (r + 6.)
+            })
+            .find(|p| {
+                let top = Vec3::new(p.x, 600., p.y);
+                battle::hit(top, Vec3::new(p.x, 0., p.y)).is_none()
+            })
+            .expect("open side");
+        let s = drop(at.x, at.y);
+        assert_eq!(of(&s, EventKind::Impact).len(), 1);
+        assert_eq!(of(&s, EventKind::Explosion).len(), 1);
+        let hits = of(&s, EventKind::BuildingHit);
+        let ours: Vec<_> = hits.iter().filter(|e| e.building == 29).collect();
+        assert_eq!(ours.len(), 1, "{hits:?}");
+        assert!((0.4..2.).contains(&ours[0].energy), "{:?}", ours[0]);
+        let mut ids: Vec<_> = hits.iter().map(|e| e.building).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), hits.len(), "each building once");
+        // A finished ruin takes no more.
+        let ruin = Ward {
+            id: 29,
+            damage: 1.,
+            collapse: 1.,
+            seed: 0,
+        };
+        let burst = of(&s, EventKind::Impact)[0].p;
+        assert!(strike::splash(burst, SPLASH, &[ruin]).iter().all(|h| h.0 != 29));
+
+        let s = drop(1160., 6200.); // runway
+        assert_eq!(of(&s, EventKind::Impact).len(), 1);
+        assert!(of(&s, EventKind::BuildingHit).is_empty());
+    }
+
+    #[test]
+    fn four_bombs_and_four_missiles_then_empty_racks() {
+        let high = Pose {
+            p: Vec3::new(1160., 3000., 6200.),
+            v: Vec3::new(0., 0., -200.),
+            ..Pose::default()
+        };
+        for kind in [Kind::Bomb, Kind::Ground] {
+            let s = fly(high, 12., |_| Command {
+                launch: Some(kind),
+                aim: Some(Vec3::NAN), // no usable point, still allowed
+                ..Command::default()
+            });
+            assert_eq!(of(&s, EventKind::Launch).len(), 4, "{kind:?}");
+            let left = (s.planes[0].bombs, s.planes[0].ag);
+            assert_eq!(left, if kind == Kind::Bomb { (0, 4) } else { (4, 0) });
+            let homing = kind == Kind::Ground;
+            let fit = |x: &Projectile| x.p.is_finite() && x.aim.is_some() == homing;
+            assert!(!s.shots.is_empty() && s.shots.iter().all(fit));
+        }
+        // A bomb starts with the speed of the aircraft, a missile 240 m/s faster.
+        for (kind, speed) in [(Kind::Bomb, 200.), (Kind::Ground, 440.)] {
+            let s = fly(high, 2. * DT, once(kind, None));
+            let v = of(&s, EventKind::Launch)[0].v;
+            assert!((v - Vec3::NEG_Z * speed).length() < 0.01, "{v}");
+        }
+        // Without a point a missile keeps to the line of the nose.
+        let s = fly(high, 5., once(Kind::Ground, None));
+        let flown = s.shots[0].p - high.p;
+        assert!(flown.z < -2000. && flown.x.hypot(flown.y) < 5., "{flown}");
+        // Not from the runway.
+        let mut parked = high;
+        parked.p.y = 27.;
+        parked.v = Vec3::ZERO;
+        let s = fly(parked, 1., once(Kind::Bomb, None));
+        assert!(s.events.is_empty() && s.planes[0].bombs == 4);
     }
 }
