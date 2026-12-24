@@ -6,6 +6,7 @@ mod crowns;
 mod flight_rays;
 mod mixsets;
 mod pages;
+mod prepass;
 mod stream;
 mod surf;
 mod traffic;
@@ -142,11 +143,6 @@ fn scene_source() -> std::borrow::Cow<'static, str> {
 }
 pub const OUTPUT: w::TextureFormat = w::TextureFormat::Rgba8UnormSrgb;
 const DEPTH: w::TextureFormat = w::TextureFormat::Depth32Float;
-#[cfg(test)]
-thread_local! {
-    /// NDC shift of the whole frame. Only the sweep4 probe sets it.
-    static TEST_JITTER: std::cell::Cell<[f32; 2]> = const { std::cell::Cell::new([0.; 2]) };
-}
 #[repr(C)]
 #[derive(Pod, Zeroable, Clone, Copy)]
 struct Uniforms {
@@ -688,6 +684,7 @@ pub struct Renderer {
     city: [CityPipelines; 2],
     city_pure35: Option<MixedPure35Pipelines>,
     ridge_pipe: w::RenderPipeline,
+    prepass: Option<prepass::Prepass>,
     mirror_ridge: MirrorPipelines,
     trees: w::RenderPipeline,
     sea_pipe: w::RenderPipeline,
@@ -961,15 +958,18 @@ impl Renderer {
     fn build_with(gpu: &Gpu, size: [u32; 2], samples: u32, bake: world::lighting::Bake, _drone: bool, atlas:Option<u8>, twilight_policy: TwilightPolicy) -> Self {
         let night_only = bake == world::lighting::Bake::Night;
         let d = &gpu.device;
+        let prepass_mode = prepass::Mode::pick(samples);
         let shader = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("Arc daylight"),
-            source: w::ShaderSource::Wgsl(scene_source()),
+            source: w::ShaderSource::Wgsl(prepass::source(scene_source(), prepass_mode)),
         });
         // The night renderer, shared with twilight, keeps the scene module.
         let city_pages = (!night_only).then(|| {
             d.create_shader_module(w::ShaderModuleDescriptor {
                 label: Some("City pages"),
-                source: w::ShaderSource::Wgsl(pages::source(&scene_source()).into()),
+                source: w::ShaderSource::Wgsl(
+                    pages::source(&prepass::source(scene_source(), prepass_mode)).into(),
+                ),
             })
         });
         let (msaa, depth) = targets(gpu, size, samples);
@@ -1257,7 +1257,11 @@ impl Renderer {
                     } else {
                         None
                     },
-                    write_mask: w::ColorWrites::ALL,
+                    write_mask: if fs == "prepass_fs" {
+                        w::ColorWrites::empty()
+                    } else {
+                        w::ColorWrites::ALL
+                    },
                 })];
                 d.create_render_pipeline(&w::RenderPipelineDescriptor {
                     label: Some(vs),
@@ -1393,6 +1397,7 @@ impl Renderer {
         };
         let ridge_pipe = pipe("ridge_vs", "ridge_fs", &survey, false);
         let mirror_ridge = mirrors("ridge_vs", "ridge_fs", "mirror_ridge_fs", &survey, &ridge_pipe);
+        let prepass = prepass::Prepass::new(prepass_mode, &packed, &survey, &facade, &pipe);
         let shade_pipe = pipe("shadow_vs", "", &packed, false);
         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
@@ -1451,6 +1456,7 @@ impl Renderer {
             city: city_pipelines,
             city_pure35,
             ridge_pipe,
+            prepass,
             mirror_ridge,
             trees: pipe("grove_vs", "tree_fs", &stems, false),
             sea_pipe,
@@ -1651,11 +1657,6 @@ impl Renderer {
         let (eye,vp)=if session.is_some(){Self::camera_frame(&s,settings,aspect)}else{
             let rotation=glam::Quat::from_rotation_y(-settings.orbit)*glam::Quat::from_rotation_x(settings.look);
             (Vec3::ZERO,Mat4::perspective_infinite_reverse_rh(settings.map_fov,aspect,0.15)*Mat4::from_quat(rotation.conjugate()))
-        };
-        #[cfg(test)]
-        let vp = match TEST_JITTER.get() {
-            [0., 0.] => vp,
-            [x, y] => Mat4::from_translation(Vec3::new(x, y, 0.)) * vp,
         };
         let preview = map && !settings.fx;
         let rays_requested = session.is_none_or(|v| v.rays);
@@ -2120,6 +2121,17 @@ impl Renderer {
         // Retain every shell, road and nearby detail during navigation. Restore
         // distant glazing and trim on the first settled frame (also for picking).
         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
+        if let Some(prepass) = &self.prepass {
+            prepass.draw(
+                &mut p,
+                &self.places,
+                &self.land,
+                &terrain.active,
+                |t| in_view(&main_planes, t) && near_enough(t, detail_range),
+                |t| in_view(&main_planes, t),
+                |t| (t.center - focus).length_squared() < stream::DETAIL * stream::DETAIL,
+            );
+        }
         for page in &self.places {
             p.set_pipeline(&self.city[page.facade as usize].main);
             page.bind(&mut p);
