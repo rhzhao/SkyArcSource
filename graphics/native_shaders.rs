@@ -341,13 +341,23 @@ pub(super) fn generate() {
     for (name, rt) in [("apple", false), ("hardware", true)] {
         fs::write(dir.join(format!("{name}.metal")), compile(&scene(rt), rt)).unwrap();
     }
-    let mut lab = scene(true);
-    let tree = section(&lab, "@fragment fn tree_fs(", "let rgb=leaf.rgb/leaf.a;").to_owned();
-    lab.push_str("\n@fragment fn flat_fs(s:Surface)->@location(0) vec4f {return vec4f(s.paint.xyz,1.); }\n");
-    for name in ["mask_fs","treeflat_fs"] {
-        lab.push_str(&tree.replace("tree_fs(", &format!("{name}(")));
-        lab.push_str("return leaf;}\n");
-    }
-    fs::write(dir.join("probe.metal"), compile(&lab,true)).unwrap();
+    let input=scene(true);
+    let from="let first=nativeAny(p,ray,limit,.58);";
+    // Send the shorter bound only to the first hardware query. A miss
+    // still returns the original 1150 m. The fade and closest-hit query
+    // keep exactly the original interval.
+    let bounded=input.replace("let blocker=city_query(p+vec3f(0.,.12,0.),g.sun.xyz,limit,true);",r#"
+     let slot=select(select(4u,0u,g.sun.w>.5),8u,sunset());
+     let code=(u32(bounds.y)>>slot)&15u;
+     let farRoof=f32(1u<<code);
+     let endRange=select(limit,min(limit,max(1.,(farRoof-p.y+1.)/max(.001,g.sun.y))),code>0u && code<15u && p.y>= -7.);
+     let blocker=city_query(p+vec3f(0.,.12,0.),g.sun.xyz,endRange,true);"#)
+      .replace("let miss=CityHit(limit,vec3f(0.),vec4f(0.));","let miss=CityHit(select(limit,1150.,shadow),vec3f(0.),vec4f(0.));")
+      .replace("if first.x<=.84*limit","if first.x<=.84*1150.")
+      .replace("let closest=nativeHit(p,ray,limit,.58);","let closest=nativeHit(p,ray,1150.,.58);");
+    assert!(bounded.contains(from) && bounded.contains("endRange,true)") && bounded.contains("select(limit,1150.,shadow)") && bounded.contains("first.x<=.84*1150.") && bounded.contains("nativeHit(p,ray,1150.,.58)"));
+    fs::write(dir.join("reach.metal"),compile(&bounded,true)).unwrap();
+    let prepared=input.replace("g.optics.x","1.").replace("g.optics.y","1.").replace("g.origin.w","0.");
+    fs::write(dir.join("primary.metal"),compile(&prepared,true)).unwrap();
     fs::write(dir.join("post.metal"), compile(&shader("post"), false)).unwrap();
 }

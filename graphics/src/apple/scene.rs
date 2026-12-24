@@ -53,6 +53,9 @@ pub(super) struct Scene {
     raster: Programs,
     rt: Option<(Programs, Trace)>,
     inputs: Inputs,
+    alternatives: [Buffer;3],
+    bounded: Programs,
+    primary: Programs,
     block_count: usize,
     city: Vec<Geometry>,
     land: Geometry,
@@ -262,11 +265,15 @@ impl Scene {
         let avenues = buffer(d, bytemuck::cast_slice(&city.street_trees));
         let mut blocks = city.reflection_grid();
         let block_count = blocks.len();
+        let mut codes=Vec::new(); let mut refined=None;
         pages.insert(0, Geometry::upload(d, city)?);
         let (terrain, heights) = world::terrain_for(bake);
         if let Some(b) = builder.as_mut() {
             b.add(&terrain, true);
-            b.sun_bounds(&mut blocks);
+            codes = b.sun_bounds(&mut blocks);
+            let mut tmp=blocks.clone();
+            b.refined(&mut tmp);
+            refined=Some(buffer(d,bytemuck::cast_slice(&tmp)).ok_or("grid C")?);
         }
         let land = Geometry::upload(d, terrain)?;
         let outfit = world::outfit();
@@ -317,6 +324,13 @@ impl Scene {
             }
         });
         let inputs = Inputs::new(d, heights, &ridge, &blocks)?;
+        let mut tmp=blocks.clone();
+        for (h,code) in tmp.iter_mut().zip(codes) { h[3]=((h[3]as u32&!4095)|code)as f32; }
+        let reach=buffer(d,bytemuck::cast_slice(&tmp)).ok_or("grid B")?;
+        drop(tmp);
+        super::trace::compact_streets(&mut blocks);
+        let street=buffer(d,bytemuck::cast_slice(&blocks)).ok_or("grid D")?;
+        let alternatives=[reach,refined.ok_or("requires hardware")?,street];
         drop(blocks);
         drop(ridge);
         let (indices, water) = world::water::grid();
@@ -360,7 +374,10 @@ impl Scene {
             rects: Vec::new(),
             raster,
             rt,
-            inputs,
+            inputs, alternatives,
+            bounded:Programs::compile(d,true,include_str!(concat!(env!("OUT_DIR"),"/reach.metal")))?,
+            primary:Programs::compile(d,true,include_str!(concat!(env!("OUT_DIR"),"/primary.metal")))?,
+
             block_count,
             city: pages,
             land,
@@ -749,6 +766,15 @@ impl Scene {
         }
         let e = pass(cmd, "Survey and flight", Some(&t.image), Some(&t.depth));
         self.bind(e, &u, t);
+        let arm=if hardware.is_some() && !map && v.quality==1 && u.optics[..2]==[1.,1.] && u.origin[3]==0. {self.urban_arm} else {b'A'};
+        assert!(self.urban_arm==arm,"diagnostic inputs do not match");
+        if (b'B'..=b'D').contains(&arm) {
+            let grid=&self.alternatives[(arm-b'B')as usize];
+            e.set_fragment_buffer(4,Some(grid),0);
+        }
+        let pipes=if arm==b'B' {&self.bounded} else {pipes};
+        let town=if arm==b'R' {&self.primary} else {pipes};
+        let ground=if arm==b'Q' {&self.primary} else {pipes};
         e.set_fragment_texture(8, Some(&t.mirror));
         e.set_depth_stencil_state(&self.opaque);
         let aircraft = !map && !(quad && v.camera == 0) && clip.iter().all(|a| a.w >= -15.);
@@ -794,9 +820,7 @@ impl Scene {
             1.
         };
         for m in &self.city {
-            e.set_render_pipeline_state(match (self.urban_arm,m.facade) {
-          (b'F',true)=>&pipes.cityflat, (b'F',false)=>&pipes.townflat,
-          (_,true)=>&pipes.facade, (_,false)=>&pipes.town });
+            e.set_render_pipeline_state(if m.facade { &town.facade } else { &town.town });
             subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
         }
         let traffic = if map {
@@ -816,7 +840,7 @@ impl Scene {
                 cutoff,
             )
         };
-        e.set_render_pipeline_state(if self.urban_arm==b'H' { &pipes.ridgeflat } else { &pipes.ridge });
+        e.set_render_pipeline_state(&ground.ridge);
         subset(&self.land, e, &self.land.scenery, |t| visible(&clip, t));
         let mut fine = Vec::with_capacity(geometry::SLOTS);
         subset(&self.land, e, &self.land.tiles, |t| {
@@ -831,11 +855,11 @@ impl Scene {
             }
             true
         });
-        e.set_render_pipeline_state(if self.urban_arm==b'H' { &pipes.landflat } else { &pipes.land });
+        e.set_render_pipeline_state(&ground.land);
         for (_, m) in &fine {
             m.draw(e, 0..m.cut);
         }
-        e.set_render_pipeline_state(if self.urban_arm==b'S' { &pipes.seaflat } else { &pipes.sea });
+        e.set_render_pipeline_state(&pipes.sea);
         for i in sea {
             e.draw_indexed_primitives(
                 TRI,
@@ -852,22 +876,14 @@ impl Scene {
             e.draw_primitives_instanced(TRI, 0, 30, n);
             e.set_depth_stencil_state(&self.opaque);
         }
-        if self.urban_arm==b'U' {
-            fine.sort_by(|(a,_),(b,_)| a.center.distance_squared(absolute).total_cmp(&b.center.distance_squared(absolute)));
-        }
-        let trees=|pipe:&RenderPipelineStateRef|{
-        e.set_render_pipeline_state(pipe);
+        e.set_render_pipeline_state(&ground.grove);
         if let Some(a) = &self.avenues {
             e.set_vertex_buffer(0, Some(a), 0);
             e.draw_primitives_instanced(TRI, 0, 24, a.length() / 44);
         }
-        for (tile, m) in &fine {
+        for (tile, m) in fine {
             m.grove(e, tile, absolute);
         }
-        };
-        // Keep alpha rejection on the colour pass even on an exact depth tie.
-        if self.urban_arm==b'T' {trees(&pipes.mask);}
-        trees(if self.urban_arm==b'G' {&pipes.treeflat} else {&pipes.grove});
         e.set_depth_stencil_state(&self.alpha);
         triangle(e, &pipes.sky, 3);
         if let Some(b) = &self.beacons {
