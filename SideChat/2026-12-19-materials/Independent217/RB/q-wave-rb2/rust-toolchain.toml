@@ -1,0 +1,4 @@
+[toolchain]
+# 与 Library/render013 锁定的工具链相同；换版本须重做第 0、1 阶段验收（见 report.md §7）。
+channel = "nightly-2023-05-27"
+components = ["rust-src", "rustc-dev", "llvm-tools-preview"]

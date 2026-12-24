@@ -1,0 +1,17 @@
+# Independent217 · CBD217 R2 · district_paving 窗格前段草稿（未构建）。
+# 与 ../../../RA/fglass_r2（facade_glass 尾段）是两个独立 crate，不共享源码，不做组合构建。
+# 构建时必须设 RUSTGPU_CODEGEN_ARGS=--no-spirv-opt，见 ../report.md §4。
+[package]
+name = "pane_gate"
+version = "0.1.0-draft"
+edition = "2021"
+publish = false
+rust-version = "1.71"
+
+[lib]
+crate-type = ["dylib"]
+
+[dependencies]
+spirv-std = "=0.9.0"
+
+[workspace]

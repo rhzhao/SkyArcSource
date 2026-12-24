@@ -1,0 +1,13 @@
+[package]
+name = "lodlab"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+sky-lod = { path = "../sky-lod" }
+
+[profile.release]
+debug = 1
+
+[workspace]

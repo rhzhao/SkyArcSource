@@ -1,0 +1,15 @@
+# Independent217 · RA r2 草稿（未构建）。构建时必须设 RUSTGPU_CODEGEN_ARGS=--no-spirv-opt，见 ../report.md §3。
+[package]
+name = "fglass"
+version = "0.2.0-draft"
+edition = "2021"
+publish = false
+rust-version = "1.71"
+
+[lib]
+crate-type = ["dylib"]
+
+[dependencies]
+spirv-std = "=0.9.0"
+
+[workspace]

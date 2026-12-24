@@ -1,0 +1,20 @@
+--- /Volumes/SkyArcStorage/SideChat/2026-12-19-materials/Independent217/Handoff/RB-evidence/earlier.sha256	2026-12-19 13:52:19
++++ /Volumes/SkyArcStorage/SideChat/2026-12-19-materials/Independent217/Handoff/RB-evidence/observed.sha256	2026-12-19 13:52:19
+@@ -1,13 +1,14 @@
+-e04a8ed8b3806aa287a3ad13503ef551b495801a52fe17744358008d25fd3304  ./README.md
++a73abd9051484d32dad62f61a50ff2181f6124b1df9f8f59aea361e998f38427  ./README.md
+ 00b7edd9db538cfd0b9b6ddf2c7902ec077e0d4a6ac2a523e1d04c34d12db730  ./build-q.sh
+-2dde58ba9e442ba16ab6e71d624f2de570c86d69375050997d414db2d3f19afe  ./gen/SHA256SUMS
++5765f1367e9cdf30ab23e43530117d7c063301ad0cfef1df61d7107f42e85a9a  ./gen/SHA256SUMS
+ ee7fb57a401994a1ef047d4500ea040b050597019eea39a183522d6e3fffb747  ./gen/build.log
+ 1196720acf732a23021c2f61601044a0c74325a36203776c7493d595f600e6e4  ./gen/provenance.txt
+ a1252bb29eee02a74b80debe6e498701174e2338825236b33fc5f2816e466ad8  ./gen/q_probe.ios.metal
+ a1252bb29eee02a74b80debe6e498701174e2338825236b33fc5f2816e466ad8  ./gen/q_probe.metal
+ 94eb4da6d64592ad55e19f2d03c6c07a8e38fc431f8c927a592b1a2ae22bc1d4  ./gen/q_wave.spv
+-8f6f0991c9e935f21675d0982cc51c61a733cae8cee85e655b4adc3744e8d230  ./gen_opt/SHA256SUMS
++2ef74c82b1193041f2ef888e35c6c7ce1968df10a20a13038b5cf31441a1bfea  ./gen_opt/SHA256SUMS
+ 06d97907a1edb822c14acd59f528337206e16859e1076ee1127d2ab9deff6879  ./gen_opt/provenance.txt
++fc839d7a982c7b211564cbe223dadfb14a3df04285aea7496433e8cb487ca5b0  ./gen_opt/q_probe.ios.metal
+ fc839d7a982c7b211564cbe223dadfb14a3df04285aea7496433e8cb487ca5b0  ./gen_opt/q_probe.metal
+ ce3dce2a8264a5c592f9b1c1ac10c1aeb36efa6db4d801c7ad18b9a9132ce491  ./gen_opt/q_wave.spv
+ 7771785b32f8ad5d2000d8814c1cfe6b7fdddeb4b2485273771869747b5f5f92  ./lockrun.py

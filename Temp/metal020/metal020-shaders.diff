@@ -1,0 +1,425 @@
+--- /Volumes/SkyArcStorage/Temp/metal020/orig/scene.wgsl	2026-12-18 00:57:56
++++ scene.wgsl	2026-12-18 01:04:43
+@@ -15,7 +15,8 @@
+ @vertex fn ridge_vs(input:Survey)->Surface {
+  let v=unpack_survey(input);
+  let p=v.p-g.origin.xyz;
+- let painted=vec4f(0.,0.,0.,select(v.c.y,v.c.x,g.sun.w>.5));
++ // Twilight and night: the baked solar ridge mask casts no shadow.
++ let painted=vec4f(0.,0.,0.,select(select(v.c.y,v.c.x,g.sun.w>.5),0.,no_direct_sun()));
+  return Surface(g.vp*vec4f(p,1.),p,v.n,painted,v.p,0.,vec2f(0.));
+ }
+ // A common set of warped erosion channels, bedding planes and fracture
+@@ -158,8 +159,15 @@
+  }
+  var rock=city_floor(ridge_color(p,n),p,footprint);
+  if airport {rock=runway(rock,q,.5,length(s.p-g.eye.xyz),footprint);}
+- let direct=sat(dot(n,g.sun.xyz))*(1.-.97*s.paint.w);
+- let cloud=1.-.52*smoothstep(.42,.72,noise((p.xz+g.sun.xz*(2600.-p.y)/g.sun.y)*.0005));
++ // No direct sun (twilight): no direct term, no cloud shadow projected
++ // along a below-horizon sun. The sky fill below is unchanged.
++ let nosun=no_direct_sun();
++ var direct=0.;
++ var cloud=1.;
++ if !nosun {
++    direct=sat(dot(n,g.sun.xyz))*(1.-.97*s.paint.w);
++    cloud=1.-.52*smoothstep(.42,.72,noise((p.xz+g.sun.xz*(2600.-p.y)/max(.02,g.sun.y))*.0005));
++ }
+  let dusk=twilight();
+  let lit=rock*(1.-s.paint.w*.2)*(sunColor()*(direct*(1.19+.64*dusk)*cloud)+late_fill()*vec3f(.184,.225,.266)*(.67+.33*n.y)*(1.-dusk*(.51-.31*direct)));
+  return tonemap(fog(lit,s.p));
+@@ -172,6 +180,8 @@
+  return mix(.18,1.,smoothstep(.045,.83,exposure));
+ }
+ fn water_shadow(p:vec3f)->f32{
++ // A below-horizon sun would march every ray into the terrain.
++ if no_direct_sun() {return 0.;}
+  if !period_has(PERIOD_SUNSET_RIDGES) || g.optics.x>=0. {return ridge_eclipse(p);}
+  // Economy has no scene rays. A few height samples at water vertices
+  // approximate the silhouette of the mountains.
+@@ -271,12 +281,15 @@
+  // Preserve small derivatives on building faces even when a sightseeing
+  // camera is several kilometres from the aircraft and world origin.
+  let local=select(world,p-g.eye.xyz,v.part==3.5);
++ // Twilight and night: no baked or traced solar occlusion on water and rock.
+  var ridge=0.;
+- if v.part==7. {
+-    if v.c.w<=-1. {ridge=-1.-v.c.w;}
+-    else {ridge=water_shadow(world);}
++ if !no_direct_sun() {
++    if v.part==7. {
++       if v.c.w<=-1. {ridge=-1.-v.c.w;}
++       else {ridge=water_shadow(world);}
++    }
++    else if v.part==86. || v.part==89. {ridge=ridge_eclipse(world);}
+  }
+- else if v.part==86. || v.part==89. {ridge=ridge_eclipse(world);}
+  return Surface(g.vp*vec4f(p,1.),p,normal,payload,local,v.part,vec2f(ridge,0.));
+ }
+ // Identical footprint to sky_world::pavement. Keep threshold numerals clear.
+@@ -575,20 +588,27 @@
+  let runway_q=p.xz-g.pavement[0].xy;
+  let airport=abs(runway_q.x+150.)<710.&&abs(runway_q.y)<2210.;
+  if base&&dist>=5180.&&!airport{return hills(s);}
+- var vis=flight_sun(s.p)*crown_sun(p,dist);
+- if base || s.part==1. || s.part==7. || s.part==86. || s.part==89. || s.part==90. || s.part==3. {vis*=detail_sun(p,dist);}
+- if g.optics.x<.5 {
+-    vis*=district_shadow(s.p);
+- }else if g.origin.w<.5 {
+-    vis*=town_sun(p,dist);
+- }
+- if s.part==7. || s.part==86. || s.part==89. {vis*=1.-.97*s.occlusion.x;}
+- var c=s.paint.rgb;
+- if architectural_surface(s.part) && vis>.04 && dot(n,g.sun.xyz)>.0 {
+-   vis*=1.-.97*ridge_eclipse(p);
++ // Twilight: no solar shadow rays or shadow maps. Every receiver takes the
++ // uniform umbra state (vis 0), so sky fill, contact darkening and
++ // reflections remain while the direct and cast-shadow terms vanish.
++ let nosun=no_direct_sun();
++ var vis=0.;
++ if !nosun {
++    vis=flight_sun(s.p)*crown_sun(p,dist);
++    if base || s.part==1. || s.part==7. || s.part==86. || s.part==89. || s.part==90. || s.part==3. {vis*=detail_sun(p,dist);}
++    if g.optics.x<.5 {
++       vis*=district_shadow(s.p);
++    }else if g.origin.w<.5 {
++       vis*=town_sun(p,dist);
++    }
++    if s.part==7. || s.part==86. || s.part==89. {vis*=1.-.97*s.occlusion.x;}
++    if architectural_surface(s.part) && vis>.04 && dot(n,g.sun.xyz)>.0 {
++      vis*=1.-.97*ridge_eclipse(p);
++    }
+  }
++ var c=s.paint.rgb;
+  let shade=fbm(p.xz*.00073);
+- let light=(.9+.1*shade)*sun_visibility(p);
++ let light=select((.9+.1*shade)*sun_visibility(p),1.,nosun);
+  if s.part==7.{
+     let a=packet(p.xz,g.eye.w,vec4f(.106,.069,.043,.026),vec4f(.198,.276,.236,.406),vec4f(-.144,-.118,-.279,.082),vec4f(3.24,1.36,4.91,.77));
+     let flow=sat(s.paint.x);
+@@ -636,7 +656,8 @@
+     if period_has(PERIOD_COAST_SPRAY) && flow<.95 && depth<4.2 && dist<1960. {
+        foam=max(foam,shore_wash(p.xz,depth,dist,1.,braid)*(1.-flow));
+     }
+-    let exposure=select(mix(.65,1.,sat(light*vis)),water_light(light*vis),period_has(PERIOD_LIT_WATER));
++    // Reflected sky and scene keep full strength without a solar umbra.
++    let exposure=select(select(mix(.65,1.,sat(light*vis)),water_light(light*vis),period_has(PERIOD_LIT_WATER)),1.,nosun);
+     let shade_lake=mix(select(.26,.115,period_has(PERIOD_LIT_WATER)),1.,light*vis);
+     let shore=water_radiance(p,mirror_ray,dist)*exposure;
+     let foot=abs(p.xz-vec2f(-7936.,4912.));
+@@ -957,7 +978,10 @@
+  let depth=-bed(xy);
+  let p=vec3f(xz.x,water.x*swell_depth(depth)-g.origin.y,xz.y);
+  let norm=vec3f(-water.y,1.,-water.z);
+- return Surface(g.vp*vec4f(p,1.),p,norm,vec4f(depth,0.,0.,0.),vec3f(xy,water.x),0.,vec2f(water_shadow(vec3f(xy.x,0.,xy.y)),sun_visibility(vec3f(xy.x,0.,xy.y))));
++ // Twilight and night: no solar occlusion query (Apple maps it to ridge_eclipse).
++ var eclipse=0.;
++ if !no_direct_sun() {eclipse=water_shadow(vec3f(xy.x,0.,xy.y));}
++ return Surface(g.vp*vec4f(p,1.),p,norm,vec4f(depth,0.,0.,0.),vec3f(xy,water.x),0.,vec2f(eclipse,sun_visibility(vec3f(xy.x,0.,xy.y))));
+ }
+ fn gradient(u:vec2f)->vec2f{
+  let v=u*256.;
+@@ -1031,7 +1055,8 @@
+  var bottom=mix(vec3f(.014,.114,.105),vec3f(.105,.368,.34),smoothstep(.09,.86,kelp+.24*sand));
+  if g.optics.x>.5 && depth<6. && dist<360. && depth>.05 {
+     let floor=vec3f(xz.x,-depth,xz.y);
+-    let reef=detail_sun(floor,dist);
++    var reef=0.;
++    if !no_direct_sun() {reef=detail_sun(floor,dist);}
+     bottom*=mix(.32,1.,reef);
+     if all(abs(xz-vec2f(3690.,21584.))<vec2f(44.,65.)) {
+        let rayIn=refract(-v,n,.751);
+@@ -1047,15 +1072,21 @@
+  // Mean of smoothstep(-.22,.92,h) over the swell field at that amplitude
+  // (offline fit of waves.wgsl, max error .001): .097 flat, .336 full swell.
+  let crest=mix(smoothstep(-.22,.92,s.local.z),.097+.336*swellSq/(swellSq+.4),aerial);
+- let scattering=vec3f(.005,.087,.066)*crest*(.38+sat(dot(v,-light)));
++ // Twilight: no forward sun scatter, shadow rays or solar umbra pattern.
++ // Body and foam take the uniform umbra; reflections keep full exposure.
++ let nosun=no_direct_sun();
++ let scattering=vec3f(.005,.087,.066)*crest*(.38+select(sat(dot(v,-light)),0.,nosun));
+  // The setting sun also shades the reflected environment and foam.
+- var vis=flight_sun(s.p)*(1.-.97*s.occlusion.x);
+- if g.optics.x>.5 {vis*=town_sun(g.origin.xyz+s.p,dist);}
+- else {vis*=district_shadow(s.p);}
+- let water_world=g.origin.xyz+s.p;
+- if depth<24. {vis*=detail_sun(water_world,dist)*crown_sun(water_world,dist);}
++ var vis=0.;
++ if !nosun {
++    vis=flight_sun(s.p)*(1.-.97*s.occlusion.x);
++    if g.optics.x>.5 {vis*=town_sun(g.origin.xyz+s.p,dist);}
++    else {vis*=district_shadow(s.p);}
++    let water_world=g.origin.xyz+s.p;
++    if depth<24. {vis*=detail_sun(water_world,dist)*crown_sun(water_world,dist);}
++ }
+  let direct=vis*s.occlusion.y;
+- let exposure=select(1.,water_light(direct),period_has(PERIOD_LIT_WATER));
++ let exposure=select(select(1.,water_light(direct),period_has(PERIOD_LIT_WATER)),1.,nosun);
+  let swellTone=mix(broad,.5,.55*aerial);
+  var body=(absorb*(.54+.48*swellTone)+scattering*.74)*mix(vec3f(.135,.176,.24),vec3f(1.),direct);
+  var whitecap=vec3f(.784,.895,.859)*mix(.23,1.,direct);
+@@ -1080,7 +1111,8 @@
+  let warp=vec2f(dot(chop,vec2f(g.vp[0].x,g.vp[2].x)),dot(chop,vec2f(g.vp[0].y,g.vp[2].y)));
+  let lookup=clamp(uv+warp*vec2f(.079,.134)*steady+vec2f(0.,s.local.z*.009*(1.-aerial)),vec2f(.002),vec2f(.998));
+  var reflection=vec3f(0.);
+- let shine=sat(dot(r,light));
++ // No solar lobe in twilight, so the mirror is not dimmed towards the sun.
++ let shine=select(sat(dot(r,light)),0.,nosun);
+  // Fraction of the sun path hidden behind a mirrored island, ridge, hull or
+  // building. The mirror pass writes alpha 1 for geometry and 0 for its sky
+  // (clouds and haze included), so open sea in any weather keeps the glint.
+--- /Volumes/SkyArcStorage/Temp/metal020/orig/grove.wgsl	2026-12-18 00:57:56
++++ grove.wgsl	2026-12-18 01:02:25
+@@ -1,6 +1,9 @@
+ // Terrain xy carries the horizon mask and zw the day and evening
+ // canopy masks. Suppress the latter before the tiles stream out.
+ fn grove_occlusion(c:vec4f,p:vec3f)->f32{
++    // Both layers are baked solar shadows. Twilight has no direct sun, so
++    // no horizon or canopy shadow. Night keeps its previous payload.
++    if no_direct_sun() && !at_night() {return 0.;}
+     let layers=select(c.yw,c.xz,g.sun.w>.5);
+     let dist=length(p-g.origin.xyz-g.eye.xyz);
+     let reach=smoothstep(360.,620.,dist)*(1.-smoothstep(2880.,4540.,dist));
+@@ -107,10 +110,15 @@
+     let key=sq(sat((incidence+.28)/1.28))*.52+.69*sat(incidence);
+     let height=sat(.54+.46*point.y);
+     let sky=vec3f(.174,.225,.272)*(.76+.24*sat(n.y))+.051;
+-    var mask=(1.-.96*s.paint.w)*sun_visibility(pos)*flight_sun(pos-g.origin.xyz);
+-    if g.optics.x>.5 {mask*=town_sun(pos,d);}
+-    else {mask*=district_shadow(pos-g.origin.xyz);}
+-    if d<620. {mask*=canopy_visibility(pos,d,s.local);}
++    // Twilight: no solar shadow rays or canopy march. The crown takes the
++    // uniform umbra (mask 0); sky fill and height darkening remain.
++    var mask=0.;
++    if !no_direct_sun() {
++       mask=(1.-.96*s.paint.w)*sun_visibility(pos)*flight_sun(pos-g.origin.xyz);
++       if g.optics.x>.5 {mask*=town_sun(pos,d);}
++       else {mask*=district_shadow(pos-g.origin.xyz);}
++       if d<620. {mask*=canopy_visibility(pos,d,s.local);}
++    }
+     let back=sat(dot(-normalize(toward),g.sun.xyz));
+     let larch=smoothstep(.69,.92,k)*smoothstep(.41,.76,height);
+     let dapple=.76+.46*noise(pos.xz*.69+vec2f(.24*pos.y));
+--- /Volumes/SkyArcStorage/Temp/metal020/orig/air.wgsl	2026-12-18 00:57:56
++++ air.wgsl	2026-12-18 01:03:02
+@@ -137,12 +137,19 @@
+  let v=normalize(g.eye.xyz-s.p);
+  let normal=select(normalize(cross(dpdx(s.p),dpdy(s.p))),normalize(s.n),length(s.n)>.1);
+  let n=select(-normal,normal,dot(normal,v)>0.);
+- let l=g.sun.xyz;let nl=sat(dot(n,l));
+- let sunMask=fuselage_sun(s.p,n,nl);
++ // Twilight: no shadow-map sample, shadow ray or solar key, lobe or
++ // highlight. Sky fill, reflections and lamps stay. Night is unchanged.
++ let nosun=no_direct_sun();
++ let l=g.sun.xyz;let nl=select(sat(dot(n,l)),0.,nosun && !at_night());
++ var sunMask=1.;
++ var vis=0.;
++ if !nosun {
++    sunMask=fuselage_sun(s.p,n,nl);
++    vis=sunMask*(1.-.96*g.atmosphere.z)*sun_visibility(g.origin.xyz+s.p);
++    if g.optics.x>.5 {vis*=town_sun(s.p+g.origin.xyz,0.);}
++    else {vis*=district_shadow(s.p);}
++ }
+  let evening=(1.-smoothstep(.16,.58,l.y))*(1.-.74*sat(g.climate.x));
+- var vis=sunMask*(1.-.96*g.atmosphere.z)*sun_visibility(g.origin.xyz+s.p);
+- if g.optics.x>.5 {vis*=town_sun(s.p+g.origin.xyz,0.);}
+- else {vis*=district_shadow(s.p);}
+  let r=reflect(-v,n);let nv=sat(dot(n,v));
+  if s.part>=20. {
+     let base=s.paint.rgb*s.paint.rgb;
+@@ -371,7 +378,7 @@
+  }
+  let land=vec3f(.042,.086,.101);
+  let sky=mix(land,skyBase(r),smoothstep(-.12,.09,r.y));
+- let light=select(sat(dot(r,g.sun.xyz)),0.,at_night());
++ let light=select(sat(dot(r,g.sun.xyz)),0.,at_night()||no_direct_sun());
+  let haze=pow(light,37.)*.076+pow(light,470.)*1.83;
+  let coat=mix(vec3f(.011,.041,.065),vec3f(.21,.108,.045),grazing)*select(1.,.076,at_night());
+  // Keep the pilot visible at normal incidence. Approximate the second
+--- /Volumes/SkyArcStorage/Temp/metal020/orig/radiance.wgsl	2026-12-18 00:57:56
++++ radiance.wgsl	2026-12-18 01:02:25
+@@ -44,7 +44,11 @@
+ fn architectural_surface(part:f32)->bool{
+  return part==1. || part==3. || part==3.5 || part==8. || part==9. || part==85.;
+ }
+-fn land_radiance(albedo:vec3f,p:vec3f,n:vec3f,dist:f32,visibility:f32,part:f32,transfer:vec3f)->vec3f{
++fn land_radiance(albedo:vec3f,p:vec3f,n:vec3f,dist:f32,sunlit:f32,part:f32,transfer:vec3f)->vec3f{
++ // Twilight: every receiver is in the uniform solar umbra. No incidence,
++ // beam or shadow pattern; sky fill and contact darkening are kept.
++ let nosun=no_direct_sun();
++ let visibility=select(sunlit,0.,nosun);
+  let up=sat(n.y);
+  let day=g.sun.w;
+  let wet=sat(g.climate.x-1.);
+@@ -68,7 +72,7 @@
+       ambient+=pigment*fill*(.29*blend*(1.-up)/(1.+dh*.026));
+     }
+  }
+- let incidence=sat(dot(n,g.sun.xyz));
++ let incidence=select(sat(dot(n,g.sun.xyz)),0.,nosun);
+  if architectural_surface(part) {
+     let side=(1.-up)*sat(1.-g.climate.x*.39);
+     ambient*=mix(vec3f(1.),vec3f(.84,.94,1.06),side*(1.-smoothstep(0.,.42,incidence*visibility)));
+--- /Volumes/SkyArcStorage/Temp/metal020/orig/reflections.wgsl	2026-12-18 00:57:56
++++ reflections.wgsl	2026-12-18 01:02:25
+@@ -106,7 +106,8 @@
+        let variation=noise(h.xz*.0059)+.46*noise(h.xz*.023);
+        let snow=snow_coverage(h.xz,level);
+        let albedo=mix(mix(slope_albedo(h.xz,min(970.,level)),vec3f(.173,.162,.161),rock),vec3f(.73,.81,.87),snow);
+-       var sun=sat(dot(n,g.sun.xyz));
++       // No direct sun in twilight: skip the solar ridge mask as well.
++       var sun=select(sat(dot(n,g.sun.xyz)),0.,no_direct_sun());
+        if water && period_has(PERIOD_SUNSET_RIDGES) && sun>0. {
+           // A lit lake may reflect a slope in the lee of another ridge.
+           // Sample at the refined terrain hit, including half-texel centres.
+--- /Volumes/SkyArcStorage/Temp/metal020/orig/traffic.wgsl	2026-12-18 00:57:56
++++ traffic.wgsl	2026-12-18 01:02:25
+@@ -11,9 +11,13 @@
+ }
+ @fragment fn traffic_fs(s:Surface)->@location(0) vec4f{
+  let n=normalize(s.n);
+- var direct=flight_sun(s.p)*crown_sun(g.origin.xyz+s.p,length(s.p-g.eye.xyz));
+- if g.optics.x>.5 {direct*=town_sun(g.origin.xyz+s.p,length(s.p-g.eye.xyz));}
+- else {direct*=district_shadow(s.p);}
++ // Twilight: no solar shadow queries and no direct or glint term.
++ var direct=0.;
++ if !no_direct_sun() {
++    direct=flight_sun(s.p)*crown_sun(g.origin.xyz+s.p,length(s.p-g.eye.xyz));
++    if g.optics.x>.5 {direct*=town_sun(g.origin.xyz+s.p,length(s.p-g.eye.xyz));}
++    else {direct*=district_shadow(s.p);}
++ }
+  let sun=sat(dot(n,g.sun.xyz))*direct;
+  let kind=s.paint.w;
+  let view=normalize(s.p-g.eye.xyz);
+--- /Volumes/SkyArcStorage/Temp/metal020/orig/district.wgsl	2026-12-18 00:57:56
++++ district.wgsl	2026-12-18 01:02:25
+@@ -163,7 +163,7 @@
+    let fresnel=.041+.122*pow(1.-sat(dot(-ray,ripple)),3.);
+    let wall=smoothstep(.76,1.,abs(a.y));
+    let river=select(vec3f(.014,.077,.071),vec3f(.031,.017,.039),period_has(PERIOD_LIT_WATER));
+-   return (river*(.72+.43*a0+.19*a1)*mix(.23,1.,light)+reflected*(fresnel+select(0.,.107,period_has(PERIOD_LIT_WATER)))*select(1.,water_light(light),period_has(PERIOD_LIT_WATER)))*(1.-.46*wall);
++   return (river*(.72+.43*a0+.19*a1)*mix(.23,1.,light)+reflected*(fresnel+select(0.,.107,period_has(PERIOD_LIT_WATER)))*select(select(1.,water_light(light),period_has(PERIOD_LIT_WATER)),1.,no_direct_sun()))*(1.-.46*wall);
+  }
+  let near=1.-smoothstep(.35,1.8,fp);
+  if k>=1.&&k<=5.&&abs(n.y)<.58{
+@@ -186,7 +186,7 @@
+    let fade=smoothstep(.75,3.8,fp);
+    let mask=mix(band.x*band.y,w.x*w.y*4.,fade);
+    let dir=reflect(normalize(p-g.origin.xyz-g.eye.xyz),n);
+-   let exposure=sat(dot(n,g.sun.xyz))*light;
++   let exposure=select(sat(dot(n,g.sun.xyz))*light,0.,no_direct_sun());
+    let sky=window_sky(dir,exposure);
+    let room=mix(noise(floor(cells)),.5,fade);
+    let room_cluster=noise(floor(cells*vec2f(.25,.5))+vec2f(k,12.));
+@@ -270,7 +270,9 @@
+ fn facade_glass(p:vec3f,n:vec3f,tint:vec3f,light:f32,fp:f32,framed:bool)->vec3f{
+  let eyeRay=normalize(p-g.origin.xyz-g.eye.xyz);
+  let ray=reflect(eyeRay,n);
+- let exposure=light*sat(dot(n,g.sun.xyz));
++ // Twilight: reflections stay, the sunlit-pane and gloss terms go to zero.
++ let nosun=no_direct_sun();
++ let exposure=select(light*sat(dot(n,g.sun.xyz)),0.,nosun);
+  var environment=window_sky(ray,exposure);
+  if g.optics.x>.5 && ray.y>.025 {
+     let cloud=mass(wind_coord(p+ray*max(1.,(2450.-p.y)/ray.y)));
+@@ -290,7 +292,7 @@
+  }
+  let env=city_reflection(p,n,ray,fp,environment);
+  let fresnel=.055+.945*pow(1.-sat(abs(dot(eyeRay,n))),5.);
+- let gloss=pow(sat(dot(ray,g.sun.xyz)),1650./(1.+min(fp,3.)*2.));
++ let gloss=select(pow(sat(dot(ray,g.sun.xyz)),1650./(1.+min(fp,3.)*2.)),0.,nosun);
+  let back=tint*(.28+.23*g.sun.w)+vec3f(.009,.016,.021);
+  // Recessed smoke and bronze sashes reveal a dark interior head-on.
+  let clear=1.-smoothstep(.049,.084,tint.r);
+@@ -433,7 +435,8 @@
+  let finish=albedo*(.92+.16*noise(vec2f(u,p.y)*.28))*(1.-.24*lintel*(1.-blur));
+  let plaster=land_radiance(mix(finish,frames,casing),p,n,d,sun,3.5,albedo);
+  let cell=mix(noise(floor(uv)+floor(p.xz*.021)),.5,blur);
+- let aperture=vec3f(.02,.044,.066)*(.56+cell)*(1.+sat(dot(n,g.sun.xyz))*sun*.35);
+- let sash=frames*(.135+.68*sun*sat(dot(n,g.sun.xyz)));
++ let facing=select(sat(dot(n,g.sun.xyz))*sun,0.,no_direct_sun());
++ let aperture=vec3f(.02,.044,.066)*(.56+cell)*(1.+facing*.35);
++ let sash=frames*(.135+.68*facing);
+  return mix(plaster,mix(aperture,sash,wood),mask);
+ }
+--- /Volumes/SkyArcStorage/Temp/metal020/orig/spray.wgsl	2026-12-18 00:57:56
++++ spray.wgsl	2026-12-18 01:03:02
+@@ -38,7 +38,8 @@
+  let fade=smoothstep(.0,.095,t)*(1.-smoothstep(.54,1.,t*5.2/speed))*(1.-smoothstep(44.,128.,range));
+  let size=select(vec2f(.027,.056)*(.5+c),vec2f(1.53,.48)*(.86+c+t),foglet)*k;
+  let alpha=fade*select(.89,.27,foglet);
+- let tint=mix(vec3f(.48,.39,.59),vec3f(.98,.74,.70),sat(y*.54+.21*b))*sqrt(water_light(v.flow.z));
++ // Twilight: the baked solar exposure becomes the uniform umbra.
++ let tint=mix(vec3f(.48,.39,.59),vec3f(.98,.74,.70),sat(y*.54+.21*b))*sqrt(water_light(select(v.flow.z,0.,no_direct_sun() && !at_night())));
+  return billboard(p,corner(vid%6u),select(vec2f(0.),size,alpha>.001),(a-.5)*.5,vec4f(tint,alpha),vec2f(select(0.,1.,foglet),seed));
+ }
+ @vertex fn spray_vs(v:TrailIn,@builtin(vertex_index) vid:u32)->Particle{
+@@ -200,7 +201,7 @@
+  let t=v.st.y;
+  let k=1.-smoothstep(.72,1.15,t+.38*(.48-n));
+  let white=smoothstep(.1,.78,t)*(.28+.8*n);
+- let sunlight=sat(dot(normalize(vec3f(.23,1.,t-.4)),g.sun.xyz));
++ let sunlight=select(sat(dot(normalize(vec3f(.23,1.,t-.4)),g.sun.xyz)),0.,no_direct_sun() && !at_night());
+  let thin=smoothstep(.53,.99,t);
+  let backlit=mix(vec3f(.263,.418,.476),vec3f(.84,.897,.916)*sunColor(),.45+.51*sunlight);
+  let c=mix(vec3f(.022,.167,.232),backlit,white)+thin*vec3f(.049,.068,.076);
+--- /Volumes/SkyArcStorage/Temp/metal020/orig/vapour.wgsl	2026-12-18 00:57:56
++++ vapour.wgsl	2026-12-18 01:03:02
+@@ -108,10 +108,13 @@
+  var p=eye+v*(start+dt*offset);
+  var remain=1.;var col=vec3f(0.);
+  let to_sun=(basis*vec4f(g.sun.xyz,0.)).xyz;
+- let glare=pow(sat(dot(rd,g.sun.xyz)),5.);
+- let moist=1.+.127*g.climate.x;
+  let night=at_night();
+- let sun=sunColor();
++ // Twilight: no solar glare or rim. The vapour stays visible, lit by the
++ // twilight sky through horizon() instead of the zero sun colour.
++ let dim=no_direct_sun() && !night;
++ let glare=select(pow(sat(dot(rd,g.sun.xyz)),5.),0.,dim);
++ let moist=1.+.127*g.climate.x;
++ let sun=select(sunColor(),horizon()*2.,dim);
+  for (var i=0;i<steps;i++){
+     let d=condensate(p);
+     if d>.003{
+@@ -120,7 +123,7 @@
+ 
+        let extinction=1.-exp(-d*dt*1.15*moist);
+        if !night {
+-       let face=dot(normalize(vec3f(p.xy,.34)),to_sun);
++       let face=select(dot(normalize(vec3f(p.xy,.34)),to_sun),0.,dim);
+        let silhouette=smoothstep(.04,.31,d)*(1.-smoothstep(.32,.79,d));
+        let selfShade=select(0.,.105*sat(d)*sat(1.2-p.y*.53),wing_only);
+        let light=sat(.36+p.y*.043+.42*glare+.197*(1.-d)+.162*face-selfShade);
+@@ -164,6 +167,7 @@
+  let shear=exp(-16.*sq(s.uv.y+.64*curl));
+  let depth=(.70*exp(-4.3*edge*edge)+.27*braid+.16*shear)*(1.-smoothstep(.57,1.,abs(s.uv.x))*.58);
+ 
+- let light=mix(vec3f(.66,.78,.86),sunColor()*1.18,.5+.35*n);
++ // Twilight: sky-lit vortex core instead of the zero sun colour.
++ let light=mix(vec3f(.66,.78,.86),select(sunColor()*1.18,horizon()*2.,no_direct_sun() && !at_night()),.5+.35*n);
+  return vec4f(select(light,tonemap(NIGHT_CLOUD*(1.+.5*n)).rgb,at_night()),sat(s.gain.x*depth*(.62+.59*n)));
+ }
+--- /Volumes/SkyArcStorage/Temp/metal020/orig/deck.wgsl	2026-12-18 00:57:56
++++ deck.wgsl	2026-12-18 01:03:02
+@@ -246,7 +246,10 @@
+  let metal=.67+.32*(1.-smoothstep(.24,.63,rough));
+  let fibre=.91+.17*noise(brush*422.)+weave*threads*.185*grain;
+  let linear=1.+grain*.23*metal*(noise(brush*vec2f(23.,700.))-.5);
+- let reach=deck_light(p);
++ // Twilight: no solar penumbra projection; direct and glint terms vanish.
++ let nosun=no_direct_sun();
++ var reach=0.;
++ if !nosun {reach=deck_light(p);}
+  let sun=sat(dot(n,g.sun.xyz))*reach;
+  let rim=pow(1.-sat(dot(n,eye)),3.);
+  let environment=reflect(-eye,n);
+@@ -265,7 +268,7 @@
+     } else {
+         let hit=city_ray(origin,environment,620.);
+         if hit.d<620. {
+-            let incident=.16+.69*sat(dot(hit.face,g.sun.xyz));
++            let incident=.16+select(.69*sat(dot(hit.face,g.sun.xyz)),0.,nosun);
+             env=mix(light,hit.color.rgb*incident,1.-smoothstep(410.,620.,hit.d));
+         }
+     }

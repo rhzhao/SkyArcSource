@@ -1,0 +1,18 @@
+# Independent217 · RB · q-wave-rb2（草案，未编译）
+# GPU：经 skyarc-rgpu-builder 走 Rust-GPU 0.9 → SPIR-V → SPIRV-Cross MSL。
+# CPU：同一 crate 在宿主上提供 f32s/f32c/f64q/f64d 四种误差参照，供 examples/budget.rs 使用。
+[package]
+name = "q-wave-rb2"
+version = "0.1.0"
+edition = "2021"
+publish = false
+rust-version = "1.71"
+
+[lib]
+# dylib 给 Rust-GPU builder；lib 给宿主 examples 链接。
+crate-type = ["dylib", "lib"]
+
+[dependencies]
+spirv-std = "=0.9.0"
+
+[workspace]
