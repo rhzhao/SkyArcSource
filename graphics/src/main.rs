@@ -530,27 +530,8 @@ impl Game {
     }
     fn open(&mut self, _window: Arc<Window>, gpu: Gpu, dim: [u32; 2], start: Instant) {
         let renderer = FlightRenderer::new(&gpu, dim, if self.fast { 1 } else { 4 }, self.opt.time_of_day, self.s.is_quad());
-        renderer.prime_view(&gpu, &self.s, self.opt.camera);
         let hud = hud::Hud::new(&gpu);
-        {
-            let target = gpu::attachment(
-                &gpu.device,
-                dim,
-                gpu.format,
-                1,
-                wgpu::TextureUsages::empty(),
-            );
-            let view = target.create_view(&Default::default());
-            let mut e = gpu.device.create_command_encoder(&Default::default());
-            let overlay = Some(hud.prepare(&gpu, &self.s, self.opt, (dim, 0)));
-            renderer.draw(&gpu, &mut e, &view, &self.s, self.opt, overlay);
-            gpu.queue.submit(Some(e.finish()));
-            self.gpu_stalled = !flight_limit::drain(&gpu, "warmup", self.smoke);
-        }
-        eprintln!(
-            "hidden initialization + offscreen warmup {:.2} ms",
-            start.elapsed().as_secs_f64() * 1000.
-        );
+        // Own the device and renderer before warmup can submit to the queue.
         self.d = Some(Display {
             limit: flight_limit::Limit::default(),
             dirty: true,
@@ -569,6 +550,29 @@ impl Game {
             drawn: 0,
             fps: 0,
         });
+        let d = self.d.as_ref().unwrap();
+        let gpu = &d.gpu;
+        let renderer = d.renderer.as_ref().unwrap();
+        renderer.prime_view(gpu, &self.s, self.opt.camera);
+        {
+            let target = gpu::attachment(
+                &gpu.device,
+                dim,
+                gpu.format,
+                1,
+                wgpu::TextureUsages::empty(),
+            );
+            let view = target.create_view(&Default::default());
+            let mut e = gpu.device.create_command_encoder(&Default::default());
+            let overlay = Some(d.hud.prepare(gpu, &self.s, self.opt, (dim, 0)));
+            renderer.draw(gpu, &mut e, &view, &self.s, self.opt, overlay);
+            gpu.queue.submit(Some(e.finish()));
+            self.gpu_stalled = !flight_limit::drain(gpu, "warmup", self.smoke);
+        }
+        eprintln!(
+            "hidden initialization + offscreen warmup {:.2} ms",
+            start.elapsed().as_secs_f64() * 1000.
+        );
     }
 
     fn run(&mut self, input_rx: &Receiver<WindowEvent>, output: &EventLoopProxy<Notice>) {
@@ -736,14 +740,21 @@ impl ApplicationHandler<Notice> for Host {
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut game = Game::new(&args);
-                    frame_scope(|| game.open(window, gpu, dim, start));
                     // Complete GPU shutdown outside stack unwinding, even if a
                     // surface or the render loop failed. Preserve the failure.
                     let flight = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        frame_scope(|| game.open(window, gpu, dim, start));
                         if !game.gpu_stalled && output.send_event(Notice::Show).is_ok() {
                             game.run(&rx, &output);
                         }
                     }));
+                    // No display existed yet if renderer creation itself failed.
+                    if game.d.is_none() {
+                        if let Err(payload) = flight {
+                            std::panic::resume_unwind(payload);
+                        }
+                        return false;
+                    }
                     // Keep the session alive if the final poll itself panics.
                     // Metal draw commands can use unretained resource references.
                     let game = std::mem::ManuallyDrop::new(game);
@@ -760,12 +771,14 @@ impl ApplicationHandler<Notice> for Host {
                             return false;
                         }
                         let ok = !game.gpu_stalled && end == Drain::Complete && d.limit.done();
-                        if game.smoke && ok {
-                            eprintln!("Flight queue drained cap_active={} pending=0", !game.fast);
-                        }
+                        let trace = game.smoke && ok && flight.is_ok();
+                        let limited = !game.fast;
                         // Drop without unwinding. A device failure in Queue::drop
                         // is propagated by the outer catch, never a double panic.
                         drop(std::mem::ManuallyDrop::into_inner(game));
+                        if trace {
+                            eprintln!("Flight queue drained cap_active={limited} pending=0");
+                        }
                         ok
                     });
                     if let Err(payload) = flight {
