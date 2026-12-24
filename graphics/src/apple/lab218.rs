@@ -64,7 +64,17 @@ impl Arm {
 
 static ABLATE231: OnceLock<u8> = OnceLock::new();
 // No preference, map, menu or photo entry. Invalid or unknown combinations are inactive.
-fn select231(args: &[String], valid: bool) -> u8 {
+static LINK231: OnceLock<(&'static str,String)> = OnceLock::new();
+pub(super) fn pin231(h:&'static str,msg:String) {
+    let old=LINK231.get_or_init(||(h,msg.clone()));
+    if old.0!=h || old.1!=msg {eprintln!("Duo231 declined=conflicting links");}
+}
+pub(super) fn receipt231() -> serde_json::Value {
+    let n=ablate231();
+    let (sha256,error)=LINK231.get().cloned().unwrap_or_default();
+    serde_json::json!({"selected":n, "sha256":sha256, "error":error})
+}
+pub(super) fn select231(args: &[String], valid: bool) -> u8 {
     if !valid { return 0; }
     let raw: Vec<_> = args.iter().filter(|s|s.starts_with("--")).collect();
     if raw.len()!=6 {return 0;}
@@ -74,7 +84,7 @@ fn select231(args: &[String], valid: bool) -> u8 {
         || !value("--run").is_some_and(|r|r.starts_with("ArcF231-")) { return 0; }
     match value("--ablate") {
         Some("f")=>1,Some("facade-color")=>2,Some("half-blocks")=>3,
-        Some("wall-constant")=>4,Some("facade-no-rt")=>5,Some("no-planar")=>6,
+        Some("wall-constant")=>4,Some("facade-no-rt")=>5,Some("no-planar")=>6,Some("color-half")=>7,
         _=>0,
     }
 }
@@ -129,7 +139,7 @@ mod tests {
     fn nora_231_only() {
         let s="--run ArcF231-F-test --duo nora --only-period 0 --quality 1 --experiment219 F --ablate ";
         let pick=|a:&str, ok|select231(&a.split_whitespace().map(str::to_string).collect::<Vec<_>>(),ok);
-        for (i,key) in ["f","facade-color","half-blocks","wall-constant","facade-no-rt","no-planar"].iter().enumerate() {
+        for (i,key) in ["f","facade-color","half-blocks","wall-constant","facade-no-rt","no-planar","color-half"].iter().enumerate() {
             let ok=format!("{s}{key}");
             assert_eq!(pick(&ok,true), (i+1) as u8);
             assert_eq!(pick(&ok,false),0);

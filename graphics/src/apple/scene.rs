@@ -1369,7 +1369,7 @@ impl Scene {
         let act231=if ablate231!=0 && measured && !map && !v.map && !v.preview && !quad && !arc49
             && v.period==0 && time==TimeOfDay::Day && v.quality==1 && hardware.is_some() && u.origin[3]==0.
             && self.experiment218.library==2 && super::lab218::actual_for(2)=="F" && !self.v3_active
-            && (!matches!(ablate231,2|4|5) || pipes.diag231.is_some()) {
+            && (!matches!(ablate231,2|4|5|7) || pipes.diag231.is_some()) {
             ablate231
         } else {0};
         // Overwrite the exact same mirror surface even on an otherwise skipped frame.
@@ -1778,8 +1778,8 @@ impl Scene {
             }
         } else {
             if act231!=0 && mode219.is_none() {
-            let main231=if matches!(act231,2|4|5) {pipes.diag231.as_ref().unwrap_or(&pipes.facade)} else {&pipes.facade};
-            let half231=act231==3;
+            let main231=if matches!(act231,2|4|5|7) {pipes.diag231.as_ref().unwrap_or(&pipes.facade)} else {&pipes.facade};
+            let half231=matches!(act231,3|7);
             // Caller supplies the diagnostic flight selector (H or KH only).
             let applied231 = half231 && measured && !map && !v.map && !v.preview
                 && !quad && !arc49 && v.period == 0 && v.quality == 1

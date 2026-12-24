@@ -110,6 +110,10 @@ impl Trial {
                 .find(|p| p[0] == flag)
                 .map(|p| p[1].as_str())
         };
+        if args.iter().any(|x|x=="--ablate" || x.starts_with("--ablate="))
+            && super::lab218::select231(args,true)==0 {
+            eprintln!("Duo save error invalid --ablate"); return None;
+        }
         let mode = arg("--duo")?;
         let Ok(motion219) = parse_motion219(args, mode) else {
             eprintln!("Duo save error --motion219 requires non-GP nora-photos and 0..629 LO-HI (1..32 frames)");
@@ -1040,6 +1044,7 @@ impl Probe219 {
         let mut meta = self.meta.clone();
         meta["lab"] =
             serde_json::from_str(&super::lab218::meta_json()).map_err(io::Error::other)?;
+        if super::lab218::ablate231()!=0 {meta["diag231"]=super::lab218::receipt231();}
         meta["interrupted"] = interrupted.into();
         if meta["recovery"] == true {
             meta["meter_handoff"] = self.handoff(path).unwrap_or_default();

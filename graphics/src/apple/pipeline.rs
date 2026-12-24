@@ -313,15 +313,15 @@ impl Programs {
             diag231: {
                 let n=super::lab218::ablate231();
                 let code=match n {
-                2 => Some((include_str!("diag231/FK.metal"), "fbd6d5637eac7ef3926cfee0a43b3c059571f99c6e9f51942470670de604098e")),
+                2|7 => Some((include_str!("diag231/FK.metal"), "fbd6d5637eac7ef3926cfee0a43b3c059571f99c6e9f51942470670de604098e")),
                 4 => Some((include_str!("diag231/FTW.metal"), "d1cdc45df9dd288d56e84d69b7d328ba38e5ecce32d61c8561ed717e3027dbf5")),
                 5 => Some((include_str!("diag231/FRQ.metal"), "dc6a64068c342d438bc3233ab410f6bc44341371f73172645bfac9f8558f2f02")),
                     _=>None
                 };
                 code.filter(|_|rt && src==include_str!("bench219/F/daylight.metal")).and_then(|(code,sha)| {
                     match d.new_library_with_source(code,&opt).and_then(|s|make(d,&s,"facade_vs","facade_fs",false)) {
-                        Ok(p) => {eprintln!("Duo231 linked={n} sha256={sha}"); Some(p)},
-                        Err(err) => {eprintln!("Duo231 declined={err}"); None}
+                        Ok(p) => {super::lab218::pin231(sha,String::new()); eprintln!("Duo231 linked={n} sha256={sha}"); Some(p)},
+                        Err(err) => {super::lab218::pin231(sha,err.clone()); eprintln!("Duo231 declined={err}"); None}
                     }
                 })
             },
