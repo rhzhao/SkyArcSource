@@ -1,0 +1,13 @@
+[package]
+name = "sky-host"
+version = "0.9.1"
+edition.workspace = true
+publish = false
+
+[dependencies]
+sky-sim = { path = "../sky-sim" }
+sky-view = { path = "../sky-view" }
+sky-replay = { path = "../../apps/sky-replay" }
+
+[lib]
+crate-type = ["staticlib", "rlib"]

@@ -1,0 +1,7 @@
+tag,period,fault,trial,exit,duration_s,clean_fallback,log,sha256
+injected,day,panic-committer,0,timeout,6.021456917,False,injected-day-panic-committer-0.log,3fa30326320c6bbca893d811739a2f9573349a5f7f533ddfe1b7ab14d1124292
+injected,day,panic-worker,0,timeout,6.030228500000001,False,injected-day-panic-worker-0.log,c8bc3ab82adc81d823d5a1498a80ceb2f0b3b1889da8cd4a2e1c1cbfa4922a93
+injected,day,panic-bin,0,101,0.0985464579999995,False,injected-day-panic-bin-0.log,db5d91320658beb9a99137da1c3722f47788b97af7cd7f82b8329cab2e0008fc
+injected,dusk,panic-committer,0,timeout,6.031006625,False,injected-dusk-panic-committer-0.log,f9e4caec29366529917c9c0fd776345e3fb837e5f52fb16baa2f8ae1ff22994f
+injected,dusk,panic-worker,0,timeout,6.029258792,False,injected-dusk-panic-worker-0.log,f410cf55eb9bcbf346cd6da1c3d55beca87a74162f4d45381013ce0adcc38f68
+injected,dusk,panic-bin,0,101,0.09847679199999959,False,injected-dusk-panic-bin-0.log,2f69c0f1d96fb3da7547fc2e3a820aaad75f44cf2518ebc6cd292539fd08f920

@@ -1,0 +1,71 @@
+diff --git a/graphics/src/apple/solar219/m2.rs b/graphics/src/apple/solar219/m2.rs
+--- a/graphics/src/apple/solar219/m2.rs
++++ b/graphics/src/apple/solar219/m2.rs
+@@ -2736,10 +2736,21 @@
+                 let _ = tracker.abort(plan.ticket());
+                 return Err(format!("S6 with_as_points {e:?}"));
+             }
+         }
++    } else if direct {
++        run(tris)
+     } else {
+-        run(tris)
++        // Only the private whole build: no published pair or earlier epoch
++        // references this Solar. Abort and discard the entire build on unwind.
++        // Never reuse the provisional job or solar after a panic.
++        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(tris))) {
++            Ok(result) => result,
++            Err(_) => {
++                let _ = tracker.abort(plan.ticket());
++                return Err("07 isolated whole build unwound".into());
++            }
++        }
+     };
+     match built {
+         // S6 R8: activation only after the path that really ran is confirmed.
+         Outcome::Staged { strips, pages, visits, actual, .. } => {
+diff --git a/graphics/src/apple/solar219/upload.rs b/graphics/src/apple/solar219/upload.rs
+--- a/graphics/src/apple/solar219/upload.rs
++++ b/graphics/src/apple/solar219/upload.rs
+@@ -5466,8 +5466,11 @@
+             // R28 (N07-R27-04): no STRIP_REUSE term — metering matches the
+             // pricing condition (PAGE_DUSK, non-fused, dusk).
+             && super::light07::day_of(view.s) == Some(false);
+         std::thread::scope(|sc| {
++            // Declared inside the scope so it drops BEFORE the implicit join.
++            // A lost writer or a missing ordered strip must never strand a waiter.
++            let _writer_wake = WakeOnUnwind(&committed, &stop, &wake);
+             for _index in 0..threads {
+                 #[cfg(test)]
+                 if std::env::var("S07_FAULT").as_deref()==Ok("second") && _index==1 {
+                     use std::time::{Duration, Instant};
+@@ -5484,8 +5487,9 @@
+                 let tx = tx.clone();
+                 let (stop, next, committed, wake, plane_pool, gathers) =
+                     (&stop, &next, &committed, &wake, &plane_pool, &gathers);
+                 let spawn = std::thread::Builder::new().stack_size(2 << 20).spawn_scoped(sc, move || {
++                    let _worker_wake = WakeOnUnwind(committed, stop, wake);
+                     // R9 (S2): one private dusk page scratch per worker
+                     // thread, dropped when the thread exits.
+                     // R25 (S2 R24): tracked worker — its high-water is added
+                     // to the job total on drop, on every exit path.
+@@ -6229,8 +6233,19 @@
+ static WINDOW_TEST: AtomicBool = AtomicBool::new(false);
+ #[cfg(test)]
+ static WINDOW_RELEASE: AtomicBool = AtomicBool::new(false);
+ 
++/// Do not stop siblings on ordinary worker exit. Propagate a panic to all
++/// peers while the channel and condition variable are still alive.
++struct WakeOnUnwind<'a>(&'a Mutex<usize>, &'a AtomicBool, &'a Condvar);
++impl Drop for WakeOnUnwind<'_> {
++    fn drop(&mut self) {
++        if std::thread::panicking() {
++            stop_and_wake(self.0, self.1, self.2);
++        }
++    }
++}
++
+ /// Synchronize every stop with the wait predicate, even when spawning fails.
+ /// A waiter taking the lock later sees stop, while one about to sleep releases
+ /// this lock atomically with wait before the notifier can acquire it.
+ fn stop_and_wake(committed: &Mutex<usize>, stop: &AtomicBool, wake: &Condvar) {

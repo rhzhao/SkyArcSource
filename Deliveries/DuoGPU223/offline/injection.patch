@@ -1,0 +1,42 @@
+diff --git a/graphics/src/apple/solar219/upload.rs b/graphics/src/apple/solar219/upload.rs
+--- a/graphics/src/apple/solar219/upload.rs
++++ b/graphics/src/apple/solar219/upload.rs
+@@ -5532,8 +5532,12 @@
+                         }
+                         if stop.load(Ordering::Acquire) {
+                             break;
+                         }
++                        #[cfg(test)]
++                        if i == 0 && std::env::var("S07_FAULT").as_deref() == Ok("panic-worker") {
++                            panic!("S07_TEST injected panic-worker");
++                        }
+                         let rect = strips[i];
+                         gather.clear();
+                         // R28 (N07-R27-03): every workspace growth is gated
+                         // BEFORE it happens against the approved split and
+@@ -5647,8 +5651,12 @@
+                     }
+                     continue;
+                 };
+                 #[cfg(test)]
++                if k == 0 && std::env::var("S07_FAULT").as_deref() == Ok("panic-committer") {
++                    panic!("S07_TEST injected panic-committer");
++                }
++                #[cfg(test)]
+                 if k==0 && std::env::var("S07_FAULT").as_deref()==Ok("reject") {
+                     eprintln!("S07_TEST injected early stripe rejection");
+                     fatal=Some(Fault::Budget);
+                     break;
+@@ -6034,8 +6042,12 @@
+                 break;
+             }
+             let bad = &bad;
+             if std::thread::Builder::new().stack_size(2 << 20).spawn_scoped(sc, move || {
++                #[cfg(test)]
++                if c == 0 && std::env::var("S07_FAULT").as_deref() == Ok("panic-bin") {
++                    panic!("S07_TEST injected panic-bin");
++                }
+                 let base = c * chunk;
+                 for (j, o) in out.iter_mut().enumerate() {
+                     let p = &tris[3 * (base + j)..3 * (base + j) + 3];
+                     if !p
