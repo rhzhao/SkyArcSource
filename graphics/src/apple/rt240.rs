@@ -2,12 +2,14 @@
 use super::{phase242, pick240::Pick};
 use std::{cell::Cell, sync::{OnceLock, atomic::{AtomicBool, Ordering}}};
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Arm { A, S, M, SM, SR }
+enum Arm { A, S, M, SM, SR, SB }
 #[derive(Clone, Copy, Debug)]
 struct Config { name: &'static str, arm: Arm, library: Pick, phase: Option<u8>, route: u8, burst: u8 }
 const OFF: Config = Config {name:"A", arm:Arm::A, library:Pick::A, phase:None, route:0, burst:0};
 // Launch name, what the arm does to shadows and mirrors, material library. S is the held tree shadow.
-const ARMS: [(&str, Arm, Pick); 11] = [
+// SB is SM without the tile test: S with the larger mirror mask only.
+const ARMS: [(&str, Arm, Pick); 12] = [
+    ("SB",Arm::SB,Pick::A),
     ("A",Arm::A,Pick::A), ("S",Arm::S,Pick::A), ("M",Arm::M,Pick::A), ("SM",Arm::SM,Pick::A), ("SR",Arm::SR,Pick::A),
     ("F",Arm::A,Pick::F), ("D",Arm::A,Pick::D), ("FD",Arm::A,Pick::Fd),
     ("SF",Arm::S,Pick::F), ("SD",Arm::S,Pick::D), ("SFD",Arm::S,Pick::Fd),
@@ -77,9 +79,11 @@ pub(super) fn frame(n:usize){
 pub(super) fn candidate()->bool{cfg().drawn(SIDE.load(Ordering::Relaxed))}
 /// The library this frame should use.
 pub(super) fn asked()->Pick{if candidate() {library()} else {Pick::A}}
-pub(super) fn shadow()->bool{matches!(cfg().arm,Arm::S|Arm::SR|Arm::SM)}
+pub(super) fn shadow()->bool{matches!(cfg().arm,Arm::S|Arm::SR|Arm::SM|Arm::SB)}
 pub(super) fn force()->bool{cfg().arm==Arm::SR}
-pub(super) fn mirror()->bool{matches!(cfg().arm,Arm::M|Arm::SM)}
+pub(super) fn mirror()->bool{matches!(cfg().arm,Arm::M|Arm::SM|Arm::SB)}
+/// The tile test. Always false without `mirror`.
+pub(super) fn taps()->bool{matches!(cfg().arm,Arm::M|Arm::SM)}
 pub(super) fn route()->u8{cfg().route}
 pub(super) fn burst()->usize{cfg().burst as usize}
 pub(super) fn label(i:usize)->&'static str{
@@ -121,7 +125,7 @@ mod tests {
             let own=library!=Pick::A;
             assert_eq!(c.second(),own.then_some(library));
             assert_eq!((c.drawn(false),c.drawn(true)),(own,own));
-            assert_eq!(name.starts_with('S'),matches!(arm,Arm::S|Arm::SM|Arm::SR));
+            assert_eq!(name.starts_with('S'),matches!(arm,Arm::S|Arm::SM|Arm::SR|Arm::SB));
             assert_eq!(name.trim_start_matches('S')==library.name(),library!=Pick::A || name=="A");
             assert_eq!(ARMS.iter().filter(|a|a.0==name).count(),1);
         }

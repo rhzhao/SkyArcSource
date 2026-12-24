@@ -102,7 +102,7 @@ impl Geometry {
         let count = m.vertices.len();
         let above_water = MirrorFlags::new(&m, facade);
         // 239 needs the city's static bounds, never the terrain's.
-        let occ = if super::rt240::mirror() && m.tiles.is_empty() {
+        let occ = if super::rt240::taps() && m.tiles.is_empty() {
             super::lab218::boxes_for(&m.vertices, &m.indices, &m.scenery, facade)
         } else {
             super::lab218::tile_boxes(&m.vertices, &m.indices, &m.scenery, facade)

@@ -672,7 +672,7 @@ impl Scene {
             experiment218: Default::default(),
             planar_encoded: false,
             cover: super::mirror_crop::Cover::new(heights),
-            banks: super::rt240::mirror().then(|| super::mirror_crop::Cover::banks(heights)),
+            banks: super::rt240::mirror().then(|| super::mirror_crop::Cover::banks(heights)).flatten(),
             rects: Vec::new(),
             raster,
             rt,
@@ -1238,7 +1238,7 @@ impl Scene {
             }
             // 239: skip static city tiles that no visible sea pixel can read in
             // this frame. The mask above, all states and the order stay.
-            let mut taps = banks.filter(|_| !self.full_mirror).and_then(|c| {
+            let mut taps = banks.filter(|_| !self.full_mirror && super::rt240::taps()).and_then(|c| {
                 c.taps(
                     v.vp,
                     eye,
@@ -1302,8 +1302,6 @@ impl Scene {
             triangle(e, &pipes.sky, 3);
             e.end_encoding();
         }
-        #[cfg(all(test, target_os = "macos"))]
-        let pipes = self.rival.as_ref().map_or(pipes, |r| r.main243(pipes));
         let e = pass("Survey and flight", Some(&t.image), Some(&t.depth));
         self.bind(e, &u, t);
         e.set_fragment_texture(8, Some(&t.mirror));

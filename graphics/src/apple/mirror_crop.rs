@@ -25,9 +25,15 @@ impl Cover {
     pub fn new(heights: &[f32]) -> Self {
         Self::survey(heights, false)
     }
-    /// 239. `new`, plus the refined cells that `bank` proves to be land.
-    pub fn banks(heights: &[f32]) -> Self {
-        Self::survey(heights, true)
+    /// 239. `new`, plus the refined cells that `bank` proves to be land. `bank`
+    /// reads the loaded survey, which never changes in this process. None for
+    /// any other heights: then the whole trial stays off.
+    pub fn banks(heights: &[f32]) -> Option<Self> {
+        if !std::ptr::eq(heights, sky_world::relief::grid()) {
+            eprintln!("SkyArc mirror trial OFF: not the loaded survey");
+            return None;
+        }
+        Some(Self::survey(heights, true))
     }
     fn survey(heights: &[f32], banks: bool) -> Self {
         const P: usize = SIZE + 1;
@@ -489,6 +495,12 @@ impl Cover {
             .zip(reflected.to_cols_array())
             .all(|(a, b)| (a - b).abs() <= 1e-4 * (1. + a.abs()));
         if depth.truncate() != Vec3::ZERO || depth.w.is_nan() || depth.w <= 0. || !same {
+            return None;
+        }
+        // The inverse divides the rounding of `local` by the near distance.
+        // 128 m at 0.55 m keep all rays within a fifth of the horizon margin.
+        let reach = 128. * (depth.w / 0.55).min(1.);
+        if local.length_squared() > reach * reach {
             return None;
         }
         let inv = vp.inverse();
@@ -1069,7 +1081,7 @@ mod taps_tests {
     #[test]
     fn raised_banks_are_land_on_the_real_survey() {
         let heights = sky_world::relief::grid();
-        let (old, new) = (Cover::new(heights), Cover::banks(heights));
+        let (old, new) = (Cover::new(heights), Cover::banks(heights).unwrap());
         let mut raised = 0;
         for j in 0..SIZE {
             for i in 0..SIZE {
@@ -1086,7 +1098,7 @@ mod taps_tests {
                 for k in 0..289 {
                     let p = lo + Vec2::new((k % 17) as f32, (k / 17) as f32) * 1.99;
                     let y = sky_world::relief::surface(p.x.into(), p.y.into());
-                    assert!(y > 4.5, "{p}: {y}");
+                    assert!(y > 4.999, "{p}: {y}");
                 }
             }
         }
@@ -1157,6 +1169,186 @@ mod taps_tests {
             1
         );
         assert_eq!(scene.matches("(reflected,").count(), 4);
+    }
+
+    /// Review M1. The lines above are not all that the bound relies on.
+    #[test]
+    fn the_rest_of_the_contract_is_unchanged() {
+        let scene = include_str!("../../shaders/scene.wgsl");
+        for line in [
+            "fn surface_swell(xz:vec2f)->vec3f{\n return swell(xz,g.eye.w)*select(1.,1.38,period_has(PERIOD_STRONG_WAVES));\n}",
+            "fn swell_depth(depth:f32)->f32{\n return mix(select(.15,.26,period_has(PERIOD_STRONG_WAVES)),1.,smoothstep(-.8,7.,depth));\n}",
+            "let swellAmp=swell_fade(length(s.p.xz-g.eye.xz))*swell_depth(s.paint.x)*select(1.,1.38,period_has(PERIOD_STRONG_WAVES));",
+            "fn gradient(u:vec2f)->vec2f{\n let v=u*256.;\n let x=noise(v+vec2f(.43,.0))-noise(v-vec2f(.43,.0));\n let y=noise(v+vec2f(.0,.43))-noise(v-vec2f(.0,.43));\n return vec2f(x,y);\n}",
+            "let xz=s.local.xy;let v=normalize(g.eye.xyz-s.p);\n let ray=g.eye.xyz-s.p;let dist=length(ray);",
+            "let aerial=smoothstep(.14,.42,v.y)*smoothstep(150.,430.,dist);",
+            "let broad=fbm(xz*.023);",
+            "if dist>90.{distant=ocean(xz,dist);}",
+            "let fetch=noise(rotate(xz,.42)*vec2f(.004,.022)+drift*.003);",
+            "let norm=vec3f(-water.y,1.,-water.z);",
+            "return Surface(g.vp*vec4f(p,1.),p,norm,vec4f(depth,0.,0.,0.),vec3f(xy,water.x),0.,vec2f(0.,sun_visibility(vec3f(xy.x,0.,xy.y))));",
+            "let mirror=textureSampleLevel(reflected,repeat_samp,uv,0.).rgb;",
+            "let mirror=textureSampleLevel(reflected,repeat_samp,lookup,0.);",
+            "let blur=.5*(textureSampleLevel(reflected,repeat_samp,lookup+smudge,0.)+\n      textureSampleLevel(reflected,repeat_samp,lookup-smudge,0.));",
+            "return MeshIn(vertex.p,normal,vec4f(vertex.u,vec2f(vertex.vw)/1024.,vertex.info),select(f32(tag),3.5,tag==127));",
+            "@vertex fn settlement_vs(input:Survey)->Surface{return place(unpack_survey(input));}",
+            "@vertex fn land_vs(v:MeshIn)->Surface{\n let p=v.p-g.origin.xyz;\n",
+            "return Surface(g.vp*vec4f(p,1.),p,v.n,payload,v.p,0.,vec2f(0.));",
+            "@vertex fn ridge_vs(input:Survey)->Surface {\n let v=unpack_survey(input);\n let p=v.p-g.origin.xyz;\n",
+            "return Surface(g.vp*vec4f(p,1.),p,v.n,painted,v.p,0.,vec2f(0.));",
+            "let payload=v.c;\n let p=world-g.origin.xyz;\n",
+            "return Surface(g.vp*vec4f(p,1.),p,normal,payload,local,v.part,vec2f(ridge,0.));",
+        ] {
+            assert_eq!(scene.matches(line).count(), 1, "{line}");
+        }
+        let facade = include_str!("../../shaders/facade.wgsl");
+        for line in [
+            "let packed=Survey(a.p,vec4i(a.normal_material.xyz,127),a.u,a.vw,f32(a.normal_material.w));\n return place(unpack_survey(packed));",
+        ] {
+            assert_eq!(facade.matches(line).count(), 1, "{line}");
+        }
+        let common = include_str!("../../shaders/common.wgsl");
+        for line in [
+            "fn noise(p:vec2f)->f32{\n let i=floor(p);let v=fract(p);\n return textureSampleLevel(noise_tex,repeat_samp,(i+v*v*(3.-2.*v)+0.5)/256.,0.).r;\n}",
+            "fn fbm(p:vec2f)->f32{\n let r=mat2x2f(1.58,1.29,-1.29,1.58);\n var u=p;var s=0.;var k=0.53;\n for(var i=0;i<5;i++){s+=k*noise(u);u=r*u+1.43;k*=0.5;}\n return s;\n}",
+        ] {
+            assert_eq!(common.matches(line).count(), 1, "{line}");
+        }
+        let inputs = include_str!("inputs.rs");
+        for line in [
+            "sd.set_min_filter(MTLSamplerMinMagFilter::Linear);\n    sd.set_mag_filter(MTLSamplerMinMagFilter::Linear);\n    sd.set_mip_filter(MTLSamplerMipFilter::NotMipmapped);\n    let mode = if repeat {\n        MTLSamplerAddressMode::Repeat\n",
+            "sd.set_address_mode_s(mode);\n    sd.set_address_mode_t(mode);\n",
+            "repeat: sampler(d, true),",
+            "(slot::REPEAT, &self.repeat)",
+        ] {
+            assert_eq!(inputs.matches(line).count(), 1, "{line}");
+        }
+        // One level, one sample, same size in the pass, the mask and the bound.
+        let targets = include_str!("scene.rs");
+        for line in [
+            "let mirror = mirror_size(size);",
+            "mirror: texture(d, mirror, COLOR, false)?,",
+            "size.map(|n| (n * 1536).div_ceil(longest).max(1))",
+        ] {
+            assert_eq!(targets.matches(line).count(), 1, "{line}");
+        }
+        let render = include_str!("render.rs");
+        for line in [
+            ") -> Option<Texture> {\n    let t = TextureDescriptor::new();\n    t.set_pixel_format(fmt);\n    t.set_width(size[0] as u64);\n    t.set_height(size[1] as u64);\n    t.set_storage_mode(if shared {\n",
+            "        MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead\n    });\n    allocate_texture(d, &t)\n}",
+        ] {
+            assert_eq!(render.matches(line).count(), 1, "{line}");
+        }
+        // The device runs these texts, edited after WGSL was translated.
+        for (name, text) in [
+            ("apple", include_str!(concat!(env!("OUT_DIR"), "/apple.metal"))),
+            ("hardware", include_str!(concat!(env!("OUT_DIR"), "/hardware.metal"))),
+            ("daylight", include_str!(concat!(env!("OUT_DIR"), "/daylight.metal"))),
+            ("clear_dusk", include_str!(concat!(env!("OUT_DIR"), "/clear_dusk.metal"))),
+            ("nocturnal", include_str!(concat!(env!("OUT_DIR"), "/nocturnal.metal"))),
+            ("night", include_str!(concat!(env!("OUT_DIR"), "/night.metal"))),
+        ] {
+            let sea = text.split_once("fragment sea_fsOutput sea_fs(\n").unwrap().1;
+            let sea = sea.split_once("\n}\n").unwrap().0;
+            for part in [text, sea] {
+                assert_eq!(part.matches("reflected.sample(").count(), 4, "{name}");
+                assert_eq!(part.matches("reflected.sample(repeat_samp, ").count(), 4, "{name}");
+            }
+            assert_eq!(sea.matches("metal::float2(0.079, 0.134)").count(), 1, "{name}");
+            assert_eq!(sea.matches("metal::float2(0.002), metal::float2(0.998)").count(), 2, "{name}");
+        }
+    }
+
+    /// Review M1. A tile gets bounds only if `place` leaves all its parts alone.
+    #[test]
+    fn bounded_parts_never_move_in_the_vertex_shader() {
+        let scene = include_str!("../../shaders/scene.wgsl");
+        let body = scene.split_once("fn place(v:MeshIn)->Surface{\n").unwrap().1;
+        let body = body.split_once(" let payload=v.c;\n").unwrap().0;
+        let heads: Vec<_> = body
+            .lines()
+            .filter(|l| l.contains("if ") && l.contains("v.part"))
+            .map(str::trim)
+            .collect();
+        assert_eq!(
+            heads,
+            [
+                "if v.part==4. && v.c.w==2. {",
+                "if v.part==88.{",
+                "}else if v.part==87.{",
+                "}else if v.part>=70.&&v.part<84.{",
+                "}else if v.part>9.5&&v.part<58.{",
+                "}else if v.part==6.{",
+            ]
+        );
+        // Nothing outside those branches may touch the position.
+        let mut depth = 0;
+        for line in body.lines() {
+            let code = line.split("//").next().unwrap();
+            assert!(
+                depth > 0 || !code.contains("world") || code.trim() == "var world=v.p;var normal=v.n;",
+                "{line}"
+            );
+            depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
+        }
+        assert_eq!(depth, 0);
+        let moves = |p: f32| {
+            [4., 6., 87., 88.].contains(&p) || (70. ..84.).contains(&p) || (p > 9.5 && p < 58.)
+        };
+        let tile = [Tile {
+            center: Vec3::ZERO,
+            radius: 1.,
+            reach: 1.,
+            id: 0,
+            far: 0..3,
+        }];
+        let bounded = |part: f32| {
+            let mut v: crate::world::Vertex = bytemuck::Zeroable::zeroed();
+            v.part = part;
+            let b = super::super::lab218::boxes_for(&[v; 3], &[0, 1, 2], &tile, false);
+            b[0].iter().all(|x| x.is_finite())
+        };
+        let fixed: Vec<f32> = (-128..127)
+            .map(|k| k as f32)
+            .chain([3.5])
+            .filter(|&p| bounded(p))
+            .collect();
+        assert!(fixed.iter().all(|&p| !moves(p)), "{fixed:?}");
+        assert_eq!(fixed, [0., 1., 3., 7., 8., 9., 85., 86., 89., 90., 3.5]);
+    }
+
+    /// Review M2. `bank` asks the loaded survey, so no other one may use it.
+    #[test]
+    fn banks_refuse_another_survey() {
+        let heights = sky_world::relief::grid();
+        assert!(std::ptr::eq(crate::world::lighting::heights(), heights));
+        assert!(Cover::banks(&heights.to_vec()).is_none());
+        assert!(Cover::banks(&heights[1..]).is_none());
+        assert!(Cover::banks(&heights[..heights.len() - 1]).is_none());
+        assert!(Cover::banks(&[]).is_none());
+    }
+
+    /// Rounding of the offset grows as the near plane shrinks.
+    #[test]
+    fn a_short_near_plane_limits_the_offset() {
+        let dry = cover(|_, _| false);
+        let ready = |near: f32, far: f32| {
+            let eye = Vec3::new(0., 200., 0.);
+            let local = Vec3::Z * far;
+            let origin = eye - local;
+            let look = local + Vec3::new(0., -0.2, -1.);
+            let vp = Mat4::perspective_infinite_reverse_rh(1.05, 1.42, near)
+                * Mat4::look_at_rh(local, look, Vec3::Y);
+            let mirror = vp
+                * Mat4::from_translation(Vec3::Y * (-2. * origin.y))
+                * Mat4::from_scale(Vec3::new(1., -1., 1.));
+            dry.taps(
+                vp, local, eye, mirror, origin, false, false, DIM, f32::INFINITY,
+            )
+            .is_some()
+        };
+        assert!(ready(0.55, 30.5) && ready(0.55, 127.) && ready(0.025, 5.));
+        assert!(!ready(0.55, 129.) && !ready(0.15, 36.) && !ready(0.025, 6.));
     }
 }
 

@@ -828,16 +828,8 @@ fn lab240(){
     assert!(rt240::init(&args,true));
     assert_eq!(rt240::route(),id);
     assert_eq!(stress240::selected(),id);
-    // L_BOUND=1: F D FD stand for the diagnostic upper bounds of bound243.rs.
-    use super::phase242::bound243;
-    let bound=bound243::part(&arm);
-    if let Some(p)=bound {
-        let note=format!("DIAGNOSTIC243 {arm}={} NOT an optimisation, pictures are wrong on purpose\n",p.name());
-        eprint!("{note}");
-        std::fs::write(folder.join("DIAGNOSTIC243.txt"),note).unwrap();
-    }
     let mut file=std::io::BufWriter::new(std::fs::File::create(folder.join("rows.csv")).unwrap());
-    writeln!(file,"frame,marker,t,period,arm,route,x,y,z,cx,cy,cz,cpu_ms,gpu_ms,bytes,redraw,before,skipped,main,uploaded,traffic,library,swapped,expected,bound243").unwrap();
+    writeln!(file,"frame,marker,t,period,arm,route,x,y,z,cx,cy,cz,cpu_ms,gpu_ms,bytes,redraw,before,skipped,main,uploaded,traffic,library,swapped,expected").unwrap();
     objc::rc::autoreleasepool(||{
         let d=Device::system_default().unwrap();
         let q=d.new_command_queue();
@@ -879,11 +871,8 @@ fn lab240(){
                 let cand=phase.map_or(matches!(arm.as_str(),"F"|"SF"|"D"|"SD"|"FD"|"SFD"),|j|((n/8)%2)^usize::from(j)==1);
                 assert_eq!(cand,u.candidate);
                 let extra=if cand{match arm.as_str(){"F"|"SF"=>10,"D"|"SD"=>20,"FD"|"SFD"=>30,_=>0}}else{0};
-                assert_eq!(rec.library,2+period+extra);
-                let drew=bound243::drew();
-                assert_eq!(drew,bound.filter(|_|cand));
-                let tag=match (bound,drew){(None,_)=>"-",(_,None)=>"A",(_,Some(p))=>p.name()};
-                writeln!(file,"{n},{k},{time:.6},{period},{arm},{id},{x},{y},{z},{cx},{cy},{cz},{cpu:.5},{:.5},{},{},{},{},{},{count},{bytes},{},{},{},{tag}",
+                assert_eq!(rec.library,[2,3,1,4][period as usize]+extra);
+                writeln!(file,"{n},{k},{time:.6},{period},{arm},{id},{x},{y},{z},{cx},{cy},{cz},{cpu:.5},{:.5},{},{},{},{},{},{count},{bytes},{},{},{}",
                     (b-a)*1000.,d.current_allocated_size(),data.redraw,data.reflected,data.skipped,data.main,rec.library,u.candidate as u8,u.asked).unwrap();
             });
         }
