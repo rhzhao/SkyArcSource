@@ -28,21 +28,38 @@ fn scene(rt:bool)->String{
  source.push_str(r#"
  @group(0) @binding(10) var<uniform> nativeScene:vec4f;
  @group(0) @binding(11) var<storage,read> surfaceColors:array<vec4f>;
- fn nativeHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32)->vec2f{
+ @group(0) @binding(12) var<uniform> nativeRelief:vec4f;
+ @group(0) @binding(13) var<uniform> nativeVehicle:vec4f;
+ @group(0) @binding(14) var<storage,read> vehicleColors:array<vec4f>;
+ fn reliefHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return nativeRelief.xy;}
+ fn airHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return nativeVehicle.xy;}
+ fn vehiclePaint(index:f32)->vec4f{return vehicleColors[u32(index)];}
+ fn nativeHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{
    return nativeScene.xy;
  }
  fn material(index:f32)->vec4f{return surfaceColors[u32(index)];}
  "#);
  }else{
  source.push_str(r#"
- fn nativeHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32)->vec2f{return vec2f(rayBound,-1.);}
+ fn nativeHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
  fn material(index:f32)->vec4f{return vec4f(0.);}
+ fn reliefHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
+ fn airHit(rayStart:vec3f,rayVector:vec3f,rayBound:f32,rayBias:f32)->vec2f{return vec2f(rayBound,-1.);}
+ fn vehiclePaint(index:f32)->vec4f{return vec4f(0.);}
  "#);
  }
+ // Reuse the exact pose and material equations. Every local-space
+ // intersection is supplied by the aircraft acceleration structure.
+ if rt{source.push_str(section(&sun,"@fragment fn solar_depth(","// A local receiver").replace("best=flight_hit(id,a,b,b,best,false);","best=air_intersection(id,a,b,b,best,true);").as_str());}
+ source.push_str(section(&reflections,"fn flying(","// Traverse the actual elevation").replace("best=flight_hit(id,a,b,l,best,false);","best=air_intersection(id,a,b,l,best,false);").as_str());
  source.push_str(include_str!("src/apple/lighting.wgsl"));
  source.push_str(section(&reflections,"let h=p+hi*r;","    }\n    if t>=best.d"));
  source.push_str("}\n");
  for name in ["district","vapour","air","scene","traffic","spray","deck"]{source.push_str(&shader(name));}
+ // All three fixed sun positions are available to water vertices.
+ let water=section(&source,"fn water_shadow(","// Short crests").to_owned();
+ source=source.replace(&water,"fn water_shadow(p:vec3f)->f32{return ridge_eclipse(p);}
+");
  // Naga flattens the trail struct and the following sample into one
  // stage_in struct. Give the second set unique Metal member names.
  for word in ["anchor","track","flow"] {
@@ -54,6 +71,7 @@ fn scene(rt:bool)->String{
  }
  source=source.replace("if anchor.w-prev.anchor.w","if next_anchor.w-prev.anchor.w");
  for (from,to) in [
+ ("if p.y>=f32(packed)-8.", "if !sunset() && p.y>=f32(packed)-8."),
  ("arrayLength(&blocks)", "u32(g.canopy_origin.x)"),
  ("let layers=select(c.yw,c.xz,g.sun.w>.5);","let layers=vec2f(periodShade(p,select(c.y,c.x,g.sun.w>.5)),select(c.w,c.z,g.sun.w>.5));"),
  ("let shade=select(fract(v.c.w)*2.,floor(v.c.w)/255.,g.sun.w>.5);","let shade=periodShade(v.p,select(fract(v.c.w)*2.,floor(v.c.w)/255.,g.sun.w>.5));"),
@@ -63,7 +81,7 @@ fn scene(rt:bool)->String{
  ]{assert!(source.contains(from),"shader interface drift: {from}");source=source.replace(from,to);}
  source
 }
-fn compile(source:&str,post:bool,rt:bool)->String{
+fn compile(source:&str,rt:bool)->String{
  let module=naga::front::wgsl::parse_str(source).unwrap_or_else(|e|panic!("{}",e.emit_to_string(source)));
  let info=naga::valid::Validator::new(naga::valid::ValidationFlags::all(),naga::valid::Capabilities::empty()).validate(&module).unwrap_or_else(|e|panic!("{}",e.emit_to_string(source)));
  let mut options=msl::Options{lang_version:(2,4),fake_missing_bindings:false,..Default::default()};
@@ -77,10 +95,13 @@ fn compile(source:&str,post:bool,rt:bool)->String{
    "nativeScene"=>dest.buffer=Some(2),
    "surfaceColors"=>dest.buffer=Some(3),
    "blocks"=>dest.buffer=Some(4),
+   "nativeRelief"=>dest.buffer=Some(5),
+   "nativeVehicle"=>dest.buffer=Some(6),
+   "vehicleColors"=>dest.buffer=Some(7),
    "repeat_samp"|"linear_sampler"=>dest.sampler=Some(msl::BindSamplerTarget::Resource(0)),
    "shadow_sampler"=>dest.sampler=Some(msl::BindSamplerTarget::Resource(1)),
    "frame_tex"=>dest.texture=Some(0),
-   _=>dest.texture=Some(["noise_tex","height_tex","letters","grove_atlas","ridge_mask","shadow_tex","sky_volume","district_depth","reflected"].iter().position(|&s|s==name).unwrap_or_else(||panic!("unknown binding {name}")) as u8)
+   _=>dest.texture=Some(["noise_tex","height_tex","letters","grove_atlas","ridge_mask","shadow_tex","sky_volume","district_depth","reflected","leafDepth"].iter().position(|&s|s==name).unwrap_or_else(||panic!("unknown binding {name}")) as u8)
   }
   resources.resources.insert(key.clone(),dest);
  }
@@ -88,14 +109,29 @@ fn compile(source:&str,post:bool,rt:bool)->String{
  let (mut out,ti)=msl::write_string(&module,&info,&options,&msl::PipelineOptions{vertex_pulling_transform:false,..Default::default()}).unwrap();
  for (ep,actual) in module.entry_points.iter().zip(ti.entry_point_names){assert_eq!(ep.name,actual.unwrap());}
  if rt{
-  out=out.replace("constant metal::float4& nativeScene","metal::raytracing::primitive_acceleration_structure nativeScene");
-  let start=out.find(" nativeHit(").unwrap();
-  let body=start+out[start..].find('{').unwrap()+1;
-  let end=body+out[body..].find('}').unwrap();
-  out.replace_range(body..end,include_str!("src/apple/intersection.metal"));
+  for (symbol,query) in [("nativeScene","nativeHit"),("nativeRelief","reliefHit"),("nativeVehicle","airHit")]{
+   let ty=format!("constant metal::float4& {symbol}");
+   assert!(out.contains(&ty),"native argument {symbol} was removed");
+   out=out.replace(&ty,&format!("metal::raytracing::primitive_acceleration_structure {symbol}"));
+   let start=out.find(&format!(" {query}(")).unwrap();
+   let body=start+out[start..].find('{').unwrap()+1;
+   let end=body+out[body..].find('}').unwrap();
+   // Naga globally uniquifies argument identifiers. Take their names
+   // from the actual declaration, so adding another pass cannot silently
+   // change a suffix in a function binding.
+   let signature=&out[start+query.len()+2..body-1];
+   let args=signature.split(')').next().unwrap().split(',').map(|arg|arg.split_whitespace().last().unwrap()).collect::<Vec<_>>();
+   assert_eq!(args.len(),5);
+   assert_eq!(args[4],symbol);
+   let mut implementation=include_str!("src/apple/intersection.metal").to_string();
+   for (key,value) in ["rayStart","rayVector","rayBound","rayBias","nativeScene"].into_iter().zip(args) {
+      implementation=implementation.replace(key,value);
+   }
+   out.replace_range(body..end,&implementation);
+  }
   out.insert_str(0,"#include <metal_raytracing>\n");
  }
- let _=post;
+
  out
 }
 pub(super) fn generate(){
@@ -103,7 +139,7 @@ pub(super) fn generate(){
  println!("cargo:rerun-if-changed=src/apple/intersection.metal");
  let dir=PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
  for (name,rt) in [("apple",false),("hardware",true)]{
-  fs::write(dir.join(format!("{name}.metal")),compile(&scene(rt),false,rt)).unwrap();
+  fs::write(dir.join(format!("{name}.metal")),compile(&scene(rt),rt)).unwrap();
  }
- fs::write(dir.join("post.metal"),compile(&shader("post"),true,false)).unwrap();
+ fs::write(dir.join("post.metal"),compile(&shader("post"),false)).unwrap();
 }

@@ -128,6 +128,11 @@ impl Geometry {
             u64::from(ix.start) * width,
         );
     }
+    pub fn shadow_grove(&self, enc:&RenderCommandEncoderRef){
+        if self.tail==0 {return;}
+        enc.set_vertex_buffer(0,Some(&self.v),u64::from(self.glass_start)*STRIDE);
+        enc.draw_primitives_instanced(MTLPrimitiveType::Triangle,0,12,self.tail.into());
+    }
     /// Trees of a streamed tile. Vertex buffer 0 holds one 44 B `Vertex` per
     /// instance. `eye` is the absolute world position of the camera.
     pub fn grove(&self, enc: &RenderCommandEncoderRef, tile: &Tile, eye: Vec3) {

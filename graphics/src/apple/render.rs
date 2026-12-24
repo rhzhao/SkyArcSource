@@ -140,6 +140,7 @@ impl Renderer {
                         self.no_fx = true;
                         self.disable_rt = true;
                     }
+                    if let Some(scene)=&mut self.scene { scene.invalidate_shadows(); }
                     self.surface = None;
                     changed = true;
                 }
@@ -230,6 +231,7 @@ impl Renderer {
         }
         let s = self.surface.as_ref().unwrap();
 
+        let Some(drawable)=self.layer.next_drawable() else{return false;};
         let cmd=self.q.new_command_buffer();
         if let Some(scene)=&mut self.scene{
             v.rays &= !self.disable_rt;
@@ -241,7 +243,6 @@ impl Renderer {
             dst.set_store_action(MTLStoreAction::Store);dst.set_clear_color(MTLClearColor::new(0.012,0.034,0.052,1.));
             cmd.new_render_command_encoder(pass).end_encoding();
         }
-        let Some(drawable)=self.layer.next_drawable() else{return false;};
         let fx =
             s.fx.as_ref()
                 .filter(|_| v.quality == 1 || (v.map && v.quality == 0 && !v.preview));

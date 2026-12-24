@@ -20,7 +20,7 @@ fn descriptors(vs:&str)->Option<&VertexDescriptorRef>{
   }
  };
  match vs{
- "shadow_vs"|"air_vs"|"deck_vs"|"land_vs"|"grove_vs"=>stream(0,vs=="grove_vs",44,&[(Float3,0),(Float3,12),(Float4,24),(Float,40)]),
+ "shadow_vs"|"air_vs"|"deck_vs"|"land_vs"|"grove_vs"|"leaf_vs"=>stream(0,matches!(vs,"grove_vs"|"leaf_vs"),44,&[(Float3,0),(Float3,12),(Float4,24),(Float,40)]),
  "settlement_vs"|"ridge_vs"|"district_vs"=>stream(0,false,28,&[(Float3,0),(Char4,12),(Float,16),(Short2,20),(Float,24)]),
  "obstruction_vs"=>stream(0,true,16,&[(Float4,0)]),
  "spray_vs"|"eddy_vs"|"crest_vs"=>{
@@ -41,6 +41,8 @@ fn make(d:&DeviceRef,lib:&LibraryRef,vs:&str,fs:&str,alpha:bool)->Result<Pipe,St
  if !matches!(fs,"cloud_fs"|"fs"|"compose_fs"){p.set_depth_attachment_pixel_format(DEPTH);}
  if !fs.is_empty(){
   p.set_fragment_function(Some(&*lib.get_function(fs,None)?));
+ }
+ if !fs.is_empty() && !matches!(fs,"leaf_fs"|"solar_depth"){
   let a=p.color_attachments().object_at(0).unwrap();
   a.set_pixel_format(if fs=="cloud_fs"{CLOUD}else{COLOR});
   if alpha {
@@ -58,8 +60,8 @@ pub(super) fn compose(d:&DeviceRef)->Result<Pipe,String>{
  make(d,&l,"compose_vs","compose_fs",false)
 }
 pub(super) struct Programs{
- pub air:Pipe,pub canopy:Pipe,pub rotor:Pipe,pub deck:Pipe,pub glass:Pipe,pub windscreen:Pipe,pub shadow:Pipe,pub district:Pipe,
- pub land:Pipe,pub town:Pipe,pub ridge:Pipe,pub sea:Pipe,pub grove:Pipe,pub mirror_land:Pipe,pub mirror_ridge:Pipe,
+ pub air:Pipe,pub canopy:Pipe,pub rotor:Pipe,pub deck:Pipe,pub glass:Pipe,pub windscreen:Pipe,pub shadow:Pipe,pub solar:Option<Pipe>,pub district:Pipe,
+ pub land:Pipe,pub town:Pipe,pub ridge:Pipe,pub sea:Pipe,pub grove:Pipe,pub foliage:Pipe,pub mirror_land:Pipe,pub mirror_ridge:Pipe,
  pub cloud:Pipe,pub sky:Pipe,pub beacon:Pipe,pub plume:Pipe,pub spray:Pipe,pub eddy:Pipe,pub crest:Pipe,pub mist:Pipe,
  pub traffic:Pipe,pub headlights:Pipe,pub post:Pipe,
 }
@@ -74,8 +76,8 @@ impl Programs{
  Ok(Self{
  air:pipe("air_vs","air_fs")?,canopy:alpha("air_vs","canopy_fs")?,rotor:alpha("air_vs","rotor_fs")?,
  deck:pipe("deck_vs","deck_fs")?,glass:alpha("glass_vs","glass_fs")?,windscreen:alpha("windscreen_vs","windscreen_fs")?,
- shadow:pipe("shadow_vs","")?,district:pipe("district_vs","")?,
- land:pipe("land_vs","land_fs")?,town:pipe("settlement_vs","land_fs")?,ridge:pipe("ridge_vs","ridge_fs")?,sea:pipe("sea_vs","sea_fs")?,grove:pipe("grove_vs","tree_fs")?,
+ shadow:pipe("shadow_vs","")?,solar:rt.then(||pipe("sky_vs","solar_depth")).transpose()?,district:pipe("district_vs","")?,
+ land:pipe("land_vs","land_fs")?,town:pipe("settlement_vs","land_fs")?,ridge:pipe("ridge_vs","ridge_fs")?,sea:pipe("sea_vs","sea_fs")?,grove:pipe("grove_vs","tree_fs")?,foliage:pipe("leaf_vs","leaf_fs")?,
  mirror_land:pipe("settlement_vs","mirror_land_fs")?,mirror_ridge:pipe("ridge_vs","mirror_ridge_fs")?,
  cloud:pipe("sky_vs","cloud_fs")?,sky:pipe("sky_vs","sky_fs")?,beacon:alpha("obstruction_vs","obstruction_fs")?,
  plume:alpha("plume_vs","plume_fs")?,spray:alpha("spray_vs","spray_fs")?,eddy:alpha("eddy_vs","eddy_fs")?,crest:alpha("crest_vs","crest_fs")?,mist:alpha("sky_vs","mist_fs")?,

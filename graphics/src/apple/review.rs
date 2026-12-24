@@ -3,6 +3,7 @@ use super::{render::View,scene::{Scene,Targets},pipeline::COLOR};
 use crate::session::{Sample,Session};
 use glam::{Vec3,Mat4,Quat};
 use metal::*;
+use objc::{msg_send,sel,sel_impl};
 use std::{path::Path,sync::{Arc,Mutex,Condvar},time::Instant};
 fn capture(d:&DeviceRef,q:&CommandQueueRef,s:&mut Scene,dir:&Path){
  let targets=Targets::new(d,[1024,640]).unwrap();
@@ -28,7 +29,7 @@ fn capture(d:&DeviceRef,q:&CommandQueueRef,s:&mut Scene,dir:&Path){
  v.vp=Mat4::perspective_infinite_reverse_rh(60f32.to_radians(),1.6,0.15)*Mat4::from_quat(rot.conjugate());
  }else{
  session=Some(&flight);v.pose=flight.sample();v.camera=if n%2==1{0}else{7};v.period=(n-33)/2;
- (v.eye,v.vp)=v.pose.camera_at(v.camera,0.,0.,1.6);
+ (v.eye,v.vp)=super::camera::flight(&v.pose,v.camera,glam::Vec2::ZERO,1.6);
  }
  let start=Instant::now();
  let cmd=q.new_command_buffer();s.encode(d,cmd,&targets,&v,session,true);
@@ -38,9 +39,14 @@ fn capture(d:&DeviceRef,q:&CommandQueueRef,s:&mut Scene,dir:&Path){
  assert_eq!(cmd.status(),MTLCommandBufferStatus::Completed);
  read.get_bytes(data.as_mut_ptr().cast(),4096,MTLRegion::new_2d(0,0,1024,640),0);
  for c in data.chunks_exact_mut(4){c.swap(0,2);}
+ let gpu_ms=unsafe {
+ let start:f64=msg_send![cmd,GPUStartTime];
+ let end:f64=msg_send![cmd,GPUEndTime];
+ (end-start)*1000.
+ };
  let mut png=png::Encoder::new(std::fs::File::create(dir.join(format!("{n:02}.png"))).unwrap(),1024,640);
  png.set_color(png::ColorType::Rgba);png.set_depth(png::BitDepth::Eight);png.write_header().unwrap().write_image_data(&data).unwrap();
- eprintln!("view {n:02} • RT={} period={} total {:?} (including settle, copy + PNG)",v.rays,v.period,start.elapsed());
+ eprintln!("view {n:02} • RT={} period={} GPU+blit={gpu_ms:.3}ms total {:?} (including settle, copy + PNG)",v.rays,v.period,start.elapsed());
  });
  }
 }

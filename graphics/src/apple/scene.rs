@@ -16,7 +16,7 @@ pub(super) struct Scene {
  jet:Geometry,mid:Geometry,proxy:Geometry,outfit:Geometry,deck:Geometry,drone:Geometry,
  cars:Vec<Cars>, effects:Effects,water:Vec<world::water::Patch>,grid:Buffer,
  opaque:DepthStencilState,alpha:DepthStencilState,shade:DepthStencilState,
- linear:SamplerState, shadow:Texture,district:Texture,cell:Option<([f32;2],TimeOfDay)>,
+ linear:SamplerState, shadow:Texture,foliage:Texture,district:Texture,cell:Option<([f32;2],TimeOfDay)>,
 }
 pub(super) struct Targets{
  image:Texture,depth:Texture,mirror:Texture,mirror_depth:Texture,cloud:Texture,
@@ -89,16 +89,31 @@ impl Scene{
  let (terrain,heights)=world::terrain_for(bake);
  if let Some(b)=builder.as_mut(){b.add(&terrain,true)}
  let land=Geometry::upload(d,terrain)?;
- // The full R8 sunset mask uses precisely the coarse 32 m survey positions.
- let side=world::lighting::RIDGE_SIDE;let sun=TimeOfDay::Sunset.sun();
- let ridge:Vec<_>=(0..side*side).map(|i|{
- let p=Vec3::new((i%side) as f32*32.-world::SPAN,heights[(i/side*world::NODES+i%side)*2],(i/side) as f32*32.-world::SPAN);
- (world::lighting::eclipse(p,sun)*255.).round() as u8
- }).collect();
- let inputs=Inputs::new(d,heights,&ridge,&blocks)?;drop(blocks);
+ // Each channel uses the same horizon integral as the Dev survey. At
+ // sea bake at the waterline, never at the height of the submerged bed.
+ let side=world::lighting::RIDGE_SIDE;
+ let suns=[TimeOfDay::Sunset.sun(),TimeOfDay::Day.sun(),TimeOfDay::Dusk.sun()];
+ let mut ridge=vec![[0u8;4];side*side];
+ let threads=std::thread::available_parallelism().map_or(2,usize::from).clamp(1,6);
+ let chunk=ridge.len().div_ceil(threads);
+ std::thread::scope(|scope|{
+ for (idx,slab) in ridge.chunks_mut(chunk).enumerate(){
+ scope.spawn(move||{
+ for (local,out) in slab.iter_mut().enumerate(){
+ let i=idx*chunk+local;
+ let height=heights[(i/side*world::NODES+i%side)*2].max(0.);
+ let p=Vec3::new((i%side) as f32*32.-world::SPAN,height,(i/side) as f32*32.-world::SPAN);
+ for (channel,sun) in suns.iter().enumerate(){
+ out[channel]=(world::lighting::eclipse(p,*sun)*255.).round() as u8;
+ }
+ }
+ });
+ }
+ });
+ let inputs=Inputs::new(d,heights,&ridge,&blocks)?;drop(blocks);drop(ridge);
  let (indices,water)=world::water::grid();
  let grid=buffer(d,bytemuck::cast_slice(&indices)).ok_or("water grid allocation")?;
- let outfit=world::outfit();let proxy=Geometry::upload(d,world::aircraft_proxy(&outfit))?;
+ let outfit=world::outfit();let airframe=world::aircraft_proxy(&outfit);let drone=world::quad::model();
  let cars=crate::traffic::for_map(true).models.iter().map(|m|Ok::<_,String>(Cars{
  nose:m.vertices.chunks_exact(40).map(|v|f32::from_le_bytes(v[8..12].try_into().unwrap())).fold(0.,f32::max),
  v:buffer(d,m.vertices).ok_or("traffic vertices")?,i:buffer(d,m.triangles).ok_or("traffic indices")?,
@@ -109,7 +124,7 @@ impl Scene{
  let pipes=Programs::new(d,true)?;
  let (lock,wake)=&*gate;
  let _guard=wake.wait_while(lock.lock().unwrap(),|active|!*active).unwrap();
- let trace=builder.ok_or("RT unavailable")?.finish(d,q)?;
+ let trace=builder.ok_or("RT unavailable")?.finish(d,q,&airframe,&drone)?;
  eprintln!("SkyArc A1 Metal hardware RT • {} triangles",trace.triangles());
  Ok((pipes,trace))
  })().map_err(|reason|eprintln!("SkyArc A1 RT OFF • {reason}")).ok();
@@ -118,24 +133,31 @@ impl Scene{
  eprintln!("SkyArc A1 • {} city pages, {} city triangles, {} land triangles, {:?} build",pages.len(),pages.iter().map(|p|p.len as u64).sum::<u64>()/3,land.len/3,start.elapsed());
  Ok(Self{
  raster,rt,inputs,block_count,city:pages,land,stream:Stream::new(bake),avenues,beacons,
- jet:Geometry::upload(d,world::aircraft())?,mid:Geometry::upload(d,world::decode(include_bytes!("../../assets/arc09-lod1.mesh")))?,proxy,
- outfit:Geometry::upload(d,outfit)?,deck:Geometry::upload(d,world::decode(include_bytes!("../../assets/cabin.mesh")))?,drone:Geometry::upload(d,world::quad::model())?,
+ jet:Geometry::upload(d,world::aircraft())?,mid:Geometry::upload(d,world::decode(include_bytes!("../../assets/arc09-lod1.mesh")))?,proxy: Geometry::upload(d,airframe)?,
+ outfit:Geometry::upload(d,outfit)?,deck:Geometry::upload(d,world::decode(include_bytes!("../../assets/cabin.mesh")))?,drone:Geometry::upload(d,drone)?,
  cars,effects:Default::default(),water,grid,opaque:depth(d,true,true),alpha:depth(d,false,true),shade:depth(d,true,false),
- linear:d.new_sampler(&sampler),shadow:texture(d,[512;2],DEPTH,false).ok_or("jet depth")?,district:texture(d,[2048;2],DEPTH,false).ok_or("district depth")?,cell:None,
+ linear:d.new_sampler(&sampler),foliage:texture(d,[1536;2],DEPTH,false).ok_or("foliage depth")?,shadow:texture(d,[512;2],DEPTH,false).ok_or("jet depth")?,district:texture(d,[2048;2],DEPTH,false).ok_or("district depth")?,cell:None,
  })
  }
+ pub fn invalidate_shadows(&mut self){self.cell=None;}
  pub fn supports_rt(&self)->bool{self.rt.is_some()}
  pub fn pending(&self)->bool{self.stream.pending()}
  fn bind(&self,e:&Encoder,u:&Uniforms,targets:&Targets){
  send(e,u);self.inputs.bind(e);
- for (slot,t) in [(5,&self.shadow),(6,&targets.cloud),(7,&self.district)]{
+ for (slot,t) in [(5,&self.shadow),(6,&targets.cloud),(7,&self.district),(9,&self.foliage)]{
  e.set_fragment_texture(slot,Some(t));
  }
- if let Some((_,accel))=self.rt.as_ref().filter(|_|u.optics[0]>0.5){accel.bind(e);}
- // Naga declares this argument for runtime-sized arrays even without
- // bounds checks. Sizes are in bytes, in original binding order.
- let sizes=[self.block_count as u32*16,self.rt.as_ref().map_or(0,|(_,t)|t.triangles() as u32*16)];
- e.set_fragment_bytes(20,8,sizes.as_ptr().cast());e.set_vertex_bytes(20,8,sizes.as_ptr().cast());
+ self.bind_rays(e,u);
+ }
+ fn bind_rays(&self,e:&Encoder,u:&Uniforms){
+ let mut sizes=[self.block_count as u32*16,0,0];
+ if let Some((_,accel))=self.rt.as_ref().filter(|_|u.optics[0]>0.5){
+ let quad=u.flap[3]>0.5;
+ accel.bind(e,quad);
+ sizes=accel.sizes(self.block_count,quad);
+ }
+ // Naga's buffer size table follows the original runtime array declarations.
+ e.set_fragment_bytes(20,12,sizes.as_ptr().cast());e.set_vertex_bytes(20,12,sizes.as_ptr().cast());
  }
  fn traffic(&self,d:&DeviceRef,e:&Encoder,pipes:&Programs,eye:Vec3,time:f32,clip:&[Vec4;4],cut:f32)->Option<Buffer>{
  let f=crate::traffic::for_map(true);let mut poses=Vec::with_capacity(f.count);let mut groups=vec![];
@@ -180,8 +202,10 @@ impl Scene{
  send(e,&u);self.inputs.bind(e);triangle(e,&pipes.cloud,3);e.end_encoding();
  if !map&&!night {
  let e=pass(cmd,"Articulated aircraft sunlight",None,Some(&self.shadow));
- e.set_depth_stencil_state(&self.shade);send(e,&u);e.set_render_pipeline_state(&pipes.shadow);
- proxy.draw(e,0..end);e.end_encoding();
+ e.set_depth_stencil_state(&self.shade);send(e,&u);
+ if let Some(solar)=&pipes.solar{self.bind_rays(e,&u);triangle(e,solar,3);}
+ else{e.set_render_pipeline_state(&pipes.shadow);proxy.draw(e,0..end);}
+ e.end_encoding();
  }
  let cell=([(focus.x/192.).round(),(focus.z/192.).round()],time);
  if hardware.is_none()&&!night&&self.cell!=Some(cell){
@@ -190,6 +214,17 @@ impl Scene{
  let sides=planes(Mat4::from_cols_array(&u.district));
  for m in &self.city{subset(m,e,&m.scenery,|t|m.casters.contains(&t.far.start)&&visible(&sides,t));}
  e.end_encoding();self.cell=Some(cell);
+ }
+ if !night && quality>=0{
+ let e=pass(cmd,"Foliage sunlight",None,Some(&self.foliage));
+ e.set_depth_stencil_state(&self.shade);send(e,&u);self.inputs.bind(e);
+ e.set_render_pipeline_state(&pipes.foliage);
+ if let Some(a)=&self.avenues{e.set_vertex_buffer(0,Some(a),0);e.draw_primitives_instanced(TRI,0,12,a.length()/44);}
+ for tile in &self.land.tiles{
+ if tile.center.distance_squared(absolute)>(tile.radius+1250.).powi(2){continue}
+ if let Some(m)=self.stream.active.get(&tile.id){m.shadow_grove(e);}
+ }
+ e.end_encoding();
  }
  if u.atmosphere[3]>0.{
  let rev=u.mirror();let sides=planes(Mat4::from_cols_array(&rev.vp));

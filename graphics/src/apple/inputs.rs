@@ -106,7 +106,7 @@ impl Inputs {
     pub fn new(
         d: &DeviceRef,
         heights: &[f32],
-        ridge: &[u8],
+        ridge: &[[u8;4]],
         blocks: &[[f32; 4]],
     ) -> Result<Self, String> {
         let n = NOISE_SIDE;
@@ -139,13 +139,8 @@ impl Inputs {
             4,
             include_bytes!("../../assets/grove.rgba8"),
         )?;
-        let ridge_mask = if ridge.is_empty() {
-            upload(d, "ridge mask", [1, 1], MTLPixelFormat::R8Unorm, 1, &[0])?
-        } else {
-            let s = side("ridge mask", ridge.len())?;
-            upload(d, "ridge mask", [s, s], MTLPixelFormat::R8Unorm, 1, ridge)?
-        };
-        // gpu.rs binds a storage array; keep one zero cell so the slot is never empty.
+        let s = side("ridge mask", ridge.len())?;
+        let ridge_mask = upload(d,"ridge mask",[s,s],MTLPixelFormat::RGBA8Unorm,4,bytemuck::cast_slice(ridge))?;
         let zero = [[0f32; 4]];
         let cells = if blocks.is_empty() { &zero[..] } else { blocks };
         let blocks = buffer(d, bytemuck::cast_slice(cells))

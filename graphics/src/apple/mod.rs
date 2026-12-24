@@ -238,7 +238,7 @@ impl Client {
                 }
             }
             View => {
-                self.ui.view = (self.ui.view + 1) % if self.ui.drone { 2 } else { 4 };
+                self.ui.view = match (self.ui.drone, self.ui.view) { (true,v) => (v+1)%2, (false,3) => 7, (false,7) => 0, (_,v) => v+1 };
                 self.orbit = Vec2::ZERO;
             }
             Up | Down if self.ui.mode == 1 => {
@@ -395,7 +395,7 @@ impl Client {
             && cfg!(target_os = "macos")
             && id == 2
         {
-            self.ui.view = 1;
+            if self.ui.view != 7 { self.ui.view = 1; }
             self.orbit += delta * 0.007;
             self.orbit.y = self.orbit.y.clamp(-1.4, 1.4);
         }
@@ -519,7 +519,7 @@ impl Client {
                 ZoomOut,
                 Period(0),
                 Start,
-                View,
+                View, View, View, View,
                 Gear,
                 Pause,
                 Pause,
@@ -583,7 +583,7 @@ impl Client {
                 }
             }
             let f = s.sample();
-            let (eye, local) = f.camera_at(self.ui.view, self.orbit.x, self.orbit.y, w / h);
+            let (eye, local) = camera::flight(&f, self.ui.view, self.orbit, w / h);
             v.eye=eye; v.vp=local; v.pose=f; v.camera=self.ui.view;
             self.ui.alt = f.p.y.round() as i32;
             self.ui.speed = (f.v.length() * 3.6) as i32;

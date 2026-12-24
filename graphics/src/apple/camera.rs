@@ -107,3 +107,15 @@ fn map_coordinates() {
     let s = c.vp(size).project_point3(q);
     assert!(s.x > 0. && s.y < 0.);
 }
+
+// Dev camera 7 is composed at the pilot's eye with the cockpit projection.
+// Sample::camera_at only knows about the exterior views.
+pub(super) fn flight(s: &crate::session::Sample, view: u8, orbit: Vec2, aspect: f32) -> (Vec3, Mat4) {
+    if view == 7 {
+        let head = Mat4::from_rotation_y(-orbit.x) * Mat4::from_rotation_x(orbit.y - 0.081);
+        if let Some(c) = sky_view::Eye::desktop(aspect).compose(s.q, head) {
+            return c;
+        }
+    }
+    s.camera_at(view, orbit.x, orbit.y, aspect)
+}

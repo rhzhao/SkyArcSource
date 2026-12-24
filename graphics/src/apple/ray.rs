@@ -15,9 +15,6 @@ use metal::{
 use objc::runtime::{Object, BOOL, NO};
 use objc::{msg_send, sel, sel_impl};
 
-/// Fragment buffer index of `primitive_acceleration_structure`.
-const BIND_INDEX: u64 = 2;
-
 /// Owns the compacted acceleration structure. `metal::AccelerationStructure`
 /// is a retained `id<MTLAccelerationStructure>` and is `Send + Sync`, so a
 /// background worker can build `Rays` and hand it to the render thread.
@@ -84,19 +81,17 @@ impl Rays {
         objc::rc::autoreleasepool(|| build_inner(d, q, vertices, triangles))
     }
 
-    pub(super) fn bind(&self, encoder: &RenderCommandEncoderRef) {
+    pub(super) fn bind(&self, encoder: &RenderCommandEncoderRef,slot:u64) {
         // setFragmentAccelerationStructure also makes it resident for the pass.
-        encoder.set_fragment_acceleration_structure(BIND_INDEX, Some(&self.structure));
+        encoder.set_fragment_acceleration_structure(slot, Some(&self.structure));
     }
 
-    #[allow(dead_code)]
     pub(super) fn triangles(&self) -> usize {
         self.triangles
     }
 }
 
 /// True when hardware ray tracing from render pipelines is usable.
-#[allow(dead_code)]
 pub(super) fn supported(d: &DeviceRef) -> bool {
     support(d).is_ok()
 }
