@@ -1,0 +1,13 @@
+// 作为 P2::bin 的额外 &mut 参数传入同一个作业账。
+fn note(s: &Scratch, cursors: usize, bill: &mut upper::DayCsrCharge) -> Result<(), Fault> {
+    bill.observe([s.band.capacity(), s.start.capacity(), s.list.capacity()], cursors)
+}
+// 先 note(s, 0, bill)?。每次成功扩容后且下一次分配前再 note。
+// 散射用可失败的分配，填充期保持容量已记。
+let mut fill = Vec::<u32>::new();
+fill.try_reserve_exact(bands).map_err(|_| Fault::Budget)?;
+note(s, fill.capacity(), bill)?;
+fill.extend_from_slice(&s.start[..bands]);
+// 原序散射结束后，或上层在退栈后统一归还时
+drop(fill);
+note(s, 0, bill)?;

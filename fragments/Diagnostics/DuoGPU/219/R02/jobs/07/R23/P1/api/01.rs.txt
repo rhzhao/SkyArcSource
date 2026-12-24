@@ -1,0 +1,1 @@
+pub fn aux_column_for(sun: V) -> Option<u32>;   // Some(COL_AUX_EMPTY) 日间；Some(COL_AUX_COVER) 黄昏；太阳不过光向门为 None

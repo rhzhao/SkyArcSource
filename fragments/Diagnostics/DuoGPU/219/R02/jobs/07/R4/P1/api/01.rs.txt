@@ -1,0 +1,11 @@
+pub const COL_AUX_SOLO: u32 = 32;   // 只能与 COL_AUX_EMPTY 或 COL_AUX_COVER 同时出现
+pub const AUX_SOLO: u32 = 4;        // aux_mode 的修饰位：合法 aux_mode ∈ {0, 1, 2, 5, 6}
+pub const BASIS_EPS: f64 = 4e-6;                // = C02 ORTHO_EPS
+pub fn comp_ok(x: f32) -> bool;                 // ±0 或正规有限数（= C02 comp_ok）
+pub fn normal_pos(x: f32) -> bool;              // 正、正规、有限（= C02 normal_pos）
+pub fn sun_ok(s: V) -> bool;                    // x、z 为 comp_ok，y 为 normal_pos
+pub fn is_day(s: V) -> Option<bool>;            // None = 不可用光向；Some(true) = y > 0.5
+pub fn zero_pair(hi: f32, lo: f32) -> bool;     // 两个都是 ±0
+pub fn encode_page(dst: &mut [u32], code: u32, owner: u32, valid: u64, hi: &[f32; 64], lo: &[f32; 64]) -> bool;
+impl PoolBuf { pub fn take_code(&mut self) -> u32;     // 取下一个页戳（非 0），不写任何页
+               pub fn slot_blank(&self, slot: u32) -> bool; }   // 镜像里该槽存在且页戳字为 0

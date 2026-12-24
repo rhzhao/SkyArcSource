@@ -1,0 +1,11 @@
+pub struct FaultFrame07 { /* 私有：serial, bits, unattributed, sealed */ }
+impl FaultFrame07 {
+  pub fn open(c: &FrameCred07) -> FaultFrame07;
+  pub fn add(&mut self, bits: u32) -> bool;   // 只收经 S6 核过原票的真实丢位；封口后 false
+  pub fn add_unattributed(&mut self) -> bool; // 真故障但归属无证：本帧整帧 A
+  pub fn seal(&mut self) -> u32;              // 每帧一次；之后 add 一律拒
+  pub fn apply(&self, c: &FrameCred07, attempt_bits: u32, b: &mut Backoff07) -> bool; // 须已封口且同帧；有交集才撤
+  pub fn gate(&self, o: Outcome07) -> Outcome07;  // 有无归属故障 → Table 改为 Original(NoTable)
+}
+pub fn pre_encode(o: Outcome07, attempt_bits: u32, global_mask: u32, encoded: bool) -> Outcome07;
+// 首次编码前重读跨 Slot 撤位：未编码且命中 → Original(NoTable)；已编码不逐 pass 改票

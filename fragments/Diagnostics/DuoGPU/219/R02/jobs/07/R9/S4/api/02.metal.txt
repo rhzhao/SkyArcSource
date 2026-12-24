@@ -1,0 +1,5 @@
+return sun219_checked_abi(dir07, pool07, o, ray, k07.frame, k07.version);
+// near 模式仅用下列路径替换普通入口，不先查一次普通证书
+// struct S07NearMin { uint address; float ceiling, z; };
+S07NearMin evidence = {};
+int c = sun219_residual_min_abi(dir, pool, o, ray, frame, version, evidence);

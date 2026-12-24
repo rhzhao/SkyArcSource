@@ -1,0 +1,10 @@
+let mut exact = if full {
+    index::Exact::default() // 惰性占位，不能用于局部提交或封口
+} else {
+    index::Exact::begin(ticket, strips, dir, ledger.is_some()).map_err(Outcome::Rejected)?
+};
+// 局部每段将 job.local.as_mut().ok_or(Fault::Snapshot)? 作为第二参
+// S3 在 local.submit 内执行真正写入，不要在 P2 重复登记。
+// 全部提交成功且未取消后，Job::run 返回 Ok 前
+if !full { exact.finish().map_err(Outcome::Rejected)?; }
+// 之后 P2 在 seal_header 之前仍须 local.take().ok_or(Fault::Snapshot)?.finish(dir)?

@@ -1,0 +1,5 @@
+# 仅用于帧前预登记，严禁在回执收集阶段重算预期值。
+import hashlib, json
+wire = json.dumps(registration, sort_keys=True, ensure_ascii=True,
+                  allow_nan=False, separators=(",", ":")).encode("ascii")
+registration_sha256 = hashlib.sha256(wire).hexdigest()

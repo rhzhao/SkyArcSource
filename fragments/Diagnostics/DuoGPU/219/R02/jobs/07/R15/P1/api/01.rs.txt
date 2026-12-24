@@ -1,0 +1,36 @@
+pub const POOL_PLACEHOLDER_BYTES: u64 = 16;      // 零页时实际绑定的占位缓冲
+
+/// 一个方向、分配之前要问的事。纯数据，不碰任何缓冲。
+pub struct BudgetAsk {
+    pub grid: [u32; 2],     // 细格网，两轴 8 的倍数，粗轴 1..=2048
+    pub flags: u32,         // FLAG_UPPER [| FLAG_LOWER]
+    pub columns: u32,       // COL_* 请求位，行版带 COL_ROWS
+    pub abi: u32,           // MAGIC 或 MAGIC_ROWS；MAGIC 不得带 COL_ROWS
+    pub page_cap: u32,      // 一块池的槽数，0 合法
+    pub align: u32,         // 实绑缓冲的对齐粒度（字节），2 的幂且 >= 4
+    pub mirrored: bool,     // Whole = true（有 CPU 池镜像），Direct = false
+}
+
+/// 分项结果。**字段名带单位**：`_words` 是 u32 字数，`_bytes` 是字节。
+pub struct BudgetItems {
+    pub dir: DirItems,            // R14：一份 DIR 的逐项逻辑字节
+    pub tail_words: usize,        // 尾列字数，直接填 P2 PeakInput.columns_words
+    pub dir_words: u32,           // 一份 DIR 的逻辑字数（= DirBuf.words.len()）
+    pub dir_bound_bytes: u64,     // 逻辑字节向上对齐到 align
+    pub pool_words: u32,          // page_cap × 132
+    pub pool_bytes: u64,          // page_cap × 528（逻辑；零页为 0）
+    pub pool_bound_bytes: u64,    // max(16, 逻辑) 向上对齐到 align
+    pub mirror_bytes: u64,        // Whole：CPU 池镜像 = pool_bytes；Direct：0
+    pub mirror_free_bytes: u64,   // Whole：PoolBuf.free，4 × page_cap；Direct：0
+}
+impl BudgetItems {
+    pub fn dir_bytes(&self) -> Option<u64>;        // dir.total()
+    pub fn gpu_bytes(&self) -> Option<u64>;        // dir_bound_bytes + pool_bound_bytes（一份 DIR）
+    pub fn cpu_bytes(&self) -> Option<u64>;        // 一份 DIR 的 CPU 副本 + 镜像 + 空闲表
+    pub fn frame_words(&self) -> Option<[u32; 2]>; // 按对齐后实绑算出的 frame[2]、frame[3]
+}
+pub fn budget_items(ask: &BudgetAsk) -> Result<BudgetItems, Fault>;
+
+/// 分配之后核对真实拿到的两块缓冲（字节），返回 frame 用的两个字数。
+pub fn budget_bound(items: &BudgetItems, dir_bound_bytes: u64, pool_bound_bytes: u64)
+    -> Result<[u32; 2], Fault>;

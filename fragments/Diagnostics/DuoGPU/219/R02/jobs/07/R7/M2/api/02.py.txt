@@ -1,0 +1,6 @@
+assemble(root, src=None, *, floor=False, outline_fence=False, s5_ctx=False, s4_wave=False,
+         s4_coalesce=False, mono_period=False, zero_mul_guard=False, s4_tiered=False,
+         s5_prune=False, s2_local_dusk=False, s3_score_cap=False, s5_compact=False,
+         s2_page_dusk=False, s4_row_mask=False, s5_branch="off",
+         extra=True, pipeline=None, markers=None)
+preflight(root, src=None, **keys) -> list[str]   # 只读：依赖/签名/基线/路径全核，任何问题返回非空，assemble 先调，非空即拒写

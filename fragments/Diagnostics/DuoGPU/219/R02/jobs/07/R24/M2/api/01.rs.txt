@@ -1,0 +1,2 @@
+// m2.rs 私有：在 Slot 锁内每次取一次，取完不再持有 Tracker 借用
+fn freeze_world(s: &Inner) -> Result<admit07::World07, dirty::Error>;   // 内部只调一次 R23 dirty::freeze_scene

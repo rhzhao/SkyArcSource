@@ -1,0 +1,21 @@
+impl View { pub fn from_parts(...) -> Result<View, Fault>;                      // ★ 增检 s.y > 0、s/u/v 单位正交、STEP_MIN..=STEP_MAX、W·dx 与 H·dy <= 65536
+            pub fn footprint(&self, pts:&[V], pad:f64) -> Result<Option<Rect>, Fault>; }   // ★ 坏数 = Err(NonFinite)，域外 = Ok(None)
+pub const STEP_MIN: f32 = 0.125;  pub const STEP_MAX: f32 = 16.0;               // ★ 长短轴：dx、dy 各自独立，S1/S2/S5 用这两个常量，不再硬编码 0.5–4
+
+pub const COL_NEAR: u32 = 1;  pub const COL_AUX_EMPTY: u32 = 2;  pub const COL_AUX_COVER: u32 = 4;
+impl DirBuf {
+    pub fn new(view:&View, snapshot:u32, epoch:u32, page_cap:u32, flags:u32) -> Result<DirBuf, Fault>;      // 同 v1.1，无尾列；★ 0 票、非法 flags 拒绝
+    pub fn with_columns(view:&View, ticket:Ticket, page_cap:u32, flags:u32, columns:u32) -> Result<DirBuf, Fault>;   // ★
+    pub fn fork(&self, snapshot:u32, epoch:u32) -> Result<DirBuf, Fault>;       // ★ 0 票拒绝；尾列随之复制
+    pub fn ticket(&self) -> Ticket;
+    pub fn validate(words:&[u32], pool_words:usize, sun:V, ticket:Ticket) -> Result<(), Fault>;             // ★ 末参由 snapshot 改 Ticket，核对两号且非零
+    pub fn near(&self, ci:usize) -> Option<f32>;                                // ★
+}
+pub fn commit_strip(ticket, rect, hi, lo, dir, pool, policy, dirty) -> Result<(), Fault>;                   // 签名不变
+pub fn commit_strip_with_min(ticket, rect, hi, lo, all_min:Option<&[f32]>, dir, pool, policy, dirty) -> Result<(), Fault>;   // ★
+pub fn invalidate(dir:&mut DirBuf, rect:Rect, retired:&mut Vec<u32>) -> Rect;   // ★ 行为：粗项整体写成 UNKNOWN（page=0、seal=0），near / aux 清零
+pub fn query(dir:&[u32], pool:&[u32], frame:[u32;4], o:V, ray:V) -> i32;        // ★ 加 frame
+pub fn classify(range:[f32;2], z:f32) -> i32;                                   // ★ 加 |z|<65536、值域、lo<=hi 守卫
+pub fn peak_bytes(b:&Budget) -> u64;                                            // Budget 不变；★ 删 peak_bytes_concat（单缓冲已禁）
+pub fn column_bytes(grid:[u32;2], columns:u32) -> u64;                          // ★ 每代 DIR 因尾列增加的字节
+pub fn depth(x:f32) -> bool;  pub fn step_ok(step:f32) -> bool;                 // ★ |x|<=65536；STEP_MIN..=STEP_MAX

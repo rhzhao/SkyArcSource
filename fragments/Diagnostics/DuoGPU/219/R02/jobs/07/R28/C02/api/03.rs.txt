@@ -1,0 +1,2 @@
+pub enum Host07 { Desktop, Ios }
+impl BudgetArg07 { pub fn admits_on(&self, host: Host07, granted: bool) -> bool; }   // Ios + Unset → false

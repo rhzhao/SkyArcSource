@@ -1,0 +1,7 @@
+// 调用方在 scene.rs，map/v.map/v.preview 均 false，arm == VO，u 已是主视图帧
+for (page, m) in self.city.iter().enumerate() {
+    m.visit219(page, &u.vp, &u.origin, |t| visible(&clip, t) && range(t, 1.),
+        |parent: std::ops::Range<u32>, record: geometry::v219::Record| {
+            // parent = 原 tile.far；拟跳 = record.plane != 0；record.first..record.first + record.count
+        });
+}

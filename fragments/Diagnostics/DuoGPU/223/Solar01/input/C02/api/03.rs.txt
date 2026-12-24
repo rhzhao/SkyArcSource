@@ -1,0 +1,2 @@
+pub const BUDGET_FLAG: &str = "--solar07-budget-mib";
+pub fn budget_from_args(args: &[String], env: Option<&str>) -> BudgetArg07;

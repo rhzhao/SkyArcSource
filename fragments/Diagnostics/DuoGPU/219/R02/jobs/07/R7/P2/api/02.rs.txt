@@ -1,0 +1,5 @@
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Paths { pub direct: bool, pub rows: bool, pub runs: bool, pub day_projection: bool,
+                   pub quad: Quad, pub fused: bool, pub merge_gap: bool, pub share: bool, pub reuse_bins: bool, pub slim: bool }
+impl Paths { pub fn bits(&self) -> u32; }      // 稳定位序，供 S6 算法键（inputs.algorithm）；任何一位变化都整建
+impl Solar { pub fn paths(&self, plan: &Plan) -> Paths; }   // 实际生效（已按约束降级）的组合

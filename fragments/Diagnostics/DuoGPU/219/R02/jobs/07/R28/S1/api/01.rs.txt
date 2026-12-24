@@ -1,0 +1,4 @@
+let frozen = upper::freeze_day(&plan, &req, stamp, tris, &schedule, flags, scratch_bytes)?
+    .admitted(plan.ticket(), &held)?;
+solar.arm_work_limits(plan.ticket(), held.items.planes, held.items.gather);
+solar.arm_frozen_day(frozen);

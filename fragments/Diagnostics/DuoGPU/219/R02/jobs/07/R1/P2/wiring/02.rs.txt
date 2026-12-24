@@ -1,0 +1,15 @@
+let serial = renderer.next_serial();                      // 每个读表的命令缓冲单调递增
+let mut s = cell.lock().unwrap();
+match s.acquire(serial, trace_snapshot) {
+    None => { /* 无表：本帧用原库 / Arm A，不绑定 8/9/10 */ }
+    Some(b) => {
+        let key = PairKey { sun: b.sun, snapshot: b.snapshot, epoch: b.epoch,
+                            dir_words: b.dir_words, pool_words: b.pool_words, period };
+        let k = control(mode, trace_snapshot, revoked, &key, sun);   // !certified 时 snapshot 不等 → flags 0
+        enc.set_fragment_buffer(8, Some(&b.dir.0), 0);
+        enc.set_fragment_buffer(9, Some(&b.pool.0), 0);
+        enc.set_fragment_bytes(10, size_of::<Control>() as u64, (&k as *const Control).cast());
+    }
+}
+// 命令缓冲完成回调（参照 trial.rs:410 addCompletedHandler；或帧首轮询 status()）：
+//   cell.lock().unwrap().complete(serial);   // 任何完成状态，含错误

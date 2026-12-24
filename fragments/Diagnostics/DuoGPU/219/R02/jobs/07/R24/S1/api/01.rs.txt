@@ -1,0 +1,26 @@
+// Job 持有一份，每次只给新作业 default，别在 bin 内重置。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DayCsrCharge { /* private */ }
+impl DayCsrCharge {
+    pub fn observe(&mut self, capacities: [usize; 3], fill_capacity: usize) -> Result<(), Fault>;
+    pub fn peak(&self) -> u64;
+    pub fn held(&self) -> u64;
+}
+impl ProjectionCharge {
+    pub fn receipt(&self, csr: &DayCsrCharge, concurrent_csr: u64,
+        workers: usize, released: bool) -> Result<DayReceipt, Fault>;
+}
+pub struct DayReceipt {
+    pub projection_reserved: u64, pub projection_peak: u64, pub projection_held: u64,
+    pub projection_transient: u64, pub csr_peak: u64, pub csr_held: u64,
+    pub peak: u64, pub held: u64, pub over: bool,
+}
+pub fn freeze_day(plan: &dirty::Plan, req: &dirty::Upload, actual: dirty::AsStamp,
+    points: &[V], schedule: &super::upload::Plan, flags: u32,
+    scratch_bytes: usize) -> Result<FrozenDay, Fault>;
+impl FrozenDay {
+    pub fn gather_free(&self) -> bool;
+    pub fn exclusive_bound(&self) -> u64;
+    pub fn finish(self, charge: &ProjectionCharge, csr: &DayCsrCharge,
+        concurrent_csr: u64, workers: usize, released: bool) -> Result<DayReceipt, Fault>;
+}

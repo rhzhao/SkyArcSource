@@ -1,0 +1,10 @@
+let sel = solar.paths(&schedule).bits();            // P2 约束后的实际组合
+solar.register_paths(Some(sel));                    // 与写入 S6 inputs.algorithm 低 16 位的值相同
+let plan = tracker.begin_paths(..., sel ...);        // S6 R8
+match upload::Solar::build_direct_shared(&cell, view, pts, &grant, &schedule, &policy) {
+    Outcome::Staged { actual, .. } => { /* Whole：M2 先 plan.confirm_paths(actual)? 再 activate；Direct：activate_direct 内部已确认 */ }
+    Outcome::PathMismatch { actual, .. } => { /* 按 actual 降级登记、新票整建；不复用本票 */ }
+    Outcome::Busy => { /* 另一剖面在用共享 scratch 或本剖面仍有 Job：稍后重试 */ }
+    _ => { /* A */ }
+}
+let peak = solar.peak_two_generations(&schedule, &PeakInput { grid, columns_words, triangles, bands_per_tri: 2 });

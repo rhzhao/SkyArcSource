@@ -1,0 +1,18 @@
+pub struct Writer<'a> { /* 私有 */ }
+pub struct FullSeal { /* 不可复制，Job 私有字段 Option<index::FullSeal>，初值 None */ }
+impl<'a> Writer<'a> {
+    pub fn begin(ticket: Ticket, dir: &'a mut DirBuf, strips: &'a [Rect], direct: bool)
+        -> Result<Self, Fault>;
+    pub fn whole(&mut self, ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32],
+        all_min: Option<&[f32]>, pool: &mut PoolBuf, policy: &Policy, dirty: &mut Dirty,
+        runs: bool, cluster: bool) -> Result<(), Fault>;
+    pub fn direct<'p>(&mut self, plan: &super::dirty::Plan, rect: Rect, hi: &[f32], lo: &[f32],
+        all_min: Option<&[f32]>, pool_words: usize, policy: &Policy, dirty: &mut Dirty,
+        ledger: &mut super::dirty::SlotLedger, runs: bool, cluster: bool,
+        destination: impl FnMut(u32) -> Option<&'p mut [u32]>) -> Result<(), Fault>;
+    pub fn finish(self) -> Result<FullSeal, Fault>;
+}
+impl FullSeal {
+    pub fn validate(self, dir: &mut DirBuf, pool_words: usize, sun: V, ticket: Ticket, abi: u32)
+        -> Result<(), Fault>;
+}

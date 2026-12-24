@@ -1,0 +1,12 @@
+// P5449（P5974 同理，用 `bad` 标记）
+let h = std::thread::Builder::new()
+    .name("skyarc07-raster".into())
+    .spawn_scoped(sc, move || { /* 原闭包体不变 */ });
+if h.is_err() {
+    stop.store(true, Ordering::Release);   // 让已起工人退出
+    wake.notify_all();                       // 若工人在 wake 上等待
+    spawn_failed.store(true, Ordering::Release);
+    break;
+}
+// scope 结束后：
+if spawn_failed.load(Ordering::Acquire) { return Err(Outcome::Rejected(Fault::Budget)); }

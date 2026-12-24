@@ -1,0 +1,14 @@
+// 原位插入 scene_ray 的 if (((r_3.y <= 0.78) ...) && (_e65 > 6.0)) 内部
+bool rce_skip = false;
+#if J02_RCE
+if (_e70 <= 2048.0f) {
+    rce_skip = rce_clears_relief(p_20, r_3, metal::max(_e70, 6.001f), reliefMaxPyramid, g_rceHeader);
+}
+#endif
+if (!rce_skip) {
+    metal::float2 _e72 = reliefHit(p_20, r_3, _e70, 6.0, nativeRelief);
+    if ((_e72.y >= 0.0) && (!(water_1) || ((p_20.y + (_e72.x * r_3.y)) > (p_20.y + 0.26)))) {
+        Bounce _e89 = terrainReturn(p_20, r_3, _e72.x, water_1, g, noise_tex, repeat_samp, height_tex, ridge_mask);
+        hit_3 = _e89;
+    }
+}

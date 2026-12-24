@@ -1,0 +1,6 @@
+let (held, transient) = job.day_charge.split(job.day_fell_back)?;
+// held + transient = peak。回分箱时 held 为零，先前 projection 峰值仍在 transient。
+// 以下仅在有完整同票普通 CSR 时使用，借用前确认无缓存且为白天单上界。
+let day_csr = upper::DayCsr::borrow(ticket, view, tris, row_band, band, start, list)?;
+// worker 只捕获 &day_csr，不得进入 gather 或 quad_pass
+let cost = day_csr.raster_strip(ticket, rect, hi, lo, floor)?;

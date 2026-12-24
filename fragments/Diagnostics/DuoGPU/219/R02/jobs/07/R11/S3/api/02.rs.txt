@@ -1,0 +1,18 @@
+impl<'a> Exact<'a> {
+    pub fn begin(ticket: Ticket, strips: &'a [Rect], dir: &DirBuf, direct: bool) -> Result<Self, Fault>;
+    pub fn interrupt(&mut self);  // 新增，幂等，此后不能提交或成功 finish
+    pub fn matches_local(&self, ticket: Ticket, dir: &DirBuf, direct: bool, runs: usize) -> bool;
+    pub fn finish(self) -> Result<(), Fault>;
+}
+pub fn index_strip_exact(
+    exact: &mut Exact<'_>, local: &mut super::dirty::Local,
+    ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], all_min: Option<&[f32]>,
+    dir: &mut DirBuf, pool: &mut PoolBuf, policy: &Policy, dirty: &mut Dirty,
+) -> Result<(), Fault>;
+pub fn index_strip_direct_exact<'a>(
+    exact: &mut Exact<'_>, local: &mut super::dirty::Local,
+    plan: &super::dirty::Plan, rect: Rect, hi: &[f32], lo: &[f32],
+    all_min: Option<&[f32]>, dir: &mut DirBuf, pool_words: usize, policy: &Policy,
+    dirty: &mut Dirty, ledger: &mut super::dirty::SlotLedger,
+    destination: impl FnMut(u32) -> Option<&'a mut [u32]>,
+) -> Result<(), Fault>;

@@ -1,0 +1,5 @@
+opts = dict(shared=True, mono_period=True, day_empty=True, dusk_range=False)
+regular = s4.host_manifest(s5_branch="off", columns=0, **opts)
+deferred = s4.host_manifest(s5_branch="near", columns=1, lazy_head=True, **opts)
+closed = s4.host_manifest(s5_branch="full", columns=0, no_tail=True, **opts)
+fragment = s4.msl(**closed["options"])

@@ -1,0 +1,22 @@
+struct M3SceneHitRMD {
+    float d;
+    uint kind;            // 0 sky, 1 aircraft, 4 city, 5 terrain, 6 optics off
+    float weight;
+    metal::float4 payload; // kind==1: (air.rgb, 0); kind==4: raw surfaceColors[id]
+}; // 共 7 个 32-bit 标量，与 R3 M3SceneHit 完全等大，零新增 VGPR！
+
+// m3_scene_hit 内城市段（保原 3 处调用结构与全部阈值）：
+metal::float2 _e39 = reflectedHit(p_20, r_3, limit_6, 0.11, nativeScene);
+if (!(_e39.y < 0.0) && (_e39.x < limit_6)) { // d < limit_6 前置于读表
+    metal::float4 _e44 = material(_e39.y, surfaceColors, _buffer_sizes);
+    if (!(_e44.w < 0.5)) {
+        h.d = _e39.x;
+        h.kind = 4u;
+        h.weight = 1.0 - metal::smoothstep(0.8 * reach_5, reach_5, _e39.x);
+        h.payload = _e44; // 复用互斥载荷，消除 m3_scene_shade 二次 92.8 MB 读表！
+    }
+}
+// m3_scene_shade 内 kind==4u：
+CityHit _e43 = surface_hit(h.d, r_3, h.payload); // 零读表，延迟至胜出后解包
+metal::float3 _e47 = building_light(p_20, r_3, _e43, fp_1, dist_3, g, noise_tex, repeat_samp, twilight_map);
+hit_3 = Bounce {_e43.d, {}, _e47, h.weight};

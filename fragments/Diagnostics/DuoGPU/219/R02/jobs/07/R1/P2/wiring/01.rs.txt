@@ -1,0 +1,7 @@
+pub struct MetalMem(metal::Buffer);                 // StorageModeShared
+unsafe impl Send for MetalMem {} unsafe impl Sync for MetalMem {}
+impl upload::GpuMem for MetalMem {
+    fn len(&self) -> usize { self.0.length() as usize }
+    fn ptr(&self) -> *mut u8 { self.0.contents().cast() }
+}
+let alloc = { let d = d.to_owned(); Box::new(move |n| render::shared(&d, n as u64).ok().map(MetalMem)) };

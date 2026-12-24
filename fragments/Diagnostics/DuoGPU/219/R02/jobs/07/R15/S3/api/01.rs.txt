@@ -1,0 +1,14 @@
+pub fn writer_bytes(page_cap: u32, direct: bool, batched: bool, explicit_empty: bool)
+    -> Option<WriterBytes>;
+pub fn s3_staging_bytes(page_cap: u32, direct: bool, batched: bool, explicit_empty: bool)
+    -> Result<u64, Fault>;
+pub fn writer_budget(page_cap: u32, direct: bool, batched: bool,
+                     local_cells: Option<u64>) -> Result<WriterBudget, Fault>;
+pub struct WriterBudget {
+    pub claims: u64,
+    pub scratch: u64,
+    pub written: u64,
+    pub moving: u64,
+    pub retired: u64,
+    pub named: u64,
+}

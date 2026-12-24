@@ -1,0 +1,14 @@
+pub fn low_memory_plan(plan: &Plan) -> Plan;  // threads=1、window=1，其余不变；不动 Paths 位，不换票
+impl Solar<M, K> {
+    pub fn low_memory(&mut self, on: bool);   // 默认关；开启后 end 归还工作区时释放 planes/gather，
+                                              // reuse_bins 关闭时也释放分箱；输出与 Paths 位不变
+    pub fn admit(&self, plan: &Plan, spec: &PeakSpec, budget: u64) -> Result<Admit, Fault>;
+}
+
+#[derive(Clone, Copy, Debug)]   // 实码：Plan 没有 PartialEq，所以 Admit 也不派生
+pub enum Admit {
+    Normal { total: u64 },
+    LowMemory { plan: Plan, total: u64 },  // M2 改用此 plan
+    Whole { total: u64 },                  // Direct 被阻断（交还中、隔离、弃池）时，Whole 估算可行
+    Original { need: u64, budget: u64 },   // 走原查（A）；不发票
+}

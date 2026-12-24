@@ -1,0 +1,13 @@
+if job.strips.is_empty() {
+    if job.full { return Err(Outcome::Rejected(Fault::Grid)); }
+    let local = job.local.as_mut().ok_or(Outcome::Rejected(Fault::Snapshot))?;
+    let direct = job.ledger.is_some();
+    if !local.is_empty() || local.ticket() != job.ticket || local.direct() != direct {
+        return Err(Outcome::Rejected(Fault::Snapshot));
+    }
+    if !guard.live() || !job.live.live() { return Err(Outcome::Cancelled); }
+    let mut exact = index::Exact::begin(job.ticket, &job.strips, &job.dir, direct)
+        .map_err(Outcome::Rejected)?;
+    if !guard.live() || !job.live.live() { exact.interrupt(); return Err(Outcome::Cancelled); }
+    return local.finish_exact(&job.dir, exact).map_err(Outcome::Rejected);
+}

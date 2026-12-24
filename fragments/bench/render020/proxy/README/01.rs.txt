@@ -1,0 +1,27 @@
+// 1 · 几何（纯函数，可放后台线程）
+let pos: Vec<[f32;3]> = mesh.vertices.iter().map(|v| v.p).collect();
+let idx = &mesh.indices[tile.far.start as usize..tile.far.end as usize]; // 直接用具体三角形顶点索引
+let mats: Vec<u32> = idx.chunks_exact(3).map(|t| mesh.vertices[t[0] as usize].part as u32).collect();
+let src = proxy::Source { positions: &pos, indices: idx, materials: Some(&mats), locked: &seam_vertex_ids };
+let p = proxy::build(&src, proxy::Mode::Exact)?;                                   // 严格等价
+let p = proxy::build(&src, proxy::Mode::Bounded { max_error_m: 0.05, target_ratio: 0.1 })?; // 有界损失实验
+// p.positions / p.indices / p.materials；p.corners[k] = 源顶点索引，用于拷贝 n/paint
+// p.error_m 为已证明的双向 Hausdorff 上界；p.seam_hash 为边界与锁定顶点指纹（简化前后相同）
+proxy::grid_indices(nx, nz); proxy::verify(&src, &p, tau_m, budget); // 地形网格索引；独立复核
+
+// 2 · 注册与动态失效（世界空间，不看相机）
+let mut reg = proxy::Registry::new(sun_dir, proxy::Reach::default());
+reg.apply(Change::Add(Object { id, class: Class::Building, bounds, reflective, local_space, seam_group }));
+let impact = reg.apply(Change::Remove(id) | Move{..} | Deform{..} | Material { id, reflective } | Sun(dir));
+// impact.affected: (对象, 效果, 原因)；impact.reused: (对象, 内容, 复用依据)；impact.invalidated；impact.region
+
+// 3 · 构建任务（带版本，旧任务拒绝回写）
+if let Some(t) = reg.request(id) { /* 后台 build */ reg.land(t, result) } // Accepted | Stale{current} | Failed
+
+// 4 · 每帧同快照发布
+let proj = Projection::from_fov(fov_y, render_h, output_h, off_axis);
+let snap = reg.publish(frame, view_id, |key| Some(Evidence { key, view, projection: proj,
+    receivers: Receivers { in_frustum_m, out_frustum_m }, footprint_px, sun_y, projection_gain,
+    uncovered, transmittance, contrast, protected, hidden_proof, attribute_error_m, ..}));
+// snap.items[i].tier(Effect::Visual|Texture|Shadow|Ray|Reflection)，item.proxy 为本快照唯一几何
+// 主画面、阴影图和 RT 加速结构都读这一个 snap

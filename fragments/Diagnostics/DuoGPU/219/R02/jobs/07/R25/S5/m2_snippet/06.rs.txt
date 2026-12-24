@@ -1,0 +1,2 @@
+const ALGORITHM: u64 = (0x0710 + 4 * super::S07_HEADER as u64
+    + super::S07_LEAN_PAGE as u64) << 48;

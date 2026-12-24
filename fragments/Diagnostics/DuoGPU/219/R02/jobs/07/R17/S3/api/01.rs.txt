@@ -1,0 +1,7 @@
+pub struct Indexed<'a> { /* 私有，Sync */ }
+impl<'a> Indexed<'a> {
+    pub fn borrow(ticket: Ticket, view: &'a View, tris: &'a [V], rows: u32,
+        band: &[[u16; 2]], start: &'a [u32], list: &'a [u32]) -> Result<Self, Fault>;
+    pub fn raster_strip(&self, ticket: Ticket, rect: Rect, hi: &mut [f32], lo: &mut [f32],
+        all_min: Option<&mut [f32]>, scratch: &mut lower::DuskScratch) -> Result<[u64; 2], Fault>;
+}

@@ -1,0 +1,5 @@
+pub struct Caps07 { pub rt: bool, pub budget: bool, pub abi: bool }   // 硬件 RT 可用；P2 预算准入（checked）通过；DIR ABI 已装配
+pub enum Prebuild07 { Build(Ticketed), Original(Reject), NoCommit(Reject) }   // #[must_use]
+pub fn prebuild(sun: UniformSun, period: u32, stable_frames: u32,
+                view: ([f32; 3], [f32; 3], [f32; 3]), blocks: &BlocksDirs,
+                scene: &SceneStamps07, caps: Caps07) -> Prebuild07;

@@ -1,0 +1,2 @@
+let (strips, retired) = dirty::prepare_local(&mut dir, t, ids, self.direct)
+    .map_err(|_| Outcome::Rejected(Fault::Grid))?;

@@ -1,0 +1,7 @@
+pub fn dusk_indexed_ok(flags: u32, fused: bool, quad_off: bool, projection: bool) -> bool;
+pub fn dusk_indexed_bytes_per_thread(grid: [u32; 2], rows: u32, triangles: usize)
+    -> Result<u64, Fault>;
+impl DuskScratch {
+    pub fn peak_bytes(&self) -> u64;
+    pub fn tracked(total: &std::sync::atomic::AtomicU64) -> DuskWorker<'_>;
+}

@@ -1,0 +1,5 @@
+ledger.discard_checked(&plan, |s| {
+    let Some(page) = page_slice(&*gpu, cap, s) else { return false };
+    page[layout::P_CODE] = 0;
+    true
+})

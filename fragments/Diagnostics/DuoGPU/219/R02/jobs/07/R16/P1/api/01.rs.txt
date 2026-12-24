@@ -1,0 +1,15 @@
+// P2 的真实取整算法：align <= 1 不取整，否则向上取到整倍数（不要求 2 的幂）。
+pub fn budget_items_aligned(ask: &BudgetAsk, gpu_align: u64) -> Result<BudgetItems, Fault>;
+
+impl BudgetItems {
+    // 分配之后：把两个"实绑"字段换成真实拿到的字节数（先过 budget_bound 的全部检查）。
+    pub fn rebound(&self, dir_bound_bytes: u64, pool_bound_bytes: u64) -> Result<BudgetItems, Fault>;
+    // 实绑减逻辑：对齐与过量分配多占的字节（DIR + POOL）。
+    pub fn excess_bytes(&self) -> Option<u64>;
+}
+
+// 建表之后：这份 DIR 就是当初按 ask 算预算的那一份吗。只读。
+pub fn budget_check(ask: &BudgetAsk, words: &[u32]) -> Result<BudgetItems, Fault>;
+
+// claimed 的复用版：收回一张旧位图的存储，填好后交还。旧调用 claimed(words) 不变。
+pub fn claimed_reusing(words: &[u32], old: Vec<u64>) -> Result<Vec<u64>, Fault>;

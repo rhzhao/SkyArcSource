@@ -1,0 +1,1 @@
+pins(src=None) -> ({'<owner>/<name>': sha256}, [problems])   # 只读

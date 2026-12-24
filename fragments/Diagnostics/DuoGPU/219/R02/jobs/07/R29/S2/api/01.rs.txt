@@ -1,0 +1,7 @@
+pub fn dusk_worker_unit(grid: [u32; 2], rows: u32, triangles: usize,
+    day: Option<bool>, fused: bool, indexed: bool) -> Result<u64, Fault>;
+pub fn dusk_worker_charge(workers: usize, day: bool, fused: bool,
+    tracked_peak: u64) -> Result<u64, Fault>;
+impl DuskScratch {
+    pub fn tracked_with_limit(total: &AtomicU64, unit: u64) -> Result<DuskWorker<'_>, Fault>;
+}

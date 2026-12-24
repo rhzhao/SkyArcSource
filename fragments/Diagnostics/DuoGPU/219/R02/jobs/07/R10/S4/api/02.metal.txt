@@ -1,0 +1,4 @@
+return sun219_checked_abi(dir07, pool07, o, ray, k07.frame, k07.version);
+// near 替代上行，经 s5_lookup_min07 内部仅一次调用
+S07NearMin evidence = {};
+int c = sun219_residual_min_abi(dir, pool, o, ray, frame, version, evidence);

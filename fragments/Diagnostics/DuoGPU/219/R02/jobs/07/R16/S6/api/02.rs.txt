@@ -1,0 +1,9 @@
+impl SlotLedger {
+    pub fn new_bounded(cap: u32, ring_max: usize, retiring_budget: usize) -> Result<Self, Error>;
+}
+impl Tracker {
+    pub fn begin_host_paths(&mut self, key: Key, view: View, deps: Dependencies,
+        source: AsStamp, paths: PathChoice, canon: &super::admit07::CanonLight07,
+        grant: &super::admit07::BudgetGrant07, admitted: &super::admit07::Ticketed)
+        -> Result<Plan, Error>;
+}

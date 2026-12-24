@@ -1,0 +1,2 @@
+// -1 OUTSIDE, 0 AMBIG, 1 LIT, 2 DARK（= C02 Cert）
+inline int sun219(device const uint* dir, device const uint* pool, metal::float3 o, metal::float3 ray);

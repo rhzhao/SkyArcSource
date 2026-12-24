@@ -1,0 +1,8 @@
+impl SlotLedger {
+    pub fn discard_checked(&mut self, plan: &Plan, clear_code: impl FnMut(u32) -> bool) -> Result<(), Error>;
+    pub fn cleanup_pending(&self) -> bool;
+    pub fn retry_cleanup(&mut self, clear_code: impl FnMut(u32) -> bool) -> Result<(), Error>;
+    pub fn abandon_pool(&mut self) -> Result<(), Error>;
+    pub fn abandoned(&self) -> bool;
+    pub fn drained(&self) -> bool;
+}

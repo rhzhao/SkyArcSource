@@ -1,0 +1,4 @@
+struct S07NearMin { uint address; float ceiling, z; };
+inline int sun219_residual_min(device const uint* dir, device const uint* pool,
+                               metal::float3 o, metal::float3 ray, metal::uint4 frame,
+                               thread S07NearMin& outMin);

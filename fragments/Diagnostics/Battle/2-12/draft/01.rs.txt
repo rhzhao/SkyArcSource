@@ -1,0 +1,7 @@
+let mut demolition = demolition::City::default();
+let owners = world::kovik::battle_districts(&mut city, |page, ids| {
+    demolition.page(&page, &ids);
+    places.push(Geometry::district(d, page));
+});
+demolition.seal(&city, owners);
+let lights = std::mem::take(&mut city.lights);   // 必须在 seal 之后

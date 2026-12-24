@@ -1,0 +1,12 @@
+pub enum Obs { Yes(u64), No, Unknown }   // 观测到参与（附数量）、观测到未参与、没有观测
+pub struct Shot<'a> {
+    pub image: u32,                       // 1..=6，对应 DYN-01..06
+    pub view: &'a str,                    // old_front old_back move_front move_back rebuild_front rebuild_back
+    pub serial: u64,                      // 渲染这张图的命令缓冲序号
+    pub uniforms: &'a [f32],              // 这一帧实际上传的 Uniforms 全部 float
+    pub crc32: Option<u32>,               // PNG 编码字节的 CRC-32（I2 约定的同一个值），写盘之后才有
+    pub pose: &'a [f32],                  // 这一帧实际使用的 vp 16 个数接 eye 3 个数，逐位
+    pub planes: &'a [[f32; 4]],           // 这一帧的视锥平面，相机原点系；拿不到就传空切片
+    pub origin: [f32; 3],                 // 上述平面所在坐标系的原点（世界坐标，即 v.pose.p）
+    pub states: &'a [(&'a str, Obs)],     // 这一帧各通道与各独立灯的参与状态
+}

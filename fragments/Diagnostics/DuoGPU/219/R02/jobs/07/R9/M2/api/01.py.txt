@@ -1,0 +1,4 @@
+sources(src=None) -> dict          # 源清单：{owner: {file: sha256}}，src = 同轮冻结树根（含本 M2）；只读
+target(root) -> str                # 目标选择器：'plain218' | 'c03r3'（dev221c：C03 R3 标记全在）；其余拒
+assemble(root, src=None, *, target='auto', <装配键…>, extra=True) -> list
+preflight(root, src=None, *, target='auto', <装配键…>) -> list[str]

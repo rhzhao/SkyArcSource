@@ -1,0 +1,11 @@
+let words = (ledger.page_cap() as usize).checked_mul(layout::PAGE_WORDS).ok_or(Fault::Pool)?;
+let t = plan.layout_ticket();
+if !plan.ticket().live() { return Err(Fault::Snapshot); }
+index::index_strip_direct(t, rect, hi, lo, all_min, dir, words, policy, dirty,
+    |ci, valid, ph, pl| ledger.write_to(plan, ci, valid, ph, pl, sink).map_err(|err| match err {
+        dirty::Error::Stale => Fault::Snapshot,
+        dirty::Error::Allocation => Fault::Budget,
+        _ => Fault::Pool,
+    })
+)?;
+if !plan.ticket().live() { return Err(Fault::Snapshot); }

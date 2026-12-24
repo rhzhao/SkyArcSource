@@ -1,0 +1,4 @@
+#[must_use] pub enum InitWorld07 { Activate, DropOriginal(Reject), NoCommit(Reject) }
+pub fn init_world(world: World07, pair: &SceneStamps07) -> InitWorld07;
+pub fn publish_world(world: World07, built_for: &SceneStamps07, now: &SceneStamps07) -> PublishGate07;
+impl ImpactAcc07 { pub fn record_material(&mut self, referrers: &[[f32; 6]], occlusion_changed: bool); }

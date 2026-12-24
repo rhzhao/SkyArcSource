@@ -1,0 +1,2 @@
+// frame.z = DIR 实绑字数。返回 false 时 allMin 不得使用。
+inline bool near219(device const uint* dir, metal::uint4 frame, uint ci, thread float& allMin);

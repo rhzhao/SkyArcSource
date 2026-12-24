@@ -1,0 +1,5 @@
+pub struct FrameFacts07 { pub drawable: bool, pub pair: Option<SceneStamps07>, pub rebuild: Rebuild07,
+                          pub revoked: bool, pub encoded: bool, pub table_live: bool, pub table_current: bool, pub dir_ok: bool }
+pub struct Exit07 { pub outcome: Outcome07, pub request_rebuild: bool }
+pub fn frame_exit(wf: &WorldFreeze07, f: &FrameFacts07, x: &Extra07, b: &mut Backoff07,
+                  wants_rebuild: bool, consult: impl FnOnce(WorldOk07) -> Decision07) -> Exit07;

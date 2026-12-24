@@ -1,0 +1,12 @@
+pub struct Ticketed { pub admit: Admit, pub period: u32 }        // 发票前校验通过后的记录
+pub fn issue(p: &Preflight) -> Result<Ticketed, Reject>;         // = preflight + 记下时段
+
+pub struct BindFacts<'a> {
+    pub frame: light07::FrameGen,                 // 本帧实际上传/绑定值（sun、sun_w、optics、各代号、binding_ok）
+    pub period: u32,                              // 本帧实际时段
+    pub lights: u32,                              // 本帧实际光源代号（运动灯、火焰、爆炸、闪电）
+    pub blocks: Option<&'a shadow07::BlocksDirs>, // 现役 blocks 的投影方向
+    pub passes: &'a [(light07::PassKind, light07::PassBind)],   // 本帧所有调用 town_sun 的 pass
+}
+pub fn bind_why(t: &Ticketed, b: &BindFacts) -> Result<(), (Route, Reject)>;
+pub fn bind(t: &Ticketed, b: &BindFacts) -> Route;               // M2 帧首调用一次，结果冻结给全部 pass

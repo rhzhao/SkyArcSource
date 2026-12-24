@@ -1,0 +1,4 @@
+// P4058
+let unmeasured: u32 = UNMEASURED_S3_STACK /* =4，栈，只能证有界 */
+    | if s3_heap_actual.is_none() { 1 } else { 0 }     // 没读到实测就仍然拒绝
+    | if full { 0 } else { 2 };

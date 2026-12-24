@@ -1,0 +1,17 @@
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct AsStamp { pub snapshot:u32, pub city:u64, pub resource:Resource, pub triangles:usize }
+impl AsStamp {
+    pub fn vertex_count(self) -> Result<usize,Error>;
+    pub fn byte_len(self) -> Result<usize,Error>;
+    pub fn matches(self, key:Key) -> bool;
+}
+impl Plan {
+    pub fn with_as_points<T>(&self, actual:AsStamp, points:&[[f32;3]],
+        build:impl FnOnce(&[[f32;3]]) -> T) -> Result<T,Error>;
+    pub fn with_rebuilt_points<T>(&self, expected:AsStamp,
+        acquire:impl FnOnce() -> Result<(AsStamp,Vec<[f32;3]>),Error>,
+        build:impl FnOnce(&[[f32;3]]) -> T) -> Result<T,Error>;
+}
+impl Tracker {
+    pub fn route_pending(&self, frame:&Frame, requested:Key) -> Route;
+}

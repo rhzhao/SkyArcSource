@@ -1,0 +1,4 @@
+mod ray;
+// C05 219 R2: world edits, versioned publisher, save guard (tests only, unwired).
+#[cfg(test)]
+mod c05_world;

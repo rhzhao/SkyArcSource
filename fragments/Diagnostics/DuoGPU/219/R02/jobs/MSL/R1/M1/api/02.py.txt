@@ -1,0 +1,4 @@
+import msl219
+def _split(ed, lib): msl219.split_clone(ed, 'district_normal', 'landscape', expect=1)
+def _on(ed, lib):    _split(ed, lib); ed.anchor('旧文本', '新文本', within='district_normal_duo219')
+transform = msl219.make_transform('F1', _split, _on)   # 符合 CONTRACT 的 transform(src, mode='on')

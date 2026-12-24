@@ -1,0 +1,22 @@
+// dirty::SlotLedger
+pub fn new(cap:u32) -> Result<Self,Error>;
+pub fn begin(&mut self, plan:&Plan) -> Result<(),Error>;
+pub fn page_cap(&self) -> u32;
+pub fn free_count(&self) -> usize;
+pub fn write<'a>(&mut self, plan:&Plan, ci:u32, valid:u64, hi:&[f32;64], lo:&[f32;64],
+    destination:impl FnOnce(u32)->Option<&'a mut [u32]>) -> Result<Option<(u32,u32)>,Error>;
+pub fn write_with(&mut self, plan:&Plan, ci:u32, valid:u64, hi:&[f32;64], lo:&[f32;64],
+    emit:impl FnOnce(u32,u32)->bool) -> Result<Option<(u32,u32)>,Error>;
+pub fn discard(&mut self, plan:&Plan, clear_code:impl FnMut(u32)) -> Result<(),Error>;
+pub fn discard_checked(&mut self, plan:&Plan, clear_code:impl FnMut(u32)->bool) -> Result<(),Error>;
+pub fn publish(&mut self, tracker:&mut Tracker, plan:&Plan, frame:&Frame, dir:&layout::DirBuf,
+    logical_pool_words:usize, clear_code:impl FnMut(u32)) -> Result<SlotLease,Error>;
+pub fn publish_checked(&mut self, tracker:&mut Tracker, plan:&Plan, frame:&Frame, dir:&layout::DirBuf,
+    logical_pool_words:usize, clear_code:impl FnMut(u32)->bool) -> Result<SlotLease,Error>;
+pub fn retire(&mut self, lease:&mut SlotLease, completed:u64) -> Result<(),Error>;
+// dirty::SlotLease
+pub fn ticket(&self) -> &Ticket;
+pub fn key(&self) -> Key;
+pub fn header(&self) -> &[u32;32];
+pub fn pin(&mut self, serial:u64) -> Result<&[u32;32],Error>;
+pub fn last_use(&self) -> u64;

@@ -1,0 +1,4 @@
+pub fn raster_strip(view:&View, tris:&[V], rect:Rect, hi:&mut[f32], lo:&mut[f32]) -> Result<[u64;2],Fault>;
+pub fn raster_strip_fused(view:&View, tris:&[V], rect:Rect, hi:&mut[f32], lo:&mut[f32]) -> Result<[u64;2],Fault>;
+pub fn index_strip(ticket:layout::Ticket, rect:Rect, hi:&[f32], lo:&[f32], dir:&mut DirBuf, pool:&mut PoolBuf, policy:&Policy, dirty:&mut Dirty) -> Result<(),Fault>;
+pub fn charge(total:&mut [u64;2], visits:[u64;2]) -> Result<(),Fault>;

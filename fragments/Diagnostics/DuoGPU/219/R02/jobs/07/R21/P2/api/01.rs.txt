@@ -1,0 +1,9 @@
+impl Solar<M, K> {
+    /// live 的票已被撤销（S6：`!live() && !authorized()`），且 `live_ticket` 就是 live 环项的那张票
+    /// （Direct 另核 `lease.ticket().same(live_ticket)`）；账本或池在手（没有写者）；
+    /// 连续水位覆盖 live/prev 的 last_use。全部成立才释放：
+    /// Whole 把 live 命名的页按其代号孤立，等水位越过后归还；Direct 由 reclaim 把租约移入退役队列，
+    /// 由 S6 `retire_after` 归还。之后 live/prev 为空，`acquire` 返回 None（走 A），只能整建。
+    /// 任何一项不满足：返回 Refuse，状态不变。
+    pub fn release_revoked_live(&mut self, live_ticket: &dirty::Ticket) -> Result<PoolRelease, Refuse>;
+}

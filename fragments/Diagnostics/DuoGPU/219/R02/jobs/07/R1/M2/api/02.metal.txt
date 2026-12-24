@@ -1,0 +1,5 @@
+metal::float3 o07 = p_24 + metal::float3(0.0, 0.12, 0.0);           // 原实参表达式，只算一次
+const int c07 = m2_lookup07(dir07, pool07, k07, o07, _e57.xyz, g.optics.x);
+CityHit _e60 = CityHit {1150.0, {}, metal::float3(0.0), metal::float4(0.0)};   // = 原 miss
+if (c07 == 2) { _e60.d = 0.58; } else if (c07 != 1) { _e60 = city_query(o07, …原参数…); }
+return <原式>;

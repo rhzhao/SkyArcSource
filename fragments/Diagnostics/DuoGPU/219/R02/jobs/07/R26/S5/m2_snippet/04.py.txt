@@ -1,0 +1,6 @@
+fallback_kw = dict(kw, floor=False, outline_fence=False, s5_ctx=False,
+                   s5_prune=False, s5_compact=False, s5_branch='split',
+                   s5_live=False, s5_lazy=False, zero_mul_guard=False,
+                   s4_shared=False, s4_day_empty=False, s4_dusk_range=False,
+                   mono_period=False, s4_tiered=False, s4_order=False,
+                   s4_coalesce=False, s4_wave=False, s4_row_mask=False)

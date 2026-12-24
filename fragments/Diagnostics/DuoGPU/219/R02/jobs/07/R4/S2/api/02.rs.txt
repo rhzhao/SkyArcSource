@@ -1,0 +1,3 @@
+if quad_enabled {
+    super::lower::quad_cover(view, tris, rect, hi, lo, &mut visits)?;
+}

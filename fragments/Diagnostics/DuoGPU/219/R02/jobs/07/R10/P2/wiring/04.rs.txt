@@ -1,0 +1,16 @@
+// 构造（每时段一个）。失败 → 退 Solar::new（整表）或 A。
+let solar = upload::Solar::<MetalMem, dirty::Key>::new_direct(alloc, page_cap, flags, columns)?;
+// 建表（后台）：plan 来自 tracker.begin_with_columns(...)，Arc 持有；live 同 R4
+let grant = upload::DirectGrant { plan: Arc::new(plan), base: solar.resident(),
+                                  scope: req_scope, live: Arc::new(move || t.live()) };
+let out = upload::Solar::build_direct_shared(&cell, view, points, &grant, &schedule, &policy);
+// 帧边界（帧线程、持锁、每帧一次）：
+match s.activate_direct(&mut tracker, &frame) {          // 内部最后一步 = S6 ledger.publish（不要另调 tracker.publish）
+    Activate::Live{..} | Activate::NotStaged => {}
+    Activate::RingBusy => { /* 票仍有效、环满，下帧再试 */ }
+    Activate::NoMemory | Activate::Refused => { /* P2 已清私槽、已 tracker.abort(plan.ticket())；保持 A 或旧表 */ }
+}
+let b = s.acquire(serial, frame.acceleration);           // Direct 内部 lease.pin(serial)，pin 失败只给 certified=false
+// 认证绑定：tracker.checked_lease(&frame, lease, …) 需租约本体，P2 不外借；用
+// tracker.checked_binding(&frame, b.key, b.cpu, b.dir_words, b.pool_words)（live/prev 保留完整 CPU DIR）。
+// 完成：s.complete(serial)（poll、无 drawable、切图、后台都要调）；代退役时 P2 自动 ledger.retire(lease, completed)

@@ -1,0 +1,12 @@
+pub struct CanonLight07 { /* 私有：key_sun [u32;3]，w_bits u32，day bool */ }
+pub fn canon(u: UniformSun) -> Result<CanonLight07, Reject>;      // 只此一处由 uniform 生成
+impl CanonLight07 {
+    pub fn key_sun(&self) -> [u32; 3];   pub fn day(&self) -> bool;   pub fn uniform(&self) -> UniformSun;
+    pub fn matches(&self, u: UniformSun) -> bool;                       // 四分量逐位相同（含 w）
+    pub fn grant(&self, snapshot: u32, ok: bool) -> BudgetGrant07;     // 向 P2 申请时用的方向键
+}
+pub fn budget_matches_canon(g: &BudgetGrant07, c: &CanonLight07, snapshot: u32) -> bool;
+pub fn prebuild_canon(c: &CanonLight07, period: u32, stable_frames: u32, view: ([f32;3],[f32;3],[f32;3]),
+                      blocks: &BlocksDirs, scene: &SceneStamps07, rt: bool, abi: bool,
+                      grant: &BudgetGrant07) -> Prebuild07;
+pub fn bind_canon(c: &CanonLight07, u: UniformSun) -> bool;           // 绑定后：本帧 uniform 仍是同一规范表示

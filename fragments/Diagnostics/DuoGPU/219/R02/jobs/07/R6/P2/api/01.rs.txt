@@ -1,0 +1,18 @@
+// Direct 优先、失败回退 Whole（同一分配器，Arc 以便重试）
+impl<M: GpuMem + 'static> Solar<M, dirty::Key> {
+    pub fn new_preferring_direct(alloc: Arc<dyn Fn(usize) -> Option<M> + Send + Sync>,
+                                 page_cap: u32, flags: u32, columns: u32) -> Result<Self, Fault>;
+}
+pub struct Stats { …, pub direct_ledger_free: u64 /* 最近一次 S6 free_count */, pub key_mismatch: u64 }
+impl Solar { pub fn capacity(&self) -> Capacity; }
+pub struct Capacity {
+    pub backend: Backend,
+    pub page_cap: u32,               // 逻辑槽数（可为 0：纯粗格）
+    pub gpu_pool_bytes: usize,       // 实绑 GPU POOL 字节（≥ max(page_cap·528, 16)）
+    pub cpu_pool_bytes: usize,       // Whole = page_cap·528；Direct = 0
+    pub ring_gpu_bytes: usize,       // DIR 环 GPU 合计
+    pub ring_cpu_bytes: usize,       // DIR 环 CPU 副本合计
+    pub staged_cpu_bytes: usize,     // 暂存 DIR
+    pub scratch_bytes: usize,        // 分箱 + 面（共享时为 0，由共享方计）
+    pub ledger_free: Option<usize>,  // Direct：S6 free_count（S6 独立计数，账本借出时 None）
+}

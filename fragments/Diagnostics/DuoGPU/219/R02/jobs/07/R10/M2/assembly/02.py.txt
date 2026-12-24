@@ -1,0 +1,2 @@
+m2.preflight(root, src, work=work)          # target='auto' 检出 'c03r3'
+m2.assemble(root, src, work=work)            # 或显式 target='c03r3'

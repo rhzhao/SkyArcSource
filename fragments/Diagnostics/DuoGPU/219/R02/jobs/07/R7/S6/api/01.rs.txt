@@ -1,0 +1,13 @@
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Dependencies {
+    pub directions:u64, pub casters:u64, pub receivers:u64,
+    pub sun_w:u32, pub columns:u32, pub direct:bool, pub runs:bool,
+}
+impl Tracker {
+    pub fn begin_versioned(&mut self, key:Key, view:View, inventory:Inventory,
+        motion:&[Motion], deps:Dependencies, source:Option<AsStamp>) -> Result<Plan,Error>;
+    pub fn can_reuse_camera(&self, frame:&Frame, deps:Dependencies) -> bool;
+    pub fn checked_binding_header_abi(&self, frame:&Frame, bound:Key, header:&[u32],
+        dir_words:impl TryInto<usize>, pool_words:impl TryInto<usize>, abi:u32) -> Option<[u32;4]>;
+}
+pub fn abi_for_columns(columns:u32) -> u32;

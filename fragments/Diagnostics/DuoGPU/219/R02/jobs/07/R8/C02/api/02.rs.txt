@@ -1,0 +1,2 @@
+pub struct DirFreeComponent(usize);  impl DirFreeComponent { pub fn new(c: usize) -> Option<Self>; }   // c != 2
+pub struct GuardCell { x: i32, z: i32 }  impl GuardCell { pub fn new(x: i32, z: i32) -> Option<Self>; } // 距边 < 20 格

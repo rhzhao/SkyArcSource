@@ -1,0 +1,4 @@
+m2 = <加载 src/M2/patch.py，不写字节码>
+problems = m2.preflight(root, src, d=d, work=work)   # 只读；必须 []
+m2.assemble(root, src, d=d, work=work)                # 先再跑一次 preflight，拒则零写入
+m2.verify(root)                                        # 只读复核 manifest

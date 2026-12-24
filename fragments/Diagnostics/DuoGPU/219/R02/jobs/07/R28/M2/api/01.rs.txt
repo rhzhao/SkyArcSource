@@ -1,0 +1,4 @@
+fn charge_fits(c: Option<&BuildCharge>, held: &PeakSplit, day: bool) -> Result<(), String>;
+// 拒：无回执 / over / !complete / direction_day != Some(day) / 日向 !frozen
+//     csr>bins, day>exclusive, dusk>dusk, projection>min(reserved, items.projection),
+//     planes_actual>items.planes, gather_actual>items.gather（R28）, scratch>ws+build, total>全分项

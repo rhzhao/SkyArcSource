@@ -1,0 +1,6 @@
+opts = dict(shared=True, mono_period=True, day_empty=True, dusk_range=True,
+            lean_page=None, lazy_head=True, no_tail=False)
+s4.validate_options(**opts)
+s4.preflight_destination(root, work=work, src=src, d=d)
+record = s4.reader_manifest(**opts)
+s4.apply(root, work=work, src=src, d=d, expected_recipe=record["recipe_sha256"], **opts)

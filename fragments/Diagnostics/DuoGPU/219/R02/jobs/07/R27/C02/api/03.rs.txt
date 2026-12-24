@@ -1,0 +1,2 @@
+pub const LIB_PERIOD_BOTH: u32 = 0; pub const LIB_PERIOD_DAY: u32 = 1; pub const LIB_PERIOD_DUSK: u32 = 2;
+pub fn lib_period_ok(lib_period: u32, sun: UniformSun) -> Option<bool>;   // None = 非法值；判向唯一用 sun.w 位 > 0x3f000000（与 C02 选场一致）

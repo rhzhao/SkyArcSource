@@ -1,0 +1,13 @@
+// R14 原签名，传完整点流，绝不传已 gather 的子流。
+pub fn raster_dusk_indexed(
+    view: &View, tris: &[V], ids: &[u32], rect: Rect,
+    hi: &mut [f32], lo: &mut [f32], all_min: Option<&mut [f32]>,
+    scratch: &mut DuskScratch,
+) -> Result<[u64; 2], Fault>;
+pub fn dusk_bytes_per_thread(grid: [u32; 2], strip_rows: u32) -> Result<u64, Fault>;
+// R15 可选安全切片，返回当前条带的原序借用，空结果仅在 P2 凭完整分箱授权时有效。
+pub fn dusk_band<'a>(grid: [u32; 2], strip_rows: u32, rect: Rect,
+    start: &[u32], list: &'a [u32]) -> Result<&'a [u32], Fault>;
+// 已有分片清单时可收紧。返回本作业所有工作线程的合计，切勿再乘线程数。
+pub fn dusk_workers_bytes(grid: [u32; 2], strip_rows: u32, threads: usize,
+    strips: &[Rect], start: &[u32], list: &[u32]) -> Result<u64, Fault>;

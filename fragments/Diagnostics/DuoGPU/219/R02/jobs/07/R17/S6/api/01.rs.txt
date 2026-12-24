@@ -1,0 +1,10 @@
+#[must_use]
+pub struct SceneHold { /* 非 Copy、非 Clone */ }
+impl SceneHold {
+    pub fn detach(charged: &mut u64, last: u64, completed: u64) -> Option<Self>;
+    pub fn bytes(&self) -> u64;
+    pub fn completed(&self) -> u64;
+    pub fn complete_next(&mut self, serial: u64) -> bool;
+    pub fn ready(&self) -> bool;
+    pub fn release(&mut self, live: &std::sync::atomic::AtomicU64, resources_gone: bool) -> bool;
+}

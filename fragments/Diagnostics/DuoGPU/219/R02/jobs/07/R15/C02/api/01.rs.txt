@@ -1,0 +1,10 @@
+pub struct Facts07 {
+    pub scene: Option<SceneStamps07>,   // None = 本帧尚无任何 07 资源（未知资源，无表启动）
+    pub rt: bool,
+    pub table: bool,                    // 本帧确有已激活且未撤的表（P2 acquire 成功 + checked_binding Some）
+    pub budget: bool,                   // 本方向预算准入（见 §2），false = 资源不足
+    pub blocks_dir_ok: bool,            // 当前 uniform 与 blocks 当前字段的预设方向逐位相同
+    pub uniform_same: bool,             // uniform 与冻结票逐位相同（false = 换光）
+}
+pub enum Why07 { SceneMixed, RtOff, NoTable, Budget, BlocksStale, Relight }
+pub fn arbitrate(f: &Facts07) -> (Decision07, Option<Why07>);

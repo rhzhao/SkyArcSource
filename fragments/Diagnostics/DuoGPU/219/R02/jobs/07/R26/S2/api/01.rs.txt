@@ -1,0 +1,8 @@
+// PAGE_DUSK && !plan.fused 且确认黄昏时
+spec.dusk_bytes_per_thread = Some(if dusk_indexed {
+    lower::dusk_indexed_bytes_per_thread(base.grid, plan.strip_rows, base.triangles)?
+} else {
+    lower::dusk_bytes_per_thread(base.grid, plan.strip_rows)?
+});
+// 同一借用已通过 Indexed::borrow_for 和 bind_target 后
+let limit = lower::dusk_workers_bytes(view.grid, row_band, threads, &job.strips, start, list)?;

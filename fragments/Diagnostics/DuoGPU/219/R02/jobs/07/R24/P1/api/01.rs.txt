@@ -1,0 +1,6 @@
+impl DirBuf {
+    /// 这份目录已封口；`held` 是别处导出、声称属于它的占用图。
+    /// 通过：held 恰好是这份目录引用的槽集合（每槽一位，逐位相等），且目录通过全部发布校验。返回页数。
+    pub fn verify_claims(&self, pool_words: usize, sun: V, ticket: Ticket, abi: u32,
+                         held: &mut [u64]) -> Result<u32, Fault>;
+}

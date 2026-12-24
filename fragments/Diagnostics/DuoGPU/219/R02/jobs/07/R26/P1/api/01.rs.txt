@@ -1,0 +1,18 @@
+/// 次正规位型：非零且指数为 0。
+pub fn subnormal(bits: u32) -> bool;
+
+/// 读端可用深度：±0，或正规数且 |x| < 65536。次正规、±inf、NaN、越域都不是。
+/// 与 S4 `s4_depth07`、MSL `s219_depth` 逐位同义。
+pub fn depth_read(x: f32) -> bool;
+
+/// 这个粗项可以带行位吗：状态 Upper、粗上界是读端可用深度（因而不是部分页）、
+/// 带页（低 24 位页号非 0）且带戳。行位本身的"非 8 位全 1"与行版 ABI 另由 `set_rows` / 门判。
+pub fn rows_usable(entry: Coarse) -> bool;
+
+/// 这个粗项可以带这个 near 值吗：状态 ≥ 2、粗上界与 v 都是读端可用深度、v <= 粗上界。
+pub fn near_usable(entry: Coarse, v: f32) -> bool;
+
+/// 这个粗项可以带这条 AUX 记录吗（记录非全 0 时才有意义）：
+/// 整格条目；带页，或无页无戳且 `solo`；记录通过 `aux_sound`（与 S4 `s4_summary07` 同）；
+/// a0、a1、粗上界都不是次正规。`mode` 为表头 aux_mode 的低两位，`lower` 为表是否带下界面。
+pub fn aux_usable(mode: u32, lower: bool, solo: bool, entry: Coarse, record: [u32; 4]) -> bool;

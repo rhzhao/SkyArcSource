@@ -1,0 +1,5 @@
+pub enum Refuse07 { NoCommit(Reject), Unknown, NoRt, NoAbi }
+pub enum BackoffOut07 { Request, Wait(u32), InFlight(u32), Refuse(Refuse07), Idle }
+impl Backoff07 { pub fn step(&mut self, c: &FrameCred07, caps: Caps07, wants: bool) -> BackoffOut07; }
+pub fn frame_exit_cred(c: &FrameCred07, f: &FrameFacts07, x: &Extra07, b: &mut Backoff07, wants: bool,
+                       consult: impl FnOnce(WorldOk07) -> Decision07) -> (Outcome07, BackoffOut07);

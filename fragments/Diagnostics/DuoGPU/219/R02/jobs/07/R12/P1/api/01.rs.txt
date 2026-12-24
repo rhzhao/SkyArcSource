@@ -1,0 +1,21 @@
+// —— 页槽上界 ——
+pub const SLOT_LIMIT: u32 = (1 << 24) - 1;                     // page_cap 的最大合法值；槽号 < page_cap
+pub fn slot_bound(words: &[u32], pool_words: usize) -> Result<u32, Fault>;   // 该 DIR 对这块池可用的槽号上界（不含）
+pub fn slot_ok(words: &[u32], pool_words: usize, slot: u32) -> bool;         // slot < slot_bound
+pub fn named_slots(words: &[u32], out: &mut Vec<u32>) -> Result<u32, Fault>; // 按粗序收集被引用的槽，越界即错
+
+// —— 坏格退原查 ——
+pub fn cell_good(hi: f32, lo: f32, lower: bool) -> bool;       // 与提交里逐格判定同一条规则
+pub fn page_cells(hi: &[f32; 64], lo: &[f32; 64], lower: bool,
+                  ph: &mut [f32; 64], pl: &mut [f32; 64]) -> u64;   // 返回有效位；坏格写成 UNKNOWN 对且不置位
+
+// —— 撤证 ——
+pub fn withdrawn(dir: &DirBuf, ci: usize) -> bool;             // 该格四个原始字 == UNKNOWN,0,0，near / aux 为 0
+pub fn withdrawn_run(dir: &DirBuf, run: PageRun) -> bool;      // 一段都已撤，且压在其上的 SUPER 瓦全静默
+pub fn withdraw_rect(dir: &mut DirBuf, rect: Rect, retired: &mut Vec<u32>) -> Result<Rect, Fault>;
+
+// —— 逻辑字节 ——
+pub struct Tally { pub dir: u64, pub pool: u64, pub cpu_dir: u64, pub cpu_pool: u64 }
+impl Tally { pub fn gpu(&self) -> u64; pub fn cpu(&self) -> u64; pub fn total(&self) -> u64; }
+pub fn switch_bytes(grid: [u32; 2], columns: u32, page_cap: u32,
+                    directions: u32, generations: u32, mirrored: bool) -> Option<Tally>;

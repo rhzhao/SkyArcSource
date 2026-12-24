@@ -1,0 +1,12 @@
+pub fn prepare_local(plan: &Plan, resident: Option<Key>, dir: &mut layout::DirBuf,
+                     ids: &[u32], direct: bool)
+    -> Result<(Local, Vec<layout::Rect>, Vec<u32>), Error>;
+pub struct Local; // owned, Send, no Clone
+impl Local {
+    pub fn ticket(&self) -> layout::Ticket;
+    pub fn direct(&self) -> bool;
+    pub fn submit(&mut self, dir: &mut layout::DirBuf, rect: layout::Rect,
+                  write: impl FnOnce(&mut layout::DirBuf) -> Result<(), layout::Fault>)
+        -> Result<(), layout::Fault>;
+    pub fn finish(self, dir: &layout::DirBuf) -> Result<(), layout::Fault>;
+}

@@ -1,0 +1,2 @@
+// 受检置位：只有 rows ⊆ empty_rows(valid, hi)、该粗项已带实页、行掩码 ABI、state>=2、非全 1 时才写；否则不写并返回 false
+pub fn set_rows_checked(dir: &mut DirBuf, ci: usize, rows: u8, valid: u64, hi: &[f32; 64]) -> bool;

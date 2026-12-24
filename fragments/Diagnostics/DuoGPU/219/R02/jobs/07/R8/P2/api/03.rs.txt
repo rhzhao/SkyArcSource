@@ -1,0 +1,3 @@
+pub struct PeakInput { pub grid: [u32; 2], pub columns_words: usize, pub triangles: usize, pub bands_per_tri: usize }
+pub struct Peak { pub gpu: u64, pub cpu: u64, pub transient: u64, pub total: u64 }
+impl Solar { pub fn peak_two_generations(&self, plan: &Plan, input: &PeakInput) -> Peak; }

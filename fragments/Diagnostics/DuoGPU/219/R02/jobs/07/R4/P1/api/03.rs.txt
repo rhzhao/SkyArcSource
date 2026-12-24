@@ -1,0 +1,3 @@
+// dst 恰好 132 字。顺序固定：dst[0]←0 → 64 对细值 → valid → owner → dst[0]←code。
+// code==0 或长度不对返回 false 且不写。只允许写"任何已发布或在途 DIR 都不指向"的槽。
+pub fn encode_page(dst, code, owner, valid, hi, lo) -> bool;

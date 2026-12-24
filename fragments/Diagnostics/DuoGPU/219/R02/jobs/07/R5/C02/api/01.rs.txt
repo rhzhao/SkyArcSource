@@ -1,0 +1,10 @@
+pub enum Period { Day = 0, Dusk = 1, Sunset = 2, Night = 3 }      // = 218 TimeOfDay 顺序
+pub struct Preflight<'a> {
+    pub sun: [f32; 3], pub sun_w: f32, pub period: u32,
+    pub stable_frames: u32,                      // 上传的 sun 三分量逐位不变已持续的帧数
+    pub view: Option<([f32; 3], [f32; 3], [f32; 3])>,   // 建表视图 (s,u,v)，s 必须与 sun 逐位相同
+    pub blocks: Option<&'a shadow07::BlocksDirs>,// 现役 blocks 的投影方向（有则必须一致）
+}
+pub struct Admit { pub key_sun: [u32; 3], pub day: bool, pub low_sun: bool }
+pub const MIN_STABLE: u32 = 2;   pub const LOW_SUN_SIN: f32 = 0.0523;   pub const ADMIT_MIN_SIN: f32 = 0.0523;
+pub fn preflight(p: &Preflight) -> Result<Admit, Reject>;

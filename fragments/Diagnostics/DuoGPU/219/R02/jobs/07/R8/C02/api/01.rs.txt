@@ -1,0 +1,8 @@
+/// 实际上传的 g.sun（xyz + w），只能由本帧真实 uniform 构造。issue/bind 的光向只认它。
+pub struct UniformSun { /* bits: [u32; 4]，私有 */ }
+impl UniformSun { pub fn from_uniform(g_sun: [f32; 4]) -> UniformSun; pub fn dir(&self) -> [f32; 3]; pub fn w(&self) -> f32; pub fn bits(&self) -> [u32; 4]; }
+
+/// 唯一允许不取自当帧 uniform 的光向：218 sun_bounds 用来投影 blocks 的两个预设方向，分开成两个类型。
+pub struct BlocksDayDir  { /* [u32; 3] */ }   impl BlocksDayDir  { pub fn from_sun_bounds_input(v: [f32; 3]) -> Option<Self>; }
+pub struct BlocksDuskDir { /* [u32; 3] */ }   impl BlocksDuskDir { pub fn from_sun_bounds_input(v: [f32; 3]) -> Option<Self>; }
+pub fn blocks_dirs_typed(day: BlocksDayDir, dusk: BlocksDuskDir) -> BlocksDirs;   // 不能把 day/dusk 交换传入（类型不同）

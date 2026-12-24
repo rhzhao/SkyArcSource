@@ -1,0 +1,12 @@
+// pl: &dirty::Plan，由 job.plan.as_deref() 或 job.live.local_plan() 取得。
+// 同池同票、冻结实际点流、BinTag 和实选路径由 P2 先核。先建 source 再建 Exact / Writer。
+let indexed = index::Indexed::borrow_for(ticket, view, tris, row_band, band, start, list,
+    full, flags, fused, quad_off, projection)?;
+let source = Some(&indexed); // 无分箱直读、原聚集、独立粗格、显式零段均传 None
+let mut w = index::Writer::begin(ticket, &mut dir, &strips, direct)?;
+w.bind_target(pl, source)?;
+// 原 whole / direct 顺序提交，直到全部结束
+let seal = w.finish_into(&mut held)?; // held 为 P2 本作业独占的 claim_words(cap) 个 u64
+// end 成功才可使用 held，失败清零。pl 必须是 run 用的外部原计划。
+seal.validate_into(&mut dir, pool_words, view.s, ticket, abi, pl, &mut held)?;
+// 旧路无占用图时 w.finish()? 后原 validate。仅 validate 不能授权任何外部位图。

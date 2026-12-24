@@ -1,0 +1,2 @@
+m2.assemble(root_day, src, work=D / "work", s4_shared=True, s4_day_empty=True)
+m2.assemble(root_dusk, src, work=D / "work", s4_shared=True, s4_dusk_range=True)

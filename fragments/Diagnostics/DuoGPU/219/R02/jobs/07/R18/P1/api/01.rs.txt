@@ -1,0 +1,10 @@
+// 把占用位图填进调用方的切片（栈上数组或持有的缓冲），不经 Vec。
+pub fn claimed_slice(words: &[u32], bits: &mut [u64]) -> Result<(), Fault>;
+
+impl DirBuf {
+    // 封口：一遍扫描，核对"位图 == 目录实际引用"，同时完成 seal_header 的计数与封头。
+    pub fn seal_claims(&mut self, pool_words: usize, bits: &mut [u64]) -> Result<u32, Fault>;
+    // 全建整门：seal_claims + validate_abi 的全部其余检查，一次调用（07:27 追加，见 §5）。
+    pub fn seal_validated(&mut self, pool_words: usize, sun: V, ticket: Ticket, abi: u32,
+                          bits: &mut [u64]) -> Result<u32, Fault>;
+}

@@ -1,0 +1,3 @@
+fn charge_fits(c: &upload::BuildCharge, held: &upload::PeakSplit) -> Result<(), String>;
+// 拒：c.over；day_peak / dusk_peak / csr_peak 任一 > held.build + held.workspace（本票准入的建期项）；
+//     projection_actual > projection_reserved

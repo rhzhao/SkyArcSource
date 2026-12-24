@@ -1,0 +1,12 @@
+// 原位插入 scene_ray 第 1931 行后（保原 limit_6 用于 miss 语义与 < limit_6 判据）
+float query_limit = limit_6;
+#if J02_CBB
+query_limit = cbb_tighten_city(p_20, r_3, limit_6, cityMaxPyramid, g_cbbHeader);
+#endif
+if (query_limit > 0.11f) {
+    CityHit _e43 = city_ray(p_20, r_3, query_limit, g, nativeScene, surfaceColors, _buffer_sizes);
+    if (_e43.d < query_limit && _e43.d < limit_6) { // 原 city_ray miss 时返回 query_limit
+        metal::float3 _e47 = building_light(p_20, r_3, _e43, fp_1, dist_3, g, noise_tex, repeat_samp, twilight_map);
+        hit_3 = Bounce {_e43.d, {}, _e47, 1.0 - metal::smoothstep(0.8 * reach_5, reach_5, _e43.d)};
+    }
+}

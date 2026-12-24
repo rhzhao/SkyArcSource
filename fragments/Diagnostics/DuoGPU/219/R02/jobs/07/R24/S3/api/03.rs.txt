@@ -1,0 +1,4 @@
+let sink = index::DuskPool::Whole(&mut pool); // Direct 用 index::DuskPool::Direct(&mut ledger)
+let (visits, bytes) = w.coarse_dusk(&req, actual, points, rows, grant, &mut peak,
+                                    sink, policy, &mut dirty)?;
+let seal = w.finish_into(&mut claims)?;

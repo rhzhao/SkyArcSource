@@ -1,0 +1,4 @@
+inline metal::float3 l07_origin(metal::float3 p);
+inline bool  l07_site_open(metal::float3 o07, metal::float4 sun, float optics, float dist);
+inline float l07_site_d(int cert, float queried);           // 1 → 1150.0，2 → 0.58，其他 → queried
+inline float l07_site_light(int cert, float queried, float dist);  // = l07_direct_a(l07_site_d(cert, queried), dist)

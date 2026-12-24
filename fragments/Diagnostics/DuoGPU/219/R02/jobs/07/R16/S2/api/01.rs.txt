@@ -1,0 +1,21 @@
+// 直读。tris 为最终 AS 全流，ids 为所属单带完整严格递增原面号。
+pub fn raster_dusk_indexed(
+    view: &View, tris: &[V], ids: &[u32], rect: Rect,
+    hi: &mut [f32], lo: &mut [f32], all_min: Option<&mut [f32]>,
+    scratch: &mut DuskScratch,
+) -> Result<[u64; 2], Fault>;
+// 旧连续流。raster_dusk 也保留，省略最后一个 scratch 参数。
+pub fn raster_dusk_with_scratch(
+    view: &View, tris: &[V], rect: Rect,
+    hi: &mut [f32], lo: &mut [f32], all_min: Option<&mut [f32]>,
+    scratch: &mut DuskScratch,
+) -> Result<[u64; 2], Fault>;
+// R16 新增。P2 可在 Job::run 取走 scratch 各 Vec 前，对索引作业调用一次。
+pub fn check_dusk_csr(grid: [u32; 2], strip_rows: u32, vertices: usize,
+    band: &[[u16; 2]], start: &[u32], list: &[u32]) -> Result<(), Fault>;
+// R15 不变。每片切出 ids，不复制。
+pub fn dusk_band<'a>(grid: [u32; 2], strip_rows: u32, rect: Rect,
+    start: &[u32], list: &'a [u32]) -> Result<&'a [u32], Fault>;
+pub fn dusk_bytes_per_thread(grid: [u32; 2], strip_rows: u32) -> Result<u64, Fault>;
+pub fn dusk_workers_bytes(grid: [u32; 2], strip_rows: u32, threads: usize,
+    strips: &[Rect], start: &[u32], list: &[u32]) -> Result<u64, Fault>;

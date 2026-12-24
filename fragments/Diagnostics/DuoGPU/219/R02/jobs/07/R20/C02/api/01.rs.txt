@@ -1,0 +1,6 @@
+pub enum World07 { Known(SceneStamps07), Unknown }        // 必填，无默认值，不能省略
+pub struct FrameInput07 {
+    pub drawable: bool, pub world: World07, pub pair: Option<SceneStamps07>, pub rebuild: Rebuild07,
+    pub revoked: bool, pub encoded: bool, pub table_live: bool, pub table_current: bool, pub dir_ok: bool,
+}
+pub fn frame_state_world(i: &FrameInput07) -> FrameState07;   // Abandon | NoCommit | Original | Consult

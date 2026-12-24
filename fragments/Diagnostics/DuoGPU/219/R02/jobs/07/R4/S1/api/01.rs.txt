@@ -1,0 +1,8 @@
+// super::upper::BinGrid，同一 S6 票、同一 View、同一 strip_rows、同一不可变 AS 点流
+impl BinGrid {
+    pub fn new(view:&View, strip_rows:u32) -> Option<Self>;
+    pub fn active(view:&View, strip_rows:u32, sun:V) -> Option<Self>;
+    pub fn packed(&self, tri:[V;3]) -> Option<[u16;2]>;
+    pub fn packed_bands(&self, word:[u16;2]) -> Option<[u16;2]>;
+    pub fn packed_touches_x(&self, word:[u16;2], rect:Rect) -> Option<bool>;
+}

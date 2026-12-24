@@ -1,0 +1,7 @@
+pub struct Publisher { .. }
+fn target(&mut self, g: Gen) -> Result<(),String>  // 新编辑；未齐的旧代作废，待回收
+fn deliver(&mut self, base: Gen, part: Part) -> Result<(), Stale>   // part ∈ {Main,Mirror,Shadow,Rt,Material,GlassMask,Segments}
+fn commit(&mut self) -> Option<Gen>                // 七部齐且同 base 才切换；否则保留上一份完整快照
+fn frame(&mut self) -> Option<FrameRef>                    // 帧读取已提交 gen，主图/阴影/镜像/RT 同一 gen
+fn complete(&mut self, f: FrameRef) -> Result<(),String>                // 命令缓冲 Completed/Error 时调用
+fn reclaim(&mut self) -> Vec<Gen>                  // 仅当无在途帧引用且已被更新代取代

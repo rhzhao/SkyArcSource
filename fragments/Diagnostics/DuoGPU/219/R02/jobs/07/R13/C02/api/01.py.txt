@@ -1,0 +1,1 @@
+def block_guard(lib: str, enabled: bool = False) -> str   # enabled=False 原样返回同一对象

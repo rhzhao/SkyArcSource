@@ -1,0 +1,2 @@
+m2.preflight(root, src, d=d, work=work)   # == []
+m2.assemble(root, src, d=d, work=work)     # 全部装配键默认 False（s5_branch="off"），target 自动

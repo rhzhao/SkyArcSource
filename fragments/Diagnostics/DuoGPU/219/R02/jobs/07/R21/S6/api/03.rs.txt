@@ -1,0 +1,10 @@
+for p in &mut s.pairs {
+    if !p.revoked || p.rebuild.is_some() || p.tracker.revoked_live().is_none() {
+        continue;
+    }
+    let mut sol = lock_solar(&p.solar);
+    let receipt = p.tracker.release_revoked(|ticket| sol.release_revoked_live(ticket));
+    if receipt.is_err() {
+        continue; // 下一次 poll 仍能取同一票。未清退前不复用该池。
+    }
+}

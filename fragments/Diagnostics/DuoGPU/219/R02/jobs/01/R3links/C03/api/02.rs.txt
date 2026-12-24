@@ -1,0 +1,11 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Case { Base, Remove, Move, Rebuild, Paint, Undo, Reject }
+pub(crate) struct Revision;                     // 内部状态由 C05 决定
+impl Revision {
+    pub(crate) fn new(case: Case) -> Self;
+    pub(crate) fn page(&mut self, index: usize, m: Mesh) -> Mesh;   // 失败时原样返回旧页（失败保旧）
+    pub(crate) fn city(&mut self, m: &mut Mesh);                    // 壳 / RT 代理 / 灯；失败时不得改动
+    pub(crate) fn extra(&mut self) -> Vec<Mesh>;                    // rebuild/move 的新址页、可见塔；没有就返回空
+    pub(crate) fn report(&self) -> Vec<String>;                     // 不带前缀的单行 JSON，C03 负责加前缀打印
+    pub(crate) fn ok(&self) -> bool;                                // reject 期望返回 false，且场景等同于 base
+}

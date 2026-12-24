@@ -1,0 +1,7 @@
+// solar219::m2
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Feature { Rows, Runs, DayProj, Direct, Admit }
+impl Slot {
+    pub fn withdraw(&mut self, f: Feature);   // 粘性；撤销用到该项的对（S6 cancel），下一次 resume/build 不再请求该项
+    pub fn features(&self) -> u32;            // 当前仍请求的项（诊断）
+}

@@ -1,0 +1,5 @@
+impl Solar<M, K> {
+    /// 用同岗的 checked 函数填出 PeakSpec；不分配内存，任一项出错就返回 Err，不静默改用保守界。
+    pub fn peer_spec(&self, plan: &Plan, base: PeakInput,
+                     authorised_cells: Option<u64>, explicit_empty: bool) -> Result<PeakSpec, Fault>;
+}

@@ -1,0 +1,15 @@
+pub const CLUSTER_NONE: u8 = 0xff;
+// —— 簇与成员（按原坐标：簇以偶数粗格坐标为锚，与条带、相机无关）——
+pub fn cluster_index(cx: u32, cy: u32) -> u32;                                   // 0..4 = ((cy&1)<<1) | (cx&1)
+pub fn cluster_members(cx: u32, cy: u32, cw: u32, ch: u32) -> [Option<u32>; 4];  // 所在簇四个成员的 ci；出界（奇末行 / 列）为 None
+// —— 一个簇内：谁要页 → 连续槽里的次序 ——
+#[derive(Clone, Copy, PartialEq, Eq, Debug)] pub struct ClusterRun { pub count: u32, pub offset: [u8; 4] }
+pub fn cluster_run(want: u8) -> ClusterRun;                                      // want 的 bit i = 成员 i 要页；紧排，不留洞
+pub fn cluster_slot(run: &ClusterRun, first: u32, cap: u32, member: u32) -> Option<u32>;   // first + offset，越界 / 该成员无页 = None
+pub fn cluster_halves(want: u8) -> [u8; 2];                                      // 碎片退回第一步：上行（成员 0、1）与下行（成员 2、3）
+#[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum Placement { Keep, Single, Run(u32) }
+pub fn cluster_placement(want: u8, rebuild: u8, full_build: bool) -> Placement;
+// —— 一片粗格矩形：簇序遍历与整段指派 ——
+pub fn cluster_walk(pages: Rect, n: u32) -> Option<(u32, u32)>;                  // 簇序第 n 个粗格的 (cx, cy)
+pub fn cluster_rank(pages: Rect, cx: u32, cy: u32) -> Option<u32>;               // 反函数
+pub fn cluster_assign(pages: Rect, wanted: &[bool], first: u32, cap: u32, out: &mut [u32]) -> Option<u32>;

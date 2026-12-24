@@ -1,0 +1,1 @@
+impl Backoff07 { pub fn on_memory_warning(&mut self); }  // = on_revoke_all，再加 exhausted（同一世界不再重建）

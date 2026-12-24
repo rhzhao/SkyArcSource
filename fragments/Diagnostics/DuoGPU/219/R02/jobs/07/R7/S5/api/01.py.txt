@@ -1,0 +1,2 @@
+s5.apply(root)
+text = s5.with_branch(text, branch=s5_branch, outline_fence=outline_fence, s5_prune=s5_prune)

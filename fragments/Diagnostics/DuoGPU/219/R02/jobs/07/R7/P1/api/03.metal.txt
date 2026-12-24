@@ -1,0 +1,3 @@
+// 已有：sun219_ref_abi(dir, pool, frame, abi, o, ray)；sun219_ref = abi 取 S219_MAGIC
+inline bool near219_abi(device const uint* dir, metal::uint4 frame, uint abi, uint ci, thread float& allMin);
+inline bool near219(device const uint* dir, metal::uint4 frame, uint ci, thread float& allMin);   // ★ = near219_abi(.., S219_MAGIC, ..)

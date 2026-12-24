@@ -1,0 +1,1 @@
+pub struct Region { pub name: &'static str, pub lo: [f32; 3], pub hi: [f32; 3] }   // C05 给：旧址、新址的包围盒

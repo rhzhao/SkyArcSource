@@ -1,0 +1,7 @@
+        metal::float2 _e10 = nativeHit(o_2, r_5, limit_4, 0.035, nativeScene);
+        if (_e10.y >= 0.0) {
+            metal::float4 _e15 = material(_e10.y, surfaceColors, _buffer_sizes);
+            if (_e15.w < 0.0) {
+                return Bounce {_e10.x, {}, _e15.xyz, 1.0};
+            }
+        }

@@ -1,0 +1,5 @@
+pub struct PublishIn07 { pub built_for: Option<SceneStamps07>, pub ticket_epoch: u32,
+                         pub ticket_current: bool /* S6 tracker.current */, pub withdrawn: bool }
+pub enum Publish07 { Publish, Drop(Reject) /* abort 候选，保留旧对 */, NoCommit(Reject) /* 不发布，本帧也不交 */ }
+impl Publish07 { pub fn as_gate(&self) -> PublishGate07; }   // 给 M2 p.gate / Rebuild07::Returned
+pub fn publish_frozen(wf: &WorldFreeze07, b: &Backoff07, p: &PublishIn07) -> Publish07;

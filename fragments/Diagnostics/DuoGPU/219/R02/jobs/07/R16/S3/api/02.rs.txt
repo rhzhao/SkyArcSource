@@ -1,0 +1,9 @@
+lower::dusk_band(view.grid, row_band, rect, start, list).and_then(|ids| {
+    if ids.is_empty() {
+        // 仅限已核准、本票完整分箱的真实空带
+        return empty_planes(&mut buf, min);
+    }
+    let (hi, lo, am) = (&mut buf.0, &mut buf.1, &mut buf.2);
+    let floor = if min { Some(am.as_mut_slice()) } else { None };
+    index::raster_dusk_indexed(view, tris, ids, rect, hi, lo, floor, &mut dusk)
+})

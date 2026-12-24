@@ -1,0 +1,1 @@
+bill.scatter(&s.band, &mut s.start, &mut s.list, bands, limit, live)

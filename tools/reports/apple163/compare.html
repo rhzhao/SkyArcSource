@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SkyArc • A1 原生画面比对</title>
+<style>
+:root{color-scheme:dark; --fg:#edf4f7; --muted:#9eafbf; --tint:#77e2cc; --line:#293847}
+*{box-sizing:border-box}body{margin:0;background:#0b1118;color:var(--fg);font:15px/1.55 system-ui,"PingFang SC",sans-serif}main{max-width:1136px;margin:auto;padding:16px 24px}header,.row,.switch,nav,footer,.raw{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header,footer,.row{justify-content:space-between}header{padding-bottom:14px;border-bottom:1px solid var(--line);margin-bottom:14px}header b{letter-spacing:.11em;color:var(--tint)}small,footer,#coords{color:var(--muted);font-size:13px}h1{margin:0 0 2px;font-size:clamp(17px,2.4vw,24px);font-weight:600}button,select{font:inherit;font-size:14px;border:1px solid #314453;background:#15212c;border-radius:8px;padding:8px 10px;cursor:pointer;color:inherit}button:hover,select:hover{border-color:var(--tint)}button:disabled{opacity:.38;cursor:default}button:focus-visible,select:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid var(--tint);outline-offset:3px}button{min-width:38px}a{color:var(--tint);text-decoration:none}a:hover{text-decoration:underline}#shot{max-width:56vw}.switch{margin:14px 0 9px}.switch span{color:var(--muted)}.switch button{margin-left:auto}.switch select{max-width:42vw}
+figure{position:relative;margin:0;background:#070a0f;border-radius:9px;overflow:hidden;box-shadow:0 0 0 1px #293847;--cut:50%;aspect-ratio:8/5;max-height:68vh;margin-inline:auto;max-width:100%;width:min(100%,108.8vh)}
+img{width:100%;height:100%;display:block;object-fit:contain;pointer-events:none;user-select:none}#before{position:absolute;inset:0;clip-path:inset(0 calc(100% - var(--cut)) 0 0)}#slider{position:absolute;inset:0;width:100%;height:100%;opacity:0;margin:0;cursor:ew-resize;touch-action:pan-y}figure:focus-within{outline:2px solid var(--tint);outline-offset:3px}#split{position:absolute;top:0;bottom:0;left:var(--cut);border-left:2px solid white;filter:drop-shadow(0 1px 3px #0008);pointer-events:none}#split:after{content:'‹  ›';position:absolute;top:50%;left:-1px;transform:translate(-50%,-50%);line-height:32px;white-space:pre;text-align:center;width:32px;background:#fff;color:#10232e;border-radius:50%;font-weight:700}figure.single{width:100%;aspect-ratio:auto}figure.single img{height:auto;max-height:68vh}#stage.loading img{visibility:hidden}#notice{position:absolute;top:45%;left:0;right:0;text-align:center;pointer-events:none;background:#0b1118cc}#notice:empty,[hidden]{display:none!important}
+p{margin:9px 0;color:#d0dee6;font-size:14px}.raw{justify-content:center;gap:18px;margin-top:11px;font-size:13px}footer{border-top:1px solid var(--line);margin-top:12px;padding-top:12px}nav{gap:6px}nav a{color:var(--muted);padding:5px 8px;background:#15212c;border-radius:6px}nav a[aria-current=true]{color:#0b1118;background:var(--tint)}
+@media(max-width:680px){main{padding:12px}.row{align-items:flex-start}.row>div:last-child{display:flex;width:100%;justify-content:space-between}#shot{max-width:calc(100% - 104px);flex:1}.switch{gap:5px}.switch select{font-size:12px;max-width:43%;padding:8px 4px}.switch button{font-size:12px;padding:7px}.switch span{display:none}.raw{gap:10px}.raw a{font-size:12px}header{gap:4px}button,select{min-height:40px}p{font-size:13px}}
+</style>
+<main>
+<header><b>SKYARC　/　A1</b><small>0.10.12　·　Build 163　/　原生 Metal</small></header>
+<div class="row"><div><h1 id="heading"></h1><div id="coords"></div></div>
+<div><button id="prev" aria-label="上一机位">←</button> <select id="shot" aria-label="机位"></select> <button id="next" aria-label="下一机位">→</button></div></div>
+<div class="switch" id="switch"><span>左</span><select id="left" aria-label="左图版本"></select><span>右</span><select id="right" aria-label="右图版本"></select><button id="reset">居中</button></div>
+<figure id="stage"><img id="after" alt=""><img id="before" alt=""><div id="split"></div><input id="slider" aria-label="左图显示比例" type="range" min="0" max="100" value="50" step="0.1"><div id="notice" role="status"></div></figure>
+<div class="raw" id="raw"></div><p id="comment"></p>
+<footer><nav id="bookmarks" aria-label="重点机位"></nav><span id="help"></span></footer>
+<p><small>01–40、45–48 为同一台 Mac 的离屏原图，未叠加界面或超分。移动预算档在 Mac 上限制光追几何量，不能代表 iPhone 实测。41–44 为应用窗口。<a href="metrics.csv">逐图差值</a>　<a href="timings.csv">帧耗时</a></small></p>
+</main>
+<script src="views.js"></script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const labels={'159':'159 · Dev','162':'162 · A0','163':'163 · A1','mobile':'A1 · 移动预算','eco':'A1 · 省电','raster':'A1 · 关闭光追','app':'A1 · 应用窗口'};
+const focus={'03':'东岸白天负载最高，比较建筑立面、树影和水面反射。','15':'比较体育馆顶棚、看台和球场周围的投影。A1 用建筑三角面确定遮挡，影子能保留结构间隙。','19':'看湖面长阴影中的天空倒影。A1 减少了水面背光时对反射的重复压暗。','20':'比较机库、右侧建筑与远处山壁的阴影边缘。','33':'白天的掠海倒影使用飞机硬件求交，避免再画一架平面镜像。','39':'夜间保留平面镜通道中的航行灯。','45':'738 米高山湖。比较湖岸和湖心的山影过渡。','46':'检查落日时高山湖面接收的山影，遮挡按水面高度计算。','47':'观察低角度光线下的屋顶和楼身，屋顶可能越过山影。','48':'这一组与 159 的平均通道差值最大，重点看水面和塔楼阴影。'};
+let index=0, token=0, choices=['159','163'];
+views.forEach((v,i)=>$('shot').add(new Option(v.n+'　'+v.time+' · '+v.name,String(i))));
+for(const n of ['03','15','19','20','33','45','47','48']){
+ const a=document.createElement('a');a.href='#'+n;a.textContent=n;a.title=focus[n];$('bookmarks').append(a);
+}
+function adjust(){$('stage').style.setProperty('--cut',$('slider').value+'%')}
+function reset(){$('slider').value=50;adjust()}
+function jump(i){if(views[i])location.hash=views[i].n}
+function populate(id,keys,choice){
+ const el=$(id);el.replaceChildren();for(const k of keys)el.add(new Option(labels[k],k));
+ el.value=keys.includes(choice)?choice:keys[0];
+}
+function paint(){
+ const v=views[index], single=!!v.src.app, stamp=++token;
+ const a=$('left').value,b=single?'app':$('right').value;
+ const pairs=single?[['after',b]]:[['before',a],['after',b]];
+ $('stage').classList.add('loading');$('stage').classList.toggle('single',single);
+ for(const id of ['before','slider','split','switch'])$(id).hidden=single;
+ $('raw').replaceChildren();$('notice').textContent='载入中…';
+ let loaded=0;
+ for(const [name,key] of pairs){
+  const path=v.src[key],text=v.n+' · '+labels[key], link=document.createElement('a');
+  link.href=path;link.target='_blank';link.rel='noopener';link.textContent=text+' 原图 ↗';$('raw').append(link);
+  const img=$(name);
+  img.onload=()=>{if(stamp===token&&++loaded===pairs.length){$('stage').classList.remove('loading');$('notice').textContent=''}};
+  img.onerror=()=>{if(stamp===token)$('notice').textContent='无法读取 '+path};
+  img.alt=text+' · '+v.time+' · '+v.name;img.src=path;
+ }
+ const standard=a==='159'&&b==='163';
+ $('comment').textContent=single?(v.name.includes('Duo')?'iPhone Duo 模拟器，硬件光追关闭。':'Mac 应用窗口。'):
+ (standard?(focus[v.n]||'同机位、同时段。拖动分界线检查细节。')+'　RGB 平均绝对差 '+v.mae.toFixed(2)+' / 255。':
+ (b==='mobile'?'在 Mac 上使用 iOS 光追几何预算，光栅模型保持相同。':'左图为 '+labels[a]+'，右图为 '+labels[b]+'。'));
+ $('help').textContent=single?'← → 切换机位':'拖动分界线　·　← → 切换机位';
+}
+function show(){
+ const n=location.hash.slice(1);index=Math.max(0,views.findIndex(v=>v.n===n));const v=views[index];
+ $('heading').textContent=v.n+'　'+v.name+' · '+v.time;
+ $('coords').textContent=v.pos.length?'XYZ　'+v.pos.slice(0,3).join(' / ')+' m　　方位 '+v.pos[3]+'°　俯仰 '+v.pos[4]+'°':v.src.app?'应用窗口　·　单图':'飞行首帧　·　同一初始状态';
+ $('prev').disabled=index===0;$('next').disabled=index===views.length-1;$('shot').value=index;
+ if(!v.src.app){
+  populate('left',['159','162'].filter(k=>v.src[k]),choices[0]);
+  populate('right',['163','mobile','raster','eco'].filter(k=>v.src[k]),choices[1]);
+ }
+ for(const a of $('bookmarks').children)a.setAttribute('aria-current',String(a.textContent===v.n));
+ paint();
+}
+$('slider').oninput=adjust;$('reset').onclick=reset;$('prev').onclick=()=>jump(index-1);$('next').onclick=()=>jump(index+1);
+$('shot').onchange=()=>jump(+$('shot').value);
+['left','right'].forEach((id,k)=>$(id).onchange=()=>{choices[k]=$(id).value;paint()});
+window.addEventListener('hashchange',show);
+window.addEventListener('keydown',e=>{if(e.altKey||e.ctrlKey||e.metaKey||e.target.matches('select,input'))return;
+ if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();jump(index+(e.key==='ArrowLeft'?-1:1))}});
+show();
+</script>
+</html>

@@ -1,0 +1,22 @@
+def _reader25(src, k, lean, lazy_head, no_tail):
+    s4 = _load('S4', src=src)
+    s5 = _load('S5', src=src)
+    c02 = _load('C02', src=src)
+    x4 = dict(_s4_opts(k, lean), lazy_head=lazy_head, no_tail=no_tail)
+    arm, = [b for b in ('split', 'near', 'full') if k['s5_' + b]] or ['off']
+    x5 = dict(enabled=k['floor'], s5_branch=arm, outline_fence=k['outline_fence'],
+              s5_ctx=k['s5_ctx'], s5_prune=k['s5_prune'], s5_compact=k['s5_compact'],
+              live=k['s5_live'], lazy=k['s5_lazy'], zero_mul_guard=k['zero_mul_guard'],
+              s4_shared=k['s4_shared'], s4_lean_page=lean,
+              s4_lazy_head=lazy_head, s4_no_tail=no_tail)
+    resolved = s5.validate_options(**x5)
+    man = s4.host_manifest(s5_branch=resolved, **x4)
+    header = 1 if lazy_head else 2 if no_tail else 0
+    code = 0 if lean is None else 1 if lean else 2
+    if (man['header_code'], man['lean_code'], man['version_tag']) != (
+            header, code, 0x0710 + 4 * header + code):
+        raise ValueError('S4 recipe mismatch')
+    if not callable(c02.check_variants) or not callable(s5.checked_post):
+        raise ValueError('missing final library check')
+    inspect.signature(s5.with_floor).bind('', a_lib='', s4_msl_sha256=man['msl_sha256'], **x5)
+    return x4, x5, man

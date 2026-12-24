@@ -1,0 +1,10 @@
+pub struct DayProjection { /* 单方向、单票、不可变 */ }
+impl DayProjection {
+    pub fn build(view: &View, tris: &[V], ticket: Ticket, scratch_bytes: usize,
+        live: impl Fn() -> bool) -> Result<(Self, [u64; 2]), Fault>;
+    pub fn coarse_strip(&self, view: &View, ticket: Ticket, rect: Rect,
+        out: &mut [Coarse], live: impl Fn() -> bool) -> Result<(), Fault>;
+    pub fn raster_strip(&self, view: &View, ticket: Ticket, rect: Rect,
+        hi: &mut [f32], lo: &mut [f32], refine: impl FnMut(u32, Coarse) -> bool,
+        live: impl Fn() -> bool) -> Result<[u64; 2], Fault>;
+}

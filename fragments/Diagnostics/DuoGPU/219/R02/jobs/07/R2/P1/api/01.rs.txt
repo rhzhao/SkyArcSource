@@ -1,0 +1,1 @@
+pub const DIR_SLOT: u64 = 8;  pub const POOL_SLOT: u64 = 9;  pub const CONTROL_SLOT: u64 = 10;   // k07，M2 所有

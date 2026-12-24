@@ -1,0 +1,19 @@
+pub fn upper(view:&View, tris:&[V], rect:Rect, hi:&mut [f32]) -> Option<u64>;
+pub fn supported(view:&View) -> bool;
+pub const MAX_VISITS: u64 = 350_000_000;
+pub struct ProjectedFace {
+    pub tri: [[f64;3];3], pub normal:[f64;3], // (b-a) × (c-a)
+    pub min:[f64;3], pub max:[f64;3], pub scale:f64, // max(1, |x|, |y|) over all vertices
+    pub edges:[[f64;2];3], // sign(area)*(py-qy,qx-px), AB,BC,CA
+}
+impl ProjectedFace {
+    pub fn project(view:&View, tri:[V;3]) -> Option<Self>;
+    pub fn new(tri:[[f64;3];3]) -> Option<Self>;
+    pub fn span(&self, view:&View, rect:Rect) -> Option<Rect>; // 外扩与 rect 相交，None 仅域外
+    pub fn all_min(&self) -> f32; // 整面 zmin−PAD 朝下取整
+}
+impl Upper {
+    pub fn new(tri:[[f64;3];3]) -> Option<Self>;
+    pub fn from_face(face:&ProjectedFace) -> Self;
+    pub fn upper(&self, lo:[f64;2], hi:[f64;2]) -> Option<f32>;
+}

@@ -1,0 +1,6 @@
+from pathlib import Path
+from patch import transform
+src = Path("../../../../baseline/A1/daylight.metal").read_text()
+for mode in ("off", "split", "on"):
+    out = transform(src, mode)
+    print(out[out.index("float town_sun("):out.index("metal::float4 leaf_space(")])

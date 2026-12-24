@@ -1,0 +1,23 @@
+import runpy
+from pathlib import Path
+
+E = Path('/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/E1')
+B = Path('/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/work/f230')
+source = runpy.run_path(str(E / 'assemble232.py'))
+texts = {p: source['patch']((B / p).read_text(), p, 'FN') for p in source['PIN']}
+
+collector = runpy.run_path(str(E / 'collect232.py'))
+comparator = runpy.run_path(str(E / 'compare232.py'))
+# 主控在合格的 232 流程内提供以下变量，并保留原授权、排队与失败回执
+options = dict(bundle=certified(232), validator=source_for(232),
+               validator_sha256=frozen_validator_sha, candidate='FN')
+args = collector['capture'](label, kind, arm, period)
+if kind == 'nora-photos':
+    space = collector['capacity'](archive_folder, measured_phone_free_bytes, period)
+# 采集和导出归主控，完成前后回读并生成 ended.json 后才收件
+verified = collector['check'](folder, **options)
+require(not verified['synthetic'], 'synthetic fixture')
+put(folder / 'record.json', dict(**verified, hashes=collector['hashes'](folder)))
+sealed = collector['extra'](folder, **options)
+# 只有完整且可比的定点或双段组进入此函数
+decoded = comparator['compare'](folders_in_declared_order, **options)

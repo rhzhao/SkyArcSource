@@ -1,0 +1,18 @@
+let resident = solar.resident();
+let req = plan.upload(resident)?;
+let live = || req.live();
+let grant = upload::Grant {
+    key: req.key(),
+    ticket: req.layout_ticket(),
+    base: resident,
+    scope: req.coarse().map_or(upload::Scope::All, upload::Scope::Coarse),
+    live: &live,
+};
+let outcome = solar.build(req.view(), points, &grant, schedule, policy);
+if matches!(outcome, upload::Outcome::Staged { .. }) && tracker.current(req.ticket()) {
+    let decision = solar.activate(req.layout_ticket(), |dir, words| {
+        tracker.publish(&plan, &frame, dir, words).is_ok()
+    });
+    // Live: acquire once for this frame. RingBusy: retain this exact request.
+    // Refused/NotStaged: only abort this request, never revoke a newer one.
+}

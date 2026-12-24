@@ -1,0 +1,11 @@
+pub struct BudgetArm {
+    pub frozen_day: Option<upper::FrozenDay>, // 日向：S1 freeze_day 再经 admitted_with_plain 后的对象
+    pub dusk: Option<(u64, u64)>,             // 昏向：(dusk worker 峰, CSR)
+    pub planes: u64,                          // 获批 planes 分项
+    pub gather: u64,                          // 获批 gather 分项（Indexed 方向可以为 0）
+}
+impl Solar<M, K> {
+    /// 发票后、在同一把 Solar 锁内一次装齐本票的全部分项。
+    /// R27/R28 的 arm_frozen_day / arm_dusk_limit / arm_work_limits 保留，并与本入口共用同一组槽位。
+    pub fn arm_budget(&mut self, ticket: &dirty::Ticket, arm: BudgetArm);
+}

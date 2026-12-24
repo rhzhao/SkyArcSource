@@ -1,0 +1,8 @@
+// Ticket, View, V, Rect, Coarse 来自 layout
+pub struct DayBins<'a> { /* 私有 */ }
+impl<'a> DayBins<'a> {
+    pub fn build(view: &View, tris: &'a [V], strip_rows: u32, ticket: Ticket,
+        scratch_bytes: usize, live: impl Fn() -> bool) -> Option<Self>;
+    pub fn coarse_strip(&self, ticket: Ticket, rect: Rect, out: &mut [Coarse],
+        live: impl Fn() -> bool) -> Option<u64>;
+}

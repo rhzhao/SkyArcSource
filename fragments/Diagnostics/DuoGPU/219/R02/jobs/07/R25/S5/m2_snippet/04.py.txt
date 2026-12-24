@@ -1,0 +1,16 @@
+c02 = _load('C02', src=src)
+sources25, hashes25 = {}, {}
+for owner, impl in (('S4', _load('S4', src=src)), ('S5', s5)):
+    for name, digest in impl.source_fingerprints().items():
+        key = owner + '/' + name
+        if manifest_sources[owner][name] != digest:
+            raise RuntimeError('reader source drift: ' + key)
+        sources25[key] = (_source(src) / owner / name).read_text(encoding='utf-8')
+        hashes25[key] = digest
+
+def post(text, a_lib=None):
+    out, pool_check = s5.checked_post(text, a_lib=a_lib,
+                                      s4_msl_sha256=man['msl_sha256'], **x5)
+    c02.check_variants({'on': out}, a_lib, sources=sources25,
+                       fingerprints=hashes25, pool_check=pool_check)
+    return out

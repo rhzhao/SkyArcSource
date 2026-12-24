@@ -1,0 +1,7 @@
+// &mut self 均为 SlotLedger，sink 类型为 &mut dyn layout::PageSink
+pub fn write_to(&mut self, plan:&Plan, ci:u32, valid:u64, hi:&[f32;64], lo:&[f32;64],
+    sink:&mut dyn layout::PageSink) -> Result<Option<(u32,u32)>, Error>;
+pub fn discard_to(&mut self, plan:&Plan, sink:&mut dyn layout::PageSink) -> Result<(), Error>;
+pub fn publish_to(&mut self, tracker:&mut Tracker, plan:&Plan, frame:&Frame,
+    dir:&layout::DirBuf, sink:&mut dyn layout::PageSink) -> Result<SlotLease, Error>;
+pub fn staged_count(&self) -> usize;

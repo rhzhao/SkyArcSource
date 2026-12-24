@@ -1,0 +1,17 @@
+// I84：fresh_claims 同时返回实测容量（I89 已算出，目前被丢弃）
+fn fresh_claims(cap: u32) -> Result<(Vec<u64>, u64), Fault> {
+    /* … 原体 … */
+    prepare_worker_column(&mut held, n, payload::<u64>(n)?, &mut peak)?;
+    held.resize(n, 0u64);
+    Ok((held, peak))           // peak = 实容 × 8，含失败分支已记的高水
+}
+// I1618
+impl WriterBits {
+    fn heap_bytes(&self) -> u64 {
+        match self { Self::Inline(_) => 0, Self::Large(v) => (v.capacity() as u64).saturating_mul(8) }
+    }
+}
+impl Writer<'_> {
+    /// seed 之后不会再扩容（I1636 注释），这个值就是整个任务期的高水。
+    pub fn internal_heap_bytes(&self) -> u64 { self.bits.heap_bytes() }
+}

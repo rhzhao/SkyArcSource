@@ -1,0 +1,1 @@
+src = s5.with_floor(src, enabled=floor, outline_fence=outline_fence)

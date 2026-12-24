@@ -1,0 +1,5 @@
+let mut mask = 0u32;
+for bit in [core::F_ROWS, core::F_RUNS, core::F_DAYPROJ, core::F_DIRECT, core::F_QUAD2] {
+    if core::uses(a, bit) { mask |= bit; }
+}
+tracker.watch_withdrawal(&WITHDRAWN, mask).map_err(|e| format!("feature withdrawn {e:?}"))?;

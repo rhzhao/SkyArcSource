@@ -1,0 +1,10 @@
+pub trait GpuMem: Send + Sync { fn len(&self) -> usize; fn ptr(&self) -> *mut u8; }   // Metal: Shared Buffer, length()/contents()
+pub trait Guard: Sync { fn live(&self) -> bool; }   // 闭包即可；S6：|| !t.cancelled() && tracker.current(&t)
+pub struct Plan { pub strip_rows: u32 /*8 的倍数*/, pub threads: usize, pub window: usize,
+                  pub focus_row: Option<u32>, pub first_publish: usize }   // 默认 64/4/6/None/0
+pub enum Scope<'a> { All, Coarse(&'a [u32]) }        // Coarse = S6 Plan::dirty() 的粗格线性号
+pub enum Outcome { Published{gen,strips,faulted,pages,bytes}, Pending{strips}, Cancelled, Busy, Rejected(Fault) }
+pub struct Bound<'a, M> { pub dir:&M, pub pool:&M, pub sun:[u32;3], pub snapshot:u32, pub epoch:u32,
+                          pub dir_words:u32, pub pool_words:u32, pub certified:bool }   // = M2 PairKey 来源
+pub struct Solar<M: GpuMem>;   // 一个光向剖面（白天或黄昏）：DIR 环 + 一个 GPU POOL
+pub struct Job;                // begin..end 之间的私有候选

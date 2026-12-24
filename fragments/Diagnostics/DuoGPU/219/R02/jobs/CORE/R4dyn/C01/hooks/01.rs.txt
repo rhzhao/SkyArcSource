@@ -1,0 +1,11 @@
+c.shot(&Shot {
+    image: k,                         // 1..=6
+    view: views[k - 1].name,          // old_front old_back move_front move_back rebuild_front rebuild_back
+    serial,                           // 这张图命令缓冲的序号（与 I2 约定的 frames[].serial 同一个数）
+    uniforms: bytemuck::cast_slice(std::slice::from_ref(&u)),   // 这一帧 send(e, &u) 上传的整块 Uniforms
+    crc32: Some(crc),                 // flate2::Crc 对 PNG 编码字节，与 I2 的 crc32 字段同一个值
+    pose: &[&u.vp[..], &u.eye[..3]].concat(),
+    planes: &six,                     // scene.rs 的 planes(v.vp) 四个侧面，加 lab218::depth_planes(v.vp) 两个
+    origin: v.pose.p.to_array(),      // 这些平面所在坐标系的原点。I2 约定 origin = P = Session.sample().p
+    states: &states,
+});

@@ -1,0 +1,4 @@
+        // I2-220 postcommit
+        if let Some(t) = trial.as_mut() {
+            t.committed219();
+        }

@@ -1,0 +1,11 @@
+impl Plan {
+    pub fn matches_backend(&self, columns:u32, direct:bool, runs:bool) -> bool;
+    pub fn abi(&self) -> u32; // R6
+}
+impl SlotLease {
+    pub fn abi(&self) -> u32;
+    pub fn matches_abi(&self, key:Key, ticket:layout::Ticket, abi:u32) -> bool;
+    pub fn pin_abi(&mut self, serial:u64, abi:u32) -> Result<&[u32;layout::HEAD_WORDS],Error>;
+    pub fn pin_for_abi(&mut self, key:Key, ticket:layout::Ticket, serial:u64, abi:u32)
+        -> Result<&[u32;layout::HEAD_WORDS],Error>;
+}

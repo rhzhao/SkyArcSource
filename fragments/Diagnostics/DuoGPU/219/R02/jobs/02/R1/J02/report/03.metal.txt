@@ -1,0 +1,17 @@
+inline float bed3(metal::float2 uv, metal::texture2d<float, metal::access::sample> htex) {
+    metal::int2 m = static_cast<metal::int2>(uv);
+    metal::float2 d = metal::fract(uv);
+    float b = htex.read(metal::uint2(m + metal::int2(1, 0)), 0).x;
+    float c = htex.read(metal::uint2(m + metal::int2(0, 1)), 0).x;
+    if ((d.x + d.y) > 1.0f) {
+        float e = htex.read(metal::uint2(m + metal::int2(1, 1)), 0).x;
+        return (e + ((c - e) * (1.0f - d.x))) + ((b - e) * (1.0f - d.y));
+    }
+    float a = htex.read(metal::uint2(m), 0).x;
+    return (a + ((b - a) * d.x)) + ((c - a) * d.y);
+}
+// terrainReturn 开头：
+// 1) 读中心 3 角 -> 得 _e7；若 _e7 < 0.2f 直接算 shoreline shade + haze_4 返回（仅 3 次 read，0 次 noise）
+// 2) 若 width == 3073u 且 4 邻点 m_offset == (+-1,0)/(0,+-1) 且同半区：复用中心 3 个已读值，仅补读 7 个唯一纹素，
+//    按各点原始 d_px/d_mx/d_pz/d_mz 计算 _e13/_e16/_e21/_e25 -> dx, dz（总计 10 次 read）；
+// 3) 否则回退 4 次 bed3（总计 15 次 read，仍比原 20 次少 25%，且逐位精确）。

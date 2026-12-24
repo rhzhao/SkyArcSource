@@ -1,0 +1,8 @@
+fn freeze_world(s: &Inner) -> admit07::WorldFreeze07;
+fn host_freeze<E>(r: Result<World07, E>) -> admit07::WorldFreeze07;   // 薄适配
+fn known(wf: &WorldFreeze07) -> Option<World07>;                       // 只取 Known(now)
+enum Fault07 { Attempt(u32, dirty::Ticket), Live(u32, [u32; 2]) }
+fn abort_with_fault(p: &mut Pair, t: &dirty::Ticket, bit: Option<u32>);
+fn take_pair_fault(p: &mut Pair) -> Option<u32>;
+fn attempt_splits(.., force_gather: bool) -> Result<Reserve, String>;
+const ROUTE_GATHERS: &str;   // build_pair 收到它就按聚集峰对同档重准入，换新票重试一次

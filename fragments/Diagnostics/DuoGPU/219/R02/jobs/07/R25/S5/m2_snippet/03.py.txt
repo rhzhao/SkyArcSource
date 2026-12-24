@@ -1,0 +1,5 @@
+if who == 'S4':
+    mod.apply(r, **x4, expected_recipe=man['recipe_sha256'],
+              expected_version=man['version_tag'], **wk)
+elif who == 'S5':
+    mod.apply(r, s4_msl_sha256=man['msl_sha256'], **wk)

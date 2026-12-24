@@ -1,0 +1,10 @@
+let mut exact = index::Exact::begin(ticket, &strips, &dir, direct)?;
+index::index_strip_exact(&mut exact, local, ticket, rect, hi, lo, all_min,
+                         &mut dir, pool, policy, dirty)?;
+// Direct 代替上一行
+index::index_strip_direct_exact(&mut exact, local, plan, rect, hi, lo, all_min,
+                                &mut dir, pool_words, policy, dirty, ledger,
+                                |s| page_slice(gpu, cap, s))?;
+local.finish_exact(&dir, exact)?;
+// end 取得 Local 所有权，核原代、取消和实际路径后
+lc.finish_checked(&mut dir, self.pool_words(), view.s, self.abi())?;

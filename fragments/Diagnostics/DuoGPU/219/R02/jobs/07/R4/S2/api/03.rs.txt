@@ -1,0 +1,6 @@
+pub enum QuadMode { Off, Guarded, Exact }  // Default = Off
+pub fn quad_cover_guarded(view:&View, tris:&[V], rect:Rect, hi:&[f32], lo:&mut [f32],
+                          visits:&mut [u64;2]) -> Result<(), Fault>;
+pub fn quad_cover_for_upload(mode:QuadMode, req:&dirty::Upload, evidence:&QuadEvidence<'_>,
+                             rect:Rect, hi:&[f32], lo:&mut [f32],
+                             visits:&mut [u64;2]) -> Result<(), Fault>;

@@ -1,0 +1,5 @@
+let projection_bytes = if explicit_empty || !self.day_eligible(plan) {
+    Some(0)
+} else {
+    Some(upper::projection_bound(base.grid, base.triangles, authorised_cells, self.day_scratch)?)
+};

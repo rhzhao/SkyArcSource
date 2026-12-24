@@ -1,0 +1,11 @@
+pub struct Frozen07 { /* 私有：uniform bits[4]、period、day、publisher、accel、blocks、lights、snapshot、epoch */ }
+pub struct Stamps07 {                     // 帧内由 M2 从实际绑定记录，全是整数
+    pub publisher: u32, pub accel: u32, pub blocks: u32, pub lights: u32,
+    pub dir_snapshot: u32, pub dir_epoch: u32, pub ticket_snapshot: u32, pub ticket_epoch: u32,
+    pub binding_ok: bool,
+    pub pass: light07::PassBind,          // M2 冻结给全部 pass 的唯一绑定（主图/镜像/机体/探针同值）
+}
+pub fn freeze(t: &Ticketed, sun: UniformSun, optics_x: f32, period: u32, blocks: &BlocksDirs,
+              stamps: &Stamps07, passes: &[(PassKind, PassBind)]) -> Result<Frozen07, (Route, Reject)>;
+pub fn frame_check(f: &Frozen07, sun: UniformSun, optics_x: f32, s: &Stamps07) -> Route;
+pub fn frame_check_why(...) -> Result<(), (Route, Reject)>;

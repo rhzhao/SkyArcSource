@@ -1,0 +1,4 @@
+// m2core.rs
+pub enum BudgetArg { Unset, Mib(u32), Invalid }          // 未指定 / 合法正数 / 非法、零、溢出、缺值、重复
+pub fn budget_arg(args: &[String], env: Option<&str>) -> BudgetArg;
+pub struct Config { …, pub budget_mib: u32, pub budget_bad: bool }   // budget_bad = Invalid 生效

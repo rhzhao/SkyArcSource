@@ -1,0 +1,4 @@
+assemble(root, src=None, *, work=None, target='auto', <装配键…>, extra=True) -> list
+preflight(root, src=None, *, work=None, target='auto', <装配键…>) -> list[str]   # 只读，非空即拒
+target(root) -> 'plain218' | 'c03r3'        # dev221c = c03r3；部分标记拒
+sources(src=None) -> {owner: {file: sha256}}

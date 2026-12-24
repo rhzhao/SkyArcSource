@@ -1,0 +1,12 @@
+pub struct DuskCoarseBytes {
+    pub borrowed: u64, pub pages: u64, pub floor: u64, pub planes: u64,
+    pub projection: u64, pub worker: u64, pub private: u64,
+}
+pub fn dusk_coarse_bytes(grid: [u32; 2], rows: u32, vertices: usize, columns: u32)
+    -> Result<DuskCoarseBytes, Fault>;
+pub fn raster_dusk_coarse(
+    plan: &super::dirty::Plan, req: &super::dirty::Upload,
+    actual: super::dirty::AsStamp, points: &[V], rows: u32, flags: u32, columns: u32,
+    strips: &[Rect], grant: Option<u64>,
+    submit: impl FnMut(Rect, &[f32], &[f32], Option<&[f32]>) -> Result<(), Fault>,
+) -> Result<([u64; 2], DuskCoarseBytes), Fault>;

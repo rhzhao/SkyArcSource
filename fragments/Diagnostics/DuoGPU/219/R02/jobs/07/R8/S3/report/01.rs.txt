@@ -1,0 +1,2 @@
+Scope::Coarse(ids) if self.order == PageOrder::Cluster2x2 =>
+    dirty::exact_dirty_strips(ids, cw, ch).ok_or(Outcome::Rejected(Fault::Grid))?,

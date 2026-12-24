@@ -1,0 +1,59 @@
+// —— 投影（P1，数值与 SS07 View 完全相同：f32 系数、f64 运算）——
+#[derive(Clone, Copy)] pub struct View { pub grid:[u32;2], pub dx:f64, pub dy:f64,
+    pub u:[f64;3], pub v:[f64;3], pub d:[f64;3], pub u0:f64, pub v0:f64, pub s:[f32;3] }
+impl View { pub fn new(s:[f32;3], centre:[f64;3], grid:[u32;2], dx:f32, dy:f32) -> Option<View>;   // W,H%8、单位向量、有限性检查
+            pub fn project(&self, a:V) -> [f64;3];                                              // (格x, 格y, 深度)
+            pub fn footprint(&self, pts:&[V], pad:f64) -> Option<Rect>; }                       // 保守外接细格矩形，裁到表域；全在域外 = None
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)] pub struct Rect { pub x0:u32, pub y0:u32, pub x1:u32, pub y1:u32 }  // 细格，半开
+impl Rect { pub fn pages(self) -> Rect;  /* 外扩到页边界后的粗格矩形 */  pub fn w(self)->usize; pub fn h(self)->usize; pub fn union(self,o:Rect)->Rect; }
+
+// —— 建表面（S1 / S2，各写各的平面，可并行；平面行主序 rect.w()*rect.h()，调用方预填）——
+// 预填值：hi = EMPTY[0]，lo = EMPTY[1]。返回 None = 放弃 → 调用方把该片全部置 UNKNOWN。
+pub fn upper(view:&View, tris:&[V], rect:Rect, hi:&mut [f32]) -> Option<u64>;   // S1：所有投影者上界，max 合并，向上取整
+pub fn lower(view:&View, tris:&[V], rect:Rect, lo:&mut [f32]) -> Option<u64>;   // S2：完整覆盖者下界，max 合并，向下取整
+// rect 必须页对齐（x0,y0,x1,y1 均为 8 的倍数）。tris 为 AS 同一快照的三角形点（len%3==0）。
+
+// —— 缓冲（P1）——
+#[derive(Clone, Copy, PartialEq, Eq, Debug)] pub struct Ticket { pub snapshot:u32, pub epoch:u32 }   // 任务开工时的快照与表代
+pub struct DirBuf  { pub words: Vec<u32> }       // 表头 + 粗表；new 时粗表全 UNKNOWN（全零）
+pub struct PoolBuf { pub words: Vec<u32>, pub free: Vec<u32>, pub next_code: u32 }   // free = 可分配 slot 栈
+#[repr(C)] #[derive(Clone, Copy, PartialEq, Debug)] pub struct Coarse { pub hi:f32, pub lo:f32, pub page:u32, pub seal:u32 }
+#[repr(u32)] pub enum State { Unknown=0, Empty=1, Upper=2, Cover=3 }
+#[derive(Debug, PartialEq, Eq, Clone, Copy)] pub enum Fault { Grid, Sun, NonFinite, Size, Magic, Check, Pool, Snapshot, Budget }
+impl DirBuf  { pub fn new(view:&View, snapshot:u32, epoch:u32, page_cap:u32, flags:u32) -> Result<DirBuf,Fault>;
+               pub fn fork(&self, snapshot:u32, epoch:u32) -> Result<DirBuf,Fault>;   // 下一代私有副本，未触及的粗格证明原样复用
+               pub fn ticket(&self) -> Ticket;
+               pub fn get(&self, ci:usize) -> Coarse;  pub fn set(&mut self, ci:usize, e:Coarse);
+               pub fn seal_header(&mut self);                         // 写 pages_used / check，发布前最后一步
+               pub fn validate(words:&[u32], pool_words:usize, sun:[f32;3], snapshot:u32) -> Result<(),Fault>;   // M2 绑定前
+               pub fn bytes(&self) -> &[u8]; }
+impl PoolBuf { pub fn new(page_cap:u32) -> Result<PoolBuf,Fault>;     // try_reserve，全零
+               pub fn alloc(&mut self) -> Option<u32>;                // 无空闲 = None → 该粗格不建页
+               pub fn write(&mut self, slot:u32, owner:u32, valid:u64, hi:&[f32;64], lo:&[f32;64]) -> u32;   // 返回 code；先清 p0，写体，最后写 p0
+               pub fn release(&mut self, slot:u32);                   // 仅在"最后引用它的那代 DIR 的最后一次 GPU 使用完成"后调用（P2）
+               pub fn page_bytes(slot:u32) -> std::ops::Range<usize>; // P2 上传用字节区间
+               pub fn bytes(&self) -> &[u8]; }
+
+// —— 两级索引（S3；P1 给可用的参考实现 commit_strip）——
+pub struct Policy { pub min_gain:f32 }           // 页内粗界比细界松多少米以上才值得建页；默认 0.0
+#[derive(Default)] pub struct Dirty { pub pages: Vec<u32>,      // 本次写过的 slot（P2 上传）
+                    pub retired: Vec<u32>,              // 被替换掉的旧 slot（旧代最后一次 GPU 使用后 release）
+                    pub coarse: Option<Rect>,           // 触及的粗格矩形
+                    pub dropped: u32 }                  // 因预算放弃的页数
+pub fn commit_strip(ticket:Ticket, rect:Rect, hi:&[f32], lo:&[f32], dir:&mut DirBuf, pool:&mut PoolBuf,
+                    policy:&Policy, dirty:&mut Dirty) -> Result<(),Fault>;
+pub fn index_strip(/* 同 commit_strip */) -> Result<(),Fault>;       // S3 的名字；语义必须 ⊇ commit_strip 的不变量（§6）
+
+// —— 参考查询（P1，CPU；即 §4）——
+pub fn query(dir:&[u32], pool:&[u32], o:V, ray:V) -> i32;            // -1/0/1/2
+pub fn classify(range:[f32;2], z:f32) -> i32;                        // = C02 light07::classify，接入后改为转调
+
+// —— 逐对象影响（S6 用）——
+pub struct Footprint { pub object:u64, pub version:u32, pub rect:Rect }    // 一个投影对象在一个光向剖面下的细格外接矩形
+pub fn invalidate(dir:&mut DirBuf, rect:Rect, retired:&mut Vec<u32>) -> Rect;   // 只在 fork 出的私有 DIR 上调用；粗格 state 置 0，旧页 slot 记入 retired，返回粗格矩形；之后 seal_header
+
+// —— 峰值（P2 / M2 / 主线程）——
+pub struct Budget { pub grid:[u32;2], pub page_cap:u32, pub strip_rows:u32, pub threads:u32, pub staging_pages:u32, pub generations:u32 }
+pub fn peak_bytes(b:&Budget) -> u64;          // 双缓冲
+pub fn peak_bytes_concat(b:&Budget) -> u64;   // 单缓冲 DIR‖POOL

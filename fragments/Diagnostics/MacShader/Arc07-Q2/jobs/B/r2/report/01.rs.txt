@@ -1,0 +1,2 @@
+let o=CompileOptions::new();
+if std::env::var_os("MAC_MATH").is_some_and(|v|v=="safe") {o.set_fast_math_enabled(false);}

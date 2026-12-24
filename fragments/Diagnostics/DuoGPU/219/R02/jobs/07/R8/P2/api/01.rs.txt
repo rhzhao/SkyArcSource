@@ -1,0 +1,6 @@
+pub enum Outcome {
+    Staged { strips: usize, pages: usize, visits: [u64; 2], requested: u32, actual: u32 },  // 增两字段（Paths::bits）
+    Cancelled, Busy, Rejected(Fault),
+    PathMismatch { requested: u32, actual: u32 },   // 新增：实际路径 ≠ 登记路径，候选已丢弃，未发布
+}
+impl Solar { pub fn register_paths(&mut self, bits: Option<u32>); }   // M2 写入 S6 算法键的那组位；None = 以 paths(plan) 为准

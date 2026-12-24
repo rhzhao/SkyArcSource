@@ -1,0 +1,3 @@
+let (hi, lo, am) = (&mut buf.0, &mut buf.1, &mut buf.2);
+let all_min = if min { Some(am.as_mut_slice()) } else { None };
+lower::raster_dusk_indexed(view, tris, ids, rect, hi, lo, all_min, &mut dusk)

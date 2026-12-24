@@ -1,0 +1,10 @@
+let built = upper::DayProjection::build_for_strips(
+    view, tris, ticket, bytes, &job.strips, || guard.live(),
+);
+// impl DayProjection
+pub fn build_for_strips(view: &View, tris: &[V], ticket: Ticket,
+    scratch_bytes: usize, strips: &[Rect], live: impl Fn() -> bool)
+    -> Result<(Self, [u64; 2]), Fault>;
+pub fn raster_strip(&self, view: &View, ticket: Ticket, rect: Rect,
+    hi: &mut [f32], lo: &mut [f32], refine: impl FnMut(u32, Coarse) -> bool,
+    live: impl Fn() -> bool) -> Result<[u64; 2], Fault>;

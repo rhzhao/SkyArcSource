@@ -1,0 +1,10 @@
+pub enum Edit07 {
+    Add { bounds: [f32; 6] },
+    Remove { bounds: [f32; 6] },
+    Move { old: [f32; 6], new: [f32; 6], swept: bool },      // swept=true：连续移动，加上新旧外包；跨区瞬移可为 false
+    Relight { old_sun: [f32; 3], new_sun: [f32; 3] },        // 上传的 g.sun.xyz 原值
+}
+impl Edit07 { pub fn inverse(&self) -> Edit07; }             // 撤销 = 逆编辑；影响集合对称
+pub struct Region07 { pub town: [f32; 6], pub blocks_day: Option<CellRect>, pub blocks_dusk: Option<CellRect> }
+pub enum Impact07 { Nothing, Regions(Vec<Region07>), Whole(Reject) }
+pub fn impact(edits: &[Edit07], floor: f32, sun: [f32; 3], dirs: &BlocksDirs) -> Impact07;

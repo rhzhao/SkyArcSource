@@ -1,0 +1,4 @@
+let mut writer = index::Writer::begin(ticket, &mut *dir, page_cap)?;          // 一次
+writer.whole(rect, &buf.0, &buf.1, all_min, pool, policy, dirty, order)?;      // Whole，每带
+writer.direct(rect, &buf.0, &buf.1, all_min, pool_words, policy, dirty, ledger, plan, |s| page_slice(..), order)?; // Direct，每带
+writer.seal()?;                                                                // 一次，最后一带后

@@ -1,0 +1,15 @@
+// 旧入口仍可直接使用，leases 为所有并存的目录租约数，包括发布时临时的一份。
+pub fn direct_bytes(page_cap: u32, leases: usize) -> Option<u64>;
+pub fn direct_heap_bytes(page_cap: u32, leases: usize) -> Option<u64>;
+// 新入口为一次建表预留 ring_max + retiring + 1 份租约，含账本和租约内联结构。
+pub fn direct_bound(page_cap: u32, ring_max: usize, retiring: usize) -> Option<u64>;
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectUsage {
+    pub pools: u64, pub abandoned_pools: u64, pub leases: u64,
+    pub page_cap: u64, pub held_pages: u64, pub staged_pages: u64,
+    pub reserved_pages: u64, pub free_pages: u64,
+    pub ledger_heap: u64, pub lease_heap: u64, pub heap_bytes: u64,
+    pub total_bytes: u64, pub abandoned_bytes: u64,
+}
+impl DirectUsage { pub fn checked_add(self, other: Self) -> Option<Self>; }
+impl SlotLedger { pub fn usage(&self) -> Option<DirectUsage>; }

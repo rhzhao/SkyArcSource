@@ -1,0 +1,18 @@
+s4 = _load('S4', src=src)
+s5_owner = _load('S5', src=src)
+c02 = _load('C02', src=src)
+x4 = dict(_s4_opts(keys, s4_lean_page), lazy_head=s4_lazy_head, no_tail=s4_no_tail)
+x5 = dict(enabled=floor, s5_branch=s5_branch, outline_fence=outline_fence,
+          s5_ctx=s5_ctx, s5_prune=s5_prune, s5_compact=s5_compact,
+          live=s5_live, lazy=s5_lazy, zero_mul_guard=zero_mul_guard,
+          s4_shared=x4['shared'], s4_lean_page=s4_lean_page,
+          s4_lazy_head=s4_lazy_head, s4_no_tail=s4_no_tail)
+branch = s5_owner.validate_options(**x5)
+man = s4.host_manifest(s5_branch=branch, **x4)
+header = _head_code(s4_lazy_head, s4_no_tail)
+lean = 0 if s4_lean_page is None else 1 if s4_lean_page else 2
+tag = 0x0710 + 4 * header + lean
+post = s4.reader_post(manifest=man, expected_version=tag,
+                      expected_assembly=assembly_bits(keys), s5=s5_owner,
+                      s5_options=x5, s4=s4, c02=c02,
+                      manifest_sources=manifest_sources)

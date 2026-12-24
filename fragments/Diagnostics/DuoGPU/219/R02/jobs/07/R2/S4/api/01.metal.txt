@@ -1,0 +1,2 @@
+inline int sun219_checked(device const uint* dir, device const uint* pool,
+                          metal::float3 o, metal::float3 ray, metal::uint4 frame);

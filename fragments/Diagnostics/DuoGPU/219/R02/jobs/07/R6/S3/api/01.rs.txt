@@ -1,0 +1,15 @@
+// solar219::index；类型来自 layout，Plan 与 SlotLedger 来自 dirty
+pub const RUN_MAX: usize = 4;
+pub fn index_strip_runs(
+    ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], all_min: Option<&[f32]>,
+    dir: &mut DirBuf, pool: &mut PoolBuf, policy: &Policy, dirty: &mut Dirty,
+) -> Result<(), Fault>;
+
+pub fn index_strip_direct_runs<'a>(
+    plan: &super::dirty::Plan, rect: Rect, hi: &[f32], lo: &[f32], all_min: Option<&[f32]>,
+    dir: &mut DirBuf, pool_words: usize, policy: &Policy, dirty: &mut Dirty,
+    ledger: &mut super::dirty::SlotLedger,
+    destination: impl FnMut(u32) -> Option<&'a mut [u32]>,
+) -> Result<(), Fault>;
+
+pub fn coarse_route(entry: Coarse, z: f32, lower: bool) -> super::light07::Cert;

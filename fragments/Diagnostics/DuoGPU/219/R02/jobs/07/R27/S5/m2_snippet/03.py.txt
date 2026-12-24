@@ -1,0 +1,12 @@
+if s5_owner is None or not callable(getattr(post, 'finish', None)):
+    raise RuntimeError('07 missing three-library callback')
+on = variants(s4, post=post, rows=rows, embed=embed)
+receipt = post.finish(on, chain=chain)
+split = split_variants()
+src = a1_sources()
+for lib in S07_LIBS:
+    text = split[lib]
+    out, accepts = s5_owner.checked_post(text, a_lib=src[lib],
+                                        s4_msl_sha256=None, s5_branch='split')
+    if out != text or not accepts(text):
+        raise RuntimeError('07 invalid S07S ' + lib)

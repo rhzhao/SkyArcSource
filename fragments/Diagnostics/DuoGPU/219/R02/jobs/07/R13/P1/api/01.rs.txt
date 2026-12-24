@@ -1,0 +1,11 @@
+// 条目引用部分的形状：Ok(None) 无页；Ok(Some(slot)) 引用成立；
+// Err(Fault::Pool) 页号越界；Err(Fault::Check) 有页无戳、有戳无页、状态 < 2 却带页；
+// Err(Fault::Size) 传入的不是 4 个字。行位字节不参与判断。
+pub fn entry_ref(entry: &[u32], cap: u32) -> Result<Option<u32>, Fault>;   // entry = 该格 4 个原始字
+
+// 条目与它那页的有效位是否一致。
+pub fn page_agrees(entry: Coarse, valid: u64) -> bool;
+
+// 物理口径的交接字节，逐项对应 P2 `peak_two_generations` 的 GPU / CPU 两行。
+pub fn handoff_bytes(grid: [u32; 2], columns: u32, page_cap: u32, directions: u32,
+                     ring: u32, cpu_dirs: u32, mirrored: bool, writers: u32) -> Option<Tally>;

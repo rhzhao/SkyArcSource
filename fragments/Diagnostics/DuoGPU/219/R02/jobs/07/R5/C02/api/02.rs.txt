@@ -1,0 +1,3 @@
+pub enum PassKind { Main = 0, Mirror = 1, Probe = 2, Offscreen = 3 }
+pub fn view_ok_dist(dist: f32) -> bool;              // bits(dist) <= bits(3250.0)，排除 -0/负/NaN/Inf
+pub fn pass_ok(kind: PassKind, dist: f32) -> bool;   // Probe: dist 恰为 +0；其他: view_ok_dist

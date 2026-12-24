@@ -1,0 +1,13 @@
+pub fn projection_bound(
+    grid: [u32; 2],
+    triangles: usize,
+    authorised_cells: Option<u64>,
+    scratch_bytes: usize,
+) -> Result<u64, Fault>;
+
+let cap = upper::projection_bound(spec.base.grid, spec.base.triangles,
+                                  spec.authorised_cells, day_scratch)?;
+// 建前 PeakSpec.projection_bytes = Some(cap)
+// 建成同票后，先取实际项，再替换建前项
+let actual = cache.projection_bytes()?;
+if actual > cap { return Err(Fault::Check); }

@@ -1,0 +1,4 @@
+// R15 已有：Direction、PeakSplit、PairInput、PairAdmit、admit_pair、pair_total、
+//           Solar::retained_bytes、Solar::last_charge -> Option<BuildCharge{.., over}>
+// R16 需要（无 Solar、P2 自持环容量与开销，M2 不猜 RING_MAX / 对齐 / 元数据）：
+pub fn candidate_split(shape: &Shape, plan: &Plan, base: PeakInput, low_memory: bool) -> Result<PeakSplit, Fault>;

@@ -1,0 +1,17 @@
+inline uint select_kth_set_bit(uint m, uint k) {
+    uint pos = 0u, c;
+    c = popcount(m & 0x0000FFFFu); if (k >= c) { k -= c; pos += 16u; m >>= 16u; }
+    c = popcount(m & 0x000000FFu); if (k >= c) { k -= c; pos +=  8u; m >>=  8u; }
+    c = popcount(m & 0x0000000Fu); if (k >= c) { k -= c; pos +=  4u; m >>=  4u; }
+    c = popcount(m & 0x00000003u); if (k >= c) { k -= c; pos +=  2u; m >>=  2u; }
+    if (k >= (m & 1u)) { pos += 1u; }
+    return pos;
+}
+// 8 次 simd_ballot(valid && oct == g) -> b[0..7], off[0..7], tot (全组一致)
+// 正向 src (0 shuffle):
+uint g = uint(lane>=off[1]) + uint(lane>=off[2]) + uint(lane>=off[3]) +
+         uint(lane>=off[4]) + uint(lane>=off[5]) + uint(lane>=off[6]) + uint(lane>=off[7]);
+uint src = (lane < tot) ? select_kth_set_bit(b[g], lane - off[g]) : lane;
+// 逆向 inv_lane (0 shuffle, 跨 reflectedHit 仅保活 1 个 5-bit 标量):
+uint inv_lane = valid ? (off[oct] + popcount(b[oct] & ((1u << lane) - 1u))) : lane;
+// 7 次 gather -> reflectedHitExact -> reconverge -> 2 次 return shuffle(ans.x/y, inv_lane)

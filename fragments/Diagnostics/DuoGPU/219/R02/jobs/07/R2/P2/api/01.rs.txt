@@ -1,0 +1,19 @@
+pub trait GpuMem: Send + Sync { fn len(&self) -> usize; fn ptr(&self) -> *mut u8; }   // Metal Shared Buffer
+pub trait Guard: Sync { fn live(&self) -> bool; }          // 闭包实现；= S6 upload.live()
+pub struct Grant<'a, K> {
+    pub key: K,                         // S6 plan.key()，原样回传给 M2/S6
+    pub ticket: layout::Ticket,         // S6 plan.layout_ticket()
+    pub base: Option<K>,                // Scope::Coarse 时必须 == resident()（S6 upload(resident) 的输入）
+    pub scope: Scope<'a>,               // S6 upload.coarse()：None→All，Some(ids)→Coarse(ids)，Some(&[])→仅换代
+    pub live: &'a dyn Guard,
+}
+pub enum Scope<'a> { All, Coarse(&'a [u32]) }
+pub struct Plan { pub strip_rows: u32, pub threads: usize, pub window: usize,
+                  pub focus_row: Option<u32>, pub merge_gap: Option<u32>, pub fused: bool }   // 默认 64/4/6/None/None/false
+pub enum Outcome { Staged { strips, pages, visits: [u64; 2] }, Cancelled, Busy, Rejected(Fault) }   // 任何条带 raster Err → 整方向 Rejected（S3 R2）
+pub enum Activate { Live { gen: u64 }, Refused, NotStaged, RingBusy }
+pub struct Bound<'a, M, K> { pub dir: &'a M, pub pool: &'a M, pub cpu: &'a DirBuf, pub key: K,
+                             pub ticket: layout::Ticket, pub dir_words: u32, pub pool_words: u32,
+                             pub certified: bool }
+impl Bound { pub fn frame(&self, acceleration: u32) -> [u32; 4] }   // = S4 sun219_checked / M2Control07.frame
+pub struct Solar<M: GpuMem, K: Copy + PartialEq + Send + Sync>;

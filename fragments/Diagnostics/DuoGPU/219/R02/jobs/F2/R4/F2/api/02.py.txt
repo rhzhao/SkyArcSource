@@ -1,0 +1,6 @@
+def review(folder, observed, plan, epoch, scene_epoch, platform, seal,
+           variant="entry", mode="on"):
+    expected = gate.reference(variant, mode)
+    return gate.decide("F2", expected, observed, epoch=epoch, platform=platform,
+        variant=variant, mode=mode, expected_seal=seal, plan=plan, scene_epoch=scene_epoch,
+        source_failures=gate.inspect_group(folder, expected))

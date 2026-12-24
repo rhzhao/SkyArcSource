@@ -1,0 +1,6 @@
+if s5_owner is not None:
+    for lib, text in split.items():
+        out, accepted = s5_owner.checked_post(text, a_lib=src[lib],
+                                               s4_msl_sha256=None, s5_branch='split')
+        if out != text or not accepted(text):
+            raise RuntimeError('unexpected S07S rewrite: ' + lib)

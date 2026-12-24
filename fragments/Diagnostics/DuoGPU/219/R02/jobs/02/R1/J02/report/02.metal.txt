@@ -1,0 +1,17 @@
+inline bool sve_surface_valid(uint id, device type_15 const& surfaces, uint bytes) {
+    if ((bytes & 15u) == 8u && bytes >= 40u) {
+        uint rows = bytes >> 4u;
+        metal::uint4 h0 = as_type<metal::uint4>(surfaces[rows - 2u]); // {MAGIC, total, inv_lo, inv_hi}
+        metal::uint4 h1 = as_type<metal::uint4>(surfaces[rows - 1u]); // {~MAGIC, mask_rows, 0, 0}
+        if (h0.x == 0x53564531u && h1.x == ~0x53564531u &&
+            id < h0.y && h0.y + h1.y + 2u == rows) {
+            if (id < h0.z || id >= h0.w) return true; // 快速区间判定，零随机读
+            if (h1.y > 0u) {
+                uint blk = id >> 10u;
+                metal::uint4 m = as_type<metal::uint4>(surfaces[h0.y + (blk >> 7u)]);
+                if (((m[(blk >> 5u) & 3u] >> (blk & 31u)) & 1u) == 0u) return true;
+            }
+        }
+    }
+    return !(surfaces[id].w < 0.5f); // 精确回退
+}

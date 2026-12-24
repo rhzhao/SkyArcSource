@@ -1,0 +1,6 @@
+from pathlib import Path
+import runpy
+jobs = Path("/Volumes/SkyArcStorage/Diagnostics/Sprint217/jobs")
+for name in ("FX02", "FX08"):
+    result = runpy.run_path(str(jobs/name/"patch.py"))["apply"](root)
+    print(name, result)

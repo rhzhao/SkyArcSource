@@ -1,0 +1,4 @@
+impl SlotLedger {
+    pub fn reserve_cluster(&mut self, plan:&Plan, cis:&[u32]) -> Result<bool, Error>;
+    pub fn release_cluster(&mut self, plan:&Plan) -> Result<(), Error>;
+}

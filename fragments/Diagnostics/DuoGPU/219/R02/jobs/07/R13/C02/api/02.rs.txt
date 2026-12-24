@@ -1,0 +1,2 @@
+pub fn init_decision(s: &SceneStamps07) -> Decision07;                        // R12，未改
+pub fn publish_gate(built_for: &SceneStamps07, now: &SceneStamps07) -> PublishGate07;  // R12，未改

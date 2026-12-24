@@ -1,0 +1,7 @@
+import bridge
+ra = bridge.build('RA', 'B')
+rb = bridge.build('RB', 'B')
+off = bridge.build('OFF', 'B')
+print(bridge.sums(ra).decode())
+# T 仅用于三机原路径隔离检查。若已另冻三机 M03stable，传入同一目录和独立证据中预记的七库 PIN。
+# ra3 = bridge.build('RA', 'B3', root=directory, pin=manifest_sha256)

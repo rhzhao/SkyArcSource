@@ -1,0 +1,5 @@
+let mut dev = Backend::new([w, h], 0);            // 0 日，1 昏
+dev.render(&session, eye, vp, true);              // 预热，不计入样本
+let (wall, gpu) = dev.render(&session, eye, vp, false);
+let image = dev.rgba();                           // 计时结束后再取
+drop(dev);                                        // 再建另一时段或 Apple 后端

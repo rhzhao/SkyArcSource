@@ -1,0 +1,9 @@
+// solar219::upload —— M2 只调用这些
+#[derive(Clone, Copy, Debug)]
+pub struct Shape { pub page_cap: u32, pub flags: u32, pub columns: u32, pub direct: bool, pub slim: bool }
+/// 大分配前：只用 Shape/Plan/PeakSpec 算一条方向的分项，不构造 Solar、不分配。
+pub fn peak_items_for(shape: &Shape, plan: &Plan, spec: &PeakSpec) -> Result<PeakItems, Fault>;
+/// R14 已有：两方向合计（独占借用时瞬时量取 max，常驻量相加，点流只计一次）。
+pub fn peak_pair(a: &PeakItems, b: &PeakItems, shared_scratch: bool, stream_bytes: u64) -> Result<u64, Fault>;
+/// R14 已有：建后补计（同一 spec，真实 Solar）。
+impl Solar { pub fn peak_items(&self, plan: &Plan, spec: &PeakSpec) -> Result<PeakItems, Fault>; }

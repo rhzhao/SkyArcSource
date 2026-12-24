@@ -1,0 +1,7 @@
+// Solar 新建时，owner 字段为 Option<dirty::DirectOwner>
+let owner = ledger.as_ref().map(dirty::SlotLedger::owner);
+// Solar 借出及归还都保留它。收费时：
+let charge = dirty::retained_direct(self.ledger.as_ref(), self.owner.as_ref(),
+    self.page_cap, RING_CAPACITY, self.retiring.len()).ok_or(Fault::Size)?;
+current = ck_add(current, charge.total_bytes)?;
+allocs = ck_add(allocs, charge.allocations)?;

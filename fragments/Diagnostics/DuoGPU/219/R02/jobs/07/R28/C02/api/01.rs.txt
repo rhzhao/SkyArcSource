@@ -1,0 +1,8 @@
+pub enum Fail07 { Retry, Refused, Fault(u32) }
+pub const RETRY_LIMIT: u32 = 3;
+impl Backoff07 {
+  pub fn on_rebuild_failed(&mut self, epoch: u32, why: Fail07);
+  pub fn exhausted(&self) -> bool;
+  pub fn withdraw(&mut self);        // 永久撤位：本方向（本 Backoff 寿命内）不再接受意图
+  pub fn withdrawn(&self) -> bool;
+}

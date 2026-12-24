@@ -1,0 +1,16 @@
+pub enum Mode { Base, Remove, Move, Rebuild, Paint, Undo, Reject }
+impl Mode { pub fn parse(args: &[String]) -> Option<Mode>; pub fn name(self) -> &'static str }
+pub struct Face { pub n: u8, pub detail: u8, pub k: u8, pub rgb: [u8; 3], pub q: [[f32; 3]; 4], pub ribbon: [f32; 3] }
+pub struct Dyn219 { .. }                      // 一次启动一个
+impl Dyn219 {
+  pub fn new(mode: Mode) -> Self;
+  pub fn prescan(&mut self, r: &mut dyn std::io::Read, lights: &[[f32; 4]]) -> bool; // districts() 开头、任何包解码前，对已解压的 atlas152/06 与其 .lights 调用一次。核对记录、壳、灯、树、光源。false 表示整次启动保持母本（失败保旧）
+  pub fn begin_packet(&mut self, packet: u8);  // districts() 层号 0..=7；K06-340 在 5（atlas152/06）
+  pub fn face(&mut self, record: u32, f: Face, out: &mut Vec<Face>); // out 按原序给出 0..n 个面，调用方依次照原代码压入
+  pub fn end_packet(&mut self, out: &mut Vec<Face>);  // rebuild 的异地副本追加在该包尾
+  pub fn shells(&mut self, packet: u8, raw: &mut Vec<[f32; 12]>); // 壳原始 slab，import 前
+  pub fn lamps(&mut self, packet: u8, raw: &[[f32; 4]]);          // 只核对：K06-340 已证无灯
+  pub fn finish(&mut self) -> Report;          // 必须在 districts() 返回后调用
+}
+pub struct Report { pub ok: bool, pub lines: Vec<String> } // 每行均以 "DYN219 " 开头，后接单行 JSON
+pub fn views(report: &Report) -> Vec<View>;  // View { name, eye:[f32;3], target:[f32;3] }：旧址正/背、新址正/背

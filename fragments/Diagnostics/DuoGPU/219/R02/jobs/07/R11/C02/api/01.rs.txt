@@ -1,0 +1,11 @@
+#[must_use = "NoCommit means this frame must not be committed / presented"]
+pub enum Decision07 { Table, Original, NoCommit(Reject) }
+impl Decision07 {
+    pub fn committable(&self) -> bool;     // Table | Original
+    pub fn flags_allowed(&self) -> bool;   // 只有 Table
+    pub fn route(&self) -> Route;          // NoCommit → HoldPrevious（R10 兼容）
+}
+pub struct SceneStamps07 { pub publisher: u32, pub accel: u32, pub blocks: u32, pub lights: u32 }
+/// 无票、无表时也必须每帧调用一次：世界不完整时返回 NoCommit。
+pub fn scene_decision(s: &SceneStamps07) -> Decision07;           // Original 或 NoCommit
+impl Selector07 { pub fn decide(&mut self, …与 select 同参…) -> Decision07; }

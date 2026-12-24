@@ -1,0 +1,6 @@
+opts = dict(tiered=k['s4_tiered'], mono_period=k['mono_period'],
+            coalesce=k['s4_coalesce'], wave=k['s4_wave'], row_mask=k['s4_row_mask'],
+            order=k['s4_order'], shared=k['s4_shared'],
+            day_empty=k['s4_day_empty'], dusk_range=k['s4_dusk_range'])
+mod.validate_options(**opts)   # 纯参数，成功返回 None，错误抛 ValueError
+mod.apply(root, work=work, src=src, d=d, **opts)  # 只在正式组装阶段

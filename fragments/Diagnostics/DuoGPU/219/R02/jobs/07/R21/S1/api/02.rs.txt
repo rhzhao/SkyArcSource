@@ -1,0 +1,5 @@
+pub fn day_peak<M: super::upload::GpuMem>(
+    solar: &super::upload::Solar<M, dirty::Key>, plan: &dirty::Plan,
+    schedule: &super::upload::Plan, actual: dirty::AsStamp, points: &[V],
+    overheads: &super::upload::Overheads,
+) -> Result<super::upload::PeakSplit, Fault>;

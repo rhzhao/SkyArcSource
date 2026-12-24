@@ -1,0 +1,10 @@
+/// 每个方向：常驻 = max(候选.resident, 池.current + 池.staged) + 池.old；
+///           工作区 = max(候选.workspace, 池.workspace)；
+/// 共用工作区：两向的工作区与 shared_workspace 合起来只取一次 max；
+/// 之后的计法同 pair_total；点流和 retained_old 各计一次。
+pub fn pair_total_pools(day: &PeakSplit, day_pool: Option<&PoolCharge>,
+                        dusk: &PeakSplit, dusk_pool: Option<&PoolCharge>,
+                        shared_scratch: bool, stream_bytes: u64, retained_old: u64) -> Result<u64, Fault>;
+/// 判定顺序同 admit_pair。只建当前方向（Only）时，另一方向已持有的池照样计入。
+pub fn admit_pair_pools(p: &PairInput, day_pool: Option<&PoolCharge>, dusk_pool: Option<&PoolCharge>,
+                        current: Direction, budget: u64) -> Result<PairAdmit, Fault>;

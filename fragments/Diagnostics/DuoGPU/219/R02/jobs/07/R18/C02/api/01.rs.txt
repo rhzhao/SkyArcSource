@@ -1,0 +1,2 @@
+#[must_use] pub enum FrameScene07 { NoCommit(Reject), OriginalOnly(Reject), MayUseTable }
+pub fn frame_scene(current: Option<&SceneStamps07>, pair: Option<&SceneStamps07>) -> FrameScene07;

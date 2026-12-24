@@ -1,0 +1,3 @@
+pub fn writer_peak_parts(page_cap: u32, direct: bool, batched: bool,
+                         local_cells: Option<u64>) -> Result<(u64,u64), Fault>;
+pub fn stage_list_bytes(written: &Vec<u32>, retired: &Vec<u32>) -> Result<u64, Fault>;

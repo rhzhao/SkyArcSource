@@ -1,0 +1,8 @@
+let preflight = |v: &layout::View| {
+    let p = admit07::Preflight {
+        sun, sun_w, period: period_218, stable_frames,
+        view: Some((v.s, v.uf, v.vf)), blocks,
+    };
+    admit07::preflight(&p).map(|a| (a.key_sun, a.day))
+};
+let plan = tracker.begin_preflight(key, view, inventory, motion, columns, &preflight)?;

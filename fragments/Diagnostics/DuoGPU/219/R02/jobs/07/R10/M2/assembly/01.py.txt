@@ -1,0 +1,4 @@
+# 在 Python 中加载 src/M2/patch.py（不写字节码），然后：
+m2.preflight(root, src, work=work)          # 返回 [] 才继续；只读
+m2.assemble(root, src, work=work)            # target='auto' → 'plain218'
+m2.verify(root)                              # 只读复核 manifest

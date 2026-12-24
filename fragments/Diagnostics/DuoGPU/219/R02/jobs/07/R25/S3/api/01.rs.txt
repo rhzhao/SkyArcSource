@@ -1,0 +1,1 @@
+seal.validate_into(&mut dir, self.pool_words(), view.s, ticket, self.abi(), pl, &mut claims)?;

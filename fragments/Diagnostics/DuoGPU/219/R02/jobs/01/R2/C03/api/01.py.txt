@@ -1,0 +1,4 @@
+apply(root, hooks="R2")                       # 默认：只取 D/jobs/01/R2/{I2,I1}/patch.py
+apply(root, hooks={"I2": path, "I1": path})   # 由外部指定路径
+apply(root, hooks=None)                       # 正式包，不装挂钩
+revert(root)                                  # 只还原 C03 自己的改动

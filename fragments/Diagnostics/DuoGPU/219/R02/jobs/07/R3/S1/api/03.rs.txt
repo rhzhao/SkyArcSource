@@ -1,0 +1,5 @@
+impl BinGrid {
+    pub fn fill(&self, tris:&[V], bins:&mut Vec<FaceBin>, live:impl Fn()->bool) -> Option<()>;
+}
+pub fn scene_lit(key:&light07::LightKey, frame:&light07::FrameGen,
+    scene:&light07::SceneExtra<'_>, p:V, entry:Option<Coarse>) -> Result<bool,light07::Route>;

@@ -1,0 +1,4 @@
+inline bool l07_fin(float x); inline bool l07_zok(float z);
+inline int  l07_classify(float hi, float lo, float z);              // 0/1/2
+inline int  l07_classify_ext(float hi, float lo, float allMin, bool hasAllMin, float z); // 0/1/2/3
+inline bool l07_frame_ok(metal::uint4 frame);                       // frame.x!=0 && frame.y!=0

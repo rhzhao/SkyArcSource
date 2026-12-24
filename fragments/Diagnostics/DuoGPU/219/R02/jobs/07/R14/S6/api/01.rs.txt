@@ -1,0 +1,9 @@
+pub fn direct_bytes(page_cap: u32, leases: usize) -> Option<u64>;
+pub fn direct_heap_bytes(page_cap: u32, leases: usize) -> Option<u64>;
+impl SlotLedger { pub fn heap_bytes(&self) -> Option<u64>; }
+impl SlotLease { pub fn heap_bytes(&self) -> Option<u64>; }
+impl Tracker {
+    pub fn begin_paths_budgeted(&mut self, key: Key, view: View, inventory: Inventory,
+        motion: &[Motion], deps: Dependencies, source: Option<AsStamp>,
+        paths: PathChoice, dirty_bytes: usize) -> Result<Plan, Error>;
+}

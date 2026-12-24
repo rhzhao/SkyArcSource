@@ -1,0 +1,4 @@
+pub struct ImpactAcc07 { /* edits: Vec<Edit07> */ }
+impl ImpactAcc07 { pub fn new() -> Self; pub fn push(&mut self, e: Edit07); pub fn undo(&mut self, e: Edit07);  // undo = push(e.inverse())
+                   pub fn take(&self, floor: f32, sun: [f32; 3], dirs: &BlocksDirs) -> Impact07;         // 只计算，不清空
+                   pub fn clear(&mut self); pub fn len(&self) -> usize; pub fn is_empty(&self) -> bool; }

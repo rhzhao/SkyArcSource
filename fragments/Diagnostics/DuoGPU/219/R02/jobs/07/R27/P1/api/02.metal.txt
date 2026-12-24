@@ -1,0 +1,12 @@
+// P1_DEPTH_READ07 BEGIN
+#ifndef P1_DEPTH_READ07
+#define P1_DEPTH_READ07 1
+static constant uint P1_DEPTH_ABS_MASK07 = 0x7fffffffu;
+static constant uint P1_DEPTH_NORMAL_MIN07 = 0x00800000u;
+static constant uint P1_DEPTH_LIMIT07 = 0x47800000u;
+inline bool p1_depth_read07(uint bits) {
+    const uint m = bits & P1_DEPTH_ABS_MASK07;
+    return m == 0u || (m >= P1_DEPTH_NORMAL_MIN07 && m < P1_DEPTH_LIMIT07);
+}
+#endif
+// P1_DEPTH_READ07 END

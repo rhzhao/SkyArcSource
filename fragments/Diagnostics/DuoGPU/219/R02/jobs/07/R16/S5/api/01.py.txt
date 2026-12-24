@@ -1,0 +1,5 @@
+s5.apply(root, work=work, src=src, d=d)
+# use_s5 时，对三份启用库各一次，之后 zero_guard、C02.check_site(text)、chain
+text = s5.with_floor(text, enabled=floor, outline_fence=outline_fence,
+                     s5_ctx=s5_ctx, s5_prune=s5_prune, s5_compact=s5_compact,
+                     s5_branch=s5_branch, live=s5_live, lazy=s5_lazy)

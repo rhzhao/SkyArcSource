@@ -1,0 +1,9 @@
+pub(super) struct Evidence;
+impl Evidence {
+    pub(super) fn new() -> Self;
+    pub(super) fn page(&mut self, index: usize, m: &crate::world::Mesh);
+    pub(super) fn city(&mut self, m: &crate::world::Mesh);
+    pub(super) fn terrain(&mut self, m: &crate::world::Mesh);
+    pub(super) fn built(&mut self, s: &super::scene::Scene) -> Vec<String>;   // 主、镜、影、BLAS、材质、灯的实际资源；拿不到的字段写 "unavailable"
+    pub(super) fn frame(&mut self, s: &super::scene::Scene, v: &super::render::View) -> Option<String>;
+}

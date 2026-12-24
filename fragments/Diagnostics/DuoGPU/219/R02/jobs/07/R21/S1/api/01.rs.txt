@@ -1,0 +1,8 @@
+pub fn presegment_pair<'a>(
+    plans: [&dirty::Plan; 2], actual: dirty::AsStamp, points: &'a [V],
+    rows: [u32; 2], flags: [u32; 2], bytes: usize,
+) -> Result<[PreSegment<'a>; 2], Fault>;
+impl<'a> PreSegment<'a> {
+    pub fn indexed(&self, plan: &dirty::Plan) -> Result<super::index::Indexed<'_>, Fault>;
+    pub fn bytes(&self) -> usize;
+}

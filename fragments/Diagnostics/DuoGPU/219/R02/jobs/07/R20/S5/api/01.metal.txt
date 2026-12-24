@@ -1,0 +1,3 @@
+struct S07Hit07 { uint tagAddr; float ceiling, z; };
+inline S07Hit07 sun219_residual_tag_abi(device const uint* dir, device const uint* pool,
+    metal::float3 o, metal::float3 ray, metal::uint4 frame, uint version);

@@ -1,0 +1,6 @@
+impl ImpactAcc07 {
+    /// 一个对象 ID 在本次提交中的净变化：旧址（首次出现前）、新址（最终）、全部运动段盒。
+    pub fn record(&mut self, old: Option<[f32; 6]>, new: Option<[f32; 6]>, path: &[[f32; 6]]);
+    /// 依赖域中的光键变化：新旧上传方向位不同即记 Relight（take → Whole）。
+    pub fn record_relight(&mut self, old_key: [u32; 3], new_key: [u32; 3]);
+}

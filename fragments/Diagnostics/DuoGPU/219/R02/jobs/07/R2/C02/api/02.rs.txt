@@ -1,0 +1,6 @@
+#[repr(C)] pub struct LightKey { pub sun:[u32;3], pub snapshot:u32, pub epoch:u32 }   // 由 S6 票构造
+#[repr(C)] pub struct FrameGen { pub sun:[f32;3], pub sun_w:f32, pub optics_x:f32,
+                                 pub publisher:u32, pub accel:u32, pub blocks:u32,
+                                 pub dir_snapshot:u32, pub dir_epoch:u32,
+                                 pub ticket_snapshot:u32, pub ticket_epoch:u32, pub binding_ok:bool }
+pub fn route(f:&FrameGen) -> Route   // Table | Original | HoldPrevious

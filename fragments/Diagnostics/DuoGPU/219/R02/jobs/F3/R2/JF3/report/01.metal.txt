@@ -1,0 +1,50 @@
+// JF3-R2-01 关键数据流示意（仅作用于玻璃专用 f3_scene_ray；保持各 lane 原始 cityID 与 d 不变）
+struct F3RawFace { metal::float3 n_raw; float tag; };
+
+inline F3RawFace f3_decode_oct(float w_packed) {
+    const uint packed = static_cast<uint>(w_packed);
+    const metal::float2 q = (metal::float2(static_cast<float>(packed & 255u),
+                                           static_cast<float>((packed >> 8u) & 255u)) * 0.007843138f)
+                          - metal::float2(1.0f);
+    metal::float3 n = metal::float3(q, (1.0f - metal::abs(q.x)) - metal::abs(q.y));
+    if (n.z < 0.0f) {
+        const metal::float2 xy = (metal::float2(1.0f) - metal::abs(q.yx))
+                               * metal::select(metal::float2(-1.0f), metal::float2(1.0f), q >= metal::float2(0.0f));
+        n = metal::float3(xy, n.z);
+    }
+    return F3RawFace { metal::normalize(n), static_cast<float>(packed >> 16u) - 2.0f };
+}
+
+// 在 if (cityValid) 活跃 lane 内执行（每个 lane 已保活自己的 cityID 与 hit_d，不改 M5-ID 记录）
+const uint id_lo = metal::simd_min(cityID);
+const uint id_hi = metal::simd_max(cityID);
+if (id_lo == id_hi) {
+    // 1-ID 统一快通路：1 次标量加载 + 1 次统一八面体解码（0 裂读、0 向量寄存器保活 base）
+    const metal::float4 u_tint = surfaceColors[id_lo];
+    if (!(u_tint.w < 0.5f)) {
+        const F3RawFace u_rf = f3_decode_oct(u_tint.w);
+        const bool flip = metal::dot(u_rf.n_raw, r_3) > 0.0f;
+        const bool u_flip = metal::simd_broadcast_first(flip);
+        if (metal::simd_all(flip == u_flip)) {
+            const metal::float3 u_face = u_flip ? -(u_rf.n_raw) : u_rf.n_raw;
+            // u_sun / u_wall / u_base / u_glaze 全在统一寄存器求值 1 次，跨 sky_from 零向量寄存器开销
+            hit_rgb = f3_building_light_uniform_face(p_20, r_3, hit_d, u_face, u_tint.xyz, u_rf.tag, fp_1, dist_3, g, noise_tex, repeat_samp, twilight_map);
+        } else {
+            const metal::float3 face = flip ? -(u_rf.n_raw) : u_rf.n_raw;
+            hit_rgb = f3_building_light(p_20, r_3, CityHit {hit_d, {}, face, metal::float4(u_tint.xyz, u_rf.tag)}, fp_1, dist_3, g, noise_tex, repeat_samp, twilight_map);
+        }
+    }
+}
+#if F3_SIMD_COALESCE_2ID
+else if (metal::simd_all((cityID == id_lo) || (cityID == id_hi))) {
+    // 2-ID 对角双三角快通路：2 次标量加载；若 t0.w == t1.w 仍仅 1 次统一八面体解码
+    const metal::float4 t0 = surfaceColors[id_lo];
+    const metal::float4 t1 = surfaceColors[id_hi];
+    const bool is0 = (cityID == id_lo);
+    ...
+}
+#endif
+else {
+    // >=3 个不同 ID：直落原逐 lane 路径，无循环
+    ...
+}

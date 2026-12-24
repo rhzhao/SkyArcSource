@@ -1,0 +1,4 @@
+let scope = if job.full { None } else { Some(job.strips.as_slice()) };
+let built = upper::DayProjection::build_recorded(
+    view, tris, ticket, bytes, scope, &mut job.day_charge, || guard.live(),
+);

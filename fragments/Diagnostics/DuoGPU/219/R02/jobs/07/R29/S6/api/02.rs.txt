@@ -1,0 +1,8 @@
+Plan::arm_stage_budget<M: upload::GpuMem>(&self, solar: &mut upload::Solar<M, Key>,
+    held: &upload::PeakSplit, day: Option<upper::FrozenDay>) -> Result<(), Error>
+Tracker::collect_path_fault(&mut self, ticket: &Ticket, registered: u32, actual: u32,
+    built_for: Option<admit07::SceneStamps07>, cred: &admit07::FrameCred07,
+    faults: &mut admit07::FaultFrame07) -> Result<(), Error>
+Tracker::begin_recovery(&mut self, cred: &admit07::FrameCred07, backoff: &mut admit07::Backoff07,
+    caps: admit07::Caps07, view: View, stamp: AsStamp, order: u64, live: &'static AtomicU64,
+    observed: u64, limit: u64, capacity: usize, extra: u64) -> Result<(Plan, RecoveryPoints), Error>

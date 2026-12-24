@@ -1,0 +1,8 @@
+let mut city = world::map_settlements(true, bake, Some(127));
+if let Some(mode) = dyn219_mode { world::dyn219::arm(mode); }      // 只在 districts 之前
+world::kovik::districts(&mut city, |m| { /* 原样：builder.add + Geometry::district */ });
+if let Some(mut d) = world::dyn219::disarm() {
+    let report = d.finish();
+    for line in &report.lines { eprintln!("{line}"); }             // 每行 "DYN219 {json}"
+    dyn219_views = d.views();                                      // 交给照片机位
+}

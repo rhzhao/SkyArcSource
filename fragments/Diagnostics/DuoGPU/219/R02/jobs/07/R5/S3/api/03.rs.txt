@@ -1,0 +1,5 @@
+pub fn index_strip_ledger(
+    plan: &super::dirty::Plan, rect: Rect, hi: &[f32], lo: &[f32], all_min: Option<&[f32]>,
+    dir: &mut DirBuf, ledger: &mut super::dirty::SlotLedger, sink: &mut dyn layout::PageSink,
+    policy: &Policy, dirty: &mut Dirty,
+) -> Result<(), Fault>;

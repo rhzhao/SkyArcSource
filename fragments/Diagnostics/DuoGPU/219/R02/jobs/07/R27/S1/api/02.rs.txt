@@ -1,0 +1,9 @@
+csr.capture(&s.band, &s.start, &s.list)?;
+csr.prepare_band(&mut s.band, &s.start, &s.list, n, limit)?;
+s.band.resize(n, [1, 0]);
+// P2 原并行逐面写 band 并检查错误
+csr.scatter(&s.band, &mut s.start, &mut s.list, bands, limit, live)?;
+// 另一支，仅投影前
+let concurrent = csr.capture_projection(&s.band, &s.start, &s.list)?;
+// 投影已释放的 end，按实际路线传 concurrent、proj_workers
+let r = f.finish(&day_charge, &csr, concurrent, proj_workers, true)?;

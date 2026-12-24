@@ -1,0 +1,2 @@
+ d=runpy.run_path(str(J/'D/r2/tags.py'))
+ if tag in d['TAGS']:return d['config'](tag,period,binary)

@@ -1,0 +1,11 @@
+pub(crate) fn init(args: &[String], arm_a: bool);
+pub(crate) struct LoaderMask;                  // RAII：set(mask)，Drop 归零（N07-10.3）
+pub(crate) fn pick(lib: Lib, variant: &'static str, split: &'static str, original: &'static str) -> &'static str;
+pub(crate) struct Slot;                        // 每个 Trace 一个，持两时段 {Tracker, Pair}
+impl Slot {
+    pub(crate) fn build(d: &DeviceRef, points: &BufferRef, total: usize) -> Slot;   // S6 票 + P2 建表/激活
+    pub(crate) fn mask(&self) -> u32;
+    pub(crate) fn frame(&self, sun: &[f32; 4]) -> Frame07;  // 每帧在 encode 起点选一次
+    pub(crate) fn revoke(&self);              // S6 cancel → flags=0
+}
+impl Frame07 { pub(crate) fn bind(&self, enc: &RenderCommandEncoderRef); }   // 本帧各 pass 共用

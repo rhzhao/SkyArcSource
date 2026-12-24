@@ -1,0 +1,1 @@
+def check_site(lib, a_lib=None) -> str      # 返回 'site' 或 'A'；不符就抛 RuntimeError

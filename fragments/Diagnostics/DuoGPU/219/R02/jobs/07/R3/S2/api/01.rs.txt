@@ -1,0 +1,10 @@
+pub fn lower(view:&View, tris:&[V], rect:Rect, lo:&mut [f32]) -> Option<u64>;
+pub fn dusk_view(sun:V, centre:[f64;3]) -> Option<View>;
+pub fn near_blocked(key:&LightKey, frame:&FrameGen, p:V, range:Option<[f32;2]>) -> bool;
+pub fn coarse_dark(key:&LightKey, frame:&FrameGen, p:V, entry:Option<Coarse>) -> bool;
+impl Lower {
+    pub fn new(tri:[[f64;3];3]) -> Option<Self>;
+    pub fn from_face(face:&ProjectedFace) -> Self;
+    pub fn span(&self, view:&View, rect:Rect) -> Option<Rect>;
+    pub fn lower(&self, lo:[f64;2], hi:[f64;2]) -> Option<f32>;
+}

@@ -1,0 +1,24 @@
+// 逻辑段与取件（只读、原序、不重排、不合并有缝样本）
+pub(crate) struct Class { pub wet: bool, pub water: bool, pub ribbon: bool, pub ground: bool }
+impl Class { fn may_occlude(self) -> bool; fn keep_r2(self) -> bool /* wet || water */ }
+pub(crate) struct Run { pub ix: Range<u32>, pub bounds: [f32; 6], pub class: Class, pub buildings: u32 }
+pub(crate) struct Params { pub min_tris: u32, pub max_extent: f32, pub hard_extent: f32, pub max_tris: u32 }
+pub(crate) const DEFAULT: Params /* 192, 40 m, 96 m, 2048 */; pub(crate) const COARSE: Params; pub(crate) const R1: Params;
+pub(crate) const SEA: fn(f32, f32) -> f32;      // y <= 1.0
+pub(crate) fn runs(vertices: &[Vertex], indices: &[u32], parent: Range<u32>, short: bool, p: Params,
+                   wet_line: &impl Fn(f32, f32) -> f32) -> Option<Vec<Run>>;   // 签名与 R1 约定一致
+pub(crate) fn table(vertices, indices, tiles, p, generation: u64, wet_line) -> Option<Table>;
+impl Table { matches(tiles, len, generation) -> bool; parents(); get(parent) -> Option<&[Run]>;
+             sample(SampleId) -> Option<&Run>; samples() -> impl Iterator<Item = (SampleId, &Run)>; len(); pub content: u64 }
+pub(crate) struct SampleId { pub parent: u32, pub run: u32 }
+
+// R2 主图提交（真机 P0 后新增）
+pub(crate) fn a_draws<'t>(tiles: impl Iterator<Item = &'t Tile>) -> Vec<Range<u32>>;   // 与 scene.rs subset() 逐字相同
+pub(crate) fn vs_draws(table: &Table, tiles: &[Tile], selected: &[usize]) -> Result<Vec<Range<u32>>, &'static str>;
+pub(crate) fn digest(draws: &[Range<u32>]) -> u64;                                    // 逐帧摘要
+pub(crate) fn trim_draws(table, tiles, selected, skip: impl FnMut(usize, usize, &Run) -> bool) -> Result<Vec<Range<u32>>, &'static str>;
+pub(crate) fn trimmed_from(a: &[Range<u32>], out: &[Range<u32>]) -> bool;            // V 硬断言
+
+// 诊断与旁路
+pub(crate) fn coalesce(..)              // 仅 V3 账本和离线重放使用，不进主图
+pub(crate) fn occluders(vertices, indices, &Run, k) -> Vec<OccluderQuad>   // J05-01 标记，仅旁路

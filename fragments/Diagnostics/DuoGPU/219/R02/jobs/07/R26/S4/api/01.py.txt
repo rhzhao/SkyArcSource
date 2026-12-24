@@ -1,0 +1,7 @@
+resolved = s5.validate_options(**s5_opts)
+man = s4.host_manifest(s5_branch=resolved, **s4_opts)
+post = s4.reader_post(manifest=man, expected_version=tag, expected_assembly=assembly_bits(keys),
+                      s5=s5, s5_options=s5_opts,
+                      s4=s4, c02=c02, manifest_sources=manifest_sources)
+on = variants(landed, post=post, rows=s4_opts["row_mask"], embed=embed)
+receipt = post.finish(on, chain=chain)

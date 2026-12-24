@@ -1,0 +1,21 @@
+pub fn dirty_check(ids: &[u32], cw: u32, ch: u32) -> Result<(), Fault>;      // 严格升序、全部 < cw·ch、栅格合法；否则 Fault::Check / Grid
+
+// —— 视图一：行内连续段（建面与提交用）——
+#[derive(Clone, Copy, PartialEq, Eq, Debug)] pub struct PageRun { pub cy: u32, pub x0: u32, pub x1: u32 }   // 粗行 cy 的粗格 [x0, x1)
+impl PageRun { pub fn len(self) -> u32;
+               pub fn pages(self) -> Rect;                  // 粗格矩形，高 1
+               pub fn fine(self) -> Rect;                   // 细格矩形：页对齐，高 8，宽 8·len
+               pub fn first_ci(self, cw: u32) -> u32; }
+pub struct DirtyRuns<'a>;                                    // impl Iterator<Item = PageRun>
+pub fn dirty_runs(ids: &[u32], cw: u32, ch: u32) -> Result<DirtyRuns<'_>, Fault>;
+
+// —— 视图二：按 2×2 簇（落槽用，复用 R8 成员号与 Placement）——
+#[derive(Clone, Copy, PartialEq, Eq, Debug)] pub struct DirtyCluster { pub kx: u32, pub ky: u32, pub dirty: u8, pub exist: u8 }
+impl DirtyCluster { pub fn anchor(self) -> (u32, u32);       // 左上成员的粗格坐标 (2·kx, 2·ky)
+                    pub fn whole(self) -> bool;              // 四个成员都存在且都脏
+                    pub fn placement(self, want: u8) -> Placement; }
+pub struct DirtyClusters<'a>;                                // impl Iterator<Item = DirtyCluster>
+pub fn dirty_clusters(ids: &[u32], cw: u32, ch: u32) -> Result<DirtyClusters<'_>, Fault>;
+
+// —— 失效：按同一份号表，精确到页 ——
+pub fn invalidate_ids(dir: &mut DirBuf, ids: &[u32], retired: &mut Vec<u32>) -> Result<u32, Fault>;

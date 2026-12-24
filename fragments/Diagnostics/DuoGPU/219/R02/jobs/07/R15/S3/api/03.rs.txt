@@ -1,0 +1,7 @@
+let (keep, work) = index::writer_peak_parts(
+    self.page_cap, self.direct, self.runs || self.order == PageOrder::Cluster2x2,
+    spec.authorised_cells,
+)?;
+let resident = ck_add(resident, keep)?;
+let rest = [items.dusk, items.claimed, work, items.local]
+    .into_iter().try_fold(0u64, ck_add)?;

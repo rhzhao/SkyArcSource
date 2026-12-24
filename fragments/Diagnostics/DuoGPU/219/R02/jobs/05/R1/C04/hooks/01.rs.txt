@@ -1,0 +1,28 @@
+// v219.rs 顶部。#[path] 相对 v219.rs 所在目录 graphics/src/apple/。
+#[path = "c04b219.rs"]
+mod c04b219;
+
+impl Page {
+    /// 与 build() 同签名、同 Parent/Segment 结构。只替换切点来源，
+    /// 不改可见性证明、INNER_GAP 规则和提交。
+    pub(crate) fn build_c04(vertices: &[Vertex], indices: &[u32], tiles: &[Tile]) -> Option<Self> {
+        let t = c04b219::table(vertices, indices, tiles, c04b219::DEFAULT)?;
+        let short = vertices.len() <= 65536;
+        let mut parents = Vec::new();
+        let mut segments = Vec::new();
+        parents.try_reserve_exact(tiles.len()).ok()?;
+        segments.try_reserve_exact(t.runs.len()).ok()?;
+        for (i, tile) in tiles.iter().enumerate() {
+            // build() 对父级起点的对齐要求保持不变。
+            if short && tile.far.start % 2 != 0 {
+                return None;
+            }
+            let begin = segments.len();
+            for r in t.of_parent(i) {
+                segments.push(Segment { ix: r.ix.clone(), bounds: r.bounds });
+            }
+            parents.push(Parent { ix: tile.far.clone(), runs: begin..segments.len() });
+        }
+        Some(Self { parents, segments })
+    }
+}

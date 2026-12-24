@@ -1,0 +1,9 @@
+// 预留与 run 用同一个条件。projection 包括请求、在用或刚退投影。
+pub fn day_indexed_ok(full: bool, flags: u32, fused: bool, quad_off: bool, projection: bool) -> bool;
+pub fn day_band_bound(grid: [u32; 2], triangles: usize, rows: u32) -> Result<u64, Fault>;
+impl<'a> DayCsr<'a> {
+    pub fn build_banded(ticket: Ticket, view: &'a View, tris: &'a [V], rows: u32,
+        flags: u32, scratch_bytes: usize, live: impl Fn() -> bool) -> Result<Self, Fault>;
+    pub fn raster_strip(&self, ticket: Ticket, rect: Rect, hi: &mut [f32],
+        lo: &mut [f32], all_min: Option<&mut [f32]>) -> Result<[u64; 2], Fault>;
+}

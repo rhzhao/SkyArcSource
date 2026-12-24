@@ -1,0 +1,6 @@
+pub fn dusk_window_bytes(grid: [u32; 2], rows: u32, rect: Rect) -> Result<u64, Fault>;
+pub fn raster_dusk_window(
+    plan: &super::dirty::Plan, req: &super::dirty::Upload,
+    actual: super::dirty::AsStamp, points: &[V], rows: u32, flags: u32,
+    rect: Rect, hi: &mut [f32], lo: &mut [f32], all_min: Option<&mut [f32]>,
+) -> Result<[u64; 2], Fault>;

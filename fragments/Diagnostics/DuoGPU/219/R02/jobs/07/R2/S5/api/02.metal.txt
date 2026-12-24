@@ -1,0 +1,5 @@
+uint ci;
+float hi, z;
+const int c = sun219_residual(dir07, pool07, o, ray, k07.frame, ci, hi, z);
+if (c == 1 || c == 2) return c;
+return s5_checked_floor(dir07, k07.frame, c, ci, hi, z) ? 3 : 0;

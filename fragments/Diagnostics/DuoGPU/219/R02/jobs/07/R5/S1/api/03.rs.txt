@@ -1,0 +1,6 @@
+// 已取得 S6 plan，同一份 View 及未裁剪最终 AS。不要传 P2 的 gather 子集。
+// 返回 Option，仅给外层暂存所有者。None 撤销本候选并沿用原查。
+let ticket = plan.layout_ticket();
+let live = || plan.ticket().live();
+let bins = upper::DayBins::build(view, points, strip_rows, ticket, scratch_bytes, live)?;
+let (dir, dirty, visits) = bins.index_day(ticket, strip_scratch, live).ok()?;

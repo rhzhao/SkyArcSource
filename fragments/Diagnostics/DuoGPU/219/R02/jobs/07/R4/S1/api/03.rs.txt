@@ -1,0 +1,7 @@
+pub fn supported(view:&View) -> bool;
+pub const MAX_VISITS:u64 = 350_000_000;
+pub fn upper(view:&View, tris:&[V], rect:Rect, hi:&mut [f32]) -> Option<u64>;
+pub fn upper_with_min(view:&View, tris:&[V], rect:Rect, hi:&mut [f32], all_min:&mut [f32]) -> Option<u64>;
+pub fn coarse_lit(key:&light07::LightKey, frame:&light07::FrameGen, p:V, entry:Option<Coarse>) -> bool;
+pub fn scene_lit(key:&light07::LightKey, frame:&light07::FrameGen,
+    scene:&light07::SceneExtra<'_>, p:V, entry:Option<Coarse>) -> Result<bool,light07::Route>;

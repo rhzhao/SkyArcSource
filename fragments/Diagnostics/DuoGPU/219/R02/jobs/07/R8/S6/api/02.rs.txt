@@ -1,0 +1,10 @@
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct PathChoice { pub requested:u32, pub selected:u32 }
+impl Tracker {
+    pub fn begin_paths(&mut self, key:Key, view:View, inventory:Inventory, motion:&[Motion],
+        deps:Dependencies, source:Option<AsStamp>, paths:PathChoice) -> Result<Plan,Error>;
+}
+impl Plan {
+    pub fn confirm_paths(&self, actual:u32) -> Result<(), Error>;
+    pub fn paths(&self) -> Option<PathChoice>;
+}

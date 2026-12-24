@@ -1,0 +1,4 @@
+import sys; sys.path.insert(0, str(M / 'jobs/E2/r4'))
+from roles import classify, why
+role = classify(res, tag, bool(arm['read']))        # res 是 verify.py 输出的 dict
+role, reason = why(res, tag, bool(arm['read']))     # 同一判定，附原因

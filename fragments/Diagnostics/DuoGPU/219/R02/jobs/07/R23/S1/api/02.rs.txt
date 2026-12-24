@@ -1,0 +1,5 @@
+let source = upper::frozen_day_indexed(
+    pl, &request, actual, tris, row_band, band, start, list,
+    job.full, job.dir.words[layout::H_FLAGS], plan.fused, job.quad == Quad::Off,
+    job.day.is_some() || job.day_fell_back,
+).map_err(Outcome::Rejected)?;

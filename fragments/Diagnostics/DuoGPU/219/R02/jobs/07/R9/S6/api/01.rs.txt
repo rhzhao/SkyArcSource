@@ -1,0 +1,8 @@
+pub fn exact_dirty_strips(ids: &[u32], cw: u32, ch: u32) -> Option<Vec<layout::Rect>>;
+pub fn prepare_local(dir: &mut layout::DirBuf, ticket: layout::Ticket, ids: &[u32],
+                     direct: bool) -> Result<(Vec<layout::Rect>, Vec<u32>), dirty::Error>;
+impl Plan {
+    pub fn allows_strip(&self, rect: layout::Rect) -> bool;
+    pub fn allows_cluster(&self) -> bool;
+    pub fn matches_scope(&self, resident: Option<Key>, ids: Option<&[u32]>) -> bool;
+}

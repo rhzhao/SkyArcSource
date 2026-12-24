@@ -1,0 +1,3 @@
+s4.apply(root, work=work, src=src, d=d, tiered=s4_tiered, mono_period=mono_period,
+         coalesce=s4_coalesce, wave=s4_wave, row_mask=s4_row_mask, order=s4_order,
+         shared=s4_shared, day_empty=s4_day_empty, dusk_range=s4_dusk_range)

@@ -1,0 +1,5 @@
+let req = plan.upload(resident)?;
+let scope = req.coarse().map_or(upload::Scope::All, upload::Scope::Coarse);
+let guard = || req.live();
+let outcome = solar.build(req.view(), points, req.key().snapshot,
+                          scope, &schedule, &policy, &guard);

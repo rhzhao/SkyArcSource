@@ -1,0 +1,5 @@
+impl Solar<M, K> {
+    /// M2 在准入、发票后调用 S1 freeze_day(...)，把结果交给 P2；下一次 begin 时移入 Job，
+    /// end 时改调 frozen.finish(&day_charge, &day_csr, concurrent_csr, proj_workers, true)。
+    pub fn arm_frozen_day(&mut self, frozen: upper::FrozenDay);
+}

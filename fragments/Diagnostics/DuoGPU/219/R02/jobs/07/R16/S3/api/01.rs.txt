@@ -1,0 +1,5 @@
+pub fn raster_dusk_indexed(
+    view: &View, tris: &[V], ids: &[u32], rect: Rect,
+    hi: &mut [f32], lo: &mut [f32], all_min: Option<&mut [f32]>,
+    scratch: &mut lower::DuskScratch,
+) -> Result<[u64; 2], Fault>;

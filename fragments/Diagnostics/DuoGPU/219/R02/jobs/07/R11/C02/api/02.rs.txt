@@ -1,0 +1,6 @@
+let scene = admit07::scene_decision(&SceneStamps07 { publisher, accel, blocks, lights });
+if !scene.committable() { return Frame07Decision::NoCommit; }     // 不编码、不提交、不呈现，保留上一完整帧
+let d = if binding.is_some() { p.selector.decide(&p.admitted, uniform, optics, period, &p.blocks, &stamps, &passes) }
+        else { admit07::Decision07::Original };
+if !d.committable() { return Frame07Decision::NoCommit; }
+flags = if d.flags_allowed() { control.flags } else { 0 };

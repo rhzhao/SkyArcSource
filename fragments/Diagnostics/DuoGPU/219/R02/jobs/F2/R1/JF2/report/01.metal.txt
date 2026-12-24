@@ -1,0 +1,57 @@
+struct F2RayPacket {
+    metal::float3 B;       // 3 regs: 所有不依赖 city_reflection 的最终颜色偏置
+    float K;               // 1 reg:  city_reflection 返回值的最终标量增益
+    metal::float3 ray;     // 反射方向（进入 city_reflection 后立即死亡）
+    metal::float3 env_sky; // 背景环境（进入 city_reflection 后立即死亡）
+    bool trace;            // 仅 K > 0 且进入反射门控时为 true（不改原门控集合）
+};
+
+// 纯幕墙（32/37/63）折叠器：在 city_reflection 前消化全部 17 标量，仅吐出 float4(B, K)
+inline F2RayPacket f2_prepare_curtain(
+    metal::float3 p, metal::float3 n, metal::float3 tint, float light, float fp, bool framed,
+    constant Globals& g, /* 纹理与采样器，不含 RT 结构 */
+) {
+    metal::float3 eyeRay = metal::normalize((p - g.origin.xyz) - g.eye.xyz);
+    metal::float3 ray = metal::reflect(eyeRay, n);
+    bool nosun = no_direct_sun(g);
+    float ndotsun = metal::dot(n, g.sun.xyz);
+    float exposure = nosun ? 0.0f : (light * sat(ndotsun));
+    F2Environment h = f2_environment(p, ray, exposure, g, noise_tex, repeat_samp, height_tex, twilight_map);
+
+    float ndotv = sat(metal::abs(metal::dot(eyeRay, n)));
+    float fresnel = 0.055f + 0.945f * metal::pow(1.0f - ndotv, 5.0f);
+    float gloss = nosun ? 0.0f : metal::pow(sat(metal::dot(ray, g.sun.xyz)), 1650.0f / (1.0f + metal::min(fp, 3.0f) * 2.0f));
+    metal::float3 back = tint * (0.28f + 0.23f * g_sun_w) + metal::float3(0.009f, 0.016f, 0.021f);
+    float clear_c = 1.0f - metal::smoothstep(0.049f, 0.084f, tint.x);
+    float faceW = (g.optics.x > 0.5f) ? (0.25f + 0.39f * clear_c) : (0.15f + 0.18f * clear_c);
+    float reflW = metal::mix(faceW, 0.965f, fresnel);
+    float envScale = 1.0f - twilight(g) * (0.43f - 0.52f * metal::smoothstep(0.0f, 0.46f, exposure));
+
+    metal::float3 B = (back * (0.5f + 0.71f * exposure)) * (1.0f - reflW)
+                    + ((((sunColor(g) * gloss) * light) * metal::smoothstep(0.0f, 0.07f, ndotsun))
+                       * (0.69f + 1.6f * fresnel)) * h.blend;
+    float K = reflW * envScale;
+    if (framed) {
+        float occ = metal::smoothstep(0.103f, 0.131f, tint.x) * sq(1.0f - g_sun_w);
+        B += (metal::float3(0.63f, 0.34f, 0.14f) * occ) * (1.0f - fresnel);
+    } else {
+        metal::float2 cells = metal::float2((metal::abs(n.x) > metal::abs(n.z)) ? p.z : p.x, p.y) / metal::float2(2.55f, 3.35f);
+        metal::float2 joint = metal::abs(metal::fract(cells) - metal::float2(0.5f));
+        float m = 0.67f * metal::max(curb_line(joint.x, 0.009f, fp / 2.55f), curb_line(joint.y, 0.009f, fp / 3.35f))
+                        * (1.0f - metal::smoothstep(0.15f, 0.56f, fp));
+        B = metal::mix(B, metal::float3(0.024f, 0.036f, 0.051f), m);
+        K *= (1.0f - m);
+    }
+    return F2RayPacket{B, K, ray, h.sky, true};
+}
+// 普通窗墙（1–5）同理：先算 frontage 线性系数 (base_wall, glass_gain)，若满足原门控
+// ((a_8.w - k_6) <= 0.3125 && optics.x > 0.5 && mask_1 > 0.025 && k_6 != 3.0) 则调用
+// f2_prepare_curtain 并将 (B_c, K_c) 按 film_mix 与 glass_gain 复合为同一 F2RayPacket，
+// 否则返回 trace=false、B=完整墙面终色、K=0。
+
+// 汇合单点尾调用（纯幕墙 32/37/63 与普通窗墙 1–5 共享）：
+metal::float3 final_rgb = pkt.B;
+if (pkt.trace) {
+    metal::float3 env_hit = city_reflection(p_72, n_27, pkt.ray, footprint_1, pkt.env_sky, /* RT 资源 */);
+    final_rgb = metal::fma(metal::float3(pkt.K), env_hit, pkt.B);
+}

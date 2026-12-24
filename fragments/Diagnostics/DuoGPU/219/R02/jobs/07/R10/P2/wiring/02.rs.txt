@@ -1,0 +1,9 @@
+// 行版：columns 带 layout::COL_ROWS ⇒ solar.abi() == MAGIC_ROWS（S6 begin_with_columns 用同一 columns）
+let b = solar.acquire(serial, frame.acceleration)?;     // 已含 frame_fits_abi 自检
+control.version = b.abi;                                 // 着色器要求 == DIR[20]
+// 白天两阶段投影（S1）：仅 flags == 2、无 COL_NEAR、Quad::Off、非融合时生效，否则自动退分箱
+solar.day_projection(true, mib << 20);
+// 选择键：写入 S6 inputs.algorithm；任一位变化 → 新票整建
+let key_bits = solar.paths(&schedule).bits();
+// 乱序完成（若宿主无法保证按序）：
+solar.complete_out_of_order(serial);                     // 水位只在连续时推进

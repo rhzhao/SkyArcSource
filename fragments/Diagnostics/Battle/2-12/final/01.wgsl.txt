@@ -1,0 +1,2 @@
+let tag=blocks[index+2u].w;
+if tag<0. && tag!=-9. {continue;}

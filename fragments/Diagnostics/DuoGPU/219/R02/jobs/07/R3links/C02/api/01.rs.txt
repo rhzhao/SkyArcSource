@@ -1,0 +1,5 @@
+pub const LOW_SUN_SIN: f32 = 0.0523;  pub const SOFT: f32 = 8.0;  pub const WHOLE: [f32; 6];   // = C05
+pub fn shadow_reach(h: f32, sun: [f32; 3]) -> Option<f32>;            // None = 用 WHOLE；Some(0) = 太阳在地平线或以下
+pub fn shadow_bounds(b: [f32; 6], floor: f32, sun: [f32; 3]) -> Option<[f32; 6]>;
+pub type C05Mirror = (u64, [u64; 3], [u64; 8]);                     // = Snapshot::mirror()
+pub const P_GEOMETRY..P_RESERVED = 0..7;  pub const V_GEOM, V_LIGHT, V_RESIDENT = 0, 1, 2;

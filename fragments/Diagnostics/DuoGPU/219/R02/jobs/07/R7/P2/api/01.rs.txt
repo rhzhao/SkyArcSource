@@ -1,0 +1,1 @@
+impl Solar { pub fn day_projection(&mut self, on: bool, scratch_bytes: usize); }

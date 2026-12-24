@@ -1,0 +1,6 @@
+pub struct WorldOk07 { /* 私有：stamps: SceneStamps07 */ }        // 只能由 frame_gate 得到
+pub fn frame_gate(i: &FrameInput07) -> Result<WorldOk07, FrameState07>;    // = frame_state_world，Consult 时给出凭证
+impl Selector07 {
+    pub fn decide_world(&mut self, ok: WorldOk07, t: &Ticketed, sun: UniformSun, optics_x: f32, period: u32,
+                        blocks: &BlocksDirs, s: &Stamps07, passes: &[(PassKind, PassBind)]) -> Decision07;
+}

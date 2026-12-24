@@ -1,0 +1,1 @@
+inline float l07_town_factor(int cert, float d, float dist);   // 日、昏两路共用一份，不分时段复制

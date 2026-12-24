@@ -1,0 +1,28 @@
+// —— A. ABI ——
+pub fn abi_known(abi: u32) -> bool;                    // 只有 MAGIC 与 MAGIC_ROWS
+pub fn columns_abi(columns: u32) -> u32;               // 含 COL_ROWS → MAGIC_ROWS，否则 MAGIC
+pub fn abi_agree(sources: &[u32]) -> Option<u32>;      // 非空、全部相等、且已知 → Some(abi)
+impl DirBuf {
+    pub fn with_abi(view: &View, ticket: Ticket, page_cap: u32, flags: u32, columns: u32, abi: u32) -> Result<DirBuf, Fault>;
+    pub fn check(&self, pool_words: usize, sun: V, ticket: Ticket, abi: u32) -> Result<(), Fault>;   // = validate_abi(&self.words, ..)
+    // 已有：validate_abi(words, pool_words, sun, ticket, abi)、abi()、rows()、set_rows()
+}
+pub fn frame_fits_abi(words: &[u32], frame: [u32; 4], abi: u32) -> bool;
+pub fn frame_fits(words: &[u32], frame: [u32; 4]) -> bool;      // ★ = frame_fits_abi(.., MAGIC)：行掩码表现在返回 false
+// 已有：query_abi(dir, pool, frame, abi, o, ray)；query = abi 取 MAGIC
+
+// —— B1. 独占分配 ——
+pub fn claimed(words: &[u32]) -> Result<Vec<u64>, Fault>;       // 本 DIR 各粗项已占用槽的位图；重复或越界 = Err(Check)
+pub fn claim(held: &mut [u64], cap: u32, slot: u32) -> bool;    // 未占则占并返回 true；已占或越界 false
+pub fn unclaim(held: &mut [u64], slot: u32);
+
+// —— B2. 清错行 ——
+pub fn rows_justified(rows: u8, valid: u64, hi: &[f32; 64]) -> bool;       // rows ⊆ empty_rows(valid, hi)
+pub fn scrub_rows(dir: &mut DirBuf, ci: usize, valid: u64, hi: &[f32; 64]) -> u8;   // 只清不置，返回留下的掩码
+pub fn drop_row(dir: &mut DirBuf, ci: usize, row: u32) -> bool;            // 清掉一行的位，返回此前是否置位
+impl DirBuf { pub fn clear_rows(&mut self, ci: usize); }
+
+// —— B3. 退役 ——
+pub fn retire_entry(dir: &mut DirBuf, ci: usize) -> Option<u32>;           // 粗项整体撤销，返回它占的槽（一次）
+pub fn names_slot(words: &[u32], slot: u32) -> bool;
+pub fn retirable(slot: u32, in_flight: &[&[u32]]) -> bool;                 // 所列 DIR 都不再指向该槽

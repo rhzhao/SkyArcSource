@@ -1,0 +1,4 @@
+impl DirBuf {
+    pub fn precheck(&self, pool: Option<&[u32]>, frame: [u32; 4], sun: V, ticket: Ticket, abi: u32)
+        -> Result<(), Fault>;
+}

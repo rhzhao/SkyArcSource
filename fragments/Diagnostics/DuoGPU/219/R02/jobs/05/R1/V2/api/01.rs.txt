@@ -1,0 +1,4 @@
+let queries: Vec<_> = slots.iter().map(|r|
+    self.city[r.page].hiz_query219(r.first, r.count, r.bounds)).collect();
+let observation = self.hiz_observe219(observer, d, cmd, t, &u, pipes, focus,
+    |tile| visible(&clip, tile), stamp, &queries)?;

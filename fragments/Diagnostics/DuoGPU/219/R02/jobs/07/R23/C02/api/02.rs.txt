@@ -1,0 +1,13 @@
+pub struct Backoff07 { /* streak, wait_frames, pending, last_epoch */ }
+impl Backoff07 {
+    pub fn new() -> Self;
+    pub fn on_revoke_accepted(&mut self, floor: u32);   // floor = S6 已接受的 invalidate_before；只在 S6 返回 Ok 后调用
+    pub fn tick(&mut self);                             // 每帧一次
+    pub fn waiting(&self) -> bool; pub fn inflight(&self) -> Option<u32>;
+    pub fn may_request(&self) -> bool;                  // 退避期满且没有在途重建
+    pub fn on_rebuild_started(&mut self, ticket_epoch: u32) -> bool; // 拒绝 0、低于 floor、不严格大于上次
+    pub fn may_publish(&self, ticket_epoch: u32) -> bool;            // 仍是在途那张且未被撤
+    pub fn on_rebuild_finished(&mut self, ticket_epoch: u32, published: bool); // 被取代的忽略；失败继续退避
+}
+pub fn publish_backoff(b: &Backoff07, ticket_epoch: u32, gate: PublishGate07) -> PublishGate07; // Publish 但不可发 → KeepOld(GenMismatch)
+pub const BACKOFF_MAX_FRAMES: u32 = 64;

@@ -1,0 +1,2 @@
+/// ticket key、冻结 uniform、DIR 键（来自 P2 Bound / S6 plan 的 CPU 记录，禁止 GPU 回读）三者方向逐位相同。
+pub fn same_source(t: &Ticketed, fz: &Frozen07, dir_key_sun: [u32; 3], uniform: UniformSun) -> Result<(), Reject>;

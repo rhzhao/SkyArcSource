@@ -1,0 +1,3 @@
+if !fused && lower::PAGE_DUSK && super::light07::day_of(view.s) == Some(false) {
+    return lower::raster_dusk(view, tris, rect, hi, lo, floor.as_deref_mut());
+}

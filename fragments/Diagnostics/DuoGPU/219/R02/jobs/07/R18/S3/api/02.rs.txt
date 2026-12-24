@@ -1,0 +1,21 @@
+let (mut writer, mut local_dir) = if job.full {
+    (Some(index::Writer::begin(ticket, &mut job.dir, &job.strips, job.ledger.is_some())
+        .map_err(Outcome::Rejected)?), None)
+} else {
+    (None, Some(&mut job.dir))
+};
+// 两处 exact 分支改用 local_dir.as_deref_mut()，缺失为 Fault::Snapshot。
+// 全建以 writer.as_mut() 调用，缺失为 Fault::Snapshot。
+// w.whole(ticket, strips[k], &buf.0, &buf.1, min.then_some(buf.2.as_slice()),
+//     p, policy, dirty, runs, cluster)
+// 先取 let cap = l.page_cap();
+// w.direct(pl, strips[k], &buf.0, &buf.1, min.then_some(buf.2.as_slice()),
+//     pool_words, policy, dirty, l, runs, cluster, |slot| page_slice(g, cap, slot))
+// scope 后只在无取消、无错误、guard 和 job.live 有效的全建成功分支执行
+job.full_seal = Some(writer.take().ok_or(Outcome::Rejected(Fault::Snapshot))?
+    .finish().map_err(Outcome::Rejected)?);
+// 局部 lc.finish_exact 用 local_dir.as_deref()。其余退出直接 drop，无需另调 interrupt。
+// end 解构取 full_seal，仅全建用下面的结果替换 dir.seal_header 和 validate_abi，
+// Err 接原 drop_new / discard_plan，禁止全建缺封口回旧验证。局部保持 R17 双封及 P1 验证。
+let checked = full_seal.ok_or(Fault::Snapshot)
+    .and_then(|s| s.validate(&mut dir, self.pool_words(), view.s, ticket, self.abi()));

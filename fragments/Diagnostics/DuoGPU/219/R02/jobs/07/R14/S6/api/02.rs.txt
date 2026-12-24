@@ -1,0 +1,10 @@
+impl Tracker {
+    pub fn begin_edit_batch(&mut self, key: Key, view: View, inventory: Inventory,
+        motion: &[Motion], deps: Dependencies, source: Option<AsStamp>,
+        paths: PathChoice, dirty_bytes: usize, impact: &super::admit07::Impact07)
+        -> Result<Plan, Error>;
+}
+impl Plan {
+    pub fn local_receivers(&self) -> Option<&[u64]>;
+    pub fn authorised_cells(&self) -> Option<u64>;
+}

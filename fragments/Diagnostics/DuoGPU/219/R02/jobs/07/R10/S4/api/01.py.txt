@@ -1,0 +1,4 @@
+mod.apply(r, work=D / "work", shared=s4_shared, day_empty=s4_day_empty,
+          dusk_range=s4_dusk_range, row_mask=s4_row_mask,
+          mono_period=mono_period, tiered=s4_tiered, order=s4_order,
+          coalesce=s4_coalesce, wave=s4_wave)

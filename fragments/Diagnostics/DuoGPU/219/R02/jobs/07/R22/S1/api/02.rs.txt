@@ -1,0 +1,4 @@
+pub fn finish_day_projection(
+    built: Result<(DayProjection, [u64; 2]), Fault>,
+    charge: &mut ProjectionCharge, plan: &dirty::Plan, registered: u32,
+) -> Result<(DayProjection, [u64; 2]), super::upload::Outcome>;

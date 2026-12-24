@@ -1,0 +1,3 @@
+if !live() { return Err(Fault::Snapshot); }
+bill.prepare_band(&mut s.band, &s.start, &s.list, n, limit)?;
+s.band.resize(n, [1, 0]);

@@ -1,0 +1,2 @@
+tracker.watch_withdrawal(&WITHDRAWN, pc.withdrawal_mask()).map_err(|e| format!("S6 watch {e:?}"))?;
+let live: Live = plan.clone(); // 两处建表均用 Arc<dirty::Plan>，Whole 也留同票

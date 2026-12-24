@@ -1,0 +1,5 @@
+pub enum PublishGate07 { Publish, KeepOld(Reject), NoCommit(Reject) }
+/// 初始化（含 before/settle 同步提交）：与帧首相同，先判场景。
+pub fn init_decision(scene: &SceneStamps07) -> Decision07;          // = scene_decision
+/// 发布前（新票/新表替换旧对之前）：建表时的场景与当前场景比较。
+pub fn publish_gate(built_for: &SceneStamps07, now: &SceneStamps07) -> PublishGate07;

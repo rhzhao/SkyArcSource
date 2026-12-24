@@ -1,0 +1,15 @@
+let ticket = plan.layout_ticket();
+let live = || plan.ticket().live();
+let (cache, coarse_cost) = plan.with_as_points(actual, points, |tris| {
+    upper::DayProjection::build(view, tris, ticket, scratch_bytes, live)
+}).map_err(|_| layout::Fault::Snapshot)??;
+index::charge(&mut total, coarse_cost)?;
+
+// 每个互不重叠的 rect 各执行一次。需要时可用固定预算表代替全准入。
+let fine_cost = cache.raster_strip(view, ticket, rect, hi, lo, |_, _| true, live)?;
+
+// 单写者，Whole 全量路径举例
+index::charge(&mut total, fine_cost)?;
+if !live() { return Err(layout::Fault::Snapshot); }
+index::index_strip_runs(ticket, rect, hi, lo, None, dir, pool, policy, dirty)?;
+if !live() { return Err(layout::Fault::Snapshot); }

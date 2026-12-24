@@ -1,0 +1,35 @@
+// reflectedHit Pass 2 路由（Pass 1 与窗口计算与原 A 逐字一致）
+#if J02_CSAS
+bool use_sub_as = false;
+bool interior_conflict = true;
+if (csas_header_valid(csasHdr, csasGen) && csas_domain_ok(r, hit.distance, rayBias_3, r.max_distance)) {
+    uint code = csasEdge[hit.primitive_id]; // uint16_t: 3×5b metric edge + 1b conflict
+    uint c0 = code & 31u, c1 = (code >> 5u) & 31u, c2 = (code >> 10u) & 31u;
+    if (c0 != 0u && c1 != 0u && c2 != 0u) {
+        metal::float2 uv = hit.triangle_barycentric_coord;
+        float w0 = 1.0f - uv.x - uv.y;
+        if (w0 > csas_decode(c0) && uv.x > csas_decode(c1) && uv.y > csas_decode(c2)) {
+            use_sub_as = true;
+            interior_conflict = ((code & 0x8000u) != 0u);
+        }
+    }
+}
+#if J02_CSAS_SKIP_VERIFIED // 仅在 A20 Pro 离线双路回放零冲突后方可置 1
+if (use_sub_as && !interior_conflict) {
+    return metal::float2(hit.distance, float(hit.primitive_id));
+}
+#endif
+if (use_sub_as) {
+    query.reset(r, nativeCoplanar, params); // 1%–5% 稀疏冲突硬件 BLAS，保留 ±0.002 与 non_opaque
+    while (query.next()) {
+        float distance = query.get_candidate_triangle_distance();
+        uint candidate = coplanarIds[query.get_candidate_primitive_id()]; // 还原全局原始 ID
+        if (distance < closest || (distance == closest && candidate < index)) {
+            closest = distance;
+            index = candidate;
+        }
+    }
+    return metal::float2(closest, float(index));
+}
+#endif
+// Tier 1 / 关闭 / 校验失败：原样执行 nativeScene 完整 Pass 2

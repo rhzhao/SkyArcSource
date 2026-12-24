@@ -1,0 +1,6 @@
+// A 原式，逐 token 与 A1 town_sun 的 return 相同（0.84 * 1150.0、1150.0、2250.0、3250.0、0.94 的取值与运算顺序都按 A）
+inline float l07_direct_a(float d, float dist);
+// 低成本日昏共享版（fast_ret），结构与 A 相同：1.0 - ((0.94 * near) * keep)
+inline float l07_direct_fast(int cert, float d, float dist);
+// 全部片元门禁合一（RT 位门、sun.w 正规正、光向 ±0/正规且 y 正规正、视程 +0..3250）
+inline bool l07_gate(float optics, float sunW, metal::float3 ray, float dist);

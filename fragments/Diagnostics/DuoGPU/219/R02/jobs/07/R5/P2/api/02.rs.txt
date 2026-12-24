@@ -1,0 +1,6 @@
+impl DirectPages<'_> {
+    fn alloc(&mut self) -> Option<u32>;                                    // FREE→STAGING，无槽 None（截短）
+    fn write(&mut self, slot: u32, owner: u32, valid: u64,
+             hi: &[f32; 64], lo: &[f32; 64]) -> Option<u32>;               // 只接受本 Job STAGING 槽；返回 code（非 0）
+    fn cancel(&mut self, slot: u32);                                      // 清 code，STAGING→FREE
+}

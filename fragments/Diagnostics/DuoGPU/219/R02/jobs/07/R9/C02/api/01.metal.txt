@@ -1,0 +1,8 @@
+    const metal::float3 o07 = l07_origin(p_24);
+    const int c07 = l07_site_open(o07, _e57, g.optics.x, dist_5) ? ({LOOKUP}) : -1;
+    CityHit _e60 = CityHit {1150.0, {}, metal::float3(0.0), metal::float4(0.0)};
+    if (c07 == 2) {
+        _e60.d = 0.58;
+    } else if (c07 != 1) {
+        _e60 = city_query(o07, _e57.xyz, 1150.0, true, g, nativeScene, surfaceColors, _buffer_sizes);
+    }

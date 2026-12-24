@@ -1,0 +1,38 @@
+// 仅在 G3 的 g3_glass_ray 中（water_1 恒为 false）
+#if J02_DRF
+if ((r_3.y < 0.0f) && (best.d > 6.0f)) {
+    metal::float2 rel = reliefHit(p_20, r_3, best.d, 6.0f, nativeRelief);
+    float limit_6 = metal::min(reach_5, best.d);
+    float city_bound = (rel.y >= 0.0f)
+        ? metal::min(limit_6, (rel.x <= 6.001f) ? 6.002f : (rel.x + 0.002f))
+        : limit_6;
+    metal::float2 city = reflectedHit(p_20, r_3, city_bound, 0.11f, nativeScene);
+    bool city_valid = false;
+    if (!(city.y < 0.0f) && (city.x < limit_6)) {
+        if (rel.y < 0.0f) {
+            city_valid = !(surfaceColors[static_cast<uint>(city.y)].w < 0.5f);
+        } else if (rel.x <= 6.001f) {
+            if (city.x <= 6.0f) {
+                city_valid = !(surfaceColors[static_cast<uint>(city.y)].w < 0.5f);
+            }
+        } else if (city.x < rel.x) {
+            city_valid = !(surfaceColors[static_cast<uint>(city.y)].w < 0.5f);
+        } else if (city.x == rel.x) {
+            if (!(surfaceColors[static_cast<uint>(city.y)].w < 0.5f)) {
+                metal::float2 tie = reliefHit(p_20, r_3, city.x, 6.0f, nativeRelief);
+                if (tie.y < 0.0f) {
+                    city_valid = true;
+                } else {
+                    rel = tie;
+                }
+            }
+        }
+    }
+    if (city_valid) {
+        best = G3Pick {city.x, city.y, cityKind};
+    } else if (rel.y >= 0.0f) {
+        best = G3Pick {rel.x, rel.y, terrainKind};
+    }
+} else
+#endif
+{ /* 原 G3 顺序：reflectedHit -> reliefHit */ }

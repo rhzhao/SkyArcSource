@@ -1,0 +1,22 @@
+from pathlib import Path
+import json, runpy
+
+here = Path.cwd()
+s = here / 'samples'
+c = runpy.run_path(str(here / 'collect232.py'))
+d = runpy.run_path(str(here / 'compare232.py'))
+v = here.parent / 'v7/samples/v7'
+n = c['pinned'](v / 'duo-nora.py', c['VALIDATOR_SHA'], 'FN')
+read = lambda path: n['strict232'](path.read_text())
+options = dict(
+    bundle=read(v / 'SYNTHETIC-ONLY-BUNDLE.json'),
+    approved_bundle_sha256='a85259afedc1f53db81e8a8c975a1ba44b0200476adaf5c907ac32bf134e15e4',
+    validator=v / 'duo-nora.py',
+    validator_sha256='c5192ff0a387569a406ba26932d2c44ac8cd0d98c583c7b49634b3f590dbb834',
+    expected_pin='0'*64,
+    debits=read(s / 'synthetic-ledger.json'),
+    ledger_sha256='81ac85c19988a18a2e43b04cc1c68071eeebbc985f8c44a5fd084aca8d60ce5f')
+result = d['compare']([s / 'TEST-DUSK-F', s / 'TEST-DUSK-FN'], **options)
+timing_control = c['extra'](s / 'TEST-TIMING-OFF', **options)
+assert result['assessment'] == 'indeterminate'
+assert not result['grant_timing'] and not timing_control['grant_timing']

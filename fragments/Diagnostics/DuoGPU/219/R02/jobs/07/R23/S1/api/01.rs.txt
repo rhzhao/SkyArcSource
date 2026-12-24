@@ -1,0 +1,11 @@
+pub fn raster_day_segment(
+    view: &View, tris: &[V], ids: &[u32], rect: Rect,
+    hi: &mut [f32], lo: &mut [f32], all_min: Option<&mut [f32]>,
+) -> Result<[u64; 2], Fault>;
+pub fn day_csr_bytes(
+    band: &Vec<[u16; 2]>, start: &Vec<u32>, list: &Vec<u32>,
+) -> Result<u64, Fault>;
+impl ProjectionCharge {
+    pub fn combined_peak(&self, csr_peak: u64, concurrent_csr: u64, workers: usize)
+        -> Result<u64, Fault>;
+}

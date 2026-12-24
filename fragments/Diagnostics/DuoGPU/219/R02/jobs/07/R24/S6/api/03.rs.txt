@@ -1,0 +1,18 @@
+// 仅在本次失败已归因、世界等于 built_for、且仍持 Slot 锁时。
+if wf.stamps().is_some_and(|now| Some(now) == p.built_for
+    && now.publisher == plan.layout_ticket().snapshot)
+    && p.tracker.abort_fault(plan.ticket())
+{
+    p.fault = Some((bit, plan.ticket().clone())); // 需 Pair.fault 保存真实票
+} else {
+    let _ = p.tracker.abort(plan.ticket());
+}
+// poll 也先冻结。错误世界丢弃诊断，普通取消清除待发状态。
+if let Some((bit, ticket)) = p.fault.take() {
+    if wf.stamps().is_some_and(|now| Some(now) == p.built_for
+        && now.publisher == ticket.layout_ticket().snapshot)
+        && p.tracker.take_fault(&ticket)
+    {
+        WITHDRAWN.fetch_or(bit, Ordering::AcqRel); // 判定和置位不能跨解锁
+    }
+}

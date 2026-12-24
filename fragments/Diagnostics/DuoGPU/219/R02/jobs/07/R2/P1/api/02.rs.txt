@@ -1,0 +1,1 @@
+#[derive(Clone, Copy, PartialEq, Eq, Debug)] pub struct Ticket { pub snapshot: u32, pub epoch: u32 }

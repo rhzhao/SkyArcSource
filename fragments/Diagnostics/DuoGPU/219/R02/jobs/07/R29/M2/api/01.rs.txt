@@ -1,0 +1,7 @@
+// m2.rs 私有：发票后、checkout 前，在同一把 Solar 锁内一次装齐，首建与重建共用
+fn arm_ticket_limits(sol: &mut Solar<Mem, Key>, t: &dirty::Ticket, held: &upload::PeakSplit,
+                     day: Option<upper::FrozenDay>) -> Result<(), String>;
+// 两向：arm_work_limits(t, items.planes, items.gather)
+// 黄昏：arm_dusk_limit(t, items.dusk, items.bins)
+// 日向：frozen.admitted(t, held)?（= admitted_with_plain(t, held, 0)），再 arm_frozen_day
+//       （普通工人费 P2 未单列：按 0，缺额即拒）

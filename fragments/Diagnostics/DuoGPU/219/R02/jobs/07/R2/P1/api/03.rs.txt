@@ -1,0 +1,4 @@
+pub const NEAR_XOR: u32 = 0xff80_0000;
+pub fn near_encode(v: f32) -> u32;                 // 无证明 → 0
+pub fn near_decode(word: u32) -> Option<f32>;      // 0 / 非有限 / 越域 → None
+impl DirBuf { pub fn near(&self, ci: usize) -> Option<f32>; }

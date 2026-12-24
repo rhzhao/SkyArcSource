@@ -1,0 +1,15 @@
+pub const MAGIC_ROWS: u32 = 0x0721_9002;        // 行掩码 ABI
+pub const COL_ROWS: u32 = 64;                    // with_columns 的请求位：不是尾列，只把表头 magic 写成 MAGIC_ROWS
+pub const PAGE_MASK: u32 = 0x00ff_ffff;          // 粗记录 e2 的低 24 位 = 页号（slot+1）
+pub const ROWS_SHIFT: u32 = 24;                  // e2 的高 8 位 = 空行掩码
+impl DirBuf {
+    pub fn abi(&self) -> u32;                    // 表头 magic
+    pub fn rows(&self, ci: usize) -> u8;         // 基础 ABI 恒 0
+    pub fn set_rows(&mut self, ci: usize, rows: u8) -> bool;   // 仅行掩码 ABI 且该项 state>=2 时写入
+    pub fn validate_abi(words: &[u32], pool_words: usize, sun: V, ticket: Ticket, abi: u32) -> Result<(), Fault>;
+}
+pub fn empty_rows(valid: u64, hi: &[f32; 64]) -> u8;                         // 8 格全有效且全为 EMPTY 的行
+pub fn query_abi(dir: &[u32], pool: &[u32], frame: [u32; 4], abi: u32, o: V, ray: V) -> i32;
+// —— 页编码收口 ——
+pub const P_CODE: usize = 0;  pub const P_OWNER: usize = 1;  pub const P_VALID: usize = 2;  pub const P_CELLS: usize = 4;
+pub fn page_words(code: u32, owner: u32, valid: u64, hi: &[f32; 64], lo: &[f32; 64]) -> Option<[u32; PAGE_WORDS]>;

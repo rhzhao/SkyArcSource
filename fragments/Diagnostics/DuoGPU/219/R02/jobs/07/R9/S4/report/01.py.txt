@@ -1,0 +1,1 @@
+s4.apply(root, work=D / "work", src=src, shared=True, row_mask=True)

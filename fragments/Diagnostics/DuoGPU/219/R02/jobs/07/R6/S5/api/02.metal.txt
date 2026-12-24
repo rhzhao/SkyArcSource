@@ -1,0 +1,3 @@
+struct S07NearLite { uint address; float ceiling, z; };
+inline int sun219_residual_lite(device const uint* dir, device const uint* pool,
+    metal::float3 o, metal::float3 ray, metal::uint4 frame, thread S07NearLite& lite);

@@ -1,0 +1,2 @@
+pub fn issue_gate(c: &FrameCred07, b: &mut Backoff07, caps: Caps07, stream_reserved: bool) -> bool;
+// = step_intent(c, caps) == Request && stream_reserved

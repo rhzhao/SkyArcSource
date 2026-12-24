@@ -1,0 +1,7 @@
+// M2:2178 入口
+fn arm_ticket_limits(/* … */) -> Result<(), String> {
+    // S6 R30：预算路径的唯一接法是 begin_host_paths → arm_stage_budget →
+    // check_stage_charge；旧装限不设 budget_required，D3768 不复核。
+    return Err("legacy arm_ticket_limits refused: use S6 arm_stage_budget".into());
+    #[allow(unreachable_code)] { /* 原体保留，便于回退 */ }
+}

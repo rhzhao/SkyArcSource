@@ -1,0 +1,5 @@
+pub fn world_host<E>(r: Result<World07, E>) -> WorldFreeze07;
+// Err(_)            → NoCommit(SceneStale)   = S6 的 InvalidInput / Mismatch / Stale（丢戳、错源、低于下限、混代）
+// Ok(Unknown)       → Unknown                = 无戳、无追踪、下限 0：只走 A
+// Ok(Known(c))      → Known(c)               不再构造或复制戳；只用与 S6 freeze_inputs 末项相同的 scene_decision
+//                                            复核（S6 已拒，因此不可达；不改变优先级）

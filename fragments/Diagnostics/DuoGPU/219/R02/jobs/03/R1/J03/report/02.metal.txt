@@ -1,0 +1,29 @@
+inline metal::float2 reflectedHitSimdGrouped(
+    float3 o, float3 d, float lim, bool active_ray,
+    metal::raytracing::primitive_acceleration_structure nativeScene,
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    bool ok = active_ray && all(isfinite(o)) && all(isfinite(d)) && isfinite(lim);
+    uint key = ok ? ((uint(d.x < 0.0f)) | (uint(d.y < 0.0f) << 1) | (uint(d.z < 0.0f) << 2)) : 8u;
+    uint lower = (1u << lane) - 1u;
+    uint src = lane;
+    uint pos = lane; // 追踪本 lane 元素当前所处位置，用于反查 inv_lane
+    // 4-bit 稳定基数重排：bit0..2 为八分体，bit3 把无效 lane 压至末尾
+    // 同步维护前向映射 src[p]（槽 p 来自哪条原 lane）与逆映射 inv[orig]（原 lane 去了哪槽）
+    for (uint b = 0u; b < 4u; ++b) {
+        uint k_cur = simd_shuffle(key, src);
+        uint m0 = uint(simd_ballot((k_cur & (1u << b)) == 0u));
+        uint n0 = popcount(m0);
+        bool z = ((k_cur & (1u << b)) == 0u);
+        uint dst = z ? popcount(m0 & lower) : (n0 + popcount((~m0) & lower));
+        // 通过 ballot 反求谁落入本槽 lane（32-bit 位扫描/广播，无任何内存访问）
+        // ... 得到 next_src 后更新 src = next_src；并更新 pos = simd_shuffle(dst, pos)
+    }
+    uint k_valid = popcount(uint(simd_ballot(ok)));
+    float3 o_s = simd_shuffle(o, src);
+    float3 d_s = simd_shuffle(d, src);
+    float  l_s = simd_shuffle(lim, src);
+    float2 r_s = (lane < k_valid) ? reflectedHit(o_s, d_s, l_s, 0.11f, nativeScene)
+                                  : float2(l_s, -1.0f);
+    return float2(simd_shuffle(r_s.x, pos), simd_shuffle(r_s.y, pos));
+}

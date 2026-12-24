@@ -1,0 +1,3 @@
+inline int sun219_residual(device const uint* dir, device const uint* pool,
+                          metal::float3 o, metal::float3 ray, metal::uint4 frame,
+                          thread uint& ci, thread float& hi, thread float& z);

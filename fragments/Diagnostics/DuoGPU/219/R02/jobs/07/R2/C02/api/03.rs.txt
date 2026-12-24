@@ -1,0 +1,10 @@
+pub fn fin(x:f32)->bool; pub fn zok(z:f32)->bool;
+pub fn classify(range:[f32;2], z:f32)->Cert;                 // §3
+pub fn classify_ext(range:[f32;2], all_min:Option<f32>, z:f32)->Cert;  // + NearOnly
+pub fn near_only(all_min:f32, z:f32)->bool;
+pub fn rt_gate(optics_x:f32)->bool;  pub fn sun_gate(sun_w:f32)->bool;
+pub fn route(f:&FrameGen)->Route;
+pub fn certify(key:&LightKey, f:&FrameGen, p:[f32;3], range:Option<[f32;2]>, all_min:Option<f32>)->Cert;
+pub fn diagnose(...同上...)->Result<Cert,Reject>;
+pub fn direct_d(c:Cert)->Option<f32>;   // 1150 / 0.58，NearOnly 与 AMBIG 为 None
+pub fn merge_shards(a,b)->[f32;3]; pub fn merge_coarse(&[[f32;3]])->[f32;3]; pub fn summary_sound(sum,&cells)->bool;

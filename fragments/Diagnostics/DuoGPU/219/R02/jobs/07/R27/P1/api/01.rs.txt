@@ -1,0 +1,5 @@
+pub const DEPTH_ABS_MASK: u32   = 0x7fff_ffff;  // 去符号位
+pub const DEPTH_NORMAL_MIN: u32 = 0x0080_0000;  // 最小正规数；低于它且非 0 即次正规
+pub const DEPTH_LIMIT: u32      = 0x4780_0000;  // 65536.0 的位型，上界（不含）
+// depth_read(x) = m == 0 || (DEPTH_NORMAL_MIN <= m && m < DEPTH_LIMIT)，m = bits & DEPTH_ABS_MASK
+// subnormal(bits) = m != 0 && m < DEPTH_NORMAL_MIN

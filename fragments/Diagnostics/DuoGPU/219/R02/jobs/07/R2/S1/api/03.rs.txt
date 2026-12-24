@@ -1,0 +1,1 @@
+pub fn coarse_lit(key:&light07::LightKey, frame:&light07::FrameGen, p:V, entry:Option<Coarse>) -> bool;

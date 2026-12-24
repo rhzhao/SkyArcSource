@@ -1,0 +1,15 @@
+// P2 已在取 scratch 前锁定独立试用选择和已准入的限额。
+let day_limit = if let Some(bytes) = reserved_day_limit {
+    if !self.low_memory || strips.is_empty()
+        || !upper::day_indexed_ok(!partial, self.flags, plan.fused,
+            self.quad == Quad::Off, day_bytes.is_some())
+        || super::light07::day_of(view.s) != Some(true)
+    {
+        self.return_scratch(scratch);
+        return Err(Outcome::Rejected(Fault::Check));
+    }
+    release_transient(&mut scratch, false);
+    Some((tag, self.flags, bytes))
+} else {
+    None
+};

@@ -1,0 +1,34 @@
+pub enum Class { Resident, Generation, OnDemand, Transient }
+pub enum Phase { Launch, Flight, Meter, Background }
+pub enum Job { Build, Meter }
+pub enum Outcome { Completed, Suspended, GpuError }
+pub enum Track { Touch, Whole }   // Touch：持有者保证每次绑定都调 touch；Whole：无法保证
+pub struct LeaseId(u32);          // Copy，只读句柄
+pub struct Limits { pub normal: bool, pub arm: &'static str, pub variant: bool, pub peak: u64,
+                    pub owners: Vec<(Owner, u64)>, pub in_flight: usize, pub touch_reclaim: bool }
+impl Ledger {
+  pub fn new(limits: Limits) -> Self;
+  pub fn enter(&mut self, to: Phase) -> Result<(), Fault>;
+  pub fn admit(&mut self, owner: Owner, class: Class, bytes: u64, bind: Bind, track: Track) -> Result<Lease, Fault>;
+  pub fn retire(&mut self, lease: Lease);
+  pub fn collect(&mut self) -> Vec<Released>;
+  pub fn advance(&mut self, snap: &Snap) -> Result<(), Fault>;   // commit 之后、下一帧之前告知新快照。可省略，begin_frame 会代做
+  pub fn begin_frame(&mut self, snap: &Snap) -> Result<Ticket, Fault>;
+  pub fn begin_job(&mut self, job: Job, tag: u64) -> Result<Ticket, Fault>;
+  pub fn touch(&mut self, t: &Ticket, id: LeaseId) -> Result<(), Fault>;
+  pub fn touch_feature(&mut self, t: &Ticket, f: FeatureId) -> Result<(), Fault>;
+  pub fn submit(&mut self, t: Ticket) -> Result<Pending, Fault>;
+  pub fn cancel(&mut self, t: Ticket) -> Result<(), Fault>;
+  pub fn end(&mut self, p: Pending, outcome: Outcome) -> Result<(), Fault>;
+  pub fn feature(&mut self, name: &'static str) -> Result<FeatureId, Fault>;
+  pub fn arm(&mut self, f: FeatureId, bind: Bind, leases: Vec<Lease>) -> Result<(), Fault>;
+  pub fn fail(&mut self, f: FeatureId, cause: Cause);
+  pub fn pressure(&mut self) -> Vec<LeaseId>;
+  pub fn relax(&mut self);
+  pub fn library(&mut self, id: u8, origin: &str, sha: &str, ok: bool) -> Result<(), Fault>;
+  pub fn in_flight(&self, tag: u64) -> usize;
+  pub fn behind(&self) -> Vec<LeaseId>;
+  pub fn settled(&self) -> Result<(), Fault>;
+  pub fn report(&self) -> Report;      // 含 mixed、failed_compiles、run_valid
+}
+impl Ticket { pub fn snap(&self) -> &Snap; pub fn candidate(&self, f: FeatureId) -> bool; }

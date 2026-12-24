@@ -1,0 +1,12 @@
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SplitOpts {
+    pub low_memory: bool,
+    pub batched: bool,        // runs ‖ Cluster2x2
+    pub dusk_indexed: bool,   // 本方向走 S2 raster_dusk_indexed 免复制路径（§5），gather 项记 0
+}
+/// 常驻项改用 P1 实绑：ask = BudgetAsk{ grid, flags, columns, abi(由 COL_ROWS 决定), page_cap,
+///   align = oh.gpu_align（0 时取 4，必须是 2 的幂）, mirrored = !direct }。
+///   GPU DIR = RING_CAPACITY × dir_bound_bytes；POOL = pool_bound_bytes（含占位与对齐）；
+///   CPU DIR = cpu_dir_copies × dir_bytes() + 暂存 1 份；Whole 镜像 = mirror_bytes + mirror_free_bytes。
+pub fn candidate_split(shape: &Shape, plan: &Plan, spec: &PeakSpec, oh: &Overheads, opts: &SplitOpts)
+    -> Result<PeakSplit, Fault>;

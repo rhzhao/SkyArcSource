@@ -1,0 +1,11 @@
+let source = if indexed {
+    Some(index::Indexed::borrow(ticket, view, tris, row_band, band, start, list)
+        .map_err(Outcome::Rejected)?)
+} else { None };
+let source = source.as_ref();
+// 在 if let Some(dp) = day 后、gather.is_empty 前
+// else if let Some(src) = source {
+let (hi, lo, am) = (&mut buf.0, &mut buf.1, &mut buf.2);
+let floor = if min { Some(am.as_mut_slice()) } else { None };
+src.raster_strip(ticket, rect, hi, lo, floor, &mut dusk)
+// }

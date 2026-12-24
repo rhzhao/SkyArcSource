@@ -1,0 +1,2 @@
+// 片元/计算端，table 绑定号由父程序指定
+bool clear = city_empty(o, dir, limit, boundTable); // 仅整块全 true 才跳过城市查询

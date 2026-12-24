@@ -1,0 +1,2 @@
+pub fn stagger_pick(wants: [bool; 2], inflight: [bool; 2], last: Option<usize>) -> Option<usize>;
+// 另一向在途 → None；两向都要 → 取非 last 的一向（轮流，最多让一次）；只有一向要 → 该向

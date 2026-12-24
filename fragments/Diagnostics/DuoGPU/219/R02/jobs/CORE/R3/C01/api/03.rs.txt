@@ -1,0 +1,15 @@
+pub enum Channel { Main, Mirror, Shadow, Blas, Material, Light, View, Stream }
+impl Collector {
+  pub fn new(edit: &str, build: u32, regions: &[Region]) -> Result<Self, String>;  // edit = C05 Mode::name()，七个名字之外拒绝
+  pub fn triangles(&mut self, ch: Channel, name: &str, pos: &[[f32; 3]], indices: &[u32], class: Option<&[u8]>);
+        // 真实内容：上传前的 CPU 数组。逐区域（旧址、新址、其余）和逐材质类给出 面数 + 两个独立摘要
+  pub fn soup(&mut self, ch: Channel, name: &str, pos: &[[f32; 3]], class: Option<&[u8]>);  // 每三点一面、无索引：光追构建输入的布局
+  pub fn table(&mut self, ch: Channel, name: &str, bytes: &[u8], row: usize);          // 整表内容：表面表、灯表、镜像标志
+  pub fn gpu(&mut self, ch: Channel, name: &str, what: &str, bytes: u64, dims: [u32; 2]); // 真实 GPU 对象事实：缓冲长度、加速结构大小、纹理尺寸
+  pub fn view(&mut self, name: &str, floats: &[f32]);                                   // 视角、镜像矩阵、太阳方向等，逐位摘要
+  pub fn stream(&mut self, active: &[(u32, u64)], pending: bool, uploaded: (u32, u64));
+  pub fn unavailable(&mut self, ch: Channel, name: &str, why: &str);                    // 暂不可得的字段明说
+  pub fn claimed(&mut self, name: &str, values: &[u64]);                                // 自报号单列，不参与判定
+  pub fn expect(&mut self, ch: Channel, region: &str, delta_faces: i64);
+  pub fn lines(&self) -> Vec<String>;                                                   // 每行 "PUB219 {json}"，末行带行数和总摘要
+}

@@ -1,0 +1,10 @@
+pub(super) fn generation219(&self) -> u64
+pub(super) fn main_index_bytes219(&self) -> u32
+pub(super) fn index_bytes219(&self) -> u32 // 见证宽度
+pub(super) fn cuts219(&self) -> Option<&v219::Page>
+pub(super) fn visit219(&self,page:usize,vp:&[f32;16],origin:&[f32;4],
+    selected:impl FnMut(&Tile)->bool,
+    emit:impl FnMut(Range<u32>,v219::Record))->bool
+pub(super) fn witness_draw219(&self, enc:&RenderCommandEncoderRef, ix:Range<u32>)
+pub(super) fn witness_indices219(&self)->(MTLIndexType,&Buffer)
+pub(super) fn invalidate219(&mut self)

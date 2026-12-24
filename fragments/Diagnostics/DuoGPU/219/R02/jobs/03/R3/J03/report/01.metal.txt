@@ -1,0 +1,9 @@
+// P2b 16x16 = 256 线程 (8 SIMD), 合计 ~3,112 B (3.04 KiB) threadgroup SRAM
+threadgroup uchar  localXY[256];   //  256 B: 按 octant(0..7) 计数排序后的活跃像素局部坐标
+threadgroup uchar  subIdx[256];    //  256 B: 顺序复用(窄查 -> relief -> 首尾分 CITY/TERRAIN)
+threadgroup float  tg_d[256];      // 1024 B: 当前胜出距离 (初值 12600.0 或 d_veh)
+threadgroup uint   tg_prim[256];   // 1024 B: 城市命中 primitive_id
+threadgroup uchar  tg_kind[256];   //  256 B: bit0..1=MISS/VEH/CITY/TERR, bit2=needNarrow, bit3..7=vehIdx
+threadgroup float4 vehCache[16];   //  256 B: 稀有机体命中缓存 (溢出处阶段3精确重算)
+threadgroup ushort meta[20];       //   40 B: octOff[8] + simdCnt[8] + kindCnt[4]
+// 每次读/写前核验不可变 Lease 头; 阶段3结束后仅写回 rayA[p] = float4(rgb, weight) (唯一写者)

@@ -1,0 +1,6 @@
+let clarity=1.-smoothstep(.23,.98,fp/span.y);
+if enabled && clarity==0. {
+    let wearFar=noise(vec2f(horizontal*1.31,q.y*.078));
+    return colour*(1.+.12*(wearFar-.5));
+}
+// 原 y、stagger、cell、local、seam、joint、vein、lime、wear、grain、variation 和 return

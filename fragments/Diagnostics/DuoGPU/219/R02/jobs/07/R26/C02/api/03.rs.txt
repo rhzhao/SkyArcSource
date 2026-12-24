@@ -1,0 +1,7 @@
+pub struct Batch07 { /* 私有：world, serial, epochs: [Option<u32>; 2] */ }   // 不派生 Clone/Copy
+pub fn batch_open(c: &FrameCred07) -> Option<Batch07>;                   // 只在 Known 世界下
+impl Batch07 {
+  pub fn admit(&mut self, dir: usize /* 0=Day 1=Dusk */, c: &FrameCred07, b: &mut Backoff07, ticket_epoch: u32) -> bool;
+  pub fn built_for(&self) -> SceneStamps07;     // 两方向的 p.built_for 都取这一个
+  pub fn admitted(&self, dir: usize) -> Option<u32>;
+}

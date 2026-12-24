@@ -1,0 +1,14 @@
+pub enum Backend { Whole, Direct }
+pub struct DirectGrant<'a> {
+    pub plan: Arc<dirty::Plan>,          // S6 唯一票；key / layout_ticket / live 都取自它
+    pub base: Option<dirty::Key>,        // = resident()，局部更新必须相等
+    pub scope: Scope<'a>,                // req.coarse() 映射
+    pub live: Live,                      // 同 R4（通常 Arc::new(move || t.live())）
+}
+impl<M: GpuMem + 'static> Solar<M, dirty::Key> {
+    pub fn new_direct(alloc, page_cap, flags, columns) -> Result<Self, Fault>;   // 无 CPU PoolBuf；S6 SlotLedger::new(page_cap)
+    pub fn build_direct(&mut self, view, tris, grant: &DirectGrant, plan: &Plan, policy) -> Outcome;
+    pub fn build_direct_shared(cell: &Mutex<Self>, view, tris, grant: &DirectGrant, plan: &Plan, policy) -> Outcome;
+    pub fn activate_direct(&mut self, tracker: &mut dirty::Tracker, frame: &dirty::Frame) -> Activate;
+}
+impl Solar { pub fn new(...) /* Whole，R4 行为 */; pub fn backend(&self) -> Backend; }

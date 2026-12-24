@@ -1,0 +1,5 @@
+// 每个 mode 一个 Probe，与 primary 同一 command buffer，在 primary render encoder 之后
+let mut p = q03::Probe::new(&device, [w, h], &out_dir, &full_msl, "C");   // 或 "A" "A'" "B" "empty" "all" "selftest"
+p.encode(cmd, [&oa, &rb, &ref_hit], trace.city_as());
+cmd.commit(); cmd.wait_until_completed();
+p.report(frame);   // 写 out_dir/q03_timing.csv、q03_verify.csv(仅校验臂)

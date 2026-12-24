@@ -1,0 +1,9 @@
+pub struct FrozenFaces<'a> { /* private */ }
+impl<'a> FrozenFaces<'a> {
+    pub fn new(plan: &'a dirty::Plan, req: &'a dirty::Upload, actual: dirty::AsStamp,
+        points: &'a [V], rows: u32) -> Result<Self, Fault>;
+    pub fn visit(&self, faces_per_chunk: usize,
+        visit: impl FnMut(usize, &[V]) -> Result<(), Fault>) -> Result<(), Fault>;
+    pub fn points(&self) -> &'a [V];
+    pub fn view(&self) -> &'a View;
+}

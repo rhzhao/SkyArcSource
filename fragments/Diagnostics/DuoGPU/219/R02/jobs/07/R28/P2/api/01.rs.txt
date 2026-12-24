@@ -1,0 +1,5 @@
+impl Solar<M, K> {
+    /// 与 arm_frozen_day / arm_dusk_limit 同规：只对同一张 S6 票的下一次 build 有效；
+    /// begin 时取出，任何拒绝（含 Busy）即丢弃。值为 M2 获批 PeakSplit 中的 planes 与 gather 分项。
+    pub fn arm_work_limits(&mut self, ticket: &dirty::Ticket, planes: u64, gather: u64);
+}

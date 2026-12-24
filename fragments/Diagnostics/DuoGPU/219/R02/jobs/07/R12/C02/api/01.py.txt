@@ -1,0 +1,1 @@
+def apply(root, *, work=None, src=None, d=None) -> list[Path]

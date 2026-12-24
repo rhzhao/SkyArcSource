@@ -1,0 +1,5 @@
+// index_strip_direct 最后一个参数示意，P2 独占槽映射并把错误转为 layout::Fault
+|ci, valid, hi, lo| ledger.write_with(plan, ci, valid, hi, lo, |slot, code| {
+    // 仅向这一页调用 P1 写入器，返回整页成功标记
+    store(slot, code, ci, valid, hi, lo)
+}).map_err(|_| layout::Fault::Pool)

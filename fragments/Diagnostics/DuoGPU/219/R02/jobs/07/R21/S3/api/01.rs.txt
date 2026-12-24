@@ -1,0 +1,4 @@
+pub(super) trait ExactSeal {
+    fn seal(self, ticket: layout::Ticket, dir: &layout::DirBuf, direct: bool, runs: usize)
+        -> Result<Option<Vec<u64>>, layout::Fault>;
+}

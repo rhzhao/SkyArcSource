@@ -1,0 +1,2 @@
+pub fn index_coarse_day(ticket:Ticket, rect:Rect, entries:&[Coarse], dir:&mut DirBuf,
+    pool:&PoolBuf, dirty:&mut Dirty) -> Result<(),Fault>;

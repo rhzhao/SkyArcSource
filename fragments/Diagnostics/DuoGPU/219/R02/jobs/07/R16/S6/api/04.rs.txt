@@ -1,0 +1,6 @@
+pub struct DirectPool<'a> {
+    pub ledger: Option<&'a SlotLedger>, pub owner: Option<&'a DirectOwner>,
+    pub page_cap: u32, pub ring_max: usize, pub retiring: usize,
+}
+pub fn retained_direct_total(pools: &[DirectPool<'_>], expected_pools: usize,
+    per_alloc_meta: u64) -> Option<u64>;

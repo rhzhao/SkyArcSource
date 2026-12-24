@@ -1,0 +1,5 @@
+use super::upper::ProjectedFace;
+impl Lower {
+    pub fn from_face(face:&ProjectedFace) -> Self;
+    pub fn span(&self, view:&View, rect:Rect) -> Option<Rect>;
+}

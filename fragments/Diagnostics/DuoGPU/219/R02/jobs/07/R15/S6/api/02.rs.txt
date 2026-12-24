@@ -1,0 +1,5 @@
+// retained_bytes 旧池仍持有账本；Solar 内联若已算，改用 heap_bytes。
+if self.direct {
+    let usage = self.ledger.as_ref().and_then(|l| l.usage()).ok_or(Fault::Size)?;
+    total = ck_add(total, usage.total_bytes)?;
+}

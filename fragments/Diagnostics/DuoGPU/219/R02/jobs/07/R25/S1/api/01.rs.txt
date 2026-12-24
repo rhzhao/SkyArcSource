@@ -1,0 +1,9 @@
+impl DayCsrCharge {
+    pub fn capture(&mut self, band: &Vec<[u16; 2]>, start: &Vec<u32>, list: &Vec<u32>)
+        -> Result<(), Fault>;
+    pub fn prepare_band(&mut self, band: &mut Vec<[u16; 2]>, start: &Vec<u32>, list: &Vec<u32>,
+        count: usize, limit: u64) -> Result<(), Fault>;
+    pub fn scatter(&mut self, band: &Vec<[u16; 2]>, start: &mut Vec<u32>, list: &mut Vec<u32>,
+        bands: usize, limit: u64, live: impl Fn() -> bool) -> Result<(), Fault>;
+    pub fn finish(self) -> Result<[u64; 2], Fault>; // [peak, held]，缺观察拒绝
+}

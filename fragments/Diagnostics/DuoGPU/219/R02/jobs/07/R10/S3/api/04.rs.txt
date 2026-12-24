@@ -1,0 +1,6 @@
+if n == 0 {
+    if !guard.live() { return Err(Outcome::Cancelled); }
+    if job.full || job.local.is_none() { return Err(Outcome::Rejected(Fault::Snapshot)); }
+    return index::Exact::begin(job.ticket, &job.strips, &job.dir, job.ledger.is_some())
+        .and_then(|e| e.finish()).map_err(Outcome::Rejected);
+}

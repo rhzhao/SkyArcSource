@@ -1,0 +1,3 @@
+pub struct Tri { pub p: [[f32;3];3], pub surf: [u32;4], pub owner: u32, pub detail: u8, pub key: u64 } // surf = buffer(3) float4 位，owner = 楼 ID（0 = 非楼），key = 跨代稳定三角 ID
+pub struct Stream { pub gen: Gen, pub tris: Vec<Tri>, pub sun: [f32;3], pub lights: u64 }                      // 顺序 = BLAS 图元号 = 命中 ID
+pub struct Gen(pub u64);                                                    // 单调递增，提交即冻结

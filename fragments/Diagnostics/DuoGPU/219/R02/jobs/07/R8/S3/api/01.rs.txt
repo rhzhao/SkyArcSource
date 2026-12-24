@@ -1,0 +1,10 @@
+pub fn index_strip_clusters(
+    ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], all_min: Option<&[f32]>,
+    dir: &mut DirBuf, pool: &mut PoolBuf, policy: &Policy, dirty: &mut Dirty,
+) -> Result<(), Fault>;
+pub fn index_strip_direct_clusters<'a>(
+    plan: &super::dirty::Plan, rect: Rect, hi: &[f32], lo: &[f32], all_min: Option<&[f32]>,
+    dir: &mut DirBuf, pool_words: usize, policy: &Policy, dirty: &mut Dirty,
+    ledger: &mut super::dirty::SlotLedger,
+    destination: impl FnMut(u32) -> Option<&'a mut [u32]>,
+) -> Result<(), Fault>;

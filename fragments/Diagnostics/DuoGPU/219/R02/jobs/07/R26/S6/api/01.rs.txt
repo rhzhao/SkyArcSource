@@ -1,0 +1,9 @@
+pub fn with_recovery_pair<T>(
+    batch: super::admit07::Batch07,
+    plans: [&Plan; 2], stamp: AsStamp, order: [u64; 2],
+    live: &'static AtomicU64, observed: u64, limit: u64,
+    capacity: usize, extra: u64,
+    fill: impl FnOnce(&mut [[f32; 3]], &dyn Fn() -> bool)
+        -> Result<(AsStamp, u64), Error>,
+    build: impl FnMut(usize, &Plan, &[[f32; 3]]) -> T,
+) -> Result<[Result<T, Error>; 2], Error>

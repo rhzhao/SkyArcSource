@@ -1,0 +1,5 @@
+pub(crate) fn shore_line(stage: Option<f64>) -> f32;   // max(1, max(0, stage 或 0) + 1)
+pub(crate) fn shore(x: f32, z: f32) -> f32;             // = shore_line(sky_world::kovik::stage(x, z))
+pub struct Class { pub wet, pub water, pub ribbon, pub ground, pub odd: bool }   // 新增 odd
+impl Table { pub(crate) fn matches_layout(&self, tiles: &[Tile]) -> bool; }    // 新增
+pub(crate) fn trimmed_from_aligned(a: &[Range<u32>], out: &[Range<u32>], short: bool) -> bool;  // 新增

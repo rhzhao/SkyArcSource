@@ -1,0 +1,13 @@
+// 场景配置（Scene build，一次）：
+let dirs = admit07::blocks_dirs_typed(
+    admit07::BlocksDayDir::from_sun_bounds_input(TimeOfDay::Day.sun().to_array()).ok_or(..)?,
+    admit07::BlocksDuskDir::from_sun_bounds_input(TimeOfDay::Dusk.sun().to_array()).ok_or(..)?);
+// 光键变化 / 新票（发票前）：
+let t = admit07::issue(&admit07::Preflight { sun, sun_w: gain, period: time, stable_frames: admit07::MIN_STABLE,
+                                              view: Some((view.s, view.uf, view.vf)), blocks: Some(&dirs) })?;
+// S6 发票、P2 建表、激活后（拿到实际 ticket 与 binding 时）：
+let fz = admit07::freeze(&t, admit07::UniformSun::from_uniform(u.sun), u.optics[0], time, &dirs, &stamps, &passes)?;
+// 每帧（帧首一次，结果冻结给全部 pass）：
+match admit07::frame_check(&fz, admit07::UniformSun::from_uniform(u.sun), u.optics[0], &stamps) {
+    Route::Table => /* 置时段 flags */, Route::Original => /* flags = 0，若 uniform/场景变化则重新 issue/freeze */,
+    Route::HoldPrevious => /* 保留上一完整帧 */ }

@@ -1,0 +1,9 @@
+// solar219::lower，layout::{V, View, Rect, Fault}
+pub const LOCAL_DUSK: bool = false;
+pub const PAGE_DUSK: bool = false;
+pub fn dusk_view(sun: V, centre: [f64; 3]) -> Option<View>;
+pub fn dusk_ready(view: &View, active: V) -> bool;
+pub fn lower(view: &View, tris: &[V], rect: Rect, lo: &mut [f32]) -> Option<u64>;
+pub fn raster_dusk(view: &View, tris: &[V], rect: Rect,
+    hi: &mut [f32], lo: &mut [f32], all_min: Option<&mut [f32]>)
+    -> Result<[u64; 2], Fault>;

@@ -1,0 +1,10 @@
+if s5 is None or not callable(getattr(s5, 'checked_post', None)) or not s4_msl:
+    raise RuntimeError('07 missing same-source final post')
+if len(embed) < 4 or not callable(embed[3]):
+    raise RuntimeError('07 missing C02 final checker')
+
+def post(text, a_lib=None, want_check=False):
+    if want_check is not True or a_lib is None:
+        raise RuntimeError('07 expected a per-library POOL check')
+    return s5.checked_post(text, a_lib=a_lib, s4_msl_sha256=s4_msl,
+                           s4_rows=keys['s4_row_mask'], **x5)

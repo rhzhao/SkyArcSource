@@ -1,0 +1,5 @@
+pub(super) fn lib_note(id: u8) -> &'static str;   // "" | "missing" | "compile"
+pub(super) fn actual_for(id: u8) -> &'static str; // 单库：origin，回退时为 "A!missing" / "A!compile"，未加载为 "-"
+pub(super) fn partial() -> &'static str;          // "" 表示全部一致；"missing" 表示非一致的库都只是主线程有意省去；含编译回退则为 "compile"
+pub(super) fn seal() -> String;                   // 16 位 hex：requested、actual、六个库的 origin/sha/note、resources 的 FNV-1a。供 I1 在恢复前后比对
+pub(super) fn announce();                         // 无条件打印一次 summary()，供标尺恢复（TRIAL=false）时调用

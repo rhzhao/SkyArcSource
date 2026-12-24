@@ -1,0 +1,10 @@
+fn release_old_live(p: &mut Pair) -> Result<(), bool> {
+    // Slot 锁内，先 join 和清理私有 Stage，确保共享工作区已归还。
+    if p.rebuild.is_some() { return Err(true); }
+    let mut sol = lock_solar(&p.solar);
+    match p.tracker.drain_revoked(&mut *sol, true) {
+        Ok(dirty::Drain::Reissue) => { p.live_ticket = None; Ok(()) }
+        Ok(dirty::Drain::Waiting) => Err(true),
+        Ok(dirty::Drain::Disabled) | Err(_) => Err(false),
+    }
+}

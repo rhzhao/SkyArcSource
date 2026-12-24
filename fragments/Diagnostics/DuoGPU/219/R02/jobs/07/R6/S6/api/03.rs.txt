@@ -1,0 +1,5 @@
+impl SlotLedger {
+    pub fn write_run<'a>(&mut self, plan:&Plan, pages:&[PageInput<'_>],
+        out:&mut [(u32,u32)], destination:impl FnMut(u32)->Option<&'a mut [u32]>)
+        -> Result<bool,Error>;
+}

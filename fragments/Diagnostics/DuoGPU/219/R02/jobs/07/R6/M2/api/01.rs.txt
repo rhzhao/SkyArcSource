@@ -1,0 +1,4 @@
+light07/admit07::preflight(&admit07::Preflight {
+    sun, sun_w, period: TimeOfDay as u32, stable_frames,
+    view: Some((view.s, view.uf, view.vf)), blocks: <C02 BlocksDirs，若 C02 R6 提供宿主构造则接，否则 None>,
+}) -> Result<Admit, Reject>

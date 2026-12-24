@@ -1,0 +1,9 @@
+pub(super) enum Lib { Raster=0, Hardware=1, Daylight=2, ClearDusk=3, Nocturnal=4, Night=5 } // id 同 218 Stats.library
+pub(super) fn requested() -> &'static str;        // 命令行原样（无则 "A"）
+pub(super) fn actual() -> String;                 // 如 "G" | "A" | "G*"（* 表示部分库回退为 A）
+pub(super) fn lib_sha(id: u8) -> &'static str;    // 64 位小写 hex，取实际编译成功的源；该库未加载时返回 ""
+pub(super) fn lib_origin(id: u8) -> &'static str; // "A" 或 arm 名
+pub(super) fn resources() -> &'static str;        // 场景资源指纹 16 hex，Scene::build 成功后冻结
+pub(super) fn rt_caps() -> &'static str;          // 设备 RT 能力，见 §5
+pub(super) fn summary() -> String;                // 单行文本，trial 时 stderr 已打印
+pub(super) fn meta_json() -> String;              // {"schema":1,"requested":..,"actual":..,"libs":{..},"apple":..,"post":..,"resources":..,"rt":{..},"table":..}

@@ -1,0 +1,11 @@
+pub struct StableBatch<'a> {
+    pub base: Option<Key>, pub target: Key, pub floor: f32,
+    pub dirs: super::shadow07::BlocksDirs, pub complete: bool,
+    pub log: &'a super::admit07::ImpactAcc07,
+}
+impl Tracker {
+    pub fn begin_stable_batch(&mut self, key: Key, view: View, inventory: Inventory,
+        motion: &[Motion], deps: Dependencies, source: Option<AsStamp>, paths: PathChoice,
+        dirty_bytes: usize, batch: Option<StableBatch<'_>>) -> Result<Plan, Error>;
+}
+impl Plan { pub fn local_impact(&self) -> Option<&super::admit07::Impact07>; }

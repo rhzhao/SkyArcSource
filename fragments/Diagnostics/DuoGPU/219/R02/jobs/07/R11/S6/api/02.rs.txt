@@ -1,0 +1,8 @@
+if n == 0 {
+    if job.full { return Err(Outcome::Rejected(Fault::Grid)); }
+    let lc = job.local.as_mut().ok_or(Outcome::Rejected(Fault::Snapshot))?;
+    if !lc.is_empty() { return Err(Outcome::Rejected(Fault::Check)); }
+    let exact = index::Exact::begin(job.ticket, &job.strips, &job.dir, job.ledger.is_some())
+        .map_err(Outcome::Rejected)?;
+    return lc.finish_exact(&job.dir, exact).map_err(Outcome::Rejected);
+}

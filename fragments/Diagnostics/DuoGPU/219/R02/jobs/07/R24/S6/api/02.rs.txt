@@ -1,0 +1,5 @@
+impl Tracker {
+    pub fn owns_attempt(&self, t: &Ticket) -> bool;
+    pub fn abort_fault(&mut self, t: &Ticket) -> bool;
+    pub fn take_fault(&mut self, t: &Ticket) -> bool;
+}

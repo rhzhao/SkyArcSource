@@ -1,0 +1,15 @@
+pub fn sun_dir(sun: [f32; 3]) -> Option<[f32; 3]>;
+pub enum Relit { Same, Whole }
+pub fn relight_scope(old: [f32; 3], new: [f32; 3]) -> Relit;          // 上传的 g.sun.xyz 逐位相同才是 Same
+pub fn town_reach(h: f32, sun: [f32; 3]) -> Option<f32>;              // min(h·cot a, 1150·cos a)，h 含 0.12 上移
+pub fn town_shadow_bounds(b: [f32; 6], floor: f32, sun: [f32; 3]) -> Option<[f32; 6]>;
+pub struct BlocksDirs { pub day: [u32; 3], pub dusk: [u32; 3] }
+pub fn blocks_field_day(sun_w: f32) -> Option<bool>;                  // g.sun.w > 0.5 读日字段
+pub fn blocks_dir_ok(b: &BlocksDirs, sun: [f32; 3], sun_w: f32) -> bool;
+pub struct CellRect { x0, z0, x1, z1 }                               // 768² 网格，闭区间
+pub fn blocks_dirty(b: [f32; 6], dir: [f32; 3]) -> Option<CellRect>;
+pub struct C05Observed { sun, sun_w, optics_x, accel, accel_geom, blocks, blocks_geom, blocks_light, blocks_dirs,
+                         lights, lights_light, table_part, dir_snapshot, dir_epoch, ticket_snapshot, ticket_epoch, binding_ok }
+pub fn narrow(g: u64) -> Option<u32>;
+pub fn route_c05_why(m: &C05Mirror, o: &C05Observed) -> Result<(), (Route, Reject)>;
+pub fn route_c05(m: &C05Mirror, o: &C05Observed) -> Route;

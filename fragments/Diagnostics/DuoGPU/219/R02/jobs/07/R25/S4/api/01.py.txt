@@ -1,0 +1,13 @@
+o = _s4_opts(k, s4_lean_page)
+o.update(lazy_head=s4_lazy_head, no_tail=s4_no_tail)
+s4.validate_options(**o)
+s5_opts.update(s4_lazy_head=s4_lazy_head, s4_no_tail=s4_no_tail,
+               s4_shared=k["s4_shared"], s4_lean_page=s4_lean_page)
+branch = s5.validate_options(**s5_opts)
+man = s4.host_manifest(s5_branch=branch, **o)
+if man["header_code"] != (1 if s4_lazy_head else 2 if s4_no_tail else 0):
+    raise ValueError("S4 header mismatch")
+s4.preflight_destination(r, work=w, src=src, d=D)
+# S5 及其余岗预检完成后，在既有 S4 步骤调用一次
+s4.apply(r, work=w, src=src, d=D, expected_recipe=man["recipe_sha256"],
+         expected_version=man["version_tag"], **o)

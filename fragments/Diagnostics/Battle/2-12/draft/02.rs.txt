@@ -1,0 +1,3 @@
+let (dirty, rubble) = self.demolition.sync(gpu, &self.places, &self.blocks_copy, snapshot);
+self.demolition.beacons(gpu, &self.beacons);     // 楼顶航标，紧跟 sync
+if dirty { self.shadow_cell.set(None); }

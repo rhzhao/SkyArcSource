@@ -1,0 +1,3 @@
+pub const BLOCK_HEADERS: usize = 768 * 768;   pub const BLOCK_DIR_COMPONENT: usize = 2;
+pub fn blocks_component_direction_free(component: usize) -> bool;  // component != 2
+pub fn blocks_cell_direction_free(x: i32, z: i32) -> bool;          // 20 格边带，.z 恒为 4095|4095<<12

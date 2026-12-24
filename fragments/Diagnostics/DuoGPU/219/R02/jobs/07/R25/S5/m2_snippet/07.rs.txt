@@ -1,0 +1,13 @@
+let assembly = super::S07_ASSEMBLY;
+let lean = super::S07_LEAN_PAGE;
+let header = super::S07_HEADER;
+if assembly > 0xff_ffff || lean > 2 || header > 2
+    || (header == 2 && (lean == 1 || columns & !layout::COL_ROWS != 0))
+{
+    return Err("07 unsupported reader recipe".into());
+}
+let algorithm = if header == 0 {
+    pc.algorithm_r20_code(assembly, columns, lean)
+} else {
+    pc.algorithm(ALGORITHM | (assembly << 16), columns)
+}.map_err(|e| format!("S6 reader recipe {e:?}"))?;

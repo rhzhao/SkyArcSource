@@ -1,0 +1,32 @@
+// JF3-R3-01 关键数据流示意（仅改 f3_building_light 侧面二次天空；全局 sky_from 不动）
+const metal::float3 refl = metal::reflect(ray_5, hit_2.face);
+const metal::float3 hor = horizon(g); // 同步复用于尾部雾化 mix(hor, radiance, haze)
+metal::float3 sky;
+if (!at_night(g) && !afterglow(g) && !sunset(g)) {
+    const float dot_sun = metal::dot(refl, g.sun.xyz);
+    const bool all_no_sun = metal::simd_all(dot_sun <= 0.0f);
+    const bool all_below  = metal::simd_all(refl.y <= 0.0f);
+    if (all_no_sun && all_below) {
+        // 双零快通路：0 次 exp，0 次 pow，0 次 sky_from，0 ULP 恒等于 horizon(g)
+        sky = hor;
+    } else if (all_no_sun) {
+        // 仅背日快通路：省全部 4 次 pow（8 次 SFU log2/exp2）与 sunColor 乘加
+        const float y_3 = metal::max(refl.y, 0.0f);
+        const float c_x = g.climate.x; // clear_dusk 特化为 0.0f，g.sun.w 特化为 0.24f
+        const float e43 = sat(c_x * 0.5f);
+        const float above = metal::smoothstep(2300.0f, 4200.0f, g.origin.y + g.eye.y);
+        const metal::float3 clear_1 = metal::mix(metal::float3(0.024, 0.096, 0.202), metal::float3(0.015, 0.094, 0.295), g.sun.w);
+        const metal::float3 zenith_1 = metal::mix(clear_1, metal::float3(0.136, 0.206, 0.303), e43 * (1.0f - above));
+        sky = metal::mix(hor, zenith_1, 1.0f - metal::exp(-(y_3) * metal::mix(6.2f, 3.6f, e43)));
+    } else if (all_below) {
+        // 仅下倾快通路：省 exp、above、zenith_1 与 horizon/zenith 混合
+        const float e20 = sat(dot_sun);
+        const metal::float3 sc = sunColor(g);
+        sky = hor + (sc * ((((0.166 * metal::pow(e20, 4.0)) + (0.454 * metal::pow(e20, 23.0)))
+                          + (0.81 * metal::pow(e20, 162.0))) + (1.02 * metal::pow(e20, 920.0))));
+    } else {
+        sky = sky_from(point, refl, g, noise_tex, repeat_samp, twilight_map);
+    }
+} else {
+    sky = sky_from(point, refl, g, noise_tex, repeat_samp, twilight_map);
+}

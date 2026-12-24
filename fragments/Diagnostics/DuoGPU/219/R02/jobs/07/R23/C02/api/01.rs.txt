@@ -1,0 +1,9 @@
+pub enum Outcome07 { Table, Original(Why07), NoCommit(Reject), Abandon }
+impl Outcome07 { pub fn committable(&self) -> bool; pub fn flags_allowed(&self) -> bool;
+  pub fn from_decision(d: Decision07, why: Why07) -> Outcome07;
+  pub fn from_frame(s: FrameState07) -> Option<Outcome07>;      // None = Consult
+  pub fn from_init(i: InitWorld07) -> Option<Outcome07>;        // None = Activate
+  pub fn from_publish(g: PublishGate07) -> Option<Outcome07>; } // None = Publish/KeepOld
+pub struct Extra07 { pub init: Option<InitWorld07>, pub caps: Caps07, pub canon_ok: bool }
+pub fn frame_outcome(i: &FrameInput07, x: &Extra07, consult: impl FnOnce(WorldOk07) -> Decision07) -> Outcome07;
+impl World07 { pub fn from_snapshot(snapshot: Option<u32>) -> World07; }   // None/0 → Unknown（无世界≠撕裂）

@@ -1,0 +1,5 @@
+pub const COL_SUPER: u32 = 8;  pub const H_SUPER_BASE: usize = 30;  pub const SUPER_WORDS: usize = 4;  pub const SUPER_SHIFT: u32 = 2;
+pub fn super_grid(cw: u32, ch: u32) -> [u32; 2];                        // [ceil(cw/4), ceil(ch/4)]
+pub fn super_reduce(words: &[u32], mx: u32, my: u32) -> [u32; 4];       // 规范归约，只读表头与粗表
+pub fn refresh_super(dir: &mut DirBuf, coarse: Rect);                   // 重算与该粗格矩形相交的所有摘要瓦
+pub fn frame_fits(words: &[u32], frame: [u32; 4]) -> bool;              // host：CPU 私有镜像 vs 实绑长度

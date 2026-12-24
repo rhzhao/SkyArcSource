@@ -1,0 +1,1 @@
+if (k07.version == S4_LAYOUT07) return s4_lookup07(t07, k07.words, k07.snapshot, o, ray);

@@ -1,0 +1,10 @@
+// 首建与恢复的 Guard 取对应的 Arc<dirty::Plan>。
+let live: Live = plan.clone();
+// 在 Slot 锁内，仅在已 join、P2 end 完毕、归还共享暂存后取同一 Solar。
+let solar = p.solar.clone();
+let mut sol = lock_solar(&solar);
+match p.tracker.drain_revoked(&mut *sol, true) {
+    Ok(dirty::Drain::Waiting) => Err(true),
+    Ok(dirty::Drain::Reissue) => Ok(()),
+    Ok(dirty::Drain::Disabled) | Err(_) => Err(false),
+}

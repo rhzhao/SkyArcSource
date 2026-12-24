@@ -1,0 +1,5 @@
+let key = plan.key();
+let ready = index::prepare(view, tris, rect, hi, lo, key.snapshot, key.epoch,
+                           || !plan.ticket().cancelled())?;
+// 单写者按条带序归并，先累计 ready.visits 并核对工作量与 Tracker::current。
+ready.commit(dir, pool, policy, dirty)?;

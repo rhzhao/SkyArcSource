@@ -1,0 +1,28 @@
+// —— 只写目的地。实现方（P2 `DirectPages` 等）保证：不读目的内存；失败返回 false。——
+pub trait PageSink {
+    fn sink_words(&self) -> usize;                           // 目的缓冲的 u32 字数，由 host 掌握，不从缓冲读
+    fn put_code(&mut self, at: usize, code: u32) -> bool;    // 写第 at 字（页的 0 号字）
+    fn put_body(&mut self, at: usize, body: &[u32]) -> bool; // 从第 at 字起连续写 body.len() 字
+}
+pub struct SliceSink<'a> { pub words: &'a mut [u32] }        // 参考实现：调用方给的一段可写内存，只写不读
+impl PageSink for SliceSink<'_>;
+
+// —— 页写（整页 132 字）——
+pub const CODE_LIMIT: u32 = 1 << 30;                          // 页戳合法范围 1 ..= CODE_LIMIT-1
+pub fn page_at(slot: u32, cap: u32, sink_words: usize) -> Option<usize>;   // 槽的起始字；任何越界或溢出 = None
+pub fn write_page_to(sink: &mut dyn PageSink, cap: u32, slot: u32, code: u32,
+                     owner: u32, valid: u64, hi: &[f32; 64], lo: &[f32; 64]) -> bool;
+pub fn clear_private(sink: &mut dyn PageSink, cap: u32, slots: &[u32]) -> u32;   // 撤销：逐槽把页戳写 0，返回失败个数
+
+// —— 布局接缝：两级提交不再认识页存在哪里 ——
+// 写页回调（与 S3 直写入口同形）：(ci, valid, hi, lo) ->
+//   Ok(Some((page, code)))  页已整页写成；page = slot+1（1 基），code 为 30 位非零页戳
+//   Ok(None)                只表示没有空槽：这页不建，粗项保留粗界
+//   Err(fault)              取消、内存不足、截短、写失败、错票：整候选作废
+pub type PageWrite<'a> = dyn FnMut(u32, u64, &[f32; 64], &[f32; 64]) -> Result<Option<(u32, u32)>, Fault> + 'a;
+pub fn commit_strip_with(ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], all_min: Option<&[f32]>,
+                         dir: &mut DirBuf, write: &mut PageWrite<'_>, policy: &Policy, dirty: &mut Dirty)
+                         -> Result<(), Fault>;
+
+// —— 内存口径 ——
+pub fn pool_cpu_bytes(cap: u32, mirrored: bool, writers: u32) -> u64;

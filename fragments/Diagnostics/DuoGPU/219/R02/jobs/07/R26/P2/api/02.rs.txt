@@ -1,0 +1,6 @@
+impl Solar<M, K> {
+    /// 只读：不 pin、不写 last_use、不动 prev、不动水位。与 acquire 的选表规则相同；
+    /// Direct 只核 lease_ok 和 matches_abi，不要求 last_use()==0，所以第二个合法在途帧不会被误拒。
+    /// M2 先用 preview 判定，在最终选定且 flags 非 0 时才调 acquire(serial>=1) 真正绑定。
+    pub fn preview(&self, as_snapshot: u32) -> Option<Bound<'_, M, K>>;
+}

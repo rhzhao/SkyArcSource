@@ -1,0 +1,11 @@
+from pathlib import Path
+import entry_patch as chosen
+import group_gate as gate
+
+def assemble(root, base, mode):
+    expected = gate.reference("entry", mode)
+    installed = chosen.apply(Path(root), mode, "F2", baseline_dir=Path(base))
+    if installed != expected:
+        raise ValueError("F2 fingerprint mismatch")
+    folder = Path(root) / "graphics/src/apple/bench219/F2"
+    return expected, gate.inspect_group(folder, expected)

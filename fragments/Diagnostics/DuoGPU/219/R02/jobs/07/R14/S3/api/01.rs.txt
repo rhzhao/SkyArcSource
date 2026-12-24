@@ -1,0 +1,7 @@
+pub struct WriterBytes {
+    pub claims: u64,
+    pub staging: u64,
+    pub whole_pages: u64,
+}
+pub fn writer_bytes(page_cap: u32, direct: bool, batched: bool, explicit_empty: bool)
+    -> Option<WriterBytes>;

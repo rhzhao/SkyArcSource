@@ -1,0 +1,7 @@
+// 工作线程内
+let mut a1 = Backend::new([w, h], 1);            // 0 日，1 昏
+a1.render(&session, eye, vp, true);              // 预热，含首次初始化，不计入样本
+let (wall, gpu) = a1.render(&session, eye, vp, false);
+let line = a1.evidence();                        // 与样本一起存档
+let image = a1.rgba();                           // 计时结束后再取
+drop(a1);                                        // 再建另一后端，避免峰值叠加

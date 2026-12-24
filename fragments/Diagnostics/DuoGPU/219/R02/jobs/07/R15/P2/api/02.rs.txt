@@ -1,0 +1,17 @@
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Overheads { pub gpu_align: u64, pub per_alloc_meta: u64 } // M2 提供；0 表示不对齐、无元数据
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeakSplit {
+    pub resident: u64,   // 常驻：GPU DIR 环（逐个按 gpu_align 取整）+ POOL（取整）+ CPU DIR 副本 + 暂存 DIR + Whole 镜像 + Direct 账本 + 每次分配的元数据
+    pub workspace: u64,  // 工作区保留容量：planes + gather（low_memory 开时为 0，改计入 build）
+    pub exclusive: u64,  // 分箱与投影互斥，取 max（R14 已保证两者不同时占用）
+    pub build: u64,      // 只在建表期间存在：dusk、claimed、S3 暂存、local（以及 low_memory 下的 planes/gather）
+    pub items: PeakItems,
+}
+impl Solar<M, K> {
+    pub fn peak_split(&self, plan: &Plan, spec: &PeakSpec, oh: &Overheads) -> Result<PeakSplit, Fault>;
+    /// 现在实际持有的字节：环 buffer、POOL、CPU 副本、Whole 镜像、工作区的真实 len/capacity。
+    /// 用于入账已钉住或交还中的旧池。
+    pub fn retained_bytes(&self) -> Result<u64, Fault>;
+}

@@ -1,0 +1,4 @@
+let concurrent_csr = day_csr.capture_projection(&s.band, &s.start, &s.list)?;
+// Result<u64, Fault>，一作业只开一次投影。
+let receipt = frozen.finish(&day_charge, &day_csr, concurrent_csr, proj_workers, true)?;
+// released=true 只在投影已销毁时。拒绝 Err 或 receipt.over。

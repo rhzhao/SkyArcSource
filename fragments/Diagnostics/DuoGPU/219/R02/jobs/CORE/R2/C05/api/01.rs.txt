@@ -1,0 +1,8 @@
+pub struct Gen(pub u64);                 // 提交序号，单调。每次 target() 分配新号，abort 的号永不复用
+pub enum Domain { Geom = 0, Light = 1, Resident = 2 }   // 几何 / 光照 / 驻留，各自单调版本
+pub struct Vv { pub geom: u64, pub light: u64, pub resident: u64 } // 共享版本向量
+pub struct Delta(pub u8);                // 脏域位：GEOM=1 LIGHT=2 RESIDENT=4，ALL=7；无法证明的改动一律 ALL
+#[repr(u8)] pub enum Part { Geometry = 0, Rt, Material, Shadow, Lighting, GlassMask, Segments = 6 }
+// 依赖（静态表 Part::deps）：Geometry=Geom|Resident  Rt=Geom  Material=Geom  Shadow=Geom|Light
+//                           Lighting=Geom|Light  GlassMask=Geom  Segments=Geom|Resident
+pub struct Snapshot { pub gen: Gen, pub vv: Vv, pub parts: Vec<(Part, Gen)> } // 每部件 = 交付它的那次提交号

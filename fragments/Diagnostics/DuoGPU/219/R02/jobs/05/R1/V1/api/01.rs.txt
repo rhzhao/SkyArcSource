@@ -1,0 +1,11 @@
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Record {
+    pub page: usize,    // self.city 枚举，0 为基页
+    pub tile: usize,    // page.scenery 枚举
+    pub first: u32,     // 原索引首位，单位 index
+    pub count: u32,     // count / 3 为图元数
+    pub bounds: [f32; 6], // world xyz min, xyz max
+    pub plane: u8,      // 0=保留，1..4=左、右、下、上。保守不使用近远深度判画外。
+}
+#[inline]
+fn observe(_record: Record) {}

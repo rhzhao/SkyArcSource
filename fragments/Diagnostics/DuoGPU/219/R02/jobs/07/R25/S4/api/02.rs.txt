@@ -1,0 +1,12 @@
+let h = super::S07_HEADER_CODE;
+let l = super::S07_LEAN_PAGE;
+let tag = u64::from(super::S07_READER_TAG);
+if h > 2 || l > 2 || (h == 2 && (l == 1 || columns & !layout::COL_ROWS != 0))
+    || tag != 0x0710 + 4 * u64::from(h) + u64::from(l)
+    || super::S07_ASSEMBLY > 0xff_ffff
+    || (h != 0 && super::S07_ASSEMBLY & (1 << 20) == 0)
+{
+    return Err("S4 reader recipe mismatch".to_owned());
+}
+let algorithm = pc.algorithm((tag << 48) | (super::S07_ASSEMBLY << 16), columns)
+    .map_err(|e| format!("S6 reader algorithm {e:?}"))?;

@@ -1,0 +1,22 @@
+pub struct DirtyCursor<'a>;                                   // 只借用 ids，自身三个整数；不分配
+impl<'a> DirtyCursor<'a> {
+    pub fn new(ids: &'a [u32], cw: u32, ch: u32) -> Result<DirtyCursor<'a>, Fault>;   // 先验，全过才得到游标
+    pub fn for_dir(ids: &'a [u32], dir: &DirBuf) -> Result<DirtyCursor<'a>, Fault>;   // 栅格取自这份 DIR
+    pub fn restart(&self) -> DirtyCursor<'a>;                 // 同一份 ids 再起一遍（不重验，位置归零）
+    pub fn ids(&self) -> &'a [u32];
+    pub fn grid(&self) -> [u32; 2];
+    pub fn total(&self) -> usize;                             // 脏页总数
+    pub fn consumed(&self) -> usize;
+    pub fn is_done(&self) -> bool;
+    pub fn peek(&self) -> Option<PageRun>;                    // 下一整段（同行最长连续）；不消费
+    pub fn expect(&self, rect: Rect) -> Result<PageRun, Fault>;   // 核一个细格矩形是不是"下一片"；不消费
+    pub fn advance(&mut self, piece: PageRun) -> Result<(), Fault>;   // 消费恰好这一片
+    pub fn take(&mut self, rect: Rect) -> Result<PageRun, Fault>;     // expect + advance
+    pub fn finish(self) -> Result<usize, Fault>;              // 恰好覆盖才 Ok(total)，否则 Fault::Check
+}
+// 撤销与提交都经游标：
+pub fn invalidate_cursor(dir: &mut DirBuf, cursor: &DirtyCursor<'_>, retired: &mut Vec<u32>) -> Result<u32, Fault>;
+pub fn commit_exact(cursor: &mut DirtyCursor<'_>, ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], all_min: Option<&[f32]>,
+                    dir: &mut DirBuf, pool: &mut PoolBuf, policy: &Policy, dirty: &mut Dirty) -> Result<PageRun, Fault>;        // Whole
+pub fn commit_exact_with(cursor: &mut DirtyCursor<'_>, ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], all_min: Option<&[f32]>,
+                         dir: &mut DirBuf, write: &mut PageWrite<'_>, policy: &Policy, dirty: &mut Dirty) -> Result<PageRun, Fault>;   // Direct

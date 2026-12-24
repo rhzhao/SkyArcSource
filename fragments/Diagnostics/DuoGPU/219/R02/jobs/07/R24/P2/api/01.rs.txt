@@ -1,0 +1,4 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteAsk { pub flags: u32, pub full: bool, pub fused: bool, pub quad_off: bool, pub projection: bool }
+/// 与 Job::run 和 S3 borrow_for 同一份前置方案（R23 indexed_route）。
+pub fn gather_free_route(ask: &RouteAsk, day: bool) -> bool;

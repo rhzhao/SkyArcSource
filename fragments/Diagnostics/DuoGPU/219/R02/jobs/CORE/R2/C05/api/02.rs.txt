@@ -1,0 +1,12 @@
+Publisher::new(required: &[Part]) -> Self   // RT 关：去 Rt/GlassMask；Arm A：去 GlassMask/Segments
+fn target(&mut self, d: Delta) -> Gen       // 新编辑。未提交的上一在建代自动 abort
+fn needed(&self) -> Vec<Part>               // 本代须重建的部件 = required ∩ {deps ∩ d ≠ ∅}
+fn deliver(&mut self, g: Gen, p: Part, built: Vv) -> Result<(), Stale>
+    // 仅当 g 为在建代、p ∈ needed、built 在 p 的依赖域上等于在建 vv；
+    // 必须在该部件的 GPU 构建作业已 Completed 后才调用（围栏由 C01 作业票据保证）
+fn abort(&mut self, g: Gen) -> Result<(), String>  // 失败/取消/内存告警。之后对 g 的 deliver 一律 Stale
+fn commit(&mut self) -> Option<Snapshot>    // needed 全到才切换；逐部件核销：交付 ∪ 继承 == required
+fn snapshot(&self) -> Option<&Snapshot>     // 帧开始时冻结一份，主图/阴影/镜像/RT 同用
+fn take_retired(&mut self) -> Vec<Retired>  // #[must_use]。Retired{part, gen}：现役快照与在建代都不再引用
+fn drop_part(&mut self, p: Part) -> Result<Snapshot, String> // 运行中关 RT 或候选：新提交号、同 vv、去掉 p，旧版本退役
+fn check_frame(s: &Snapshot, used: &[(Part, Gen)]) -> Result<(), String> // 快照每部件都须出现且版本相等

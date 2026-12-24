@@ -1,0 +1,3 @@
+m2.assemble(root, src=src, d=d, work=work, target=target,
+            s4_shared=True, s4_day_empty=True, s4_dusk_range=True,
+            s5_branch="near")

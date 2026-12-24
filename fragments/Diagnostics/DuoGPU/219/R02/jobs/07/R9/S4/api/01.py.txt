@@ -1,0 +1,3 @@
+mod.apply(r, tiered=s4_tiered, mono_period=mono_period, coalesce=s4_coalesce,
+          wave=s4_wave, row_mask=s4_row_mask, order=s4_order, shared=s4_shared,
+          work=D / "work")

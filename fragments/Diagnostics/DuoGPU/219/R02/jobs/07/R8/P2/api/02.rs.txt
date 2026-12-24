@@ -1,0 +1,2 @@
+pub enum PageOrder { Row /* 默认，原序 */, Cluster2x2 }
+impl Solar { pub fn page_order(&mut self, order: PageOrder); }   // 下一次 begin 生效；进入 Paths::bits，换序须换票整建

@@ -1,0 +1,21 @@
+// 1) reliefHit 之前：先判距离再读 2B 索引，零 float4 读取
+if (!(_e39.y < 0.0f) && (_e39.x < limit_6)) {
+    uint id = static_cast<uint>(_e39.y);
+    uint pidx = vpiIndex[id]; // 11.6 MB (2 B/tri), 64 tris / 128B cache line
+    bool valid = (pidx != 0xFFFFu) ? (pidx >= vpiHdr.n_invalid)
+                                   : !(vpi_escape_fetch(id, vpiEscape).w < 0.5f);
+    if (valid) {
+        hit_3.d = _e39.x;
+        winnerPidx = pidx;   // 仅 1 个标量跨 reliefHit 存活（替代 8 浮点 CityHit！）
+        winnerId   = id;     // 仅逃逸路径消费
+        g3City = true;
+    }
+}
+// 2) reliefHit 之后且城市仍胜出：读 <1 MB L2 常驻调色板，零第二次 5.8M 随机读
+if (g3City) {
+    metal::float4 _e44 = (winnerPidx != 0xFFFFu) ? vpiPalette[winnerPidx]
+                                                 : vpi_escape_fetch(winnerId, vpiEscape);
+    CityHit _e43 = surface_hit(hit_3.d, r_3, _e44);
+    metal::float3 _e47 = building_light(p_20, r_3, _e43, fp_1, dist_3, g, noise_tex, repeat_samp, twilight_map);
+    hit_3 = Bounce {_e43.d, {}, _e47, 1.0 - metal::smoothstep(0.8 * reach_5, reach_5, _e43.d)};
+}

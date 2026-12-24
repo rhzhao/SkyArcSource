@@ -1,0 +1,4 @@
+m2.assemble(root, src=src, work=work, d=d, target=target,
+            s4_shared=True, mono_period=True, s4_day_empty=True,
+            s4_dusk_range=True, s4_lean_page=None,
+            floor=True, s5_compact=True, s5_lazy=True)

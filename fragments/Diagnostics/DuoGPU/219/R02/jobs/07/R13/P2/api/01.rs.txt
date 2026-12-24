@@ -1,0 +1,25 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refuse {
+    NotDirect,                          // Whole：用普通 trim，不走本协议
+    NotStopped,                         // 未先调用 stop_borrowing
+    LedgerLent,                         // 有 writer（Job 持有账本）：先 cancel 并 end 该任务
+    InFlight { need: u64, completed: u64 }, // 连续水位未覆盖 live/prev 的 last_use
+    Ledger(dirty::Error),               // S6 拒绝（例如 abandon_pool 返回 Stale）
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolRelease {
+    pub can_rebuild: bool,     // 可以另建新池、账本和 Solar，并按新资源版本整建；旧 Solar 必须继续存活
+    pub can_destroy: bool,     // 旧 Solar 及其 MTLBuffer 可以销毁（宿主仍需等外层命令引用结束）
+    pub outstanding_leases: usize, // S6 outstanding_leases()
+    pub retiring_leases: usize,
+    pub need: u64,             // pinned_until
+    pub completed: u64,
+}
+
+impl Solar<M, K> {
+    pub fn stop_borrowing(&mut self);
+    pub fn abandon_direct_pool(&mut self, tracker: &mut dirty::Tracker) -> Result<PoolRelease, Refuse>;
+    pub fn release_pins(&mut self) -> Result<PoolRelease, Refuse>;
+    pub fn pool_release(&self) -> PoolRelease;   // 只读
+}

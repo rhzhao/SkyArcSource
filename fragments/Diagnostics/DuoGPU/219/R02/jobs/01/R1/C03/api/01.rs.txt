@@ -1,0 +1,5 @@
+// super::lab218
+pub(super) enum Arm { A, VS, VO, V, G, GS, FS, F, F2, GP }   // Debug 输出即名字
+pub(super) fn arm() -> Arm;                 // 进程内冻结，init 之前调用返回 A
+impl Arm { pub(super) fn name(self) -> &'static str;
+           pub(super) fn library_dir(self) -> Option<&'static str>; } // G GS FS F F2 GP 返回同名目录，A VS VO V 返回 None

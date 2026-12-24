@@ -1,0 +1,13 @@
+// 封口（N01-R4-02）
+pub(super) fn close_part(name: &'static str, ok: bool);                     // 不变；封口之后再调用 → 打印 `Duo219 stale close_part …`，结论不计入
+pub(super) fn close_part_artifacts(name: &'static str, ok: bool, files: &[(&str, u64, u32)]); // J01-R4-03 并行试：(file, bytes, crc32)，只写进 closed 行，不新建文件
+pub(super) fn expect_part(name: &'static str);                              // 部件自行声明“我必须登记”
+pub(super) fn trial_closed();                                               // 不变；只打印一行 `Duo219 closed {...}`
+// 新增 closed 行字段：expected、missing、duplicate、late、lock（"ok" | "poisoned"）、artifacts。
+// valid = 锁正常 && 没有缺登记 && 没有重复登记 && 没有迟到登记 && 所有登记 ok
+// 期望部件 = 声明过的 ∪ 按参数推出的：arm 为 VS/VO → "V1"；带 --v3-proof 或 --v3-hiz → "V3"
+// 地图静止交接（J01-R4-02，供 I2 使用；不调用就零开销）
+pub(super) fn settle_begin() -> u64;                         // 新 epoch，同时记下起始时刻
+pub(super) fn settle_presented(epoch: u64, presented_time: f64); // 来自 addPresentedHandler；只有 >0 且属于当前 epoch 才算确认
+pub(super) fn settle_state(timeout_ms: u64) -> &'static str; // "confirmed" | "pending" | "unconfirmed"（超时）；不存在 "idle"
+// 构建与运行绑定（J01-R4-03 并行试）：meta_json 新增 `build_scope`（legacy|strict）与 `build_manifest`（lab219_manifest 的 sha256）

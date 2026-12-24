@@ -1,0 +1,9 @@
+Tracker::reserve_recovery(&self, plan: &Plan, stamp: AsStamp, order: u64,
+    live: &'static AtomicU64, observed: u64, limit: u64, capacity: usize, extra: u64)
+    -> Result<RecoveryPoints, Error>
+RecoveryPoints::with_points<T>(self, plan: &Plan, fill: impl FnOnce(&mut [[f32; 3]], &dyn Fn() -> bool)
+    -> Result<(AsStamp, u64), Error>, build: impl FnOnce(&[[f32; 3]]) -> T) -> Result<T, Error>
+SceneHold::refund_watch(&self) -> RefundWatch
+RefundWatch::refunded(&self) -> bool
+SceneHold::serial_build_after(&mut self, stamp: AsStamp, shared: bool, prior: &RefundWatch)
+    -> Result<SerialBuild<'_>, Error>

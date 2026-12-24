@@ -1,0 +1,16 @@
+let bounded = if let Some((saved, flags, bytes)) = job.day_limit {
+    let actual = BinTag { view: *view, rows: row_band, ptr: tris.as_ptr() as usize,
+        len: tris.len(), snapshot: ticket.snapshot };
+    if !day_indexed || !saved.same(&actual) || job.scratch.bins.is_some() {
+        return Err(Outcome::Rejected(Fault::Snapshot));
+    }
+    Some(upper::DayCsr::build_exclusive(
+        ticket, view, tris, row_band, job.full, flags, plan.fused,
+        job.quad == Quad::Off, job.day.is_some() || job.day_fell_back,
+        &job.scratch.band, &job.scratch.start, &job.scratch.list, &job.scratch.gather,
+        bytes, || guard.live() && job.live.live(),
+    ).map_err(Outcome::Rejected)?)
+} else {
+    None
+};
+let limited = bounded.as_ref();

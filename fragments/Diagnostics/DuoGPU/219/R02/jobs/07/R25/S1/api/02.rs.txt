@@ -1,0 +1,12 @@
+let mut day_csr = upper::DayCsrCharge::default();
+if let Err(f) = day_csr.capture(&scratch.band, &scratch.start, &scratch.list) {
+    self.return_scratch(scratch);
+    return Err(Outcome::Rejected(f));
+}
+if day_bytes.is_some() {
+    release_bins(&mut scratch);
+    if let Err(f) = day_csr.capture(&scratch.band, &scratch.start, &scratch.list) {
+        self.return_scratch(scratch);
+        return Err(Outcome::Rejected(f));
+    }
+}

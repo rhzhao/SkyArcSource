@@ -1,0 +1,5 @@
+// trace.rs
+mod bounds;
+// finish_fleet 中，points 交给 Rays::build_buffer 之前：
+let soup = unsafe { std::slice::from_raw_parts(points.contents().cast::<[f32; 3]>(), total * 3) };
+let bound = bounds::build(d, soup); // 与 rays 同生同灭，同快照发布

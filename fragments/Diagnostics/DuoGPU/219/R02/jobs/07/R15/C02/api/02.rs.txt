@@ -1,0 +1,5 @@
+pub struct BudgetGrant07 { pub day: bool, pub key_sun: [u32; 3], pub snapshot: u32, pub ok: bool }   // P2 checked 准入的结果，逐方向一份
+pub fn budget_matches(g: &BudgetGrant07, t: &Ticketed, snapshot: u32) -> bool;
+pub fn prebuild_dir(sun: UniformSun, period: u32, stable_frames: u32, view: ([f32;3],[f32;3],[f32;3]),
+                    blocks: &BlocksDirs, scene: &SceneStamps07, rt: bool, abi: bool,
+                    grant: &BudgetGrant07) -> Prebuild07;

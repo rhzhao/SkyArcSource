@@ -1,0 +1,2 @@
+super::tree_review::CANCELLED.store(true, Ordering::Release);
+super::tree_run::drain(); // 等在途的一帧或读回离开 GPU

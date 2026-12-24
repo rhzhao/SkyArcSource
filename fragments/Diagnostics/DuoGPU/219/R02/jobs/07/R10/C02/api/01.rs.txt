@@ -1,0 +1,10 @@
+pub struct Selector07 { /* 私有：frozen: Option<Frozen07>，refused: Option<(Probe07, Route)> */ }
+impl Selector07 {
+    pub fn new() -> Selector07;
+    /// 帧首唯一选择。顺序：场景一致性 → 冻结票轻查 → 必要时重新 freeze（同键的拒收结果按原路由复用）。
+    pub fn select(&mut self, t: &Ticketed, sun: UniformSun, optics_x: f32, period: u32,
+                  blocks: &BlocksDirs, s: &Stamps07, passes: &[(PassKind, PassBind)]) -> Route;
+    pub fn revoke(&mut self);            // 撤票、换场景、重新激活时调用：清空冻结与拒收缓存
+    pub fn frozen(&self) -> Option<&Frozen07>;
+}
+pub fn scene_consistent(s: &Stamps07) -> Result<(), Reject>;   // 整数判定，供宿主单独用

@@ -1,0 +1,8 @@
+s5.apply(root, expected=None)
+s5.with_floor(src, enabled=False, outline_fence=False, s5_ctx=False,
+              s5_prune=False, s5_compact=False)
+s5.with_outline(src, enabled=False)
+s5.msl(s5_ctx=False, s5_prune=False, s5_compact=False)
+s5.source_fingerprints()
+s5.transform(src, mode="on")
+s5.enumeration_msl()

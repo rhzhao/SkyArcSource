@@ -1,0 +1,3 @@
+// solar219::lower
+pub fn lower(view: &View, tris: &[V], rect: Rect, lo: &mut [f32]) -> Option<u64>;
+pub fn lower_local(view: &View, tris: &[V], rect: Rect, lo: &mut [f32]) -> Option<u64>;

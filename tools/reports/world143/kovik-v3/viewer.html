@@ -1,0 +1,20 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>科维克 · 主城规划第三版</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:var(--foreground,#193a3f);font:14px/1.5 var(--font-sans,-apple-system),"PingFang SC",sans-serif}
+main{max-width:1520px;margin:auto}nav,aside{display:flex;gap:6px;flex-wrap:wrap;align-items:center}nav{margin-bottom:10px}button{font:inherit;color:inherit;cursor:pointer;background:transparent;border:1px solid var(--border,#acc0bb);border-radius:7px;padding:7px 11px;min-height:36px}button[aria-pressed=true]{background:var(--primary,#145959);color:var(--primary-foreground,white);border-color:transparent}aside{margin-top:10px}#title{font-weight:600;margin-right:auto}#map{overflow:hidden;position:relative;aspect-ratio:4072/3249;background:#f7f5ed;cursor:zoom-in;border-radius:5px}img{display:block;width:100%;transform-origin:0 0;user-select:none;-webkit-user-drag:none}#hint{font-size:13px;margin-top:8px;color:var(--muted-foreground,#657874)}@media(max-width:540px){button{padding:6px 8px;font-size:13px}nav{gap:4px}#title{width:100%}}/*local*/
+</style><main>
+<nav><button>01 总图</button><button>02 西港铁路</button><button>03 商务区</button><button>04 街区公园</button><button>05 体育中心</button></nav>
+<div id="map"><img id="img" draggable="false" alt=""></div>
+<aside><span id="title" aria-live="polite"></span><button id="minus" aria-label="缩小">−</button><button id="reset">全图</button><button id="plus" aria-label="放大">＋</button><button id="note">看图例</button></aside>
+<div id="hint">点击地图放大，拖动查看街巷。图 05 紫虚线为调整后的体育中心边界。图 03 可查每栋楼的层数。</div></main>
+<script>
+const data=__DATA__,names=['01　科维克主城区总体规划','02　西港顺岸码头与铁路货场','03　诺拉湖北岸商务区','04　城市公园与周边街坊','05　湖西体育中心与旧址街区'],get=id=>document.getElementById(id),box=get('map'),img=get('img'),tabs=[...document.querySelectorAll('nav button')];let z=1,x=0,y=0,idx=0,down=null;
+function redraw(){x=Math.min(0,Math.max(1-z,x));y=Math.min(0,Math.max(1-z,y));img.style.transform='translate('+100*x+'%,'+100*y+'%) scale('+z+')';box.style.cursor=z===1?'zoom-in':'grab';box.style.touchAction=z===1?'pan-y':'none';get('minus').disabled=z===1;get('plus').disabled=z>=7}
+function zoom(v,a=.5,b=.5){const n=Math.max(1,Math.min(7,v));x=a-(a-x)*n/z;y=b-(b-y)*n/z;z=n;redraw()}
+function show(i){if(idx!==i)zoom(1);idx=i;tabs.forEach((t,j)=>t.setAttribute('aria-pressed',i===j));img.src=data[i];get('title').textContent=img.alt=names[i];redraw()}
+tabs.forEach((t,i)=>t.onclick=()=>show(i));get('plus').onclick=()=>zoom(z*1.55);get('minus').onclick=()=>zoom(z/1.55);get('reset').onclick=()=>zoom(1);get('note').onclick=()=>{z=box.clientWidth<500?3.75:2.75;x=1-z;y=-.12;redraw()};
+box.onpointerdown=e=>{down=[e.clientX,e.clientY,x,y];box.setPointerCapture(e.pointerId)};
+box.onpointermove=e=>{if(!down)return;x=down[2]+(e.clientX-down[0])/box.clientWidth;y=down[3]+(e.clientY-down[1])/box.clientHeight;redraw()};
+box.onpointercancel=()=>down=null;box.onpointerup=e=>{if(down&&Math.hypot(e.clientX-down[0],e.clientY-down[1])<5){const r=box.getBoundingClientRect();zoom(z<4?z*2:1,(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height)}down=null};
+box.onwheel=e=>{if(!e.ctrlKey&&!e.metaKey)return;e.preventDefault();const r=box.getBoundingClientRect();zoom(z*Math.exp(-e.deltaY*.003),(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height)};show(4)
+</script></html>

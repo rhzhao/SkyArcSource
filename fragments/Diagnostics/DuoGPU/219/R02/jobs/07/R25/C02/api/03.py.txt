@@ -1,0 +1,1 @@
+check_variants(libs, a_lib, sources=None, fingerprints=None, pool_check=None) -> dict

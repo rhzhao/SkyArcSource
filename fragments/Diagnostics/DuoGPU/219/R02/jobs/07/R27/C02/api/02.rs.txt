@@ -1,0 +1,5 @@
+impl Backoff07 {
+  pub fn want(&mut self);                                   // resume：记下本方向的恢复意图（幂等）
+  pub fn wants(&self) -> bool;
+  pub fn step_intent(&mut self, c: &FrameCred07, caps: Caps07) -> BackoffOut07;   // = step(c, caps, self.wants())
+}

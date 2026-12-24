@@ -1,0 +1,7 @@
+let ticket = r.ticket;
+let certified = certified && fits && match r.lease.as_mut() {
+    Some(lease) if serial == 0 => lease_ok && lease.last_use() == 0
+        && lease.matches_abi(lease.key(), ticket, abi),
+    Some(lease) => lease_ok && lease.pin_abi(serial, abi).is_ok(),
+    None => !direct,
+};

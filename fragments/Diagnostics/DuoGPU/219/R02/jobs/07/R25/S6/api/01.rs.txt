@@ -1,0 +1,7 @@
+// 已确认真实故障，仍在 Slot 锁内
+let t = plan.ticket();
+if p.tracker.owns_attempt(t) && p.tracker.abort_fault(t) {
+    p.fault = Some((bit, t.clone()));
+} else {
+    let _ = p.tracker.abort(t);
+}

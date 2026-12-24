@@ -1,0 +1,10 @@
+let req = plan.upload_with_columns(None, columns).map_err(|_| Fault::Snapshot)?;
+let ticket = plan.layout_ticket();
+let mut w = index::Writer::begin(ticket, &mut dir, strips, false)?;
+w.bind_target(plan, None)?;
+let (visits, used) = lower::raster_dusk_coarse(
+    plan, &req, actual, points, rows, flags, columns, strips, Some(s2_budget),
+    |r, h, l, m| w.whole(ticket, r, h, l, m, pool, policy, dirty, runs, cluster),
+)?;
+let seal = w.finish()?;
+seal.validate(&mut dir, pool_words, active_sun, ticket, bound_abi)?;

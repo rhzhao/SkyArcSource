@@ -1,0 +1,24 @@
+// M2:2114
+fn charge_fits(c: Option<&upload::BuildCharge>, held: &upload::PeakSplit, day: bool,
+               ticket: layout::Ticket, direct: bool) -> Result<(), String> {
+    let c = c.ok_or("no P2 build receipt")?;
+    // 原票协议：只认本票、本后端（对齐 D1817–1822）。
+    if c.ticket != Some(ticket) || !ticket.live() || c.direct != direct {
+        return Err(format!("receipt not for this ticket/backend ({:?}, direct={})", c.ticket, c.direct));
+    }
+    // 未测项一律拒绝（对齐 D4904），不以预占充实付。
+    if c.unmeasured != 0 {
+        return Err(format!("receipt carries unmeasured items {:#x}", c.unmeasured));
+    }
+    if c.over { return Err(format!("P2 receipt over: {c:?}")); }
+    // …… 原有 complete / direction / frozen 检查不变 ……
+    let checks = [
+        // …… 原有各项不变，追加：
+        ("plain_actual", c.plain_actual, held.items.plain_workers),
+        ("claims_actual", c.claims_actual, held.items.claimed),
+        // P2 R30 的 total_peak 是六项（P4071–4079），上限也取六项（对齐 D4893–4895）。
+        ("total_peak", c.total_peak, sum(&[held.exclusive, held.items.dusk, held.items.planes,
+            held.items.gather, held.items.plain_workers, held.items.claimed])),
+    ];
+    // ……
+}

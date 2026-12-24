@@ -1,0 +1,17 @@
+let unit = lower::dusk_tier_bytes_per_thread(
+    view.grid, row_band, tris.len() / 3, dusk_indexed,
+).map_err(Outcome::Rejected)?;
+let bound = unit.checked_mul(threads as u64).ok_or(Outcome::Rejected(Fault::Size))?;
+let limit = if dusk_indexed {
+    lower::dusk_workers_bytes(view.grid, row_band, threads, &job.strips, start, list)
+        .map_err(Outcome::Rejected)?
+} else { bound };
+if limit > bound || bound > admitted {
+    return Err(Outcome::Rejected(Fault::Budget));
+}
+let batch = lower::DuskBatch::new(&mut job.dusk_peak);
+// 原 scope 中每次 spawn 前借 &batch，闭包最前取 meter.worker()。
+// 退出 scope 后先保存结果，仍走原归还逻辑，不在这里提前 ?。
+let billed = batch.finish(threads, limit);
+// 归还和处理 cancel、fatal 后，在成功封口前执行
+billed.map_err(Outcome::Rejected)?;

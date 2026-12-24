@@ -1,0 +1,1 @@
+float d = s5_distance(o, _e57.xyz, noNear, g, nativeScene, surfaceColors, _buffer_sizes);

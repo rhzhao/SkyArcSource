@@ -1,0 +1,6 @@
+from pathlib import Path
+import runpy
+d = Path("/Volumes/SkyArcStorage/Diagnostics/Sprint217")
+m = runpy.run_path(str(d/"jobs/MC/port.py"))
+c = {p.stem:p.read_text() for p in m["C"].glob("*.metal")}
+out = m["bundle"]("H01", c)

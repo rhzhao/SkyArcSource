@@ -1,0 +1,11 @@
+impl SceneHold {
+    pub fn serial_build(&mut self, stamp: AsStamp, shared: bool) -> Result<SerialBuild<'_>, Error>;
+}
+impl SerialBuild<'_> {
+    pub fn attempt<T>(&mut self, period: u32, split: super::upload::PeakSplit,
+        build: impl FnOnce() -> Result<(T, Key, Ticket, super::upload::BuildCharge), String>) -> Result<T, String>;
+}
+impl PathChoice {
+    pub fn algorithm_r27_code(self, assembly: u64, columns: u32, lean: u8, period: u8)
+        -> Result<u64, Error>;
+}

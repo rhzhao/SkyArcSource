@@ -1,0 +1,16 @@
+let mut a = Snapshot { planes: vec![Plane::default()], ..Snapshot::default() };
+a.planes[0].pose.p = Vec3::new(0., 900., 400.);
+draw(&a);
+a.planes[0].status = Status::Falling;
+a.time = 1.;
+draw(&a);
+a.time = 2.;
+a.planes[0].pose.p.z -= 15.;
+let first = draw(&a);
+assert!(smoke(&first) > 0);
+assert_eq!(smoke(&draw(&a)), smoke(&first));
+let mut b = Snapshot { time: 2., planes: vec![Plane::default()], ..Snapshot::default() };
+b.planes[0].pose.p = Vec3::new(2000., 900., 0.);
+assert_eq!(smoke(&draw(&b)), 0, "旧局烟迹进入同一时刻的新局");
+b.time = 2.1;
+assert_eq!(smoke(&draw(&b)), 0);

@@ -1,0 +1,26 @@
+#[path = "c04b219.rs"]
+mod c04b219;
+
+/// 每个父级的 C04 段，按原序排列。`short` 必须反映实际上传的 GPU 索引宽度：
+/// 原样 u16 为 true；V1 为奇父起点改传 u32 的页为 false。
+/// 返回 None：该页整页走 A，计入回退页，不得静默为 0。
+pub(crate) fn c04_parent(
+    vertices: &[Vertex],
+    indices: &[u32],
+    parent: &Tile,
+    short: bool,
+) -> Option<Vec<(Range<u32>, [f32; 6], bool)>> {
+    let runs = c04b219::runs(
+        vertices,
+        indices,
+        parent.far.clone(),
+        short,
+        c04b219::DEFAULT,
+        &c04b219::SEA,
+    )?;
+    if !c04b219::check(&runs, &parent.far) {
+        return None;
+    }
+    // 第三项 keep：R2 中湿楼段、湖河水面段在 V 实跳时照画。
+    Some(runs.into_iter().map(|r| (r.ix, r.bounds, r.class.keep_r2())).collect())
+}

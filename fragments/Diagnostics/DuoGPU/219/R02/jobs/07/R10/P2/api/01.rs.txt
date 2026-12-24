@@ -1,0 +1,4 @@
+pub trait Guard: Sync { fn live(&self) -> bool; fn local_plan(&self) -> Option<&dirty::Plan> { None } }
+impl Guard for dirty::Plan { /* live = ticket().live(); local_plan = Some(self) */ }
+pub trait AsKey { fn as_key(&self) -> Option<dirty::Key>; }   // impl for dirty::Key (Some) 与 layout::Ticket (None)
+pub struct Solar<M, K: Copy + PartialEq + Send + Sync + AsKey>  // 新增 AsKey 约束

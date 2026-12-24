@@ -1,0 +1,16 @@
+pub mod light07 {
+  pub const ORIGIN_LIFT: f32; T_MIN; LIMIT; FADE_NEAR; VIEW_FADE: (f32,f32);
+  pub const LIT_MARGIN: f32; DARK_NEAR: f32; DARK_FAR: f32; DOMAIN: f32; DIR_UNIT_EPS: f32;
+  pub const UNKNOWN: [f32;2]; pub const EMPTY: [f32;2];
+  #[repr(i32)] pub enum Cert { Outside=-1, Ambig=0, Lit=1, Dark=2 }
+  #[repr(C)] pub struct LightKey { pub sun: [u32;3], pub snapshot: u32 }
+  impl LightKey { pub fn of(sun:[f32;3], snapshot:u32)->Option<Self>; pub fn matches(&self, sun:[f32;3], snapshot:u32)->bool }
+  pub fn origin(p:[f32;3])->[f32;3];                 // +0.12 Y
+  pub fn proj(o:[f32;3], s:[f32;3])->f32;            // 着色器同序 FP32
+  pub fn classify(range:[f32;2], z:f32)->Cert;       // 只做 §3 比较
+  pub fn certify(key:&LightKey, sun:[f32;3], snapshot:u32, p:[f32;3], range:Option<[f32;2]>)->Cert;
+  pub fn direct_factor(c:Cert, dist:f32)->Option<f32>;  // §5
+  pub fn original_factor(hit_d:f32, dist:f32)->f32;     // 原式参考
+  pub fn conservative_up(x:f64)->f32; pub fn conservative_down(x:f64)->f32; // 量化取整
+  pub fn guard_build(sun:[f32;3])->Result<(),&'static str>;
+}

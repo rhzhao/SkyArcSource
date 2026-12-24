@@ -1,0 +1,2 @@
+pub fn coarse_day(view:&View, tris:&[V], rect:Rect,
+    out:&mut [Coarse], live:impl Fn()->bool) -> Option<u64>;

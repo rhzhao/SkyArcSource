@@ -1,0 +1,13 @@
+pub struct SceneHold { /* 不可复制 */ }
+pub struct SceneUse(/* 私有，手写 Clone，首次克隆封闭缩额 */);
+impl SceneHold {
+    pub fn reserve(live: &'static std::sync::atomic::AtomicU64, observed: u64,
+        bytes: u64, limit: u64) -> Option<(Self, SceneUse)>;
+    pub fn bytes(&self) -> u64;
+    pub fn shrink_to(&mut self, bytes: u64) -> bool;
+    pub fn seal(&mut self, last: u64, completed: u64) -> bool;
+    pub fn completed(&self) -> u64;
+    pub fn complete_next(&mut self, serial: u64) -> bool;
+    pub fn ready(&self) -> bool;
+    pub fn release(&mut self) -> bool;
+}

@@ -1,0 +1,17 @@
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProjectionCharge {
+    pub reserved: u64,  // 同实参 projection_bound
+    pub peak: u64,      // 成功同 projection_bytes()，失败保留已发生峰值
+    pub retained: u64,  // 成功交给 worker 时的容量，失败为 0
+    pub budget_refused: bool, // S1 返回 Budget，是否真的回分箱仍看 job.day_fell_back
+}
+impl DayProjection {
+    pub fn build_recorded(
+        view: &View, tris: &[V], ticket: Ticket, scratch_bytes: usize,
+        strips: Option<&[Rect]>, charge: &mut ProjectionCharge, live: impl Fn() -> bool,
+    ) -> Result<(Self, [u64; 2]), Fault>;
+}
+pub fn raster_day_indexed(
+    view: &View, tris: &[V], ids: &[u32], rect: Rect,
+    hi: &mut [f32], lo: &mut [f32], all_min: Option<&mut [f32]>,
+) -> Result<[u64; 2], Fault>;

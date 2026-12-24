@@ -1,0 +1,12 @@
+if s5_owner is None or not callable(getattr(post, 'finish', None)):
+    raise RuntimeError('07 requires the three-library post')
+on = variants(s4, post=post, rows=rows, embed=embed)
+receipt = post.finish(on, chain=chain)
+split = split_variants()
+src = a1_sources()
+for lib in S07_LIBS:
+    text = split[lib]
+    out, pool_check = s5_owner.checked_post(
+        text, a_lib=src[lib], s4_msl_sha256=None, s5_branch='split')
+    if out != text or not pool_check(text):
+        raise RuntimeError('07 invalid interface arm ' + lib)

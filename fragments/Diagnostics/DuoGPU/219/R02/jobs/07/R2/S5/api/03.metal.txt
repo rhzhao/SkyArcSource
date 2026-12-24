@@ -1,0 +1,1 @@
+_e60.d = s5_distance(o07, _e57.xyz, c07 == 3, g, nativeScene, surfaceColors, _buffer_sizes);

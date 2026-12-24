@@ -1,0 +1,4 @@
+        // I2-219 submission
+        if let Some(t) = trial.as_mut() {
+            t.submitting(&self.submitted);
+        }

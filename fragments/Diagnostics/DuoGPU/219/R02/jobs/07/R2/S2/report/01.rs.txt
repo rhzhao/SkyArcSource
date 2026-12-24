@@ -1,0 +1,5 @@
+let v = lower::dusk_view(sun, centre)?;
+// S6 begin, P2 grant, private S3 worker, page-aligned rect
+let counts = index::raster_strip_fused(&v, tris, rect, hi, lo).ok()?;
+index::charge(&mut direction_total, counts).ok()?;
+// No publication until the complete staged candidate clears S6.

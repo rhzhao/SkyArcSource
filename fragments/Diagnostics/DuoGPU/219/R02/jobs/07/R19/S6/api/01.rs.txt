@@ -1,0 +1,1 @@
+let frozen = dirty::freeze_scene(current, confirmed, s.pairs.iter().map(|p| &p.tracker));

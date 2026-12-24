@@ -1,0 +1,19 @@
+// solar219::lower
+pub const DUSK_PAGE_BUDGET: usize = 2 * 1024 * 1024;
+pub struct DuskScratch { /* private, Default */ }
+impl DuskScratch {
+    pub fn bytes(&self) -> usize;
+    pub fn reset(&mut self);
+}
+pub fn raster_dusk_with_scratch(
+    view: &View, tris: &[V], rect: Rect, hi: &mut [f32], lo: &mut [f32],
+    all_min: Option<&mut [f32]>, scratch: &mut DuskScratch,
+) -> Result<[u64; 2], Fault>;
+
+// P2 raster(..., dusk: &mut lower::DuskScratch)
+if !fused && lower::PAGE_DUSK && lower::STRIP_REUSE
+    && super::light07::day_of(view.s) == Some(false)
+{
+    return lower::raster_dusk_with_scratch(view, tris, rect, hi, lo,
+        if min { Some(am.as_mut_slice()) } else { None }, dusk);
+}

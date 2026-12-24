@@ -1,0 +1,4 @@
+pub fn build_coarse_only_charged(
+    plan: &dirty::Plan, actual: dirty::AsStamp, tris: &[V], pool: &PoolBuf,
+    scratch_bytes: usize, visit_limit: u64, peak: &mut u64, live: impl Fn() -> bool,
+) -> Result<(DirBuf, Dirty, [u64; 2]), Fault>;

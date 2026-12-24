@@ -1,0 +1,6 @@
+# 只从同轮冻结树加载 <src>/M2/patch.py（src = D/jobs/07/R11 或 D/reviews/R11/07/input）
+preflight(root, src=None, *, work=None, target='auto', <装配键>) -> list[str]   # 只读；[] 才可装
+assemble(root, src=None, *, work=None, target='auto', <装配键>) -> list          # 先 preflight，拒则零写入
+target(root) -> 'plain218' | 'c03r3'     # dev221c = c03r3
+sources(src=None) -> {owner: {file: sha256}}
+verify(root) -> dict                      # 只读复核 manifest

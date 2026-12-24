@@ -1,0 +1,8 @@
+let plan = tracker.begin(key /*epoch=0, S6 签发*/, view, inventory, &motion)?;
+let resident = solar.lock().unwrap().resident();
+let req = plan.upload(resident)?;
+let live = || req.live();
+let grant = upload::Grant { key: req.key(), ticket: req.layout_ticket(), base: resident,
+                            scope: req.coarse().map_or(upload::Scope::All, upload::Scope::Coarse), live: &live };
+let out = upload::Solar::build_shared(&cell, req.view(), points, &grant, &schedule, &policy);
+// out != Staged → 不进入 activate；失败只 tracker.abort(plan.ticket())

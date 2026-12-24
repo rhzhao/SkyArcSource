@@ -1,0 +1,8 @@
+Plan::arm_stage_budget<M: upload::GpuMem>(&self, solar: &mut upload::Solar<M, Key>,
+    split: &upload::PeakSplit, day: Option<upper::FrozenDay>) -> Result<(), Error>
+Tracker::check_stage_charge<M: upload::GpuMem>(&self, plan: &Plan,
+    solar: &upload::Solar<M, Key>, split: &upload::PeakSplit) -> Result<(), Error>
+Tracker::collect_path_fault(&mut self, t: &Ticket, registered: u32, actual: u32,
+    built_for: Option<admit07::SceneStamps07>, cred: &admit07::FrameCred07,
+    faults: &mut admit07::FaultFrame07) -> Result<(), Error>
+Tracker::live_rows_mask(&self, key: Key, t: &Ticket, wf: &admit07::WorldFreeze07) -> u32

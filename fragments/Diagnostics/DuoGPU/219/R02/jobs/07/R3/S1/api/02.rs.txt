@@ -1,0 +1,12 @@
+// super::upper::{BinGrid, FaceBin}
+impl BinGrid {
+    pub fn new(view:&View, strip_rows:u32) -> Option<Self>;
+    pub fn active(view:&View, strip_rows:u32, sun:V) -> Option<Self>;
+    pub fn project(&self, tri:[V;3]) -> Option<FaceBin>;
+}
+#[derive(Clone,Copy,Debug,Default)]
+pub struct FaceBin { /* 4 × u16 */ }
+impl FaceBin {
+    pub fn bands(self) -> [u16;2];
+    pub fn touches_x(self, rect:Rect) -> bool;
+}

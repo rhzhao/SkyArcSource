@@ -1,0 +1,15 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]   // 06:2x 实码：Backend 无 Default，故不派生 Default
+pub struct Health {
+    pub backend: Backend,
+    pub live_generation: Option<u64>,  // acquire 继续服务的最后完好代；任何失败都不改它
+    pub live_ticket: Option<Ticket>,
+    pub prev_pinned: bool,             // 上一 AS 快照代仍被钉住（热切换中）
+    pub staged: bool,                  // 有已验未激活的候选（RingBusy 时保留）
+    pub ledger_lent: bool,             // Direct 账本借给运行中的任务
+    pub quarantined_plans: usize,      // 清退未尽的计划数（含 S6 cleanup_pending）
+    pub cleanup_pending: bool,         // S6 SlotLedger::cleanup_pending()
+    pub abandoned: bool,               // S6 SlotLedger::abandoned()：换池并整建
+    pub retiring_leases: usize,        // 等水位退还的 S6 旧租约
+    pub direct_blocked: bool,          // = quarantined_plans>0 || abandoned：begin_direct 会 Rejected(Pool)
+}
+impl<M, K> Solar<M, K> { pub fn health(&self) -> Health; }

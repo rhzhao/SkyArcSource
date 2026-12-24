@@ -1,0 +1,14 @@
+pub enum Rebuild07 { Idle, Returned(PublishGate07) }      // 本帧 settle 时是否有重建返回（并已算出 publish_gate）
+pub struct FrameIn07 {
+    pub drawable: bool,                       // 宿主本帧有 drawable
+    pub current: Option<SceneStamps07>,       // §1 独立世界戳
+    pub pair: Option<SceneStamps07>,          // 所选 pair 的帧戳；无 pair 为 None
+    pub rebuild: Rebuild07,
+    pub revoked: bool,                        // 只在 S6 invalidate_before / cancel 返回 Ok 后才为 true（N07-R4-02）
+    pub encoded: bool,                        // 撤销时本 command buffer 是否已编码
+    pub table_live: bool,                     // acquire 成功、容量够、ABI 对、checked_binding Some
+    pub table_current: bool,                  // 绑定的票就是该 pair 当前已发布的票（不是旧代或在途重建的旧表）
+    pub dir_ok: bool,                         // bind_canon 为真、且 blocks 当前字段方向与 uniform 一致
+}
+#[must_use] pub enum FrameState07 { Abandon, NoCommit(Reject), Original(Why07), Consult }
+pub fn frame_state(i: &FrameIn07) -> FrameState07;

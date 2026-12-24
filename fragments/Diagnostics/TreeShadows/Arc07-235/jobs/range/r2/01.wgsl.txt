@@ -1,0 +1,2 @@
+    // Dev uses the full city index even up close. Only wild plants are in
+    // its local canopy pass.

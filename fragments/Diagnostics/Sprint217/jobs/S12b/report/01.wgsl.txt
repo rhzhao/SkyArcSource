@@ -1,0 +1,10 @@
+let na = noise3(qa);
+let na2 = noise3(qa*2.16);
+let nb = noise3(qb);
+var nearMass=.59*na+.26*na2+.0625;
+if ds<205. {nearMass+=.125*(noise3(qa*4.48)-.5)*(1.-smoothstep(85.,205.,ds));}
+let a=sat((nearMass-.483+.102*wet-.285*sq((pl.y-2660.)/958.))*7.4);
+var far=.59*nb+.1925;
+if g.origin.w<.5 && ds<520. {
+  far+=(1.-smoothstep(180.,520.,ds))*(.26*noise3(qb*2.16)+.125*noise3(qb*4.48)-.1925);
+}

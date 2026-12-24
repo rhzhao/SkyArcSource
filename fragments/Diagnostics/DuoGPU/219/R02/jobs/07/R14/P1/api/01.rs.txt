@@ -1,0 +1,28 @@
+// —— A. checked 逐项字节（给 P2 共用）——
+pub struct DirItems { pub head: u64, pub coarse: u64, pub near: u64, pub aux: u64, pub summary: u64 }
+impl DirItems { pub fn tail(&self) -> Option<u64>; pub fn total(&self) -> Option<u64>; }
+pub fn dir_items(grid: [u32; 2], columns: u32) -> Option<DirItems>;      // 由细格网与 COL_* 位算
+pub fn dir_items_of(words: &[u32]) -> Result<DirItems, Fault>;           // 由一份真实 DIR 的表头读
+pub fn tail_words(grid: [u32; 2], columns: u32) -> Option<usize>;        // 尾列字数（06:39 追加，见 §7）
+
+pub struct PoolUse { pub active_pages: u32, pub cap_pages: u32, pub bound_words: u64 }
+impl PoolUse {
+    pub fn active_bytes(&self) -> u64;             // 活跃页 × 528
+    pub fn logical_bytes(&self) -> u64;            // page_cap × 528
+    pub fn bound_bytes(&self) -> Option<u64>;      // 实绑字数 × 4
+    pub fn idle_pages(&self) -> u32;               // page_cap − 活跃页
+    pub fn capacity_milli(&self) -> Option<u64>;   // 逻辑容量 ÷ 活跃，千分位；无活跃页为 None
+    pub fn bound_milli(&self) -> Option<u64>;      // 实绑 ÷ 活跃，千分位；无活跃页为 None
+}
+pub fn pool_use(words: &[u32], pool_words: usize) -> Result<PoolUse, Fault>;             // 单份 DIR
+pub fn pool_use_union(dirs: &[&[u32]], pool_words: usize, held: &mut Vec<u64>) -> Result<PoolUse, Fault>;  // 多代并存
+
+// —— B. 不分配的等价入口 ——
+pub fn claim_words(cap: u32) -> usize;                                   // 占用位图的 u64 个数
+pub fn claimed_into(words: &[u32], held: &mut Vec<u64>) -> Result<(), Fault>;   // 同 claimed，复用调用方的位图
+pub fn each_named(words: &[u32], f: &mut dyn FnMut(u32)) -> Result<u32, Fault>; // 同 named_slots，不建向量
+impl<'a> DirtyCursor<'a> { pub fn runs_left(&self) -> usize; }           // 剩余极大段数，只读
+
+// —— C. 独立候选（未证明可替换现行路径，无人调用）——
+pub fn invalidate_cursor_with(dir: &mut DirBuf, cursor: &DirtyCursor<'_>,
+                              sink: &mut dyn FnMut(u32)) -> Result<u32, Fault>;

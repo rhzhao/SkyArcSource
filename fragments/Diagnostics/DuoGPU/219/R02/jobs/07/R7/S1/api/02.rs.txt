@@ -1,0 +1,5 @@
+let (projection, coarse_cost) = super::upper::DayProjection::build(
+    view, tris, ticket, scratch_bytes, || guard.live() && job.live.live()
+).map_err(Outcome::Rejected)?;
+super::index::charge(&mut job.visits, coarse_cost).map_err(Outcome::Rejected)?;
+let projection = &projection; // 每个 scoped worker 共享同一只读借用

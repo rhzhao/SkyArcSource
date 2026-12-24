@@ -1,0 +1,7 @@
+// 先取实际 flags = job.dir.words[layout::H_FLAGS]。按 job.full 包括日间局部。
+let src = index::Indexed::borrow_for(ticket, view, tris, row_band, band, start, list,
+    job.full, flags, plan.fused, job.quad == Quad::Off, job.day.is_some() || job.day_fell_back)?;
+// source: Option<&index::Indexed<'_>>。无分箱直读传 None。借用活到 finish。
+w.bind_target(pl, source)?;
+// 局部用下面这一行，显式零段 source 为 None，也要绑定
+exact.bind_target(pl, source, &job.dir)?;

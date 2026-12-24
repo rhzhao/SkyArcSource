@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>韦尔纳 · 河口城市的 1500 年</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.7 var(--font-sans,-apple-system),"PingFang SC",sans-serif;color:var(--foreground,#17364a)}
+main{max-width:1610px;margin:auto;--line:var(--border,#cfdad9);--deep:var(--primary,#135c5c);--r:var(--radius,9px)}
+button,select{font:inherit;color:inherit;cursor:pointer;border:1px solid var(--line);border-radius:var(--r);background:transparent;padding:5px 11px;line-height:1.3;min-height:36px}
+button:disabled{opacity:.32;cursor:default}
+button:enabled:hover,select:hover{border-color:var(--deep)}
+button[aria-pressed=true]{color:var(--primary-foreground,white);background:var(--deep);border-color:var(--deep)}
+header,.row,.grp,.eyebrow{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+header,.row,.eyebrow{justify-content:space-between}
+header{margin-bottom:18px}h1,h2,p{margin:0}
+h1{font-size:clamp(23px,3.2vw,38px);letter-spacing:.02em;line-height:1.35}
+small,footer{font-size:12px;opacity:.74}h2{font-size:17px;font-weight:630;line-height:1.45}
+#timeline{display:grid;grid-template-columns:repeat(14,minmax(0,1fr));gap:4px;margin:12px 0}
+#timeline button{font-variant-numeric:tabular-nums;padding:7px 0;font-size:14px;line-height:1.25}
+#timeline span{display:block;font-size:10px;opacity:.79;margin-top:3px}
+#epoch{font-weight:650;font-size:18px;font-variant-numeric:tabular-nums}
+#caption{font-size:14px;margin:7px 0 12px;opacity:.84}
+#sheets{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:17px}
+#sheets.single{grid-template-columns:1fr}
+article{min-width:0;border-top:1px solid var(--line);padding-top:10px}
+.eyebrow{font-size:13px;letter-spacing:.03em;font-weight:600;margin-bottom:6px}
+.eyebrow span{font-size:12px;opacity:.72}
+figure{margin:8px 0;position:relative}
+figure button{display:block;width:100%;padding:0;overflow:hidden;border:0;cursor:zoom-in}
+img{display:block;width:100%;height:auto}
+figure span{position:absolute;right:9px;bottom:9px;background:#10272cdc;color:white;padding:3px 8px;font-size:12px;pointer-events:none;border-radius:6px}
+p{margin:9px 0;text-align:justify;overflow-wrap:anywhere}
+#sheets.single article{display:grid;grid-template-columns:minmax(0,1.8fr) minmax(320px,1fr);column-gap:22px;align-items:start}
+#sheets.single section{grid-area:1/2/3/3}
+footer{border-top:1px solid var(--line);margin-top:14px;padding-top:9px}
+dialog{padding:10px;width:min(1720px,96vw);max-width:96vw;background:var(--background,#f6f8f6);color:inherit;border:1px solid var(--line);border-radius:12px}
+dialog::backdrop{background:#03121dc9}
+#scroll{overflow:auto;margin-top:10px;max-height:600px;background:#101e28}
+#big{max-width:none}#mapname{font-size:14px;font-weight:bold}
+@media(max-width:950px){#timeline{grid-template-columns:repeat(7,1fr)}#sheets.single article{display:block}}
+@media(max-width:600px){#sheets{grid-template-columns:1fr}#timeline{gap:3px}button,select{font-size:13px;padding:6px 8px}.row{gap:9px}#epoch{font-size:16px}#timeline button{font-size:13px}h2{font-size:16px}}
+/*local*/
+</style></head><body>
+<main>
+<header><div><small>SKYARC　/　VELNAR　　 14 期　·　56 幅图</small><h1>河口城市的 1500 年</h1></div><small>高纬大陆　·　架空历史双案</small></header>
+<div class="row"><div class="grp"><button id="back" aria-label="上一期">←</button><span id="epoch" aria-live="polite"></span><button id="next" aria-label="下一期">→</button></div>
+<div class="grp"><button id="world">全境</button><button id="city">河口与主城</button><select id="mode" aria-label="推演版本"><option value="both">双案对照</option><option value="0">Neon</option><option value="1">Opus 5.5</option></select></div></div>
+<nav id="timeline" aria-label="选择起始年代"></nav>
+<div id="caption"></div>
+<div id="sheets"></div>
+<footer>每格标注该期起点。前四期各 300 年，接下来五期各 50 年，最近五期各 10 年。两份推演采用同一地形和河道，西侧陆地延伸至图外，机场岛只在最后十年出现。两版河口图取景范围不同，请按各图比例尺比较。道路与设施为推演方案。</footer>
+<dialog id="viewer"><div class="row"><b id="mapname"></b><div class="grp"><button id="minus">−</button><button id="fit">适合窗口</button><button id="plus">＋</button><button id="close">关闭</button></div></div>
+<div id="scroll"><img id="big" alt=""></div></dialog>
+</main>
+<script>
+const atlas=__DATA__;
+const $=id=>document.getElementById(id);
+let period=0,scope=0,zoom=1;
+const authors=['Neon','Opus 5.5'],views=['全境','河口与主城'];
+const tabs=atlas.periods.map((year,i)=>{
+ const btn=document.createElement('button');
+ btn.innerHTML=year+'<span>年前</span>';btn.title=atlas.labels[i];
+ btn.onclick=()=>{period=i;show()};$('timeline').append(btn);return btn;
+});
+function show(){
+ $('epoch').textContent=atlas.labels[period];
+ $('back').disabled=period===0;$('next').disabled=period===13;
+ tabs.forEach((b,i)=>b.setAttribute('aria-pressed',String(i===period)));
+ ['world','city'].forEach((v,i)=>$(v).setAttribute('aria-pressed',String(i===scope)));
+ $('caption').textContent=atlas.phases[period<4?0:period<9?1:period<12?2:3];
+ const m=$('mode').value,box=$('sheets');box.className=m==='both'?'':'single';box.replaceChildren();
+ for(let a=0;a<2;a++){
+  if(m!=='both'&&Number(m)!==a)continue;
+  const n=a*28+period*2+scope,r=atlas.maps[n],name=r.id+'　'+authors[a]+'　·　'+views[scope];
+  const article=document.createElement('article');
+  article.innerHTML='<div><div class="eyebrow">'+name+'<span>'+atlas.labels[period]+'</span></div><figure><button aria-label="放大图 '+r.id+'"><img alt="'+name+'"><span>放大 ↗</span></button></figure></div><section><h2></h2>'+r.body+'</section>';
+  article.querySelector('h2').textContent=r.title;
+  article.querySelector('img').src=r.src;
+  article.querySelector('button').onclick=()=>{zoom=1;$('mapname').textContent=name+'　'+atlas.labels[period];$('big').src=r.src;$('big').alt=name;$('viewer').showModal();$('scroll').scrollTo(0,0);resize(1)};
+  box.append(article)
+ }
+}
+function resize(v){const area=$('scroll'),x=area.scrollLeft+area.clientWidth/2,y=area.scrollTop+area.clientHeight/2,old=zoom;zoom=Math.min(5,Math.max(1,v));$('big').style.width=(zoom*100)+'%';area.scrollTo(x*zoom/old-area.clientWidth/2,y*zoom/old-area.clientHeight/2)}
+$('back').onclick=()=>{period=Math.max(0,period-1);show()};$('next').onclick=()=>{period=Math.min(13,period+1);show()};
+$('city').onclick=()=>{scope=1;show()};$('world').onclick=()=>{scope=0;show()};$('mode').onchange=show;
+$('minus').onclick=()=>resize(zoom/1.4);$('plus').onclick=()=>resize(zoom*1.4);$('fit').onclick=()=>resize(1);$('close').onclick=()=>$('viewer').close();
+document.addEventListener('keydown',e=>{if($('viewer').open||e.target.tagName==='SELECT')return;if(e.key==='ArrowLeft')$('back').click();if(e.key==='ArrowRight')$('next').click()});
+show();
+</script></body></html>

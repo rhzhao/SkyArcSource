@@ -1,0 +1,3 @@
+let indexed = day.is_none() && !fused && quad == Quad::Off
+    && lower::PAGE_DUSK && lower::STRIP_REUSE
+    && super::light07::day_of(view.s) == Some(false);

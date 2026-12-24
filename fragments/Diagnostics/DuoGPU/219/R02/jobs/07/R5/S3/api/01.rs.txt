@@ -1,0 +1,7 @@
+// solar219::index，全部参数类型来自 layout。pool_words 为逻辑 cap * PAGE_WORDS，单位 u32 字。
+pub fn index_strip_direct(
+    ticket: Ticket, rect: Rect, hi: &[f32], lo: &[f32], all_min: Option<&[f32]>,
+    dir: &mut DirBuf, pool_words: usize, policy: &Policy, dirty: &mut Dirty,
+    write: impl FnMut(u32, u64, &[f32; PAGE_CELLS], &[f32; PAGE_CELLS])
+        -> Result<Option<(u32, u32)>, Fault>,
+) -> Result<(), Fault>;

@@ -1,0 +1,3 @@
+if ((dist_5 > 3250.0) || metal::any(metal::abs(p_24.xz) >= metal::float2(24576.0))) { return 1.0; }
+metal::uint2 cell_1 = static_cast<metal::uint2>((p_24.xz + metal::float2(24576.0)) / metal::float2(64.0));
+float _e30 = blocks[cell_1.x + (768u * cell_1.y)].z;

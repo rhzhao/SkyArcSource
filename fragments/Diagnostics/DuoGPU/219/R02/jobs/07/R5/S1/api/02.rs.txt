@@ -1,0 +1,4 @@
+impl<'a> DayBins<'a> {
+    pub fn index_day(&self, ticket: Ticket, strip: &mut [Coarse], live: impl Fn() -> bool)
+        -> Result<(DirBuf, Dirty, [u64; 2]), Fault>;
+}

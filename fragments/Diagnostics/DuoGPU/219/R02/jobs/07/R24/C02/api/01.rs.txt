@@ -1,0 +1,6 @@
+pub struct WorldFreeze07 { /* 私有：Known(c) | Unknown | NoCommit(Reject) */ }   // 只能由 world_freeze 构造
+pub fn world_freeze<E>(r: Result<Option<SceneStamps07>, E>) -> WorldFreeze07;
+//   Err(_) → NoCommit（丢戳、低于撤销下限、混代）；Ok(None) → Unknown（无追踪、无表 → A）；
+//   Ok(Some(c)) → 再经 scene_decision：混代 → NoCommit，否则 Known(c)
+impl WorldFreeze07 { pub fn world(&self) -> Option<World07> /* None = NoCommit */; pub fn stamps(&self) -> Option<SceneStamps07>;
+                     pub fn no_commit(&self) -> Option<Reject>; pub fn committable(&self) -> bool; }

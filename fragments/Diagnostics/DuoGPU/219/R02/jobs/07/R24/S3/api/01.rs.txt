@@ -1,0 +1,5 @@
+let checked = full_seal.ok_or(Fault::Snapshot).and_then(|s| {
+    let pl = (if self.direct { plan.as_deref() } else { handle.local_plan() })
+        .ok_or(Fault::Snapshot)?;
+    s.validate_into(&mut dir, self.pool_words(), view.s, ticket, self.abi(), pl, &mut claims)
+});

@@ -1,0 +1,8 @@
+let visits = index::raster_strip_fused_with_min(
+    req.view(), tris, rect, &mut hi, &mut lo, &mut floor,
+)?;
+index::charge(&mut direction_total, visits)?;
+if !req.live() { return Err(Fault::Snapshot); }
+index::index_strip_with_min(req.layout_ticket(), rect, &hi, &lo, &floor,
+    &mut private_dir, &mut pool, policy, &mut dirty)?;
+if !req.live() { return Err(Fault::Snapshot); }

@@ -1,0 +1,2 @@
+return sun219_checked_abi(dir07, pool07, o, ray, k07.frame, k07.version);
+return sun219_checked(dir07, pool07, o, ray, k07.frame);

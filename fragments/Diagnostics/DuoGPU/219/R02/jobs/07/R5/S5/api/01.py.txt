@@ -1,0 +1,3 @@
+s5.apply(root)
+s5.with_floor(src, enabled=floor, outline_fence=outline_fence,
+              s5_ctx=s5_ctx, s5_prune=s5_prune)

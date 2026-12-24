@@ -1,0 +1,7 @@
+let mut w = index::Writer::begin(ticket, &mut dir, &strips, direct)?;
+w.whole(ticket, rect, hi, lo, all_min, pool, policy, dirty, runs, cluster)?;
+// Direct 代替上一行
+w.direct(plan, rect, hi, lo, all_min, pool_words, policy, dirty, ledger,
+         runs, cluster, |s| page_slice(gpu, cap, s))?;
+let receipt = w.finish()?; // FullSeal，原位图已交 P1，DIR 留空壳
+receipt.validate(&mut dir, self.pool_words(), view.s, ticket, self.abi())?;

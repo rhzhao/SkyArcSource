@@ -1,0 +1,21 @@
+// —— A1 零段 ——
+impl<'a> DirtyCursor<'a> {
+    pub fn is_empty(&self) -> bool;                                        // 号表为空
+    pub fn finish_exact(self, authorized: usize) -> Result<usize, Fault>;  // 恰好覆盖，且页数 == 票授权的页数
+}
+// —— A2 / A3 零页与容量截短 ——
+pub fn detach_page(dir: &mut DirBuf, ci: usize) -> Option<u32>;            // 页没了但内容仍当代：断开引用，保留能保留的粗界
+pub fn truncate_pages(dir: &mut DirBuf, new_cap: u32, detached: &mut Vec<u32>) -> Result<u32, Fault>;
+pub fn pages_intact(words: &[u32], pool: &[u32]) -> Result<(), Fault>;     // 仅 Whole：每个被引用的页都在 CPU 镜像里且戳、属主、行位相符
+// —— A4 撤回 ——
+pub fn revoke(dir: &mut DirBuf);                                           // 墓碑：此后任何入口都不接受这份 DIR
+pub fn revoked(words: &[u32]) -> bool;
+
+// —— B 实验：按行紧凑页（未接线）——
+pub const ROW_WORDS: usize = 16;                                           // 一行 8 格 × (hi, lo)
+pub fn stored_rows(valid: u64, hi: &[f32; 64]) -> u8;                      // 需要存的行 = 非"确定空行"
+pub fn compact_len(stored: u8) -> usize;                                   // 4 + 16·popcount(stored)
+pub fn compact_row(stored: u8, row: u32) -> Option<usize>;                 // 该行在紧凑页里的起始字；None = 未存（确定空）或 row>=8
+pub fn compact_cell(stored: u8, k: usize) -> Option<usize>;                // 细格 k 的 hi 字位置（lo 紧随）
+pub fn compact_pack(stored: u8, page: &[u32; PAGE_WORDS], out: &mut [u32]) -> Option<usize>;
+pub fn compact_unpack(stored: u8, src: &[u32]) -> Option<[u32; PAGE_WORDS]>;

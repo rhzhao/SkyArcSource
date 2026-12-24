@@ -1,0 +1,5 @@
+impl Paths {
+    pub fn bits(&self) -> u32;                     // 唯一编码（R7 起位序只追加：0 direct,1 rows,2 runs,3 dayproj,4-5 quad,6 fused,7 merge_gap,8 share,9 reuse_bins,10 slim,11 cluster）
+    pub fn from_bits(bits: u32) -> Option<Paths>;  // 新增：解码；含未定义位或 quad=3 → None
+}
+pub fn request_bits(req: &Paths) -> u32;           // 新增：= req.bits()；M2 登记"意向"与"选定"都只经此函数

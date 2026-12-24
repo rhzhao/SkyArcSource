@@ -1,0 +1,4 @@
+preflight(root, src=None, *, d=None, work=None, target='auto', <装配键>) -> list[str]   # 只读；[] 才可装
+assemble(root, src=None, *, d=None, work=None, target='auto', <装配键>) -> list          # 先 preflight
+target(root, d=None) -> 'plain218' | 'c03r3'
+sources(src=None) -> {owner: {file: sha256}}

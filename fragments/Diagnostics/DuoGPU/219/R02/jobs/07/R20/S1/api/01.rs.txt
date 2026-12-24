@@ -1,0 +1,16 @@
+pub fn day_csr_bound(grid: [u32; 2], triangles: usize, rows: u32) -> Result<u64, Fault>;
+pub const DAY_CHUNK_FACES: usize = 7281;
+pub trait ChunkedCasterSource: Sync {
+    fn stream_chunks(&self, visit: &mut dyn FnMut(
+        super::dirty::AsStamp, usize, &[V],
+    ) -> Result<(), Fault>) -> Result<super::dirty::AsStamp, Fault>;
+}
+pub fn with_day_source<T>(
+    plan: &super::dirty::Plan, actual: super::dirty::AsStamp, points: &[V],
+    consume: impl FnOnce(&dyn ChunkedCasterSource) -> Result<T, Fault>,
+) -> Result<T, Fault>;
+pub fn raster_day_chunks(
+    plan: &super::dirty::Plan, expected: super::dirty::AsStamp,
+    source: &dyn ChunkedCasterSource, rows: u32, flags: u32, rect: Rect,
+    hi: &mut [f32], lo: &mut [f32], all_min: Option<&mut [f32]>,
+) -> Result<[u64; 2], Fault>;

@@ -1,0 +1,7 @@
+def review(folder, registration, observed, plan, platform, epoch, seal, *, registration_sha256,
+           variant="entry", mode="on", scene_epoch=None):
+    expected = gate.reference(variant, mode)
+    return gate.decide("F2", expected, observed, epoch=epoch, platform=platform,
+        variant=variant, mode=mode, expected_seal=seal, plan=plan, scene_epoch=scene_epoch,
+        registration=registration, registration_sha256=registration_sha256,
+        source_failures=gate.inspect_group(folder, expected))

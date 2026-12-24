@@ -1,0 +1,13 @@
+struct alignas(16) TileRayBlock {
+    half4  color [[color(0)]];          // 或 BGRA8Unorm_sRGB 原附件 0 (4B) / 未来 RGBA16F (8B)
+    float3 o;        float limit;       // 16B: 精确 FP32 射线起点与上界
+    float3 d;        float dist;        // 16B: 精确 FP32 方向与相机距离
+    float3 c0;       float fp;          // 16B: 仿射基色 + 导数足迹
+    float3 c1;       uint  flags_site;  // 16B: 仿射差项 + pending(1b)/water(1b)/site(2b)/epoch(28b)
+    // 注：若需 sea 的 3 通道 G(mirrorTint) 与精确 fog s.p，需权衡 64B vs 80B/px 布局（见下节成本）
+};
+// Tile Shader (16x16 = 256 threads):
+//   threadgroup uint16_t compactIdx[256]; // 512 B
+//   threadgroup uint16_t bucketOff[32];   //  64 B (4 sites x 8 octants)
+//   所有 lane 同走 threadgroup_barrier(mem_flags::mem_threadgroup)
+//   按 compactIdx 满载执行 reflectedHitExact + 续算 -> 原位写 ib.color(orig_xy)

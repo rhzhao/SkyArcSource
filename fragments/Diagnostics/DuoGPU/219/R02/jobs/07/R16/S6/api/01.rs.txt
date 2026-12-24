@@ -1,0 +1,13 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectCharge {
+    pub total_bytes: u64, pub heap_bytes: u64, pub allocations: u64, pub leases: usize,
+}
+pub fn direct_charge(page_cap: u32, ring_max: usize, retiring: usize) -> Option<DirectCharge>;
+impl DirectCharge { pub fn with_meta(self, per_alloc_meta: u64) -> Option<u64>; }
+impl SlotLedger { pub fn owner(&self) -> DirectOwner; }
+impl DirectOwner {
+    pub fn matches(&self, ledger: &SlotLedger) -> bool;
+    pub fn charge(&self, page_cap: u32, ring_max: usize, retiring: usize) -> Option<DirectCharge>;
+}
+pub fn retained_direct(ledger: Option<&SlotLedger>, owner: Option<&DirectOwner>,
+    page_cap: u32, ring_max: usize, retiring: usize) -> Option<DirectCharge>;

@@ -1,0 +1,28 @@
+from pathlib import Path
+import runpy
+
+E = Path('/Volumes/SkyArcStorage/Diagnostics/DuoGPU/231/Arc07/jobs/E1/v7')
+B = Path('/Volumes/SkyArcStorage/Diagnostics/DuoGPU/228/F406/work/f230')
+a = runpy.run_path(str(E/'assemble232.py'))
+c = runpy.run_path(str(E/'collect232.py'))
+d = runpy.run_path(str(E/'compare232.py'))
+texts = {p: a['patch']((B/p).read_text(), p, 'FN') for p in a['PIN']}
+options = dict(bundle=certified(232), validator=source_for(232),
+               validator_sha256=approved_validator_sha, candidate='FN',
+               expected_pin=independently_registered_phone_pin, debits=trusted_start_rows)
+args = c['capture'](label, kind, arm, period)
+if kind == 'nora-photos':
+    required = c['capacity'](archive_folder, measured_device_free_bytes, period)
+
+# 仅对已经完成两次回读、带有原始日志及原始扣账条目的目录收件
+try:
+    receipt = c['check'](folder, **options)
+except c['Excluded232'] as error:
+    # 主控保留 error.result 供热停、丢帧、异常归档，随后按原规则停
+    raise
+require(not receipt['synthetic'] and not receipt['exclude'], 'invalid production receipt')
+put(folder/'record.json', dict(**receipt, hashes=c['hashes'](folder)))
+sealed = c['extra'](folder, **options)
+# 复核一整组时重新传入包含该组全部趟次的独立账本快照
+options['debits'] = trusted_complete_start_rows
+comparison = d['compare'](folders_in_declared_order, **options)

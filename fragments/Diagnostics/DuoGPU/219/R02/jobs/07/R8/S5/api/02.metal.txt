@@ -1,0 +1,3 @@
+return sun219_checked_abi(dir07, pool07, o, ray, k07.frame, k07.version);
+struct S07NearMin { uint address; float ceiling, z; };
+int c = sun219_residual_min_abi(dir, pool, o, ray, frame, version, evidence);

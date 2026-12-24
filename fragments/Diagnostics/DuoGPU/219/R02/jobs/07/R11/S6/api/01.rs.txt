@@ -1,0 +1,6 @@
+impl Local {
+    pub fn is_empty(&self) -> bool; // 仅原始显式空授权为 true
+    pub fn finish_exact(&mut self, dir: &layout::DirBuf, exact: super::index::Exact<'_>)
+        -> Result<(), layout::Fault>; // 第一道，内部 exact.finish()
+    pub fn finish(self, dir: &layout::DirBuf) -> Result<(), layout::Fault>; // 第二道
+}

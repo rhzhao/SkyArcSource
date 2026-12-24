@@ -1,0 +1,7 @@
+from pathlib import Path
+from patch import apply, KEYS
+D = Path("/Volumes/SkyArcStorage/Diagnostics/Sprint217")
+src = (D / "proof/M03stable/hardware.metal").read_text()
+for key in KEYS:
+    diagnostic = apply(src, key)
+    # 主线程在独立诊断目录接入这一项，再从 src 开始下一项。

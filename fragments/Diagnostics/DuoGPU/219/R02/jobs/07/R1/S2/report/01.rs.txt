@@ -1,0 +1,12 @@
+let s = [0.0, 0.28, 0.96];
+let v = layout::View::new(s, [0.0; 3], [8, 8], 1.0, 1.0).unwrap();
+let r = layout::Rect { x0: 0, y0: 0, x1: 8, y1: 8 };
+let t = [[-6., -2.96, 11.28], [12., -2.96, 11.28], [-6., 14.32, 6.24]];
+let mut hi = [light07::EMPTY[0]; 64];
+let mut lo = [light07::EMPTY[1]; 64];
+upper::upper(&v, &t, r, &mut hi).unwrap();
+lower::lower(&v, &t, r, &mut lo).unwrap();
+let key = light07::LightKey::of(s, 7).unwrap();
+let p = [0., -light07::ORIGIN_LIFT, 0.];
+let range = Some([hi[36], lo[36]]);
+let dark = lower::near_blocked(&key, s, 7, p, range);

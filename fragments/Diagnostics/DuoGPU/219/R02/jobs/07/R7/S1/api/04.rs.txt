@@ -1,0 +1,4 @@
+pub fn raster_strip(&self, view: &View, ticket: Ticket, rect: Rect,
+    hi: &mut [f32], lo: &mut [f32], refine: impl FnMut(u32, Coarse) -> bool,
+    live: impl Fn() -> bool) -> Result<[u64; 2], Fault>;
+// cache.raster_strip(view,ticket,rect,hi,lo,|_,_|true,live)

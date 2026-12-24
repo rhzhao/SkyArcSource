@@ -1,0 +1,8 @@
+pub fn scene_dark(key:&LightKey, frame:&FrameGen, scene:&light07::SceneExtra<'_>,
+                  p:V, range:Option<[f32;2]>) -> Result<(),light07::Route>;
+impl<'a> DuskBins<'a> {
+    pub fn prepare(req:&'a dirty::Upload, active:V, rows:u32, points:&'a [V],
+                   scratch:&'a mut [upper::FaceBin]) -> Option<Self>;
+    pub fn bins(&self) -> Option<&[upper::FaceBin]>;
+    pub fn lower(&self, rect:Rect, ids:&[u32], lo:&mut [f32]) -> Option<u64>;
+}

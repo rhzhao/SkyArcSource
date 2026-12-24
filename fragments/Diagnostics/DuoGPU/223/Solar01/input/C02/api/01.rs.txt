@@ -1,0 +1,8 @@
+pub struct Receipt07 {            // M2 由 P2 BuildCharge（加原票字段后）或 S6 check_stage_charge 的结果逐项填
+    pub snapshot: u32, pub epoch: u32,  // 原票 Key
+    pub day: bool,                      // 回执方向
+    pub complete: bool,                 // S6 严格门：全项已装、本票、本池、本配方
+    pub within: bool,                   // S6 严格门：逐项实峰 ≤ 本票分项（未测项视为不合）
+}
+pub enum Intake07 { Accept, Refuse(Fail07) }
+pub fn intake(c: &FrameCred07, b: &Backoff07, day: bool, r: &Receipt07) -> Intake07;

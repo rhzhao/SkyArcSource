@@ -1,0 +1,13 @@
+impl SlotLedger {
+    pub fn reserve_run(&mut self, plan:&Plan, count:usize) -> Result<bool, Error>;
+    pub fn write_run_to(&mut self, plan:&Plan, pages:&[PageInput<'_>],
+        out:&mut [(u32,u32)], sink:&mut dyn layout::PageSink) -> Result<bool,Error>;
+}
+pub struct PageInput<'a> {
+    pub ci:u32, pub valid:u64, pub hi:&'a [f32;64], pub lo:&'a [f32;64],
+}
+impl SlotLease {
+    pub fn key(&self) -> Key; // R5 已有，字段私有
+    pub fn matches(&self, key:Key, ticket:layout::Ticket) -> bool;
+    pub fn pin_for(&mut self, key:Key, ticket:layout::Ticket, serial:u64) -> Result<&[u32;32], Error>;
+}

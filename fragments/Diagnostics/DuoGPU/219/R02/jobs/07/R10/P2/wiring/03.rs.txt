@@ -1,0 +1,5 @@
+// Direct 优先、失败回退 Whole（分配器用 Arc 以便重试）。两者都失败 → A。
+let solar = upload::Solar::<MetalMem, dirty::Key>::new_preferring_direct(alloc_arc, page_cap, flags, columns)?;
+match solar.backend() { Backend::Direct => /* activate_direct + build_direct* */, Backend::Whole => /* activate + build* */ }
+solar.contiguous_pages(true);        // --solar07-runs：S3 相邻细页连续落槽；进入 S6 算法键，换模式整建
+let cap = solar.capacity();          // CPU / GPU 字节、逻辑槽数、S6 free_count（只读，无回读）

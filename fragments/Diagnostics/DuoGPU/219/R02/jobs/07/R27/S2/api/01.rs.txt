@@ -1,0 +1,15 @@
+pub fn dusk_worker_parts(workers: usize, total: u64) -> Result<[u64; 2], Fault>;
+// [固定额, 额外峰值]，入参 total 为已含固定额的整批计费。
+pub fn dusk_unit_bytes(grid: [u32; 2], rows: u32, triangles: usize,
+    day: bool, fused: bool, indexed: bool) -> Result<u64, Fault>;
+// 日间、关页路、融合只收 W。黄昏非融合页路按 indexed，未知用 false。
+pub fn freeze_dusk(plan: &dirty::Plan, req: &dirty::Upload, actual: dirty::AsStamp,
+    points: &[V], schedule: &upload::Plan, flags: u32) -> Result<FrozenDusk, Fault>;
+impl FrozenDusk {
+    pub fn matches_ticket(&self, ticket: &dirty::Ticket) -> bool;
+    pub fn csr_bound(&self) -> u64;
+    pub fn worker_bound(&self) -> u64;
+    pub fn gather_free(&self) -> bool;
+    pub fn finish(self, charge: &upper::ProjectionCharge, csr: &upper::DayCsrCharge,
+        workers: usize, peak: u64) -> Result<upper::DayReceipt, Fault>;
+}

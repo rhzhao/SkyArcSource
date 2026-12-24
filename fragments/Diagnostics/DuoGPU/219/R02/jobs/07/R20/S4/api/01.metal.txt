@@ -1,0 +1,11 @@
+struct S07Hit07 { uint tagAddr; float ceiling, z; };
+
+inline S07Hit07 sun219_residual_tag_abi(device const uint* dir, device const uint* pool,
+                                        metal::float3 o, metal::float3 ray,
+                                        metal::uint4 frame, uint version) {
+    S07NearMin proof = {};
+    const int result = s4_lookup07(dir, pool, o, ray, frame, proof, version);
+    const int c = s4_finish_min07(result, frame.z, proof);
+    if (c != 0) return S07Hit07{c == 1 || c == 2 ? uint(c) : 3u, 0.0f, 0.0f};
+    return S07Hit07{proof.address, proof.ceiling, proof.z};
+}

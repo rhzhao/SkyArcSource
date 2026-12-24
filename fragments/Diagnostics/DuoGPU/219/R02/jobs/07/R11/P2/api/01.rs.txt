@@ -1,0 +1,4 @@
+fn clear_page<G: GpuMem + ?Sized>(gpu: &G, cap: u32, slot: u32) -> bool   // 映射不足或越界返回 false，绝不假装已清
+fn discard_once<G>(l: &mut dirty::SlotLedger, plan: &dirty::Plan, gpu: &G, cap: u32) -> bool
+fn discard_plan(&mut self, plan: Arc<dirty::Plan>) -> bool   // true：无本计划私页残留；false：已隔离待重试
+pub fn quarantined_plans(&self) -> usize                     // 新增只读查询（M2 日志/判定用）

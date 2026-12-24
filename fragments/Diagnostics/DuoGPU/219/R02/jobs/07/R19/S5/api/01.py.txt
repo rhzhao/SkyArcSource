@@ -1,0 +1,6 @@
+resolved = mod.validate_options(
+    enabled=k['floor'], outline_fence=k['outline_fence'], s5_ctx=k['s5_ctx'],
+    s5_prune=k['s5_prune'], s5_compact=k['s5_compact'],
+    s5_branch=keys.get('s5_branch','off'), live=k['s5_live'],
+    lazy=k['s5_lazy'], zero_mul_guard=k['zero_mul_guard'])
+mod.preflight_destination(root, work=work, src=src, d=d)  # 同 apply 的可选键，纯只读，成功返回 None

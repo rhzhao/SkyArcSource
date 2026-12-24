@@ -1,0 +1,9 @@
+// plan 是本作业 S6 原计划，actual 是调用方冻结的真实 AsStamp。
+if let Some(band) = source.empty_band(plan, actual, rect)? {
+    // 仅对本次待交的下一个 rect。局部改为 exact.arm_empty(band)?。
+    w.arm_empty(band)?;
+    let floor: Option<&[f32]> = min.then_some(&[][..]);
+    w.whole(ticket, rect, &[], &[], floor, pool, policy, dirty, runs, cluster)?;
+    // Direct 改调原 w.direct，局部改调对应 index_strip_*exact。
+    // 两个输入切片为空，保留同一 min 开关。后续两道封口不变。
+}

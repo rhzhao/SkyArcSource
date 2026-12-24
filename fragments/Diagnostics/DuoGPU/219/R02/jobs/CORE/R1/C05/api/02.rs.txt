@@ -1,0 +1,5 @@
+pub enum Edit { Remove{id}, Add{id, src, offset:[f32;3]}, Move{id, offset}, Relight{sun:[f32;3], lights_changed:bool} }
+World::new(Stream); World::edit(Edit) -> Result<Revision,String>; World::undo() -> Result<Revision,String> // 撤销也产生新代
+pub struct Revision { pub base: Gen, pub geometry_changed: bool, pub next: Stream, pub remap: Vec<u32> /*旧图元→新号，MISS=u32::MAX*/, pub impact: Vec<Impact> }
+pub enum Effect { Main, Mirror, Shadow, Rt, Glass, Indirect, Material }
+pub struct Impact { pub effect: Effect, pub owner: u32, pub bounds: [f32;6], pub reason: &'static str }

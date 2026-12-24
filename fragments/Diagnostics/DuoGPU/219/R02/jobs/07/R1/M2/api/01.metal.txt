@@ -1,0 +1,3 @@
+struct M2Control07 { metal::uint4 frame; uint flags; uint pad0; uint pad1; uint pad2; };
+inline int m2_lookup07(device const uint* dir07, device const uint* pool07, constant M2Control07& k07,
+                       metal::float3 o, metal::float3 ray, float optics);   // -1/0/1/2

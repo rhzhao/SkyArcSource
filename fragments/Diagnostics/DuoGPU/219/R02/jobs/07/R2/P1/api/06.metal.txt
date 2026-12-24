@@ -1,0 +1,3 @@
+inline bool near219(device const uint* dir, metal::uint4 frame, uint ci, thread float& allMin);   // S5：false = 无证明
+inline int  aux219 (device const uint* dir, metal::uint4 frame, uint ci, uint k, float z);          // 1 / 2 / 0，-2 = 无声明，照常读页
+inline int  sun219_ref(device const uint* dir, device const uint* pool, metal::uint4 frame, metal::float3 o, metal::float3 ray);

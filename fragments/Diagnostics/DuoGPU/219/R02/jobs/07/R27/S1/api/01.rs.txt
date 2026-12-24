@@ -1,0 +1,4 @@
+let f = upper::freeze_day(pl, req, actual, points, schedule, flags, scratch_bytes)?
+    .admitted(pl.ticket(), &held)?; // held: upload::PeakSplit
+solar.arm_frozen_day(f);
+// FrozenDay::admitted(self, &dirty::Ticket, &upload::PeakSplit) -> Result<Self, Fault>

@@ -1,0 +1,2 @@
+#define S4_LAYOUT07 119640065u
+inline int s4_lookup07(device const uint* words, uint wordCount, uint snapshot, metal::float3 origin, metal::float3 ray);

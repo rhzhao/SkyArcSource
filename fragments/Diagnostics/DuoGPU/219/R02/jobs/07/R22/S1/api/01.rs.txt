@@ -1,0 +1,4 @@
+pub fn raster_day_segment(
+    view: &View, tris: &[V], ids: &[u32], rect: Rect,
+    hi: &mut [f32], lo: &mut [f32], all_min: Option<&mut [f32]>,
+) -> Result<[u64; 2], Fault>;

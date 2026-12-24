@@ -1,0 +1,4 @@
+pub fn abort_path_fault(&mut self, t: &Ticket, registered: u32, actual: u32) -> bool;
+pub fn take_attempt_mask(&mut self, t: &Ticket, built_for: Option<SceneStamps07>,
+                         wf: &WorldFreeze07) -> u32;
+pub fn live_rows_mask(&self, key: Key, t: &Ticket, wf: &WorldFreeze07) -> u32;

@@ -1,0 +1,26 @@
+pub struct Gen(pub u64);                       // 场景/AS 代号，对应 C02 LightKey.snapshot
+pub struct Owner(pub &'static str);
+pub enum Class { Resident, Generation, OnDemand, Transient }
+pub enum Phase { Launch, Flight, Meter, Background }
+pub enum Cause { Budget, Alloc, Compile, Stale, Bounds, NoRt, GpuError, MemoryWarning, Cancelled, Incomplete }
+pub struct Limits { pub normal: bool, pub arm: &'static str, pub peak: u64,
+                    pub owners: Vec<(Owner, u64)>, pub parts: Vec<&'static str>, pub in_flight: usize }
+impl Ledger {
+  pub fn new(limits: Limits) -> Self;
+  pub fn enter(&mut self, to: Phase) -> Result<(), Fault>;      // 进 Flight 要求标尺字节为 0；进 Meter 要求无在途帧
+  pub fn admit(&mut self, owner: Owner, class: Class, bytes: u64, gen: Option<Gen>) -> Result<Lease, Fault>; // 分配之前调用，拒绝即走原路径
+  pub fn retire(&mut self, lease: Lease);                        // 逻辑释放，字节仍计入峰值
+  pub fn collect(&mut self) -> Vec<Released>;                    // 最后可能引用它的在途帧完成后才返回，可以真正释放
+  pub fn publish(&mut self, gen: Gen, parts: &[(&'static str, Gen)]) -> Result<Vec<u32>, Fault>; // 同代整组发布，拒陈旧、拒撕裂
+  pub fn begin_frame(&mut self) -> Result<Frame, Fault>;         // 冻结本帧代号与各候选开关
+  pub fn touch(&mut self, f: &Frame, l: &Lease) -> Result<(), Fault>; // 跨代引用拒绝
+  pub fn end_frame(&mut self, f: Frame, ok: bool);               // 命令缓冲 Completed/Error
+  pub fn feature(&mut self, name: &'static str) -> Result<FeatureId, Fault>;
+  pub fn arm(&mut self, f: FeatureId, gen: Gen, leases: Vec<Lease>) -> Result<(), Fault>;
+  pub fn fail(&mut self, f: FeatureId, cause: Cause);            // 下一帧起走原路径，租约自动进回收队列
+  pub fn pressure(&mut self) -> Vec<u32>;                        // 内存告警：候选全部回退，返回要取消的租约
+  pub fn library(&mut self, id: u8, origin: &str, sha: &str, ok: bool) -> Result<(), Fault>; // 选库审计
+  pub fn settled(&self) -> Result<(), Fault>;                    // 稳定后无暂存、无待回收
+  pub fn report(&self) -> Report;                                // Display 为单行 "Duo219 budget ..."
+}
+impl Frame { pub fn gen(&self) -> Gen; pub fn candidate(&self, f: FeatureId) -> bool; }

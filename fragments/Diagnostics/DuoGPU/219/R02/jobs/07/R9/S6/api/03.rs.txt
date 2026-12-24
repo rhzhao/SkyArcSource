@@ -1,0 +1,5 @@
+let req = plan.upload(resident)?;
+if !plan.matches_scope(resident, req.coarse()) {
+    return Err(dirty::Error::Mismatch);
+}
+let scope = req.coarse().map_or(Scope::All, Scope::Coarse);

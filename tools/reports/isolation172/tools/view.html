@@ -1,0 +1,125 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>SkyArc · iPhone Duo 城市渲染实验</title>
+<style>
+:root{color-scheme:dark;--paper:#0e1620;--ink:#e7edf4;--sub:#9cb0c7;--rule:#2c3c4c;--mint:#7cdec4;--sky:#99caff;--amber:#ffc382}
+*{box-sizing:border-box}body{margin:0 auto;max-width:1360px;padding:26px clamp(12px,3vw,54px) 100px;background:var(--paper);color:var(--ink);font:15px/1.6 -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;font-variant-numeric:tabular-nums}h1{font-weight:620;letter-spacing:-.03em;margin:8px 0;font-size:clamp(26px,4vw,43px)}h2{margin:30px 0 8px;font-size:22px}p{margin:8px 0;color:var(--sub)}.tag{color:var(--mint);letter-spacing:.12em;font-size:12px;font-weight:700}a{color:var(--sky);text-decoration:none}a:hover{text-decoration:underline}nav{position:sticky;top:0;background:var(--paper);z-index:4;padding:12px 0;display:flex;flex-wrap:wrap;gap:8px;border-bottom:1px solid var(--rule)}button,select{font:inherit;background:#1a2735;color:var(--ink);padding:7px 12px;border:1px solid var(--rule);border-radius:8px;cursor:pointer}button[aria-pressed=true]{background:var(--mint);color:#08291f;border-color:var(--mint);font-weight:700}
+a:focus-visible,button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--amber)}select{max-width:100%}.strip{display:flex;gap:10px;align-items:center;flex-wrap:wrap}#context{color:var(--ink)}.small{font-size:13px}.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:14px;text-align:right}td,th{padding:8px 10px;border-bottom:1px solid var(--rule)}tr>*:first-child{text-align:left;padding-left:3px}th{color:var(--sub);font-size:12px;font-weight:560}tr[data-arm]{cursor:pointer}tr[data-arm]:hover,tr.chosen{background:#1b2b3b}.focus{font-weight:640;color:var(--sky)}.alert{color:var(--amber)}.gain{color:var(--mint)}.sub{color:var(--sub)}.section th{background:#152433;color:var(--sky);font-size:13px}.fm{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin:14px 0}.fm div{border-top:1px solid var(--rule);padding-top:10px}.fm b{display:block;font-size:24px;font-weight:590}.fm small{color:var(--sub)}.plate{position:relative;max-width:1060px;aspect-ratio:2853/2007;margin:14px 0;background:#192634;overflow:hidden}.plate img{display:block;width:100%;position:absolute;inset:0}.plate #after,.plate #archiveAfter{clip-path:inset(0 0 0 50%)}.pivot{position:absolute;height:100%;width:1px;background:white;left:50%;top:0;box-shadow:0 0 4px #222}.legend{position:absolute;top:8px;padding:3px 8px;background:#0b1522df;color:white;left:8px;border-radius:6px}.right{right:8px;left:auto}.lim{max-width:1060px}input[type=range]{width:100%;accent-color:var(--mint)}.gap{margin:16px 0}details{margin-top:20px}summary{cursor:pointer;color:var(--sky)}.mono{font:13px/1.55 ui-monospace,monospace}footer{margin-top:32px;padding-top:15px;border-top:1px solid var(--rule)}@media(max-width:580px){td,th{padding:7px 8px}.fm{gap:10px}.fm b{font-size:17px}.fm small{font-size:11px}nav{gap:4px}nav button{font-size:13px;padding:5px 7px}}
+</style>
+<div class="tag">SKYARC　/　APPLE A1　/　IPHONE DUO</div>
+<h1>城市上空的每一帧花在哪里</h1>
+<p>均衡档 · 1536 × 1081 → 2853 × 2007 · MetalFX · 2026 年 12 月 17 日</p>
+<p>选机位，再选表内实验。所有变化均与同组前后两次完整画质配对。负毫秒表示省时，正 FPS 表示加速。点击数据行查看两侧原图和每轮记录。先看 07、21、35 的高楼，再切换到 49 看夜景。</p>
+<nav id="cameras"></nav>
+<div id="context" class="gap"></div>
+<div class="strip"><label>热状态 <select id="thermal"><option value="2">2 · 较高</option><option value="1">1 · 上升</option><option value="0">0 · 正常</option></select></label><label>选中实验 <select id="arm"></select></label></div>
+<label class="small"><input type="checkbox" id="stable"> 汇总仅保留前后基线漂移不超过 10% 的组。明细保留所有原始读数。</label>
+<div class="fm" id="score"></div>
+<div class="scroll"><table><thead><tr><th>实验</th><th>主片元 Δ ms</th><th>主顶点 Δ</th><th>倒影片元 Δ</th><th>倒影顶点 Δ</th><th>上屏 FPS</th><th>Δ FPS</th><th>P95 ms</th><th>最慢秒 帧</th><th>组数¹</th></tr></thead><tbody id="table"></tbody></table></div>
+<p class="small">¹ 组数依次为 GPU 分段和独立上屏的有效 ABBA 组数。单元格为同机位、同热状态多组的中位数，空白用「—」表示。最慢秒是每组内最少帧数的中位数，单组原值见下表。A 空对照的四段均为完整画质，用于估计噪声。I 未在手机运行。</p>
+<h2 id="title"></h2>
+<p id="caption"></p>
+<div class="scroll"><table><thead><tr><th>轮次与热态</th><th>主片元 ms</th><th>主顶点</th><th>倒影片元</th><th>倒影顶点</th><th>上屏 FPS</th><th>P95 ms</th><th>最慢秒 帧</th><th>两端漂移²</th></tr></thead><tbody id="detail"></tbody></table></div>
+<p class="small">² 每格按 A → 实验列出。两端漂移为后 A 减去前 A，分段批次看主片元，呈现批次看实际 FPS。橙色提示漂移超过 10% 或热态跨级。热态跨级及回调不完整组仅在明细保留，未纳入汇总。分段计数会等待 GPU，无法与上屏帧时相加。</p>
+<h2>画面核对</h2>
+<div class="strip"><label>素材 <select id="series"><option value="pic">静帧 · 每组与同机位 A</option><option value="move">O1 · 7 帧移动</option><option value="motionN">N 与 O2 · 移动</option></select></label><select id="picture" aria-label="选择图像"></select></div>
+<p id="diff" class="lim"></p>
+<div class="lim" id="pair">
+<div class="strip"><a target="_blank" id="linkA">左图</a><a target="_blank" id="linkB">右图</a></div>
+<div class="plate"><img id="before" alt="基线全图"><img id="after" alt="实验全图"><div class="pivot"></div><span class="legend" id="labA"></span><span class="legend right" id="labB"></span></div>
+<input type="range" min="0" max="100" value="50" id="slide" aria-label="向左看实验全图，向右看原图">
+<p class="small">拖动分界线，向左看实验全图，向右看 A。以上均为原始 MetalFX 输出，未叠加 HUD。移动组左图取末轮 A，按同一时刻配对，逐帧选择，不代表实际播放帧率。画面采集与热态筛选相互独立。</p></div>
+<details id="archive"><summary>全航线 01–56 · 172 与恢复版 174 原图对照</summary>
+<p id="restoreText"></p><div class="strip"><label>机位 <select id="restoreCam"></select></label><a target="_blank" id="oldLink"></a><a target="_blank" id="backLink"></a></div>
+<p class="lim" id="restoreInfo"></p>
+<div class="plate"><img id="archiveBefore" alt="172 原图"><img id="archiveAfter" alt="174 原图"><div class="pivot" id="archivePivot"></div><span id="oldLab" class="legend"></span><span id="backLab" class="legend right"></span></div>
+<div class="lim"><input type="range" min="0" max="100" value="50" id="archiveSlider" aria-label="向左看 174，向右看 172"></div>
+</details>
+<details><summary>采集与复查方法</summary>
+<p>每组固定完整画质、实验、实验、完整画质。分段跳过前三帧，取每段中位数，再平均两段。上屏剔除每段前 0.45 秒，只统计段内连续 presentedTime，按总间隔数除以总时长计算。两次 A 之间的变化保留在表中。同级热状态仍有频率波动。</p>
+<p>固定镜头反映已载入地块时的局部开销，飞行长测包含转向、航速变化、流送和持续发热，需分开解读。H 是大幅简化后的上限。G 会改变命中与颜色。K、L、M、N、O1、O2 属于实现对照，需要同时核查画面。</p>
+</details>
+<footer class="strip"><a href="README.md">报告</a><a href="stages-pairs.csv">GPU 分段</a><a href="timing-pairs.csv">上屏计时</a><a href="flight172.csv">172 飞行</a><a href="images.csv">静帧差异</a><a href="motion.csv">移动差异</a><a href="manifest.csv">原图清单</a><a href="restored.csv">恢复核验</a><a href="sensitivity.csv">基线漂移</a><a href="checks/reflection-overlap.csv">反射变化重合</a><a href="checks/proxy-order.csv">代理试验顺序</a><a href="impact.md">影响清单</a></footer>
+<script>
+const data=/*DATA*/;
+const el=x=>document.getElementById(x), names={'06':'白天住宅','07':'白天高楼','21':'黄昏高楼','35':'落日高楼','41':'落日远景','49':'夜间高楼'};
+const notes={A:'同一完整画质管线连续四段，检测频率与顺序波动。J 沿用 A。',B:'取消地表一次反弹和墙面漫反射补光。接地遮蔽仍在。',C:'只取消城市太阳遮挡，山影、树影和机体阴影保留。',D:'只取消玻璃的场景反射，保留天空。',E:'只取消水面反射求交，保留平面镜。',F:'保留树木，测稳定视角下的树影，不覆盖飞行中树影重建。',G:'光追使用静态建筑包围盒三角形，主视图几何保持完整。',H:'主几何配基础着色，估算开销上界。',K:'手写 Kovik 建筑与窗户材质函数。',L:'缩短城市阴影求交路径，保留外圈最近命中渐隐。',M:'手写水面命中选择和混合，玻璃调用点源码未改。',N:'预生成四套时段、移动端与光追状态专用管线，保持原材质与采样。',O:'只在三个局部颜色混合位置使用半精度。',P:'全单精度，收窄局部光照变量的作用范围。'};
+const fmt=(v,d=2,sign=false)=>v==null||!Number.isFinite(+v)?'—':(sign&&v>0?'+':'')+Number(v).toFixed(d);
+const group=v=>data.codes[v]||v;
+let cam='06', arm='N', images=[];
+const match=(rows,x)=>rows.filter(r=>r.id===cam&&r.group===x&&r.matched==='1'&&r.heat===el('thermal').value&&(!el('stable').checked||+r.abs_A_drift_pct<=10));
+function med(rows,k){if(!rows.length)return null;let v=rows.map(r=>+r[k]).sort((a,b)=>a-b);return (v[Math.floor((v.length-1)/2)]+v[Math.floor(v.length/2)])/2}
+function ink(x,dir){return x==null?'':x*dir>.3?'gain':x*dir<-.3?'alert':''}
+function td(v,c=''){return '<td class="'+c+'">'+v+'</td>'}
+function changes(a,k,dir=-1){let v=med(a,'X_minus_A_'+k);return td(fmt(v,2,true),ink(v,dir))}
+function update(){
+ let s=match(data.stages,arm),t=match(data.timing,arm);
+ el('arm').value=arm;
+ for(let b of el('cameras').children)b.setAttribute('aria-pressed',String(b.dataset.id===cam));
+ el('context').textContent=cam+'　'+names[cam]+'　·　'+({'06':'高度 195 m　速度 183 m/s','41':'高度 580 m　速度 184 m/s'}[cam]||'高度 263 m　速度 185 m/s')+'　·　默认天气';
+ el('title').textContent=cam+'　'+group(arm)+'　'+data.labels[arm];el('caption').textContent=notes[arm];
+ if(arm==='G' && ['07','21','35'].includes(cam) && el('thermal').value==='2'){
+  const low=t.filter(r=>+r.abs_A_drift_pct<=10);
+  el('caption').textContent+=' 紧跟 H 的逆序组基线漂移超过 10%。本机位低漂移组为 '+fmt(med(low,'X_minus_A_fps'),2,true)+' FPS。';
+ }
+ if(arm==='M'||arm==='E'){
+  const r=data.overlap.find(row=>row.id===cam);
+  el('caption').textContent+=Number(r.M_changed)?' 本机位 M 的 '+r.M_changed+' 个变化像素与 E 同坐标同色，其中 '+r.M_in_D_changed+' 个也在关闭玻璃反射时改变。不能将这些差异全部归给水面。':' 本机位 M 与基线完全相同。';
+ }
+ el('score').innerHTML=[['主片元变化','ms',med(s,'X_minus_A_main_f_ms')],['上屏变化','FPS',med(t,'X_minus_A_fps')],['P95 变化','ms',med(t,'X_minus_A_p95_ms')]].map(([name,u,x])=>'<div><small>'+name+'</small><b>'+fmt(x,2,true)+' <small>'+u+'</small></b></div>').join('');
+ let html='';
+ for(let [x,title] of Object.entries(data.labels)){
+  if(x==='A'||x==='K')html+='<tr class="section"><th colspan="10">'+(x==='A'?'功能成本　A–H':'实现效率　J 与 A 同源')+'</th></tr>';
+  let u=match(data.stages,x),v=match(data.timing,x);
+  html+='<tr tabindex="0" data-arm="'+x+'" class="'+(x===arm?'chosen':'')+'">'+td(group(x)+'　'+title,x===arm?'focus':'')+['main_f_ms','main_v_ms','mirror_f_ms','mirror_v_ms'].map(k=>changes(u,k)).join('')+td(fmt(med(v,'X_fps')))+changes(v,'fps',1)+td(fmt(med(v,'X_p95_ms'),1))+td(fmt(med(v,'X_worst_1s'),1))+td(u.length+' / '+v.length,'sub')+'</tr>';
+ }
+ el('table').innerHTML=html;
+ for(let tr of el('table').querySelectorAll('[data-arm]')){
+   tr.onclick=()=>{arm=tr.dataset.arm;el('series').value='pic';update()};
+   tr.onkeydown=e=>{if(e.key==='Enter')tr.click()};
+ }
+ el('detail').innerHTML=[...data.stages,...data.timing].filter(r=>r.id===cam&&r.group===arm).map(r=>{
+    const key=r.mode==='stages'?'main_f_ms':'fps';
+    const unit=r.mode==='stages'?' ms':' FPS';
+    const arrow=k=>r['A_'+k]===undefined?'—':fmt(r['A_'+k],k==='worst_1s'?0:2)+' → '+fmt(r['X_'+k],k==='worst_1s'?0:2);
+    return '<tr>'+td('<a href="raw/'+r.run+'/flight.csv">'+r.run+'</a>　热 '+r.heat+(r.matched==='0'?'　剔除':''),r.matched==='0'?'alert':'')+['main_f_ms','main_v_ms','mirror_f_ms','mirror_v_ms','fps','p95_ms','worst_1s'].map(k=>td(arrow(k))).join('')+td(fmt(r['drift_A_'+key],2,true)+unit,+r.abs_A_drift_pct>10?'alert':'')+'</tr>';
+ }).join('');
+ gallery();
+}
+function gallery(){
+ const part=el('series').value, view=el('picture');
+ images=(part==='pic'?data.images:data.motion).filter(r=>r.id===cam&&(part==='pic'||(r.run===part&&r.measure==='paired')));
+ view.innerHTML='';view.disabled=!images.length;
+ images.forEach((r,i)=>view.add(new Option(cam+' · '+({cold:'首次 A',initial:'开场 A',return:'返回 A','172':'历史 172','174':'恢复 174'}[r.variant]||group(r.variant)+' '+(data.labels[r.variant]||''))+(part==='pic'?'':' · '+r.frame),i)));
+ view.selectedIndex=Math.max(0,images.findIndex(r=>r.variant===(arm==='A'?'return':arm)));show();
+}
+function show(){
+ let r=images[el('picture').selectedIndex];el('pair').hidden=!r;
+ if(!r){el('diff').textContent='此机位没有这组回读。';return}
+ const ref=r.reference.split('/').pop(), alt=r.file.split('/').pop();
+ el('linkA').href=el('before').src=r.reference;el('linkB').href=el('after').src=r.file;
+ el('linkA').textContent='左 · '+ref;el('linkB').textContent='右 · '+alt;
+ el('labA').textContent=cam+'　A';el('labB').textContent=cam+'　'+({return:'返回 A',cold:'首帧 A',initial:'开场 A'}[r.variant]||group(r.variant));
+ const pct=100*r.changed/r.pixels;
+ el('diff').textContent='变化 '+Number(r.changed).toLocaleString()+' 像素（'+pct.toFixed(4)+'%）　每通道平均绝对差 '+Number(r.mae).toFixed(5)+'　最大差 '+r.max+'/255　差值超过 8 的像素 '+Number(r.gt8).toLocaleString()+' 个。';
+}
+for(let c of data.cams){let b=document.createElement('button');b.textContent=c+' '+names[c];b.dataset.id=c;b.onclick=()=>{cam=c;el('series').value='pic';update()};el('cameras').append(b)}
+for(let [x,title] of Object.entries(data.labels))el('arm').add(new Option(group(x)+' '+title,x));
+el('arm').onchange=e=>{arm=e.target.value;el('series').value='pic';update()};el('thermal').onchange=update;
+el('stable').onchange=update;
+el('picture').onchange=show;el('series').onchange=gallery;
+el('slide').oninput=e=>{el('after').style.clipPath='inset(0 0 0 '+e.target.value+'%)';document.querySelector('.pivot').style.left=e.target.value+'%'};
+function compareVersions(){
+ const item=data.restored[el('restoreCam').selectedIndex];if(!item)return;
+ el('restoreInfo').textContent=item.id+' · '+item.scene+' · 高度 '+item.alt+' m · 变化 '+item.changed+' 像素 · 最大差 '+item.max+'/255 · '+(item.sha172===item.sha174?'两份原始文件的 SHA-256 相同':'文件哈希不同');
+ for(let [key,link,lab,pic] of [['172','oldLink','oldLab','archiveBefore'],['174','backLink','backLab','archiveAfter']]){
+    el(lab).textContent=item.id+'　'+key;el(link).textContent=key+' · '+item.id+'.png';
+    el(link).href=el(pic).src=item['build'+key];
+ }
+}
+el('restoreText').textContent='同编号文件完全一致 '+data.restored.filter(q=>q.sha172===q.sha174).length+' / '+data.restored.length+'。差异见 '+data.restored.filter(q=>q.sha172!==q.sha174).map(q=>q.id+' 号').join('、')+'。上方实验仅测六个机位，这一栏为完整画质恢复复查。';
+for(let item of data.restored)el('restoreCam').add(new Option(item.id+'　'+['白天','黄昏','落日','夜间'][+item.period]+' · '+item.scene,item.id));
+el('archive').ontoggle=()=>{if(el('archive').open)compareVersions()};
+el('restoreCam').onchange=compareVersions;
+el('archiveSlider').oninput=e=>{el('archiveAfter').style.clipPath='inset(0 0 0 '+e.target.value+'%)';el('archivePivot').style.left=e.target.value+'%'};
+update()
+</script></html>

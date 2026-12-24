@@ -1,0 +1,5 @@
+pub struct Snap { pub gen: u64, pub vv: [u64; 3], pub parts: [u64; 8] }
+// gen = Snapshot.gen.0；vv = [geom, light, resident]；parts[Part as usize] = 该部件版本，0 表示快照里没有这个部件
+pub struct Key(pub u8);            // 0..=2 = Domain::{Geom, Light, Resident}；8 + (Part as u8) = 部件
+pub struct Bind(/* 最多两项 (Key, u64) */);
+Bind::NONE; Bind::part(part: u8, gen: u64); Bind::domain(domain: u8, version: u64); bind.and(other)

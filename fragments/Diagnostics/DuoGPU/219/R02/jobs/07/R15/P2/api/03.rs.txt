@@ -1,0 +1,22 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction { Day, Dusk }
+
+/// 合计 = 两方向 resident 之和 + 同点流一次 + 已钉住旧池 retained_old
+///      + 共用 scratch（独占借出、串行建表）时：max(ws) + max(excl) + max(build)
+///      + 不共用时：(ws + excl + build) 两方向相加
+pub fn pair_total(day: &PeakSplit, dusk: &PeakSplit, shared_scratch: bool,
+                  stream_bytes: u64, retained_old: u64) -> Result<u64, Fault>;
+
+pub struct PairInput {
+    pub day: PeakSplit, pub dusk: PeakSplit,          // 普通配方
+    pub day_low: PeakSplit, pub dusk_low: PeakSplit,  // low_memory_plan + low_memory(true)
+    pub shared_scratch: bool, pub stream_bytes: u64, pub retained_old: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairAdmit {
+    Both { day_low: bool, dusk_low: bool, total: u64 },
+    Only { dir: Direction, low: bool, total: u64 },   // 另一方向走 A；其 Solar 若仍持有内存，由调用方计入 retained_old
+    Original { need: u64, budget: u64 },
+}
+pub fn admit_pair(p: &PairInput, current: Direction, budget: u64) -> Result<PairAdmit, Fault>;

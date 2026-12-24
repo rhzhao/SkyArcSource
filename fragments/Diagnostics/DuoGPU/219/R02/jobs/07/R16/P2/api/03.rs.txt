@@ -1,0 +1,12 @@
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PoolCharge {
+    pub current: u64,          // live/prev 环项（GPU len + CPU cap）+ GPU POOL len + Whole 镜像 + 账本
+    pub old: u64,              // 其余仍持有的环项（未退或在途）+ 退役队列租约 + 交还中整池
+    pub staged: u64,           // 暂存 DIR + stage 列表（S3 stage_list_bytes）
+    pub workspace: u64,        // 本 Solar 自有工作区（实际容量）
+    pub shared_workspace: u64, // 两方向共用工作区，两向只计一次；被借出时按候选上界计
+    pub conservative: bool,    // 有项用了上界（账本外借、账本无信息、共用区被借出）
+}
+impl Solar<M, K> {
+    pub fn pool_charge(&self, plan: &Plan, spec: &PeakSpec, oh: &Overheads) -> Result<PoolCharge, Fault>;
+}

@@ -1,0 +1,3 @@
+pub fn raster_strip_fused_with_min(view:&View, tris:&[V], rect:Rect, hi:&mut[f32], lo:&mut[f32], all_min:&mut[f32]) -> Result<[u64;2],Fault>;
+pub fn raster_strip_with_min(view:&View, tris:&[V], rect:Rect, hi:&mut[f32], lo:&mut[f32], all_min:&mut[f32]) -> Result<[u64;2],Fault>;
+pub fn index_strip_with_min(ticket:layout::Ticket, rect:Rect, hi:&[f32], lo:&[f32], all_min:&[f32], dir:&mut DirBuf, pool:&mut PoolBuf, policy:&Policy, dirty:&mut Dirty) -> Result<(),Fault>;

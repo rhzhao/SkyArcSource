@@ -1,0 +1,9 @@
+impl WorldFreeze07 {
+  pub fn init(&self, pair: &SceneStamps07) -> InitWorld07;              // NoCommit→NoCommit；否则 = init_world(world, pair)
+  pub fn publish(&self, b: &Backoff07, p: &PublishIn07) -> Publish07;   // = publish_frozen（R24）
+  pub fn exit(&self, f: &FrameFacts07, x: &Extra07, b: &mut Backoff07, wants_rebuild: bool,
+              consult: impl FnOnce(WorldOk07) -> Decision07) -> Exit07;  // = frame_exit（R24）
+  pub fn no_table(&self, drawable: bool) -> Outcome07;                  // 无对：NoCommit > Abandon > Original(NoTable)
+  pub fn may_rebuild(&self, b: &Backoff07, caps: Caps07) -> bool;       // resume/restart_deferred：Known && rt && abi && b.may_request()
+}
+impl Backoff07 { pub fn on_revoke_all(&mut self); }  // cancel / invalidate_before 被接受：floor = 上次开工票+1，在途作废

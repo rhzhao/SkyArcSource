@@ -1,0 +1,6 @@
+let columns = cfg.columns.bits(period); // 后续按实际 ABI 另合入 COL_ROWS
+let use_day = period == DAY && cfg.dayproj_mib != 0 && !cfg.fused
+    && (columns & layout::COL_NEAR) == 0;
+let flags = if use_day { FLAG_UPPER } else { FLAG_UPPER | FLAG_LOWER };
+// 成功创建且 Quad::Off，再交给 Solar
+solar.day_projection(use_day, (cfg.dayproj_mib as usize) << 20);

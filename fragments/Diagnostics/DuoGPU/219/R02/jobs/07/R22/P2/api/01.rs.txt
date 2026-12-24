@@ -1,0 +1,11 @@
+impl Solar<M, K> {
+    // R21 签名不变；R22 改语义：
+    //  - 只认 live_ticket.revoked()（S6 终态），不再用 !live && !authorized 推断；
+    //  - 若有 prev，也必须能证明已撤且水位覆盖：Direct 用 lease.can_unpin(last_use, completed)，
+    //    Whole 用 ring 中保存的 S6 票 `can_unpin`；证明不了就拒绝，prev 保持钉住；
+    //  - 需要的水位 = 全部环项（含在途旧环）与退役队列中租约 last_use 的最大值。
+    pub fn release_revoked_live(&mut self, live_ticket: &dirty::Ticket) -> Result<PoolRelease, Refuse>;
+    // R22 新增：按方向给出准确的免聚集条件，与 Job::run 的选路逐项相同。
+    pub fn gather_free_for(&self, plan: &Plan, spec: &PeakSpec, day: bool) -> bool;
+}
+// PoolRelease.need 改为上述"全部环项加退役队列"的水位（字段不变）。

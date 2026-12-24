@@ -1,0 +1,43 @@
+/// 同岗真实项（字节），由各岗提供。None 或 0 表示改用 P2 的保守界。
+#[derive(Clone, Copy, Debug)]
+pub struct PeakSpec {
+    pub base: PeakInput,                    // R13：grid、columns_words、triangles、bands_per_tri
+    pub authorised_cells: Option<u64>,      // S6：局部授权粗格数；None 表示按整网格取界
+    pub projection_bytes: Option<u64>,      // S1：DayProjection 真实分配；None 表示用 Solar 的 day_scratch 上限
+    pub dusk_bytes_per_thread: Option<u64>, // S2：每线程黄昏暂存；None 表示用 lower::DUSK_PAGE_BUDGET
+    pub s3_staging_bytes: u64,              // S3：claimed 位图之外的额外暂存（0 表示无）
+    pub ledger_bytes: u64,                  // S6：SlotLedger 常驻（Direct）；Whole 填 0
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeakItems {
+    // 常驻，单方向，两代
+    pub dir_gpu: u64,      // RING_MAX 个 GPU DIR 环槽
+    pub dir_cpu: u64,      // CPU DIR 副本（slim 时 3 个，否则 RING_MAX 个）
+    pub staged_dir: u64,   // 私有分叉 / 暂存 DIR（1 个）
+    pub pool_gpu: u64,     // 物理 POOL；live∪prev∪新 ≤ page_cap，在途代共用，不另计
+    pub pool_mirror: u64,  // Whole 的 CPU 镜像；Direct 为 0
+    pub ledger: u64,       // Direct 的 S6 账本；Whole 为 0
+    // 临时，一次建表
+    pub planes: u64,
+    pub bins: u64,
+    pub projection: u64,
+    pub bins_or_projection: u64, // 两者互斥，取 max，不相加（见 §2）
+    pub dusk: u64,               // 线程数 × 每线程黄昏暂存
+    pub gather: u64,             // 线程数 × 三角数 × 36
+    pub claimed: u64,            // S3：8·⌈P/64⌉
+    pub s3_staging: u64,
+    pub local: u64,              // 20·授权格数（S6 ids 4 B + 精确段 16 B）
+    pub resident: u64,
+    pub transient: u64,
+    pub total: u64,              // = resident + transient；不含同点流
+}
+
+impl Solar<M, K> {
+    pub fn peak_items(&self, plan: &Plan, spec: &PeakSpec) -> Result<PeakItems, Fault>;
+}
+
+/// 日、昏两方向合计。共用 scratch 时两方向的临时项只计较大的那个；
+/// 同点流（M2 持有的最终 AS 点流）全局只计一次。
+pub fn peak_pair(a: &PeakItems, b: &PeakItems, shared_scratch: bool, stream_bytes: u64)
+    -> Result<u64, Fault>;

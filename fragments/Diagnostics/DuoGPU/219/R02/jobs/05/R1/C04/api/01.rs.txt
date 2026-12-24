@@ -1,0 +1,17 @@
+pub(crate) type Box3 = [f32; 6];                 // world xyz min, xyz max（与 v219 Record.bounds 同格式）
+pub(crate) struct Class { pub wet: bool, pub ribbon: bool }
+impl Class { pub(crate) fn may_occlude(self) -> bool }   // !wet && !ribbon，V2 必要非充分条件
+pub(crate) struct Run { pub ix: Range<u32>, pub bounds: Box3, pub class: Class, pub buildings: u32 }
+pub(crate) struct Params { pub min_tris: u32, pub max_extent: f32, pub max_tris: u32 }
+pub(crate) const DEFAULT: Params;  // 192 tris / 40 m / 2048
+pub(crate) const COARSE: Params;   // 384 tris / 64 m / 4096
+pub(crate) struct Key { pub parents: u32, pub len: u32, pub digest: u64 }
+impl Key { pub(crate) fn of(tiles: &[Tile], len: u32) -> Self }
+pub(crate) struct Table { pub key: Key, pub first: Vec<u32>, pub runs: Vec<Run> }
+impl Table {
+    pub(crate) fn matches(&self, tiles: &[Tile], len: u32) -> bool;
+    pub(crate) fn of_parent(&self, i: usize) -> &[Run];
+}
+pub(crate) fn table(vertices: &[Vertex], indices: &[u32], tiles: &[Tile], p: Params) -> Option<Table>;
+pub(crate) fn runs(vertices: &[Vertex], indices: &[u32], parent: Range<u32>, short: bool, p: Params) -> Option<Vec<Run>>;
+pub(crate) fn check(runs: &[Run], parent: &Range<u32>) -> bool;

@@ -1,0 +1,3 @@
+pub struct FrameCred07 { /* 私有：wf: WorldFreeze07, serial: u64 */ }
+pub fn frame_cred(wf: WorldFreeze07, serial: u64) -> FrameCred07;   // begin：serial = s.serial（:842 自增之后）
+impl FrameCred07 { pub fn world(&self) -> &WorldFreeze07; pub fn serial(&self) -> u64; }

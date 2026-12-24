@@ -1,0 +1,2 @@
+pub const RING_CAPACITY: usize;                  // = 内部 RING_MAX（4）
+pub fn cpu_dir_copies(slim: bool) -> u64;        // slim 时为 3，否则为 RING_CAPACITY

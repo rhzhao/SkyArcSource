@@ -1,0 +1,11 @@
+let ticket = layout::Ticket { snapshot, epoch };
+let mut dirty = Dirty::default();
+for r in &strips {
+    layout::invalidate(&mut dir, *r, &mut dirty.retired);
+}
+// 每个成功 worker 的 Result<[u64;2], Fault>，累加 visits[0]，覆盖全部条带。
+if !guard.live() { cancelled = true; break; }
+if let Err(f) = index::index_strip(ticket, strips[k], &buf.0, &buf.1,
+                                   &mut dir, &mut self.pool, policy, &mut dirty) {
+    fatal = Some(f);
+}

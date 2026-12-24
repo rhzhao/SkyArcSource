@@ -1,0 +1,9 @@
+let mask = std::env::var("PAIR_SEA").expect("explicit pair");
+let enabled = match mask.as_str() {
+    "00" => [false,false], "01" => [false,true],
+    "10" => [true,false], "11" => [true,true],
+    _ => panic!("bad pair"),
+};
+// 每槽换库后，首次 encode 前
+scene.sea_proof = enabled[usize::from(arm == 'B')];
+scene.test_clear_mirror = photos;

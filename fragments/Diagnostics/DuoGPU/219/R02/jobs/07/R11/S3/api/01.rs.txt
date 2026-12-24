@@ -1,0 +1,3 @@
+(false, None) if !full => local.as_mut()
+    .ok_or(Outcome::Rejected(Fault::Snapshot))?
+    .finish_exact(&*dir, exact).map_err(Outcome::Rejected),

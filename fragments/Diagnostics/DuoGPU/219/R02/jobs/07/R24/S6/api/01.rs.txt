@@ -1,0 +1,14 @@
+pub fn freeze_host<'a>(stamp: Option<AsStamp>, confirmed: u32,
+    directions: impl IntoIterator<Item = &'a Tracker>)
+    -> Result<super::admit07::World07, Error>;
+
+// M2 在 Slot 锁内，每次 begin、poll、resume 各取一次，先于 settle。
+let world = dirty::freeze_host(s.stamp, s.floor, s.pairs.iter().map(|p| &p.tracker));
+// 同步首建在实际 AS 注册后且首次发票前
+let first = dirty::freeze_host(Some(stamp), 0, std::iter::empty::<&dirty::Tracker>());
+// 若已用 freeze_scene，Known 仅取其 Ok(Some(now))。禁止再从 Pair 造 now。
+// 如接 C02 R24，用同一次结果生成 WorldFreeze07，不能再读一次外部世界。
+let wf = admit07::world_freeze(world.map(|w| match w {
+    admit07::World07::Known(c) => Some(c),
+    admit07::World07::Unknown => None,
+}));

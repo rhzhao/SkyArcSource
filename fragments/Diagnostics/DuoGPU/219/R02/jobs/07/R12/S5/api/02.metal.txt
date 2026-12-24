@@ -1,0 +1,5 @@
+m2_lookup07(dir07, pool07, k07, o07, _e57.xyz, _e57.w, g.optics.x)
+return sun219_checked_abi(dir07, pool07, o, ray, k07.frame, k07.version);
+// near 只替换上方 return，经 s5_lookup_min07 调以下入口一次
+S07NearMin evidence = {};
+const int c = sun219_residual_min_abi(dir, pool, o, ray, frame, version, evidence);

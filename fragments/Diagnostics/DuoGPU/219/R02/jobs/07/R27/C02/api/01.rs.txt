@@ -1,0 +1,6 @@
+pub enum BudgetArg07 { Unset, Valid(u64 /* bytes */), Invalid(BudgetBad07) }
+pub enum BudgetBad07 { Empty, NotDigits, Zero, Overflow, Duplicate, Conflict }
+pub fn parse_budget_mib(raw: &str) -> BudgetArg07;                       // 十进制 1..=u32::MAX MiB，否则 Invalid
+pub fn budget_arg(cli: &[&str], env: Option<&str>) -> BudgetArg07;       // 命令行出现多次 → Duplicate；命令行与环境不同 → Conflict
+impl BudgetArg07 { pub fn admits(&self, granted: bool) -> bool; pub fn why(&self) -> Option<Why07>; }
+//   Unset → true（不限额）；Valid → granted；Invalid → false（Why07::Budget，在 Solar 分配前回 A）

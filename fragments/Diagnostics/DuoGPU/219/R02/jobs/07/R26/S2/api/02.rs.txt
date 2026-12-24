@@ -1,0 +1,5 @@
+let batch = lower::DuskBatch::new(&mut job.dusk_peak);
+// 在 thread::scope 的 spawn 循环里先 let meter = &batch;
+// 每个 move 工人第一句 let mut dusk = meter.worker();
+// 仍传 &mut dusk 给原栅格器。scope 返回后，在任何结果分派之前
+let peak = batch.finish(threads, limit)?;

@@ -1,0 +1,9 @@
+let built = if job.full {
+    upper::DayProjection::build(view, tris, ticket, bytes, || guard.live())
+} else {
+    upper::DayProjection::build_for_strips(
+        view, tris, ticket, bytes, &job.strips, || guard.live(),
+    )
+};
+dp.raster_strip(view, ticket, rect, &mut buf.0, &mut buf.1,
+                |_, _| true, || guard.live())
