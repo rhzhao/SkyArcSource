@@ -20,6 +20,7 @@ use crate::{
 };
 use foreign_types::ForeignType;
 use glam::Vec3;
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_void, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{
@@ -62,7 +63,8 @@ impl Gate {
 }
 
 struct Atlas {
-    gpu: Gpu,
+    /// `None` once retired: the device went with the world it was building.
+    gpu: Option<Gpu>,
     active: Option<(TimeOfDay, Renderer)>,
     fx: Option<w::Texture>,
     timer: timing::Timing,
@@ -70,23 +72,115 @@ struct Atlas {
     /// Set by a caught panic or a wgpu error/device-loss callback, from any
     /// thread. Never cleared.
     dead: Arc<AtomicBool>,
+    /// The instance died because the host left the foreground, not because of
+    /// a fault. Serial map queue only.
+    cancelled: Cell<bool>,
     // Serial map queue only. A failed initial upload poisons the whole scene.
-    submitted: std::cell::RefCell<Vec<metal::CommandBuffer>>,
+    submitted: RefCell<Vec<metal::CommandBuffer>>,
+}
+
+/// What Metal reported for a set of tracked command buffers.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Retired {
+    /// Every buffer completed successfully.
+    Clean,
+    /// At least one buffer has not finished yet.
+    Busy,
+    /// iOS refused GPU work from a background app.
+    Refused,
+    /// Any other command buffer error.
+    Failed,
+}
+
+fn command_error(cmd: &metal::CommandBufferRef) -> isize {
+    use metal::objc::{msg_send, runtime::Object, sel, sel_impl};
+    let raw = cmd.as_ptr().cast::<Object>();
+    // SAFETY: `error` is a nullable NSError property of a live MTLCommandBuffer
+    // and `code` an NSInteger property of NSError.
+    unsafe {
+        let error: *mut Object = msg_send![raw, error];
+        if error.is_null() {
+            0
+        } else {
+            msg_send![error, code]
+        }
+    }
+}
+
+fn classify(status: metal::MTLCommandBufferStatus, code: impl FnOnce() -> isize) -> Retired {
+    use metal::MTLCommandBufferStatus::{Completed, Error};
+    match status {
+        Completed => Retired::Clean,
+        Error if code() == metal::MTLCommandBufferError::NotPermitted as isize => Retired::Refused,
+        Error => Retired::Failed,
+        _ => Retired::Busy,
+    }
+}
+
+// Worst outcome first: a failure outranks a refusal, which outranks work
+// still in flight.
+fn combine(a: Retired, b: Retired) -> Retired {
+    let rank = |r| match r {
+        Retired::Clean => 0,
+        Retired::Busy => 1,
+        Retired::Refused => 2,
+        Retired::Failed => 3,
+    };
+    if rank(b) > rank(a) {
+        b
+    } else {
+        a
+    }
+}
+
+fn retired(commands: &[metal::CommandBuffer]) -> Retired {
+    commands.iter().fold(Retired::Clean, |all, cmd| {
+        combine(all, classify(cmd.status(), || command_error(cmd)))
+    })
 }
 
 impl Atlas {
+    /// Prunes finished submissions. Any error kills the instance, because
+    /// lost uploads cannot be replayed. A background refusal is recorded as a
+    /// cancellation so the host can reopen silently.
     fn gpu_pending(&self) -> bool {
-        use metal::MTLCommandBufferStatus::{Completed, Error};
         let mut commands = self.submitted.borrow_mut();
-        commands.retain(|cmd| match cmd.status() {
-            Completed => false,
-            Error => {
-                self.dead.store(true, Ordering::Release);
+        commands.retain(|cmd| match retired(std::slice::from_ref(cmd)) {
+            Retired::Busy => true,
+            Retired::Clean => false,
+            outcome => {
+                self.fail(outcome == Retired::Refused);
                 false
             }
-            _ => true,
         });
         !commands.is_empty()
+    }
+    fn fail(&self, cancelled: bool) {
+        if cancelled {
+            self.cancelled.set(true);
+        }
+        self.dead.store(true, Ordering::Release);
+    }
+    /// Releases every GPU object this instance owns, including uploads that
+    /// wgpu still queues for the next submission and only frees with the
+    /// device. Call while holding the build permit when a fresh world is
+    /// abandoned, so that world is gone before another build may start.
+    fn retire(&mut self, cancelled: bool) {
+        self.fail(cancelled);
+        self.active = None;
+        self.fx = None;
+        self.submitted.get_mut().clear();
+        self.gpu = None;
+    }
+    /// The status `atlas_draw` reports after `draw` returned `status`.
+    fn outcome(&self, status: i32) -> i32 {
+        if !self.dead.load(Ordering::Acquire) {
+            status
+        } else if self.cancelled.get() {
+            CANCELLED
+        } else {
+            FATAL
+        }
     }
 }
 
@@ -185,12 +279,13 @@ unsafe extern "C" fn atlas_open(
             flag.store(true, Ordering::Release);
         });
         Some(Box::into_raw(Box::new(Atlas {
-            gpu,
+            gpu: Some(gpu),
             active: None,
             fx: None,
             timer: timing::Timing::default(),
             size,
             dead: dead.clone(),
+            cancelled: Cell::new(false),
             submitted: Default::default(),
         })))
     }));
@@ -240,11 +335,14 @@ unsafe extern "C" fn atlas_pending(ptr: *const Atlas, pump: u8, x: f32, y: f32, 
         return PENDING_FAILED;
     };
     let pending = shield(&a.dead, PENDING_FAILED, || {
+        let Some(gpu) = &a.gpu else {
+            return PENDING_FAILED;
+        };
         let Some((_, scene)) = &a.active else {
             return 0;
         };
         let pending = if pump != 0 && x.is_finite() && y.is_finite() && z.is_finite() {
-            scene.pump_map(&a.gpu, Vec3::new(x, y, z))
+            scene.pump_map(gpu, Vec3::new(x, y, z))
         } else {
             scene.map_pending()
         };
