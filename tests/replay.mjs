@@ -16,24 +16,24 @@ for(const code of ['KeyW','KeyS','KeyA','KeyD','KeyQ','KeyE']){
   assert.ok(Math.abs(f.axisArc)>=720&&Math.abs(f.q.w)>.998&&!f.ended)
   turn.push({code,axis:f.axisName,t360,t720:f.time,degrees:f.axisArc})
 }
-// Compare one second of the same sample-and-hold keyboard commands against
+// Compare one second of the same 120 Hz keyboard commands against
 // the unextended agy game solver. Report pitch attitude, not angle of attack.
 const response=[]
 for(const code of ['KeyS','KeyW']){
  for(const duration of [.1,.25,.5,1]){
    const f=new Flight(floor),base=new Flight(floor),c=new Controls({...defaults})
    c.keys.add(code)
-   for(let i=0;i<duration*60;i++){
-     const cmd=c.sample(1/60)
-     for(let n=0;n<2;n++){
-       f.step(cmd)
-       base.api.step(cmd.pitch,0,0,base.throttle,0,0,0,1,1/120)
-     }
+   base.assisted=false
+   for(let i=0;i<duration*120;i++){
+     const cmd=c.sample(1/120)
+     f.step(cmd)
+     base.step(cmd)
    }
-   base.read()
    const degrees=180/Math.PI
    response.push({code,duration,baseline:base.pitch*degrees,current:f.pitch*degrees,aoa:f.aoa*degrees})
-   if(duration===1)assert.ok(Math.abs(f.pitch)>Math.abs(base.pitch)*1.75)
+   const difference=Math.abs(f.pitch-base.pitch)*degrees
+   if(duration<=.5)assert.ok(difference<.3)
+   if(duration===1)assert.ok(difference>2&&difference<6)
  }
 }
 const events=[]

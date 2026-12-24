@@ -43,7 +43,7 @@ test('Afterburn changes solved thrust and speed, including half-stage, decay and
   assert.ok(b.throttle===1&&b.afterburn>0&&b.afterburn<1)
   tick(b,300);assert.equal(b.afterburn,0)
   b.toggleAfterburn();tick(b,180);b.reset()
-  assert.equal(b.afterburn,0);assert.equal(b.throttle,.19)
+  assert.equal(b.afterburn,0);assert.equal(b.throttle,.314)
 })
 test('Keyboard and trigger pass through the notch and hold on release at three frame rates',()=>{
   for(const hz of [30,60,120]){

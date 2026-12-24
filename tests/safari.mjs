@@ -21,6 +21,14 @@ const script=`<script>
  el('sights').click()
  el('play').click()
  await wait(2300)
+ el('fuelSummary').click()
+ document.querySelector('[data-fuel="2"]').click()
+ el('autoHold').click()
+ await wait(1800)
+ await fetch('/systems?d='+encodeURIComponent([el('fuelAmount').textContent,el('limitRead').textContent,el('holdValue').textContent,el('scene').getContext('webgl2').getError()].join(' / ')))
+ el('autoHold').click()
+ document.querySelector('[data-fuel="1"]').click()
+ el('systemsClose').click()
  document.querySelector('[data-gear=down]').click()
  await wait(2400)
  const checks=[document.body.dataset.state,el('timer').textContent,el('gearValue').textContent]
@@ -91,8 +99,9 @@ const script=`<script>
 </script>`
 const page=readFileSync('dist/index.html','utf8').replace('</body>',()=>script+'</body>')
 const timeout=setTimeout(()=>{console.log('Timed out');process.exit(1)},195000)
-const names={bank:'182-safari-river',town:'183-safari-town',waves:'184-safari-waves',ridge:'185-safari-hills',bay:'144-safari-city',mist:'145-safari-mist',boost:'106-safari-afterburn',offshore:'107-safari-wind',flight:'13-safari-flight',instruments:'14-safari-cockpit',transonic:'35-safari-transonic',cloud:'36-safari-cloud',yaw:'42-safari-yaw',pitch:'49-safari-pitch',ground:'50-safari-ground',emerald:'73-safari-emerald',glacier:'74-safari-glacier'}
+const names={systems:'190-safari-systems',bank:'182-safari-river',town:'183-safari-town',waves:'184-safari-waves',ridge:'185-safari-hills',bay:'144-safari-city',mist:'145-safari-mist',boost:'106-safari-afterburn',offshore:'107-safari-wind',flight:'13-safari-flight',instruments:'14-safari-cockpit',transonic:'35-safari-transonic',cloud:'36-safari-cloud',yaw:'42-safari-yaw',pitch:'49-safari-pitch',ground:'50-safari-ground',emerald:'73-safari-emerald',glacier:'74-safari-glacier'}
 const expected={flight:/flight.*已放下/,instruments:/cockpit.* \/ 0 \/ [01]/,transonic:/凝结云.* \/ 0$/,cloud:/穿云.* \/ 0$/,yaw:/偏航 (?:3[6-9][0-9]|[4-9][0-9][0-9])° \/ 0$/}
+expected.systems=/100% . 8[.]00 G . [0-9]+ KT . 0$/
 expected.bank=/河湾都会 . 0$/
 expected.town=/沿岸小镇 . 0$/
 expected.waves=/浪尖浮标 . 0$/

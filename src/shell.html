@@ -8,7 +8,11 @@
     <div><strong>SKYARC</strong><small>FLIGHT SIMULATOR</small></div>
   </div>
   <div class="telemetry"><div id="inFlight"><i></i><span id="place"></span><b id="timer">00:00</b></div>
-    <div class="readout flying"><b id="mach">M 0.00</b><span id="gforce">1.0 G</span><span id="flowState"></span></div></div>
+    <div class="readout flying"><b id="mach">M 0.00</b><span id="gforce">1.0 G</span><span id="flowState"></span></div>
+    <div class="systemsKeys flying">
+      <button id="fuelSummary" aria-controls="systems" aria-expanded="false" aria-label="燃油与飞行数据 I" title="飞行数据 I"><span>燃油</span> <b id="fuelAmount"></b> <i></i></button>
+      <button id="autoHold" aria-pressed="false" aria-label="自动油门 T" title="自动油门 T">A/T <b id="holdValue"></b></button>
+    </div></div>
   <nav>
     <button id="sound" class="round" data-icon="mute" aria-label="开启声音"></button>
     <button id="map" class="round flying" data-icon="map" aria-label="区域地图 G"></button>
@@ -34,7 +38,7 @@
 </div>
 <section id="hud" class="flying">
   <div id="compass"><div id="scale"></div><strong id="heading"></strong></div>
-  <div id="speed" class="tape"><div></div><small>空速</small><strong>0</strong><span>km/h</span></div>
+  <div id="speed" class="tape"><div></div><small>真空速</small><strong>0</strong><span>km/h</span><aside class="casLine">CAS <b id="cas"></b></aside></div>
   <div id="height" class="tape"><div></div><small>海拔</small><strong>0</strong><span>m</span></div>
   <div id="target"><div id="dot"></div><span></span></div>
   <div id="alerts"></div>
@@ -51,6 +55,23 @@
   <div id="flightMode"></div>
   <div id="touchPower" aria-label="油门，上方橙色区为加力"><span></span><i></i></div>
 </section>
+<aside id="systems" class="flying" aria-label="飞行数据" hidden>
+  <div class="sysHeading"><b>飞行数据</b><span id="systemsMode"></span><span id="airRead"></span><button id="systemsClose" aria-label="关闭飞行数据">×</button></div>
+  <div class="fuelLine"><span>剩余燃油</span><b id="fuelRead"></b><span id="timeRead"></span></div>
+  <div class="meter"><i id="fuelFill"></i></div>
+  <div class="fuelChoice" aria-label="装油量预设"><button data-fuel="0">轻载 25%</button><button data-fuel="1">标准 55%</button><button data-fuel="2">满油 100%</button></div>
+  <div class="spools"><label>N1</label><div class="meter"><i id="n1bar"></i></div><b id="n1"></b><label>N2</label><div class="meter"><i id="n2bar"></i></div><b id="n2"></b></div>
+  <div class="sysPair">
+    <div>TAS<b id="tasRead"></b></div><div>CAS<b id="casRead"></b></div>
+    <div>净推力<b id="thrustRead"></b></div><div>油耗<b id="flowRead"></b></div>
+    <div>总推力<b id="grossRead"></b></div><div>冲压阻力<b id="ramRead"></b></div>
+    <div>排温<b id="egtRead"></b></div><div>推重比<b id="twRead"></b></div>
+    <div>总重<b id="massRead"></b></div><div>纵向重心<b id="cgRead"></b></div>
+    <div>过载<b id="nativeRead"></b></div><div>正限值<b id="limitRead"></b></div>
+    <div>比余功率<b id="powerRead"></b></div><div>地效<b id="geRead"></b></div>
+  </div>
+  <div class="deltaLoad">旋转辅助附加法向加速度<b id="extraRead"></b></div>
+</aside>
 <div id="toast" role="status"></div>
 <div id="scrim" hidden><section id="dialog" role="dialog" aria-modal="true" aria-labelledby="dTitle">
 <div class="dialogHead"><h2 id="dTitle"></h2><button class="round" id="close" data-icon="close" aria-label="关闭"></button></div>

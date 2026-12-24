@@ -54,7 +54,7 @@ try{
   await p.keyboard.press('z')
   await take(p,null,7,{thrust:'100%',boost:'false'})
   await p.keyboard.press('5')
-  const atMach=await take(p,'113-sea-vapour',147,{thrust:'120%',place:'掠海凝结',flowState:'凝结云',cockpit:false})
+  const atMach=await take(p,'113-sea-vapour',106,{thrust:'120%',place:'掠海凝结',flowState:'凝结云',cockpit:false})
   assert.ok(Math.abs(Number(atMach.mach.slice(2))-1)<.02)
   await take(p,null,55,{flowState:'超音速'})
   await p.keyboard.press('4')

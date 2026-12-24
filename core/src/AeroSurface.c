@@ -11,12 +11,14 @@ static float aero_clampf(float x, float lo, float hi) {
     return x;
 }
 
-simd_float3 aero_surface_evaluate_force(
+simd_float3 aero_surface_evaluate_force_detailed(
     AeroSurfaceElement *surface,
     const AeroRigidBody *body,
     const AeroAtmosphereState *atmo,
     float machNumber,
-    float airbrakeNormalized
+    float airbrakeNormalized,
+    float groundEffectDragFactor,
+    float groundEffectLiftBoost
 ) {
     if (!surface || !body || !atmo) {
         return simd_make_float3(0.0f, 0.0f, 0.0f);
@@ -61,13 +63,39 @@ simd_float3 aero_surface_evaluate_force(
     }
     surface->lastLocalAlphaRad = alpha;
 
-    // Effective AoA including control surface deflection
-    float effAlpha = alpha + surface->profile.controlEffectiveness * surface->currentDeflectionRad;
+    float M = isfinite(machNumber) ? fmaxf(0.0f, machNumber) : 0.0f;
+
+    // Swept-wing Prandtl-Glauert subsonic compressibility & supersonic Ackeret lift-slope scaling
+    float cosSweep = cosf(aero_clampf(surface->profile.sweepAngleRad, 0.0f, 1.15f));
+    float mPerp    = M * cosSweep;
+    float compSlopeFactor = 1.0f;
+    if (M <= 0.95f) {
+        float pgBeta = sqrtf(fmaxf(0.52f, 1.0f - mPerp * mPerp));
+        compSlopeFactor = 1.0f / pgBeta;
+    } else if (M < 1.15f) {
+        // Smooth transonic bridge from peak subsonic slope to supersonic slope
+        float pgPeak = 1.0f / sqrtf(fmaxf(0.52f, 1.0f - (0.95f * cosSweep) * (0.95f * cosSweep)));
+        float supRef = 1.0f / sqrtf(1.0f + 0.52f * (1.15f - 1.0f) * (1.15f - 1.0f));
+        float tTrans = (M - 0.95f) / 0.20f;
+        float sTrans = tTrans * tTrans * (3.0f - 2.0f * tTrans);
+        compSlopeFactor = pgPeak + (supRef - pgPeak) * sTrans;
+    } else {
+        compSlopeFactor = 1.0f / sqrtf(1.0f + 0.52f * (M - 1.0f) * (M - 1.0f));
+    }
+
+    // Control surface effectiveness tapers mildly at high supersonic dynamic pressure / shock interaction
+    float ctrlMachFactor = (M > 1.1f) ? aero_clampf(1.0f - 0.18f * (M - 1.1f), 0.58f, 1.0f) : 1.0f;
+    float effAlpha = alpha + (surface->profile.controlEffectiveness * ctrlMachFactor) * surface->currentDeflectionRad;
     effAlpha = aero_clampf(effAlpha, -(float)M_PI, (float)M_PI);
 
-    // Smooth pre-stall attached flow rounded near +-clMax
-    float clMaxSafe = fmaxf(surface->profile.clMax, 0.05f);
-    float clLinear  = surface->profile.clZeroAlpha + surface->profile.clSlopePerRad * effAlpha;
+    // Transonic shock-separation CL_max dip (~10% around Mach 0.98) + ground-effect lift cushion
+    float dMShock   = (M - 0.98f) / 0.16f;
+    float clMaxMach = 1.0f - 0.10f * expf(-dMShock * dMShock);
+    float geLift    = aero_clampf(groundEffectLiftBoost, 1.0f, 1.12f);
+
+    float clMaxSafe = fmaxf(surface->profile.clMax * clMaxMach, 0.05f);
+    float effectiveSlope = surface->profile.clSlopePerRad * compSlopeFactor * geLift;
+    float clLinear  = surface->profile.clZeroAlpha + effectiveSlope * effAlpha;
     float normLin   = clLinear / clMaxSafe;
     float normLin2  = normLin * normLin;
     float normLin6  = normLin2 * normLin2 * normLin2;
@@ -81,12 +109,10 @@ simd_float3 aero_surface_evaluate_force(
     float stallFrac  = tStall * tStall * (3.0f - 2.0f * tStall);
     surface->lastStallFraction = stallFrac;
 
-    // Post-stall flat-plate CL proportional to clMax * sin(2 * effAlpha)
     float clPostStall = 0.78f * clMaxSafe * sinf(2.0f * effAlpha);
     float cl = (1.0f - stallFrac) * clPreStall + stallFrac * clPostStall;
 
-    // Parasitic + transonic wave + supersonic wave + airbrake + induced + post-stall pressure drag
-    float M = isfinite(machNumber) ? fmaxf(0.0f, machNumber) : 0.0f;
+    // Parasitic + Reynolds altitude viscosity correction + transonic/supersonic wave + induced + stall drag
     float dM = (M - 1.04f) / 0.14f;
     float transonicPeak = surface->profile.transonicWaveDrag * expf(-dM * dM);
 
@@ -94,19 +120,24 @@ simd_float3 aero_surface_evaluate_force(
     if (M > 0.96f) {
         float tSup = aero_clampf((M - 0.96f) / 0.26f, 0.0f, 1.0f);
         float sSup = tSup * tSup * (3.0f - 2.0f * tSup);
-        float machGrowth = 0.70f + 0.42f * fmaxf(0.0f, M - 1.20f);
+        float machGrowth = 0.68f + 0.40f * fmaxf(0.0f, M - 1.20f);
         supersonicIncrement = surface->profile.transonicWaveDrag * sSup * machGrowth;
     }
 
+    // Low-density high-altitude lower Reynolds number slightly increases skin-friction boundary layer thickness
+    float sigmaSafe = fmaxf(atmo->densityRatioSigma, 0.02f);
+    float reynoldsSkinFactor = aero_clampf(powf(sigmaSafe, -0.06f), 0.98f, 1.22f);
+
     float brakeNorm = aero_clampf(airbrakeNormalized, 0.0f, 1.0f);
-    float cd0 = surface->profile.cd0Subsonic
+    float cd0 = surface->profile.cd0Subsonic * reynoldsSkinFactor
               + transonicPeak
               + supersonicIncrement
               + surface->brakeDragCd * brakeNorm;
 
     float arSafe = fmaxf(surface->aspectRatio, 0.25f);
     float eSafe  = fmaxf(surface->oswaldEfficiency, 0.15f);
-    float cdi    = (cl * cl) / ((float)M_PI * eSafe * arSafe);
+    float geDrag = aero_clampf(groundEffectDragFactor, 0.35f, 1.0f);
+    float cdi    = ((cl * cl) / ((float)M_PI * eSafe * arSafe)) * geDrag;
 
     float sinAlpha = sinf(alpha);
     float cdStall  = 1.15f * sinAlpha * sinAlpha * stallFrac;
@@ -123,13 +154,30 @@ simd_float3 aero_surface_evaluate_force(
         }
     }
 
-    // Drag direction strictly opposes local air velocity
-    simd_float3 dragDir   = -vElem / V;
-    simd_float3 dragForce = dragDir * (qDyn * surface->areaM2 * cd);
+    simd_float3 dragDir    = -vElem / V;
+    simd_float3 dragForce  = dragDir * (qDyn * surface->areaM2 * cd);
     simd_float3 totalForce = liftForce + dragForce;
 
     surface->lastLiftForceBody  = liftForce;
     surface->lastDragForceBody  = dragForce;
     surface->lastTotalForceBody = totalForce;
     return totalForce;
+}
+
+simd_float3 aero_surface_evaluate_force(
+    AeroSurfaceElement *surface,
+    const AeroRigidBody *body,
+    const AeroAtmosphereState *atmo,
+    float machNumber,
+    float airbrakeNormalized
+) {
+    return aero_surface_evaluate_force_detailed(
+        surface,
+        body,
+        atmo,
+        machNumber,
+        airbrakeNormalized,
+        1.0f,
+        1.0f
+    );
 }

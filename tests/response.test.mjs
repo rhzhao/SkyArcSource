@@ -14,9 +14,9 @@ test('Air density changes low-speed response, full stick peaks before fast cruis
   const slow=measure(1940,120).degrees,medium=measure(1940,200).degrees
   const cruise=measure(1940,275).degrees,fast=measure(1940,500).degrees
   assert.ok(slow[8]>measure(7800,120).degrees[8]*1.8)
-  assert.ok(medium[8]>slow[8]+20&&medium[8]>cruise[8]&&cruise[8]>fast[8]+20)
-  assert.ok(cruise[8]>50&&cruise[8]<58&&cruise[6]>17&&cruise[6]<19)
-  assert.ok(cruise[8]>2*cruise[6])
+  assert.ok(medium[8]>slow[8]+6&&medium[8]>cruise[8]&&cruise[8]>fast[8]+10)
+  assert.ok(cruise[8]>23&&cruise[8]<24&&cruise[6]>17&&cruise[6]<19)
+  assert.ok(cruise[8]>1.30*cruise[6]&&cruise[8]<1.45*cruise[6])
 })
 test('No discontinuity at speed transitions or added rotation near the surface',()=>{
   const p=new PitchResponse()

@@ -9,6 +9,14 @@ export function pilotCommand(lever){
   }
   return Math.min(1,.805+.195*(lever-1)*5)
 }
+// Inverse of the display lever curve. The A/T reports a native command,
+// not engine spool. Hand off from that command on manual disengagement.
+export function leverPosition(pla){
+  if(pla<=.6)return Math.max(0,pla)
+  if(pla>=.8-1e-7&&pla<=.805)return 1
+  if(pla<.8)return 1-.4*Math.sqrt((.8-pla)/.2)
+  return 1+.2*Math.min(1,(pla-.805)/.195)
+}
 // Provide a short notch at 100% in either direction. Releasing a key at
 // that notch holds dry power, and a second press passes it immediately.
 export function moveThrottle(f,rate,h){

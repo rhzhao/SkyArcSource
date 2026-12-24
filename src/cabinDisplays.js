@@ -26,7 +26,7 @@ function arc(c,x,y,r,col,width=2,start=0,end=Math.PI*2){
 function annunciator(c,f,boost){
   c.fillStyle='#06121a';c.fillRect(0,0,768,64)
   const brakes=f.ground?f.wheelBrake:f.airbrake
-  const labels=[f.sas?'STAB':'MAN',f.gearCmd?'DOWN':'UP',brakes?'BRK':'NAV',boost.percent]
+  const labels=[f.sas?'STAB':'MAN',f.gearCmd?'DOWN':'UP',brakes?'BRK':f.auto?'A/T':'NAV',boost.percent]
   for(const [i,txt] of labels.entries()){
     if(i===3&&boost.active){
       c.fillStyle=gold;c.fillRect(580,3,184,58)
@@ -85,7 +85,8 @@ function navigation(c,f,map){
   c.closePath();c.strokeStyle='#031422';c.lineWidth=5;c.stroke()
   c.fillStyle=amber;c.fill();c.restore()
   c.fillStyle='#081824f2';c.fillRect(0,0,512,42);c.fillRect(0,310,512,42)
-  words(c,69,30,'MAP',25);words(c,256,30,'N ↑',23,mint);words(c,449,30,'5 KM',22,ice)
+  words(c,60,30,'MAP',23);words(c,252,30,(f.mass/1000).toFixed(2)+' T',23,ice)
+  words(c,416,30,'FUEL '+Math.round(f.fuelFraction*100)+'%',22,f.fuelFraction<.15?amber:mint,178)
   const goal=f.route===3?gates[f.gate]:null
   const dist=goal?Math.hypot(goal[0]-f.p.x,goal[2]-f.p.z):0
   const label=goal?'GATE '+(f.gate+1)+' / '+gates.length+'   '+Math.round(dist)+' M':
@@ -123,7 +124,7 @@ function attitude(c,f){
   c.beginPath();c.moveTo(246,80);c.lineTo(266,80);c.lineTo(256,61);c.closePath()
   c.fillStyle='#ffcf59';c.fill()
   for(const side of [-1,1]){
-    const x=256+side*196,n=side>0?f.p.y:f.speed*3.6,d=side>0?50:10
+    const x=256+side*196,n=side>0?f.p.y:f.cas,d=side>0?50:10
     c.fillStyle='#061825c7';c.fillRect(x-49,0,98,352)
     const step=Math.floor(n/d)
     for(let i=-3;i<=4;i++){
@@ -137,7 +138,7 @@ function attitude(c,f){
     c.strokeStyle='#a2dcca';c.lineWidth=2;c.strokeRect(x-56,144,112,64)
     words(c,x,190,Math.round(n),39,white,103)
     c.fillStyle='#091d2e';c.fillRect(x-49,0,98,40)
-    words(c,x,28,side>0?'ALT M':'KM/H',21,mint)
+    words(c,x,28,side>0?'ALT M':'CAS KT',21,mint)
     for(const [color,w] of [['#2d2116',12],['#ffbf39',7]]){
       line(c,256+side*23,176,256+side*91,176,color,w)
       line(c,256+side*24,173,256+side*24,190,color,w)
@@ -197,15 +198,17 @@ function engines(c,f,boost){
   c.fillStyle=lit?'#382719':'#0c1e2a';c.fillRect(124,4,264,40)
   words(c,166,34,'加力',26,lit?amber:ice,66)
   boostTape(c,210,15,166,18,boost)
-  // The simulator has a shared engine state. Show the two distinct signals.
-  dial(c,133,157,77,f.spool??f.power,'SPOOL')
-  dial(c,379,157,77,f.power,'PWR')
+  // Native averages for the two independent rotor speeds.
+  dial(c,133,143,64,f.n1/100,'N1')
+  dial(c,379,143,64,f.n2/100,'N2')
   line(c,256,59,256,282,'#304855',2)
+  words(c,130,239,'EGT '+Math.round(f.egt)+' C',23,white,219)
+  words(c,383,239,f.flow.toFixed(2)+' KG/S',23,mint,222)
   if(boost.active){
     c.fillStyle=gold;c.fillRect(18,243,224,45)
     words(c,130,277,'THR '+boost.percent,31,dark,212)
   }else words(c,130,277,'THR '+boost.percent,28,ice)
-  words(c,381,277,'M '+f.mach.toFixed(2),28,ice)
+  words(c,381,277,f.flameout?'OFF':(f.netThrust/1000).toFixed(1)+' KN',26,f.flameout?amber:ice,224)
   const gear=f.gear<.04?'UP':f.gear>.96?'DOWN':f.gearCmd?'↓':'↑'
   const gearTint=f.gear<.04?ice:f.gear>.96?mint:amber
   words(c,148,332,'GEAR '+gear,25,gearTint,174)
@@ -213,7 +216,7 @@ function engines(c,f,boost){
     arc(c,x,y,6,gearTint,3)
     if(f.gear>.96){c.fillStyle=gearTint;c.fill()}
   }
-  words(c,381,332,'VS '+Math.round(f.v.y)+' M/S',23,white,225)
+  words(c,381,332,f.auto?'AT '+f.holdLabel:'VS '+Math.round(f.v.y)+' M/S',23,f.auto?mint:white,225)
 }
 
 // In the independent combiner texture the top of the actual glass is y≈76.
@@ -257,7 +260,11 @@ function combiner(c,f,portrait,boost,touch){
   c.restore()
   arc(c,360,258,12,col,2.7)
   line(c,325,258,348,258,col,2.7);line(c,372,258,395,258,col,2.7)
-  if(boost.active)boostBadge(c,boost,touch||portrait)
+  if(boost.active&&!f.flameout)boostBadge(c,boost,touch||portrait)
+  words(c,98,170,Math.round(f.cas)+' CAS',24,col,136)
+  words(c,624,170,'M '+f.mach.toFixed(2),24,col,136)
+  if(f.auto)words(c,100,202,'AT '+f.holdLabel,19,col,157)
+  if(f.groundFactor<.92&&!f.ground)words(c,620,202,'GND EFF',20,amber,130)
 }
 export function refresh(cabin,f,portrait,boost=boostState(f),touch=false){
   const [a,c,e]=cabin.displays

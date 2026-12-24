@@ -23,7 +23,9 @@ export class PitchResponse{
     // Match the stabilizer's own 2% hold zone. Once the hold releases,
     // compensate for its lost trim at low pressure. A slow fade from
     // zero here would briefly push the nose down with positive stick.
-    const trim=stabilized && pitch>.02 ? .080*(1-low)*(1-pitch) : 0
+    // At very high speed keep a small margin above the hold threshold.
+    // Otherwise changing airspeed can make a constant pull toggle trim.
+    const trim=stabilized && pitch>.02 ? (.080*(1-low)+.004*high)*(1-pitch) : 0
     this.command=pitch+airborne*((sensitivity-1)*pitch+trim)
     const outer=smooth(.60-.34*high,1,Math.abs(pitch))
     if(!outer)return

@@ -77,13 +77,23 @@ test('Outer pitch ramps smoothly both ways and changes the trajectory without fo
      last=f.pitch*sign
      assert.ok(sign*f.v.y>10&&Math.abs(f.aoa)<.16)
    }
-   assert.ok(last>.53)
+   const native=new Flight(floor)
+   native.assisted=false
+   for(let i=0;i<120;i++)native.step({pitch:sign})
+   const gain=(last-sign*native.pitch)*180/Math.PI
+   assert.ok(gain>5&&gain<7)
  }
- // The first augmented substep is a rotation only, preserving kinetic energy
+ // An augmented substep is a rotation only, preserving kinetic energy
  // and the direction of the airflow relative to the body.
  const a=new Flight(floor),b=new Flight(floor)
+ for(let i=0;i<72;i++){
+   a.step({pitch:1,yaw:-1})
+   b.step({pitch:1,yaw:-1})
+ }
+ assert.ok(a.turn.length()>.03)
  a.step({pitch:1,yaw:-1})
- b.api.step(1,0,-1,b.throttle,0,0,0,1,dt);b.read()
+ b.assisted=false;b.step({pitch:1,yaw:-1})
+ assert.ok(a.q.angleTo(b.q)>1e-5)
  assert.ok(Math.abs(a.speed-b.speed)<.0001)
  assert.ok(a.v.clone().applyQuaternion(a.inverse).distanceTo(b.v.clone().applyQuaternion(b.inverse))<.0001)
 })
@@ -99,18 +109,17 @@ test('Rapid input reversals and mixed axes stay finite and release without a lat
  for(let i=0;i<180;i++)f.step()
  assert.equal(f.turn.lengthSq(),0)
 })
-test('Agy sample-and-hold matches frame duration at 30, 60 and 120 fps',()=>{
+test('120 Hz control integration matches physical steps at 30, 60 and 120 fps',()=>{
  for(const rate of [30,60,120]){
    const a=new Flight(floor),b=new Flight(floor),ctrl=new Controls(defaults)
    let carry=0,roll=0
    ctrl.keys.add('ShiftLeft');ctrl.keys.add('KeyD')
    for(let i=0;i<rate;i++){
      carry=a.frame(ctrl,null,1/rate,carry)
-     roll+=(1-roll)*8.5/rate;b.throttle+=.45/rate
-     for(let k=0;k<120/rate;k++)b.step({roll})
+     for(let k=0;k<120/rate;k++){roll+=(1-roll)*8.5*dt;b.step({roll,throttleRate:.45})}
      assert.deepEqual(a.state,b.state)
    }
-   assert.ok(Math.abs(a.time-1)<1e-7&&Math.abs(a.throttle-.64)<1e-7)
+   assert.ok(Math.abs(a.time-1)<1e-7&&Math.abs(a.throttle-.764)<1e-7)
  }
 })
 test('A short pull on approach reduces sink and braking brings the aircraft to a stop',()=>{

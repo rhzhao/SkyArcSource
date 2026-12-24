@@ -1,3 +1,4 @@
+import {flightPanel} from './flightPanel.js'
 import {sceneNear} from './precision.js'
 import {Optics} from './optics.js'
 import {lookouts,compose} from './lookouts.js'
@@ -31,6 +32,10 @@ const prefs=preferences(),controls=new Controls(prefs),keys=controls.keys,mouse=
 plane.setStyle(prefs.livery)
 streetChart(scenery.city.userData.roadSegments)
 connectTouch(controls,f)
+const systems=flightPanel(f,toast)
+const airOffsets=[0,-15,20]
+f.setTemperature(airOffsets[prefs.airTemp])
+f.assisted=!prefs.raw
 const isAgy=()=>!prefs.profile
 const coarse=matchMedia('(pointer:coarse)').matches
 const touchDevice=coarse||navigator.maxTouchPoints>0
@@ -130,6 +135,7 @@ function resetAircraft(){
   orbitStart=-f.heading
 }
 function state(hangar){
+  systems.show(false)
   if(sight>=0)select(lookouts[sight].route)
   intro=!hangar&&menu&&!matchMedia('(prefers-reduced-motion: reduce)').matches?1:0
   previewAngle=routes[route].angle+orbit.angle;previewEl=orbit.elevation
@@ -193,6 +199,7 @@ function padAction(button){
   if(button===5)toggleVectors()
 }
 function openDialog(type){
+  systems.show(false)
   if(!dialog)lastFocus=document.activeElement
   dialog=type
   clearInput()
@@ -219,9 +226,9 @@ function openDialog(type){
     text('dTitle','操作指南')
     dialogContent.innerHTML=(touchUI()?'<p>'+stickHint()+'。'+(prefs.stick?'在圆盘内拖动。':'触碰摇杆侧空白处，起点即为中心。')+'松开后摇杆回中，油门保持。暂停后可更换布局。</p>':'')+
       (isAgy()?row('低头 / 抬头','W ↑','S ↓')+row('左倾 / 右倾','A ←','D →')+row('增加 / 减少油门','Shift 或 =','Ctrl 或 −')+
-      row('减速板 / 轮刹','X','B 或空格')+row('起落架 / 增稳 / 力向量','G','F','V')+row('视角 / 地图 / 暂停','C','Tab','Esc')+row('跑道 / 巡航 / 低空','1','2','3'):
+      row('减速板 / 轮刹','X','B 或空格')+row('起落架 / 增稳 / 力向量','G','F','V')+row('装油 / 收轮 / 放轮','U','K','J')+row('视角 / 地图 / 暂停','C','Tab','Esc')+row('跑道 / 巡航 / 低空','1','2','3'):
       row('俯仰 / 滚转','↑ ↓','← →')+row('增加 / 减少油门','W','S')+row('满推 / 怠速 / 制动','=','−','B')+row('收轮 / 放轮 / 自动','U','J','A')+row('视角 / 地图 / 暂停','C','G','Esc'))+
-      row('海湾大桥 / 滨海航线','4')+row('掠海凝结 / 高空破音','5','6')+row('加力 120% / 常规 100%','Z')+'<p>按住加油键越过 100% 卡点，或把触屏油门推入橙色区。松开保持当前档位。手柄可按下左摇杆切换。</p>'+row('翡翠群岛 / 冰川蓝湖','0','L')+row('镜湾风场 / 选景页巡览','O','P')+row('左舵 / 右舵','Q','E')+row('破音 / 穿云 / 进近 / 掠海','6','7','8','9')+
+      row('飞行数据 / 自动油门','I','T')+row('飞行时段 / 云量','N','Y')+'<p>点左上角燃油查看实时数据和装油预设。自动油门保持当前校准空速或马赫数，手动调油即接管。重试采用选中的装油量。</p>'+row('海湾大桥 / 滨海航线','4')+row('掠海凝结 / 高空破音','5','6')+row('加力 120% / 常规 100%','Z')+'<p>按住加油键越过 100% 卡点，或把触屏油门推入橙色区。松开保持当前档位。手柄可按下左摇杆切换。</p>'+row('翡翠群岛 / 冰川蓝湖','0','L')+row('镜湾风场 / 选景页巡览','O','P')+row('左舵 / 右舵','Q','E')+row('破音 / 穿云 / 进近 / 掠海','6','7','8','9')+
       '<p>默认支持三轴连续 360°。轻推微调，深拉或深推可加快俯仰。持续满舵可转满一圈。可在高空用环绕视角观察，注意预留高度。</p>'+btn('ok','知道了',true)
     el('ok').onclick=close
   }else if(type==='settings'){
@@ -230,8 +237,9 @@ function openDialog(type){
     const tabs=['画面','操纵','触屏摇杆']
     const pages=[
       ()=>options('时段','light',skies.map(s=>s.name),light.index)+options('云量','weather',cloudOptions,weather)+
+        pick('气温偏差 · ISA','airTemp',['标准','冷 −15 °C','热 +20 °C'])+
         pick('机身涂装','livery',planeStyles)+pick('渲染质量','quality',['自动','流畅','极致'])+pick('局部光追反射','trace',['自动','关闭','开启'])+'<p>极致画质开启近景遮蔽、阳光散射和高精度反射。自动模式会根据设备和帧耗时调节反射、分辨率和远景。</p>',
-      ()=>pick('操纵预设','profile',['agy · RaptorAero','SkyArc 经典'])+
+      ()=>pick('操纵预设','profile',['agy · RaptorAero','SkyArc 经典'])+pick('飞行响应','raw',['默认 · 连续旋转','agy · 原始解算'])+'<p>原始解算保留 agy 的原始响应。默认模式在持续大杆量时辅助转圈，高速回中时抑制抖动。</p>'+
         (isAgy()?row('低头 / 抬头','W','S')+row('左倾 / 右倾','A','D')+row('加油 / 减油','Shift','Ctrl')+row('起落架 / 增稳','G','F')+row('减速板 / 轮刹','X','空格')+row('视角 / 地图','C','Tab')+row('加力 / 常规满推','Z'):
         row('俯仰 / 滚转','↑ ↓','← →')+row('加油 / 减油','W','S')+row('视角 / 地图','C','G'))+
         '<p>切换预设会重置摇杆布局与方向，可在「触屏摇杆」中单独调整。</p>',
@@ -255,6 +263,8 @@ function openDialog(type){
         else {
           if(name==='profile'&&prefs.profile!==v)Object.assign(prefs,{stick:v,hand:v,gain:1,reverse:0})
           prefs[name]=v
+          if(name==='airTemp')f.setTemperature(airOffsets[v])
+          if(name==='raw'){f.assisted=!v;f.resetAssist()}
           if(name==='livery')plane.setStyle(v)
           if(name==='quality'){quality=v;adapt=1}
           if(name==='quality'||name==='trace')resize()
@@ -303,7 +313,7 @@ el('play').onclick=()=>state(false)
 el('close').onclick=close
 el('scrim').onclick=e=>{if(e.target===el('scrim')&&dialog!=='finish')close()}
 el('boost').onclick=toggleBoost
-el('power').oninput=e=>f.throttle=Number(e.target.value)/100
+el('power').oninput=e=>f.setThrottle(Number(e.target.value)/100)
 const gears=[...document.querySelectorAll('[data-gear]')]
 gears.forEach(b=>b.onclick=()=>setGear(b.dataset.gear))
 window.addEventListener('keydown',e=>{
@@ -335,7 +345,7 @@ window.addEventListener('keydown',e=>{
   if(k==='KeyH')openDialog('help')
   if(k==='KeyM')el('sound').click()
   if(k==='KeyF'&&(menu||!isAgy()))full()
-  if(k==='KeyT')el('sun').click()
+  if(k==='KeyT'&&menu||k==='KeyN'&&!menu)el('sun').click()
   if(k==='KeyY')el('sky').click()
   if(menu){
     if(k==='ArrowLeft'||k==='ArrowRight')choose(k==='ArrowLeft'?-1:1)
@@ -345,7 +355,10 @@ window.addEventListener('keydown',e=>{
     if(k==='Escape'||(!isAgy()&&k==='Space')||k==='KeyP')openDialog('pause')
     if(k==='KeyZ')toggleBoost()
     if(k==='KeyC')toggleCam()
-    if(k==='KeyU')setGear('up')
+    if(k==='KeyI')systems.togglePanel()
+    if(k==='KeyT')systems.toggle()
+    if(k==='KeyU'&&isAgy())systems.fuel((f.fuelPreset+1)%3)
+    if(k==='KeyK'||k==='KeyU'&&!isAgy())setGear('up')
     if(k==='KeyJ')setGear('down')
     if(isAgy()){
       if(k==='Tab'){e.preventDefault();openDialog('map')}
@@ -356,8 +369,8 @@ window.addEventListener('keydown',e=>{
     }else{
       if(k==='KeyG')openDialog('map')
       if(k==='KeyA')setGear('auto')
-      if(k==='Minus')f.throttle=0
-      if(k==='Equal')f.throttle=1
+      if(k==='Minus')f.setThrottle(0)
+      if(k==='Equal')f.setThrottle(1)
     }
     if(k==='KeyR')state(false)
   }
@@ -414,12 +427,13 @@ function headingUpdate(){
 const speed=el('speed').querySelector('strong'),height=el('height').querySelector('strong')
 function updateHud(){
   headingUpdate()
+  systems.paint()
   const v=Math.round(f.speed*3.6),h=Math.round(f.p.y),power=Math.round(f.throttle*100)
   speed.textContent=v;height.textContent=h
   speed.previousElementSibling.previousElementSibling.style.backgroundPositionY=(v*1.2%12)+'px'
   height.previousElementSibling.previousElementSibling.style.backgroundPositionY=(h*.6%12)+'px'
   text('thrust',power+'%');el('power').value=power
-  const boost=f.throttle>1
+  const boost=f.throttle>1&&!f.flameout
   el('boost').setAttribute('aria-pressed',String(boost))
   el('boost').style.setProperty('--burn',Math.round(100*f.afterburn)+'%')
   el('boost').title=boost?'点击退回 100% · Z':'点击加力至 120% · Z'
@@ -440,8 +454,8 @@ function updateHud(){
   const showArc=!f.ground&&arc>=15&&f.time-f.axisTime<1.25
   const mode=showArc?f.axisName+' '+arc+'°':''
   const braking=f.airbrake&&!f.ground?'减速板':f.wheelBrake&&f.ground?'轮刹':''
-  text('flightMode',[f.sas?'':'手动',mode,braking].filter(Boolean).join(' · '))
-  text('alerts',Math.max(Math.abs(f.p.x),Math.abs(f.p.z))>13400?'接近航区边界，请转向':f.ground?(f.touchdown?'已接地 · 收油刹车':f.speed>78?'轻拉抬头':'跑道滑行'):f.agl<61&&f.v.y<0?'注意离地高度':f.speed<63?'速度过低':'')
+  text('flightMode',[f.sas?'':'手动',mode,braking,!f.ground&&f.groundFactor<.92?'地效':''].filter(Boolean).join(' · '))
+  text('alerts',f.flameout?(f.fuelKg<.1?'燃油耗尽 · 滑翔':'供油中断 · 滑翔'):Math.max(Math.abs(f.p.x),Math.abs(f.p.z))>13400?'接近航区边界，请转向':f.ground?(f.touchdown?'已接地 · 收油刹车':f.speed>78?'轻拉抬头':'跑道滑行'):f.agl<61&&f.v.y<0?'注意离地高度':f.speed<63?'速度过低':'')
 }
 function follow(delta){
   const ar=camera.aspect,portrait=ar<.9

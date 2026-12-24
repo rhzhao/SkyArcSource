@@ -271,3 +271,76 @@ body:not(.virtual) #power{display:block;max-width:18vw}
 .virtual #touchPower i{z-index:2}.virtual #boost{min-width:38px;padding:0 7px;font-size:12px}
 @media(max-width:420px){.virtual #instruments{gap:4px;padding:5px 7px}.virtual #gear button{width:40px}}
 @media(max-width:370px){.virtual #gearValue{display:none}}
+
+/* Flight instruments share the existing speed tape and head-up controls. */
+.systemsKeys{pointer-events:auto;display:flex;gap:6px;position:absolute;left:0;top:53px;font:500 12px/1 Menlo,monospace}
+.systemsKeys button{display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap;padding:0 11px;height:33px;border:1px solid #d9ebff61;border-radius:9px;background:#081b2cc9;touch-action:manipulation}
+.systemsKeys button b{font-weight:500}
+#fuelSummary i{display:block;width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:translateY(-1.5px) rotate(45deg);margin-left:2px}
+#fuelSummary[aria-expanded=true] i{transform:translateY(2px) rotate(225deg)}
+.systemsKeys button:hover,#fuelSummary[aria-expanded=true]{background:#142e43;border-color:#c8edffae}
+#fuelSummary.low{background:#622919;color:#ffebcb}
+#autoHold[aria-pressed=true]{background:#8be7ce;color:#072438;border-color:#93f6de}
+.casLine{position:absolute;white-space:nowrap;top:calc(100% + 4px);font:500 11px/1.3 Menlo,monospace;padding:4px 7px;border-radius:5px;color:#b4f8e4;background:#091e31b8}
+.casLine b{color:white;font-weight:500}
+#systems{--mint:#8cecd6;position:fixed;top:max(calc(env(safe-area-inset-top) + 96px),119px);left:max(25px,env(safe-area-inset-left));z-index:3;overflow-y:auto;overscroll-behavior:contain;touch-action:pan-y;width:min(338px,calc(100vw - 24px));max-height:calc(100dvh - 215px - env(safe-area-inset-bottom));background:linear-gradient(140deg,#142a3a,#071828);border:1px solid #d5eef73a;border-radius:17px;box-shadow:0 12px 28px #08263e30;padding:13px 17px 15px;font:500 12px/1.4 system-ui;color:#bdd1dc;font-variant-numeric:tabular-nums;scrollbar-width:thin;scrollbar-color:#a7c2d884 transparent}
+.sysHeading,.fuelLine,.deltaLoad,.sysPair>div{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.sysHeading{margin-bottom:10px}
+.sysHeading b{color:white;letter-spacing:.06em;font-size:15px;font-weight:600}
+#systemsMode{color:var(--mint);margin-right:auto;font-size:11px;padding-left:6px}
+#systemsClose{font:400 23px/1 Menlo,monospace;color:white;width:32px;height:32px;background:#a3d6fc1c;border-radius:50%;margin-right:-5px}
+#systemsClose:hover{background:#a3d6fc36}
+.fuelLine b{font:600 16px/1.2 Menlo,monospace;color:#fff;margin-right:auto}
+.fuelChoice{display:flex;gap:5px;margin:11px 0 14px}
+.fuelChoice button{background:#ffffff10;color:#cce1ed;flex:1;font-size:12px;height:34px;border-radius:7px;font-weight:500;white-space:nowrap}
+.fuelChoice button[aria-pressed=true]{background:var(--gold);color:#19232b}
+#systems .meter{background:#3b5262;height:5px;border-radius:5px;overflow:hidden}
+.fuelLine+.meter{margin-top:7px}
+#systems .meter i{display:block;width:100%;height:100%;background:var(--mint);transform-origin:left center}
+#systems #fuelFill{background:var(--gold)}
+.spools{display:grid;grid-template-columns:max-content 1fr 55px;align-items:center;gap:8px 10px;margin:9px 0 14px}
+.spools b,.spools label,.deltaLoad b,.sysPair b{color:white;font:500 12px/1.4 Menlo,monospace;text-align:right}
+.spools label,.spools b{color:var(--mint)}
+.sysPair{display:grid;grid-template-columns:1fr 1fr;column-gap:20px}
+.sysPair>div,.deltaLoad{border-top:1px solid #cce6fb20;min-height:30px;white-space:nowrap}
+.deltaLoad{padding-top:6px;color:#a8c5d5;font-size:11px}
+@media(pointer:coarse),(max-width:760px){
+ .systemsKeys{top:39px;gap:4px;font-size:11px}
+ .systemsKeys button{height:31px;padding:0 8px;gap:4px}
+ .casLine{font-size:10px;padding:3px 4px}
+ #systems{top:calc(max(12px,env(safe-area-inset-top)) + 78px);max-height:calc(100dvh - 170px - env(safe-area-inset-top) - env(safe-area-inset-bottom))}
+ .fuelChoice button{height:40px}
+}
+@media(max-height:530px) and (orientation:landscape){
+ #systems{top:54px;left:50%;transform:translateX(-50%);max-height:calc(100dvh - 116px - env(safe-area-inset-bottom));padding:7px 13px 12px}
+ .sysHeading{margin-bottom:4px}
+ #systems .fuelChoice{margin:6px 0}
+ #systems .sysPair>div{min-height:25px}
+ .spools{margin:8px 0;row-gap:3px}
+ .systemsKeys{top:36px}
+ .tape{top:37%}
+}
+@media(max-width:690px) and (orientation:portrait){
+ #systems{left:50%;transform:translateX(-50%);max-height:calc(100dvh - 183px - env(safe-area-inset-top) - env(safe-area-inset-bottom))}
+ #flowState{top:71px;white-space:nowrap}
+ .systemsKeys{top:38px}
+ #compass{top:max(98px,calc(env(safe-area-inset-top) + 85px))}
+ #alerts{top:21.5%}
+}
+@media(max-width:370px){
+ #systems{padding:11px}.sysPair{column-gap:10px}.sysPair b{font-size:11px}
+}
+@media (orientation:landscape) and (max-height:530px) and (min-width:770px){
+ #systems{left:max(50%,calc(207px + min(255px,31vw)));width:min(510px,62vw);padding:6px 14px 8px;top:49px;max-height:calc(100dvh - 100px - env(safe-area-inset-bottom))}
+ #systems .sysPair{grid-template-columns:repeat(3,1fr);column-gap:15px}
+ #systems .sysPair>div,#systems .deltaLoad{min-height:23px}
+ #systems .spools{grid-template-columns:repeat(2,max-content minmax(0,1fr) 50px);margin:5px 0 7px}
+ #systems .fuelChoice button{height:34px}
+}
+#airRead{font-size:11px;margin-right:6px}
+@media(max-width:690px) and (orientation:portrait) and (max-height:810px){
+ #systems .sysPair>div,#systems .deltaLoad{min-height:24px}
+ #systems .spools{margin:6px 0 8px;row-gap:5px}
+ #systems .fuelChoice{margin:8px 0}
+ #systems .sysHeading{margin-bottom:5px}
+}
