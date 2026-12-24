@@ -146,10 +146,27 @@ final class Terrain {
     private var center: Tile?
     private var patches = [Patch?](repeating:nil,count:Tile.capacity)
     private var groups = Array(repeating:[V4](),count:4)
+    private let crowns: MTLBuffer
+    private let crownIndexCount: Int
+    private var groves = [V4]()
     private let layouts: [(MTLBuffer,Int)]
 
     init(_ device: MTLDevice) {
         self.device = device
+        // Reuse one two-tier crown topology for all visible patches.
+        // Placement is evaluated on the GPU against the existing height cache.
+        var ids = [UInt16]()
+        for cell in 0..<1024 {
+            for layer in [0,6] {
+                let k = UInt16(cell*12+layer)
+                for j in 0..<5 {
+                    ids += [k+5, k+UInt16(j), k+UInt16((j+1)%5)]
+                }
+            }
+        }
+        crownIndexCount = ids.count
+        crowns = device.makeBuffer(bytes:ids,length:ids.count*2)!
+        groves.reserveCapacity(32)
         heights = device.makeBuffer(length:Tile.capacity*Tile.bytes,options:.storageModePrivate)!
         heights.label = "19 × 19 terrain height cache"
         layouts = (0...3).map {
@@ -199,10 +216,13 @@ final class Terrain {
 
     func draw(_ encoder: MTLRenderCommandEncoder, camera: TerrainCamera) {
         for i in groups.indices { groups[i].removeAll(keepingCapacity:true) }
+        groves.removeAll(keepingCapacity:true)
         for case let p? in patches {
             guard let level = camera.level(p) else { continue }
             let o = p.tile.origin
-            groups[level].append(V4(o.x,o.y,Float(p.tile.slot*Tile.stride),0))
+            let batch = V4(o.x,o.y,Float(p.tile.slot*Tile.stride),0)
+            groups[level].append(batch)
+            if level==0 && p.high>12 && p.low<990 { groves.append(batch) }
         }
         for i in groups.indices {
             let (index,count) = layouts[i]
@@ -215,6 +235,15 @@ final class Terrain {
                                                   indexBuffer:index,indexBufferOffset:0,instanceCount:n)
                 }
             }
+        }
+    }
+
+    func drawTrees(_ encoder:MTLRenderCommandEncoder) {
+        guard !groves.isEmpty else { return }
+        groves.withUnsafeBufferPointer { list in
+            encoder.setVertexBytes(list.baseAddress!,length:list.count*16,index:3)
+            encoder.drawIndexedPrimitives(type:.triangle,indexCount:crownIndexCount,indexType:.uint16,
+                indexBuffer:crowns,indexBufferOffset:0,instanceCount:list.count)
         }
     }
 }

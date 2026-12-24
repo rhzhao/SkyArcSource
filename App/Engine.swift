@@ -55,6 +55,15 @@ final class Session: ObservableObject {
     @Published var showAtlas = false
     @Published private(set) var region = 0
     @Published var cockpit = false
+    @Published var inspecting = false
+    @Published var orbit = V3(2.32,0.24,23)
+    @Published var cleanView = false
+
+    func inspect() {
+        guard !showAtlas && (phase == .ready || phase == .paused) else { return }
+        inspecting.toggle()
+        cleanView = false
+    }
     @Published var hud = Snapshot()
     @Published var fps = 0
     @Published var problem: String?
@@ -89,7 +98,14 @@ final class Session: ObservableObject {
         cockpit = args.contains("--cockpit")
         if args.contains("--silent") { muted = true }
         prepare()
-        if !showAtlas && args.contains("--fly") { toggle() }
+        inspecting = args.contains("--studio") && !showAtlas
+        if inspecting {
+            cleanView = args.contains("--clean")
+            if let a = arg("--angle").flatMap(Float.init), a.isFinite { orbit.x = a }
+            if let a = arg("--elevation").flatMap(Float.init), a.isFinite { orbit.y = min(1.5,max(-0.6,a)) }
+            if let a = arg("--distance").flatMap(Float.init), a.isFinite { orbit.z = min(52,max(12,a)) }
+        }
+        if !inspecting && !showAtlas && args.contains("--fly") { toggle() }
     }
     deinit { flightDestroy(flight) }
 
@@ -120,6 +136,7 @@ final class Session: ObservableObject {
     }
 
     func map() {
+        guard !inspecting else { return }
         if phase == .flying { toggle() }
         showAtlas.toggle()
     }
@@ -132,6 +149,7 @@ final class Session: ObservableObject {
     }
 
     func toggle() {
+        if inspecting { inspect(); return }
         if phase == .finished { reset() }
         if phase == .flying { hud = flightUpdate(flight,Stick(),0) }
         phase = phase == .flying ? .paused : .flying
@@ -207,6 +225,8 @@ private func axes(_ heading: Float, _ pitch: Float, _ bank: Float) -> (V4,V4,V4)
 final class Renderer: NSObject, MTKViewDelegate {
     private let pipeline: MTLRenderPipelineState
     private let depth: MTLDepthStencilState
+    private let sunPipeline: MTLRenderPipelineState
+    private let shadow: MTLTexture
     private let queue: MTLCommandQueue
     private let terrain: Terrain
     private let aircraft, ring, wheels, airport: Mesh
@@ -224,6 +244,21 @@ final class Renderer: NSObject, MTKViewDelegate {
         desc.colorAttachments[0].pixelFormat = .bgra8Unorm
         desc.depthAttachmentPixelFormat = .depth32Float
         pipeline = try device.makeRenderPipelineState(descriptor:desc)
+        let sunPass = MTLRenderPipelineDescriptor()
+        sunPass.vertexFunction = library.makeFunction(name:"silhouette")
+        sunPass.depthAttachmentPixelFormat = .depth16Unorm
+        sunPipeline = try device.makeRenderPipelineState(descriptor:sunPass)
+        #if os(iOS)
+        let resolution = 512
+        #else
+        let resolution = 1024
+        #endif
+        let target = MTLTextureDescriptor.texture2DDescriptor(pixelFormat:.depth16Unorm,
+            width:resolution,height:resolution,mipmapped:false)
+        target.usage = [.renderTarget,.shaderRead]
+        target.storageMode = .private
+        guard let map = device.makeTexture(descriptor:target) else { throw CocoaError(.featureUnsupported) }
+        shadow = map
         let test = MTLDepthStencilDescriptor()
         test.depthCompareFunction = .greaterEqual
         test.isDepthWriteEnabled = true
@@ -236,6 +271,29 @@ final class Renderer: NSObject, MTKViewDelegate {
         super.init()
     }
 
+    // A tight directional depth map provides self-shadow and a projected
+    // silhouette on the airfield. No world-sized texture or CPU readback.
+    private func cast(_ u:inout Uniforms, buffer:MTLCommandBuffer) {
+        let pass = MTLRenderPassDescriptor()
+        pass.depthAttachment.texture = shadow
+        pass.depthAttachment.clearDepth = 0
+        pass.depthAttachment.loadAction = .clear
+        pass.depthAttachment.storeAction = .store
+        guard let encoder = buffer.makeRenderCommandEncoder(descriptor:pass) else { return }
+        encoder.setRenderPipelineState(sunPipeline)
+        encoder.setDepthStencilState(depth)
+        func project(_ mesh:Mesh,_ mode:Float) {
+            u.optics.z = mode
+            encoder.setVertexBytes(&u,length:MemoryLayout<Uniforms>.stride,index:1)
+            encoder.setVertexBuffer(mesh.vertices,offset:0,index:0)
+            encoder.drawIndexedPrimitives(type:.triangle,indexCount:mesh.count,indexType:mesh.indexType,
+                                          indexBuffer:mesh.indices,indexBufferOffset:0)
+        }
+        project(aircraft,3)
+        if u.gate.x>0.01 { project(wheels,5) }
+        encoder.endEncoding()
+    }
+
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     func draw(in view: MTKView) {
@@ -246,13 +304,14 @@ final class Renderer: NSObject, MTKViewDelegate {
         pass.depthAttachment.storeAction = .dontCare
 
         let state = game.frame(CACurrentMediaTime())
-        let p = state.pose, inside = game.cockpit
+        let inspecting = game.inspecting
+        let p = state.pose, inside = game.cockpit && !inspecting
         let pos = V4(p.x,p.y,p.z,1)
         let (wing,roof,nose) = axes(p.heading,p.pitch,p.bank)
         let intro = game.phase == .ready && !inside && game.mode == .runway
         let aspect = Float(drawable.texture.width)/Float(drawable.texture.height)
         let pitch = inside ? p.pitch : p.pitch*0.82 - 0.155
-        let (right,up,forward) = intro ? axes(0.42,-0.22,0) :
+        var (right,up,forward) = intro ? axes(0.42,-0.22,0) :
             axes(p.heading,pitch,p.bank*(inside ? 1 : 0.31))
         let (_,cameraUp,behind) = axes(p.heading,p.pitch*0.60,0)
         var eye = inside ? pos+roof*1.78+nose*3 : pos-behind*27+cameraUp*10
@@ -262,13 +321,27 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         eye.y = max(eye.y, groundHeight(eye.x,eye.z)+1.5)
         if abs(eye.x) < 320 && eye.z > -2350 && eye.z < -55 { eye.y = max(eye.y,6.5) }
+        var tangent:Float = 0.56
+        if inspecting {
+            let orbit = game.orbit
+            tangent = max(0.285,0.465/aspect)
+            let axis = axes(p.heading+orbit.x,-orbit.y,0).2
+            let center = pos + V4(0,0.46,0,0) + nose*0.66
+            eye = center-axis*orbit.z
+            eye.y = max(eye.y,groundHeight(eye.x,eye.z)+0.85)
+            if abs(eye.x)<320 && eye.z > -2350 && eye.z < -55 { eye.y = max(eye.y,5.55) }
+            let actual = asin((center.y-eye.y)/simd_length(center-eye))
+            (right,up,forward) = axes(p.heading+orbit.x,actual,0)
+        }
         var u = Uniforms(eye:eye,right:right,up:up,forward:forward,
                          position:pos,wing:wing,roof:roof,nose:nose,
-                         gate:V4(state.gear,p.speed,0,0),optics:V4(aspect,0.56,0,state.seconds),
+                         gate:V4(state.gear,p.speed,0,0),optics:V4(aspect,tangent,0,state.seconds),
                          light:game.conditions.light(state.seconds),
                          weather:V4(game.conditions.weather.value(at:state.seconds),Float(drawable.texture.height)))
         terrain.prepare(eye:eye,buffer:buffer)
+        if u.light.y>0 && u.weather.x<0.98 && (!inside || pos.y<65) { cast(&u,buffer:buffer) }
         guard let enc = buffer.makeRenderCommandEncoder(descriptor:pass) else { return }
+        enc.setFragmentTexture(shadow,index:0)
         enc.setVertexBuffer(terrain.heights,offset:0,index:2)
         var placeholder = V4.zero
         enc.setVertexBytes(&placeholder,length:16,index:3)
@@ -280,11 +353,11 @@ final class Renderer: NSObject, MTKViewDelegate {
             enc.setVertexBytes(&u,length:MemoryLayout<Uniforms>.stride,index:1)
             enc.setFragmentBytes(&u,length:MemoryLayout<Uniforms>.stride,index:1)
         }
-        func drawMesh(_ mesh: Mesh, _ mode: Float, start: Int = 0, count: Int? = nil) {
+        func drawMesh(_ mesh: Mesh, _ mode: Float) {
             uniforms(mode)
             enc.setVertexBuffer(mesh.vertices,offset:0,index:0)
-            enc.drawIndexedPrimitives(type:.triangle,indexCount:count ?? mesh.count,indexType:.uint32,
-                                      indexBuffer:mesh.indices,indexBufferOffset:start*MemoryLayout<UInt32>.stride)
+            enc.drawIndexedPrimitives(type:.triangle,indexCount:mesh.count,indexType:mesh.indexType,
+                                      indexBuffer:mesh.indices,indexBufferOffset:0)
         }
         if !inside {
             drawMesh(aircraft,3)
@@ -297,6 +370,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         uniforms(1)
         terrain.draw(enc,camera:TerrainCamera(eye:eye,right:right,up:up,forward:forward,
                                                aspect:aspect,tangent:u.optics.y))
+        uniforms(6)
+        terrain.drawTrees(enc)
         let limit = game.mode == .race ? min(state.passed+3,Int32(RouteLength)) : state.passed
         for i in state.passed..<limit {
             let g = routeGate(i)

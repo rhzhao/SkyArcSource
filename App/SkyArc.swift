@@ -27,9 +27,9 @@ struct FlightDeck: View {
             let compact = proxy.size.height < 540
             ZStack {
                 FlightView(game:game,active:game.phase == .flying,inside:game.cockpit,mode:game.mode,phase:game.phase,
-                           conditions:game.conditions,region:game.region)
+                           conditions:game.conditions,region:game.region,inspecting:game.inspecting,orbit:game.orbit)
                     .ignoresSafeArea()
-                if game.cockpit {
+                if game.cockpit && !game.inspecting {
                     Cockpit(pose:game.hud.pose,grounded:game.hud.grounded).ignoresSafeArea()
                 }
                 if game.phase == .flying {
@@ -37,6 +37,8 @@ struct FlightDeck: View {
                     #if os(iOS)
                     TouchPanel(game:game)
                     #endif
+                } else if game.inspecting {
+                    ModelView(game:game,small:compact)
                 } else if !game.showAtlas {
                     LinearGradient(stops:[.init(color:ink.opacity(0.89),location:0),
                                           .init(color:ink.opacity(0.71),location:0.30),
@@ -51,6 +53,9 @@ struct FlightDeck: View {
                 VStack {
                     HStack(spacing:10) {
                         Spacer()
+                        if game.phase == .ready || game.phase == .paused {
+                            action("rotate.3d","赏机",game.inspect)
+                        }
                         if game.phase == .flying {
                             action("pause.fill", "暂停") { game.toggle() }
                         }
@@ -60,9 +65,9 @@ struct FlightDeck: View {
                     }
                     Spacer()
                 }.padding(compact ? 12 : 24)
-                    .opacity(game.showAtlas ? 0 : 1)
-                    .allowsHitTesting(!game.showAtlas)
-                    .accessibilityHidden(game.showAtlas)
+                    .opacity(game.showAtlas || game.inspecting ? 0 : 1)
+                    .allowsHitTesting(!game.showAtlas && !game.inspecting)
+                    .accessibilityHidden(game.showAtlas || game.inspecting)
                 if game.showAtlas {
                     Atlas(pose:game.hud.pose,selectable:game.phase == .ready,
                           selected:game.mode == .explore ? game.region : 0,
@@ -103,7 +108,7 @@ struct FlightDeck: View {
                 ForEach(0..<3,id:\.self) { _ in
                     Rectangle().frame(width:5,height:14).rotationEffect(.degrees(25))
                 }
-                Text("BAY FIELD   /   04").tracking(2).padding(.leading,5)
+                Text("BAY FIELD   /   05").tracking(2).padding(.leading,5)
             }.font(.system(size:11,weight:.bold,design:.monospaced)).foregroundStyle(lime)
             Text(ready ? "SKYARC" : end ? result : "已暂停")
                 .font(.system(size:small ? 39 : 65,weight:.black,design:.rounded)).italic()
@@ -143,7 +148,7 @@ struct FlightDeck: View {
                 }
             }.padding(.vertical,small ? 2 : 6)
             #if os(macOS)
-            Text("方向键  飞行    W / S  变速    C  视角    M  静音\n空格  开始或暂停    R  主菜单    1 – 4  选择模式\nG  地图    Y  天气    T  时段    B  昼夜循环")
+            Text("方向键  飞行    W / S  变速    C  视角    M  静音\n空格  开始或暂停    R  主菜单    1 – 4  选择模式\nG  地图    Y  天气    T  时段    B  昼夜循环    V  赏机")
                 .font(.system(size:13,weight:.medium)).lineSpacing(6)
             #else
             Text("左手控制方向和俯仰   ·   右手调速")
@@ -359,3 +364,55 @@ struct TouchPanel: View {
     }
 }
 #endif
+
+private struct ModelView: View {
+    @ObservedObject var game: Session
+    let small: Bool
+    @State private var origin: V3?
+    @State private var zoom: Float?
+
+    var body: some View {
+        ZStack {
+            Color.clear.contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance:4).onChanged { e in
+                    let start = origin ?? game.orbit
+                    origin = start
+                    game.orbit.x = start.x-Float(e.translation.width)*0.008
+                    game.orbit.y = min(1.5,max(-0.6,start.y+Float(e.translation.height)*0.006))
+                }.onEnded { _ in origin = nil })
+                .simultaneousGesture(MagnificationGesture().onChanged { amount in
+                    let d = zoom ?? game.orbit.z
+                    zoom = d
+                    game.orbit.z = min(52,max(12,d/Float(amount)))
+                }.onEnded { _ in zoom = nil })
+                .onTapGesture { game.cleanView.toggle() }
+                .ignoresSafeArea()
+            if !game.cleanView {
+                VStack {
+                    HStack {
+                        Button(action:game.inspect) { Label("返回",systemImage:"chevron.left") }
+                        Spacer()
+                        Button { game.conditions.nextWeather() } label: {
+                            Label(game.conditions.weather.title,systemImage:game.conditions.weather.icon)
+                        }
+                        Divider().frame(height:16)
+                        Button { game.conditions.nextTime(game.hud.seconds) } label: {
+                            Label(game.conditions.formatted(game.hud.seconds),systemImage:"clock")
+                        }
+                    }.padding(.horizontal,17).frame(height:44).background(ink.opacity(0.75),in:Capsule())
+                    Spacer()
+                    HStack(spacing:0) {
+                        Button { game.orbit.z = min(52,game.orbit.z+2) } label: {
+                            Image(systemName:"minus.magnifyingglass").frame(width:48,height:44)
+                        }.accessibilityLabel("缩小")
+                        Text("拖动旋转  ·  点画面隐藏或显示工具栏")
+                        Button { game.orbit.z = max(12,game.orbit.z-2) } label: {
+                            Image(systemName:"plus.magnifyingglass").frame(width:48,height:44)
+                        }.accessibilityLabel("放大")
+                    }.background(ink.opacity(0.75),in:Capsule())
+                }.font(.system(size:small ? 12 : 14,weight:.semibold))
+                    .padding(small ? 10 : 24)
+            }
+        }
+    }
+}

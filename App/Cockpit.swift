@@ -42,13 +42,18 @@ struct Cockpit: View {
         horizon.fill(Path(CGRect(x: -50, y: -80, width: 100, height: 80)),
                      with: .linearGradient(Gradient(colors: [Cabin.zenith,Cabin.sky]),
                                            startPoint: CGPoint(x:0,y:-44), endPoint:.zero))
-        horizon.fill(Path(CGRect(x:-50,y:0,width:100,height:80)), with:.color(Cabin.earth))
+        horizon.fill(Path(CGRect(x:-50,y:0,width:100,height:80)),
+                     with:.linearGradient(Gradient(colors:[Cabin.earth,Cabin.ink]),
+                                          startPoint:.zero,endPoint:CGPoint(x:0,y:70)))
         var ladder = Path()
         for i in -4...4 {
             let width: CGFloat = i == 0 ? 48 : (i.isMultiple(of:2) ? 12 : 6)
             ladder.segment(-width, CGFloat(i)*10, width, CGFloat(i)*10)
         }
         horizon.stroke(ladder, with:.color(.white.opacity(0.84)), lineWidth:1.3)
+        // The lens catches a highlight while the horizon rotates behind it.
+        ctx.fill(dial, with:.radialGradient(Gradient(colors:[.clear,.black.opacity(0.48)]),
+                                           center:CGPoint(x:0,y:-65),startRadius:30,endRadius:41))
         ctx.stroke(dial, with:.color(Cabin.rim), lineWidth:1.3)
         var marker = Path()
         marker.segment(-30,-66,-10,-66)
@@ -61,12 +66,16 @@ struct Cockpit: View {
         ctx.fill(Cabin.polygon([(-5,-104),(5,-104),(0,-97)]), with:.color(.white))
 
         let annunciator = grounded ? Cabin.amber : Cabin.mint
-        ctx.fill(Path(ellipseIn:CGRect(x:-228,y:-113,width:6,height:6)),
+        let lamp = CGPoint(x:-219,y:-109)
+        ctx.fill(Path(ellipseIn:CGRect(x:-229,y:-119,width:20,height:20)),
+                 with:.radialGradient(Gradient(colors:[annunciator.opacity(0.6),.clear]),
+                                      center:lamp,startRadius:1,endRadius:10))
+        ctx.fill(Path(ellipseIn:CGRect(x:-221.8,y:-111.8,width:5.6,height:5.6)),
                  with:.color(annunciator))
-        ctx.caption(grounded ? "GROUND" : "FLIGHT", atX:-212, y:-110, size:12,
+        ctx.caption(grounded ? "GROUND" : "FLIGHT", atX:-209, y:-109, size:12,
                     color:annunciator, anchor:.leading)
         ctx.caption(String(format:"BANK  %+.0f°",Double(bank) * 180 / .pi),
-                    atX:228,y:-110,size:12,color:Cabin.silver,anchor:.trailing)
+                    atX:222,y:-109,size:12,color:Cabin.silver,anchor:.trailing)
     }
 
     private func readout(_ ctx: inout GraphicsContext, x: CGFloat, value: Int,
@@ -90,7 +99,7 @@ struct Cockpit: View {
                             heading: Int, degrees: CGFloat, speed: Int, altitude: Int) {
         let top = -g.halfHeight*0.44
         let tape = Path(roundedRect:CGRect(x:-120,y:top-19,width:240,height:38),cornerRadius:7)
-        ctx.fill(tape,with:.color(Cabin.ink.opacity(0.46)))
+        ctx.fill(tape,with:.color(Cabin.ink.opacity(0.52)))
         var marks = Path()
         let slot = Int(floor(degrees / 5))
         for i in (slot-6)...(slot+6) {
@@ -149,71 +158,20 @@ private struct CockpitShell: View {
         Canvas { ctx,size in
             let g = CabinGeometry(size)
             g.origin(&ctx)
-            let edge = g.halfWidth
-            let roof = -g.halfHeight*2
             for side: CGFloat in [-1,1] {
                 var wall = ctx
                 wall.scaleBy(x:side,y:1)
-                var rail = Path()
-                rail.move(to:CGPoint(x:edge*0.74,y:12))
-                rail.addCurve(to:CGPoint(x:edge*0.90,y:roof-28),
-                              control1:CGPoint(x:edge*0.98,y:roof*0.29),
-                              control2:CGPoint(x:edge*1.05,y:roof*0.80))
-                wall.stroke(rail,with:.color(Cabin.ink),lineWidth:32)
-                wall.stroke(rail,with:.color(Cabin.rim),lineWidth:21)
-                wall.stroke(rail,with:.color(Cabin.slate),lineWidth:18)
-                wall.stroke(rail,with:.color(Cabin.ink.opacity(0.7)),lineWidth:7)
-                let wing = Cabin.polygon([(188,-91),(edge*0.77,-83),(edge,-120),
-                                          (edge,0),(188,0)])
-                wall.metal(wing, from:-113,to:-18)
-                wall.stroke(wing,with:.color(Cabin.rim),lineWidth:1.6)
-                var ribs = Path()
-                for i in 0..<6 {
-                    let x: CGFloat = 280+CGFloat(i)*12
-                    ribs.segment(x,-61,x+13,-31)
-                }
-                wall.stroke(ribs,with:.color(Cabin.ink),lineWidth:6)
+                sidewall(&wall, edge:g.halfWidth, roof:-g.halfHeight*2)
             }
-
-            let glass = Cabin.polygon([(-207,-112),(-224,roof*0.62),(-195,roof*0.755),
-                                       (195,roof*0.755),(224,roof*0.62),(207,-112)])
-            ctx.fill(glass,with:.linearGradient(Gradient(colors:[Cabin.mint.opacity(0.09),
-                                                               Cabin.ink.opacity(0.02),
-                                                               Cabin.mint.opacity(0.1)]),
-                                                 startPoint:CGPoint(x:0,y:roof*0.755),
-                                                 endPoint:CGPoint(x:0,y:-112)))
-            ctx.stroke(glass,with:.color(Cabin.mint.opacity(0.34)),lineWidth:1.6)
-            let shroud = Cabin.polygon([(-296,0),(-263,-103),(-221,-126),(-80,-126),
-                                        (-62,-132),(62,-132),(80,-126),(221,-126),
-                                        (263,-103),(296,0)])
-            ctx.metal(shroud,from:-132,to:-5)
-            ctx.stroke(shroud,with:.color(Cabin.ink),lineWidth:7)
-            ctx.stroke(shroud,with:.color(Cabin.rim),lineWidth:2)
-            let ledge = Cabin.polygon([(-260,-102),(-220,-123),(-76,-123),(-61,-129),
-                                       (61,-129),(76,-123),(220,-123),(260,-102),
-                                       (236,-104),(214,-118),(74,-118),(60,-123),
-                                       (-60,-123),(-74,-118),(-214,-118),(-236,-104)])
-            ctx.fill(ledge,with:.color(Cabin.silver.opacity(0.36)))
-            for side: CGFloat in [-1,1] {
-                let x: CGFloat = side*142
-                let screen = Path(roundedRect:CGRect(x:x-70,y:-94,width:140,height:73),
-                                  cornerRadius:6)
-                ctx.stroke(screen,with:.color(Cabin.rim),lineWidth:7)
-                ctx.stroke(screen,with:.color(Cabin.ink),lineWidth:5)
-                ctx.fill(screen,with:.color(Cabin.screen))
-                for y: CGFloat in [-83,-38] {
-                    let x = side * (y == -83 ? 236 : 249)
-                    let rim = Path(ellipseIn:CGRect(x:x-6,y:y-6,width:12,height:12))
-                    ctx.fill(rim,with:.color(Cabin.ink))
-                    ctx.stroke(rim,with:.color(Cabin.rim),lineWidth:1.1)
-                    var slot = Path()
-                    slot.segment(x-2,y+2,x+2,y-2)
-                    ctx.stroke(slot,with:.color(Cabin.rim),lineWidth:1.5)
-                }
-            }
-            let bezel = Path(ellipseIn:CGRect(x:-49,y:-115,width:98,height:98))
+            windscreen(&ctx,roof:-g.halfHeight*2)
+            console(&ctx)
+            let bezel = Path(ellipseIn:CGRect(x:-51,y:-117,width:102,height:102))
+            ctx.stroke(bezel,with:.color(.black),lineWidth:6)
+            ctx.stroke(bezel,with:.linearGradient(Gradient(colors:[Cabin.silver,Cabin.rim,
+                                                                  Cabin.ink,Cabin.rim]),
+                                                  startPoint:CGPoint(x:-12,y:-117),
+                                                  endPoint:CGPoint(x:15,y:-15)),lineWidth:3)
             ctx.fill(bezel,with:.color(Cabin.ink))
-            ctx.stroke(bezel,with:.color(Cabin.rim),lineWidth:2)
             var ticks = Path()
             for i in -6...6 {
                 let angle = CGFloat(i)*CGFloat.pi/12
@@ -223,6 +181,138 @@ private struct CockpitShell: View {
             ctx.stroke(ticks,with:.color(Cabin.silver),lineWidth:1.5)
         }
     }
+
+    private func sidewall(_ ctx: inout GraphicsContext, edge:CGFloat, roof:CGFloat) {
+        // The arch and its fasteners share the same cubic even on very wide displays.
+        let a = CGPoint(x:edge*0.74,y:12), b = CGPoint(x:edge*0.98,y:roof*0.29)
+        let c = CGPoint(x:edge*1.05,y:roof*0.80), d = CGPoint(x:edge*0.90,y:roof-28)
+        var rail = Path()
+        rail.move(to:a)
+        rail.addCurve(to:d,control1:b,control2:c)
+        ctx.stroke(rail,with:.color(Cabin.ink),lineWidth:32)
+        ctx.stroke(rail,with:.linearGradient(Gradient(colors:[Cabin.silver,Cabin.slate,
+                                                              Cabin.rim,Cabin.ink,Cabin.rim]),
+                                              startPoint:d,endPoint:a),lineWidth:27)
+        ctx.stroke(rail,with:.color(Cabin.ink),lineWidth:24)
+        ctx.stroke(rail,with:.color(Cabin.slate),lineWidth:15)
+        ctx.stroke(rail,with:.color(Cabin.ink.opacity(0.5)),lineWidth:12)
+        ctx.stroke(rail,with:.color(Cabin.silver.opacity(0.56)),
+                   style:StrokeStyle(lineWidth:21,dash:[1.1,79]))
+        for j in 0..<6 {
+            let t = 0.25 + CGFloat(j)*0.134, u = 1-t
+            let x = a.x*u*u*u + 3*b.x*t*u*u + 3*c.x*t*t*u + d.x*t*t*t
+            let y = a.y*u*u*u + 3*b.y*t*u*u + 3*c.y*t*t*u + d.y*t*t*t
+            ctx.fastener(x,y)
+        }
+
+        let corner = edge*0.77
+        let wing = Cabin.polygon([(188,-91),(corner,-83),(edge,-120),(edge,0),(188,0)])
+        ctx.metal(wing, from:-117,to:-4)
+        ctx.stroke(wing,with:.color(Cabin.ink),lineWidth:6)
+        ctx.stroke(wing,with:.color(Cabin.rim),lineWidth:1)
+        let seal = Cabin.polygon([(244,-87),(corner,-80),(edge,-116),
+                                  (edge,-101),(corner,-68),(244,-76)])
+        ctx.fill(seal,with:.color(Cabin.ink))
+        ctx.stroke(seal,with:.color(Cabin.rim.opacity(0.6)),lineWidth:1)
+        let inset = Cabin.polygon([(262,-68),(corner,-62),(edge,-94),
+                                   (edge,-10),(288,-10)])
+        ctx.fill(inset,with:.color(Cabin.slate.opacity(0.7)))
+        ctx.stroke(inset,with:.color(.black),lineWidth:2)
+        let grille = Path(roundedRect:CGRect(x:289,y:-58,width:66,height:39),cornerRadius:5)
+        ctx.stroke(grille,with:.color(Cabin.rim),lineWidth:1.2)
+        ctx.fill(grille,with:.color(Cabin.ink))
+        var louvers = Path()
+        for j in 0..<6 {
+            let y = CGFloat(j)*5-53
+            louvers.segment(293,y,351,y)
+        }
+        ctx.stroke(louvers,with:.color(Cabin.slate),lineWidth:2.6)
+        ctx.stroke(louvers,with:.color(Cabin.rim.opacity(0.8)),lineWidth:0.65)
+        // Keep both touch controls on uncluttered surfaces on iPhone.
+        #if os(macOS)
+        ctx.knob(x:393,y:-39,radius:18,angle:0.70)
+        #endif
+        ctx.fastener(edge-14,-79)
+        ctx.fastener(edge-14,-22)
+    }
+
+    private func windscreen(_ ctx: inout GraphicsContext, roof:CGFloat) {
+        let top = roof*0.77
+        let glass = Cabin.polygon([(-207,-112),(-224,roof*0.62),(-195,top),
+                                   (195,top),(224,roof*0.62),(207,-112)])
+        ctx.fill(glass,with:.linearGradient(Gradient(colors:[Cabin.mint.opacity(0.14),
+                                                             Cabin.ink.opacity(0.025),
+                                                             Cabin.mint.opacity(0.08)]),
+                                            startPoint:CGPoint(x:0,y:top),
+                                            endPoint:CGPoint(x:0,y:-112)))
+        ctx.stroke(glass,with:.color(Cabin.ink.opacity(0.24)),lineWidth:3)
+        ctx.stroke(glass,with:.color(Cabin.mint.opacity(0.53)),lineWidth:1.25)
+        var sheen = ctx
+        sheen.clip(to:glass)
+        let reflection = Cabin.polygon([(-226,top),(40,top),(-152,-136),(-231,-129)])
+        sheen.fill(reflection,with:.linearGradient(Gradient(colors:[.white.opacity(0.095),.clear]),
+                                                    startPoint:CGPoint(x:-227,y:top),
+                                                    endPoint:CGPoint(x:-90,y:-164)))
+        for side:CGFloat in [-1,1] {
+            var support = ctx
+            support.scaleBy(x:side,y:1)
+            let flange = Cabin.polygon([(189,-121),(194,-143),(215,-143),(232,-118)])
+            support.metal(flange,from:-144,to:-118)
+            support.stroke(flange,with:.color(Cabin.ink),lineWidth:2)
+            support.fastener(205,-135)
+        }
+    }
+
+    private func console(_ ctx: inout GraphicsContext) {
+        let shroud = Cabin.polygon([(-296,0),(-263,-103),(-221,-126),(-80,-126),
+                                    (-62,-132),(62,-132),(80,-126),(221,-126),
+                                    (263,-103),(296,0)])
+        ctx.metal(shroud,from:-134,to:0)
+        ctx.stroke(shroud,with:.color(Cabin.ink),lineWidth:7)
+        ctx.stroke(shroud,with:.color(Cabin.rim),lineWidth:1.5)
+        let lip = Cabin.polygon([(-260,-102),(-220,-123),(-76,-123),(-61,-129),
+                                 (61,-129),(76,-123),(220,-123),(260,-102),
+                                 (236,-104),(214,-118),(74,-118),(60,-123),
+                                 (-60,-123),(-74,-118),(-214,-118),(-236,-104)])
+        ctx.fill(lip,with:.linearGradient(Gradient(colors:[Cabin.rim,Cabin.silver,
+                                                          Cabin.slate,Cabin.rim,Cabin.slate]),
+                                          startPoint:CGPoint(x:-260,y:0),endPoint:CGPoint(x:260,y:0)))
+        for side:CGFloat in [-1,1] {
+            var panel = ctx
+            panel.scaleBy(x:side,y:1)
+            let plate = Cabin.polygon([(59,-105),(72,-117),(223,-117),(255,-99),
+                                       (284,-4),(59,-4)])
+            panel.stroke(plate,with:.color(.black),lineWidth:2.4)
+            panel.metal(plate,from:-136,to:6)
+            panel.stroke(plate,with:.color(Cabin.rim.opacity(0.6)),lineWidth:0.8)
+            let display = Path(roundedRect:CGRect(x:72,y:-94,width:140,height:73),cornerRadius:5)
+            panel.stroke(display,with:.color(Cabin.ink),lineWidth:12)
+            panel.stroke(display,with:.linearGradient(Gradient(colors:[Cabin.rim,Cabin.slate,
+                                                                       .black,Cabin.rim]),
+                                                       startPoint:CGPoint(x:72,y:-93),
+                                                       endPoint:CGPoint(x:79,y:-21)),lineWidth:8)
+            panel.stroke(display,with:.color(.black),lineWidth:3.5)
+            panel.fill(display,with:.linearGradient(Gradient(colors:[Cabin.screen,Cabin.ink,.black]),
+                                                     startPoint:CGPoint(x:103,y:-94),
+                                                     endPoint:CGPoint(x:120,y:-21)))
+            let glint = Cabin.polygon([(78,-92),(177,-92),(133,-64),(74,-60),(74,-86)])
+            panel.fill(glint,with:.color(.white.opacity(0.048)))
+            panel.knob(x:247,y:-57,radius:15,angle:-0.52)
+            panel.fastener(236,-94)
+            panel.fastener(266,-16)
+            panel.fastener(67,-10)
+            // Key recesses and their small metal caps are part of the static shell.
+            var keys = Path()
+            for index in 0..<6 {
+                let x = CGFloat(index)*21+81
+                keys.addRoundedRect(in:CGRect(x:x,y:-14,width:14,height:7),
+                                    cornerSize:CGSize(width:1.5,height:1.5))
+            }
+            panel.stroke(keys,with:.color(.black),lineWidth:2)
+            panel.metal(keys,from:-14,to:-7)
+        }
+    }
+
 }
 
 private struct CabinGeometry {
@@ -271,9 +361,46 @@ private extension GraphicsContext {
     }
 
     func metal(_ path:Path, from:CGFloat, to:CGFloat) {
-        let colors = [Cabin.rim,Cabin.slate,Cabin.ink,Cabin.slate]
+        let colors = [Cabin.rim,Cabin.slate,Cabin.ink,Cabin.slate,Cabin.ink]
         fill(path,with:.linearGradient(Gradient(colors:colors),startPoint:CGPoint(x:0,y:from),
                                        endPoint:CGPoint(x:0,y:to)))
+    }
+
+    func fastener(_ x:CGFloat, _ y:CGFloat) {
+        let head = Path(ellipseIn:CGRect(x:x-3.6,y:y-3.6,width:7.2,height:7.2))
+        stroke(head,with:.color(.black),lineWidth:2.7)
+        fill(head,with:.linearGradient(Gradient(colors:[Cabin.silver,Cabin.rim,Cabin.slate]),
+                                       startPoint:CGPoint(x:x-1,y:y-3),endPoint:CGPoint(x:x+1,y:y+3)))
+        var slot = Path()
+        slot.segment(x-2,y+2,x+2,y-2)
+        stroke(slot,with:.color(Cabin.ink),lineWidth:1.4)
+    }
+
+    func knob(x:CGFloat, y:CGFloat, radius r:CGFloat, angle:Double) {
+        var dial = self
+        dial.translateBy(x:x,y:y)
+        let body = Path(ellipseIn:CGRect(x:-r,y:-r,width:r*2,height:r*2))
+        dial.stroke(body,with:.color(.black),lineWidth:5)
+        dial.metal(body,from:-r,to:r)
+        var teeth = Path(), marks = Path()
+        for i in 0..<36 {
+            let theta = CGFloat(i) * .pi / 18
+            let dx = sin(theta), dy = -cos(theta)
+            teeth.segment((r-3)*dx,(r-3)*dy,r*dx,r*dy)
+            if i.isMultiple(of:3) && (i<=12 || i>=24) {
+                marks.segment((r+3)*dx,(r+3)*dy,(r+6)*dx,(r+6)*dy)
+            }
+        }
+        dial.stroke(teeth,with:.color(Cabin.silver.opacity(0.5)),lineWidth:0.85)
+        dial.stroke(marks,with:.color(Cabin.silver),lineWidth:1)
+        let cap = Path(ellipseIn:CGRect(x:3-r,y:3-r,width:2*r-6,height:2*r-6))
+        dial.stroke(cap,with:.color(Cabin.rim),lineWidth:1.6)
+        dial.fill(cap,with:.linearGradient(Gradient(colors:[Cabin.slate,Cabin.ink]),
+                                            startPoint:CGPoint(x:0,y:-r),endPoint:CGPoint(x:0,y:r)))
+        dial.rotate(by:.radians(angle))
+        var indicator = Path()
+        indicator.segment(0,-r+2,0,-r+9)
+        dial.stroke(indicator,with:.color(Cabin.amber),lineWidth:2.7)
     }
 
     func etched(_ path:Path, thickness:CGFloat) {

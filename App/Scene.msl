@@ -6,14 +6,49 @@ struct Uniforms {
     float4 gate, optics, light, weather;
 };
 struct Vertex { float4 pos, color; };
-struct Raster { float4 position [[position]]; float3 world; float3 color; float mode [[flat]]; };
+struct Raster { float4 position [[position]]; float3 world; float3 normal; float3 color; float material [[flat]]; float mode [[flat]]; };
 
+float3 worldVector(float3 v, constant Uniforms &u) {
+    return v.x*u.wing.xyz+v.y*u.roof.xyz+v.z*u.nose.xyz;
+}
+float3 unpackNormal(float bits) {
+    if (bits < 2.) return 0;
+    float i = bits-2., y = floor(i/4096.);
+    float2 a = float2(i-y*4096.,y)/2047.-1.;
+    float3 n = float3(a,1.-abs(a.x)-abs(a.y));
+    n.xy -= select(float2(-1),float2(1),a>=0.)*max(0.,-n.z);
+    return normalize(n);
+}
+// Sun projection follows the aircraft. Coordinates remain near the origin.
+float3 sunProject(float3 d, float3 sun) {
+    float3 r = normalize(float3(sun.z,0,-sun.x));
+    return float3(dot(d,r)/12.,dot(d,cross(sun,r))/12.,.5+dot(d,sun)/128.);
+}
+vertex float4 silhouette(uint id [[vertex_id]],constant Uniforms &u [[buffer(1)]],
+                         device const Vertex *mesh [[buffer(0)]]) {
+    float3 p = mesh[id].pos.xyz;
+    if (u.optics.z == 5.) p.y *= u.gate.x;
+    return float4(sunProject(worldVector(p,u),u.light.xyz),1.);
+}
+float visibility(float3 d,float3 sun,float cosine,depth2d<float> atlas) {
+    constexpr sampler filt(coord::normalized,address::clamp_to_edge,filter::linear,compare_func::greater_equal);
+    float3 q = sunProject(d,sun);
+    if (max(abs(q.x),abs(q.y))>.995 || q.z < .001) return 1.;
+    float2 uv = q.xy*float2(.5,-.5)+.5;
+    float bias = (.012+.055*(1.-cosine))/128.;
+    float stepSize = .65/float(atlas.get_width());
+    return .25*(atlas.sample_compare(filt,uv+float2(stepSize,stepSize),q.z+bias)
+               +atlas.sample_compare(filt,uv+float2(-stepSize,stepSize),q.z+bias)
+               +atlas.sample_compare(filt,uv+float2(stepSize,-stepSize),q.z+bias)
+               +atlas.sample_compare(filt,uv-float2(stepSize,stepSize),q.z+bias));
+}
+float hash21(float2 p);
 vertex Raster scene(uint id [[vertex_id]], constant Uniforms &u [[buffer(1)]],
                     device const Vertex *mesh [[buffer(0)]],
                     device const ushort *heights [[buffer(2)]],
                     constant float4 *patches [[buffer(3)]], uint instance [[instance_id]]) {
     Raster o;
-    o.mode = u.optics.z;
+    o.mode = u.optics.z; o.normal = 0; o.material = 1;
     if (o.mode == 0) {
         float2 p = float2(id == 1 ? 3 : -1, id == 2 ? 3 : -1);
         o.position = float4(p,0,1);
@@ -22,14 +57,59 @@ vertex Raster scene(uint id [[vertex_id]], constant Uniforms &u [[buffer(1)]],
         return o;
     }
     float3 p;
-    if (o.mode == 1) {
+    if (o.mode == 6) {
+        // One jittered candidate per cell. Match the diagonal of LOD 0,
+        // then taper to zero before the terrain changes resolution.
+        float4 tile = patches[instance];
+        uint cell = id/12, j = id%6;
+        float2 corner = tile.xy + float2(cell%32,cell/32)*32.;
+        float seed = hash21(corner*.03125);
+        float2 offset = .08+.84*float2(seed,hash21(corner.yx+17.));
+        float2 base = corner+offset*32.;
+        uint k = uint(tile.z)+(cell/32)*33+cell%32;
+        float4 h = float4(heights[k],heights[k+1],heights[k+33],heights[k+34])*(1./16.);
+        float height = offset.x+offset.y < 1. ?
+            h.x + dot(offset,h.yz-h.x) : h.w + dot(1.-offset,h.zy-h.w);
+        float3 foot = float3(base.x,height,base.y);
+        float fade = 1.-smoothstep(935.,1420.,distance(u.eye.xyz,foot));
+        float variance = hash21(corner+231.);
+        if (height<11. || height>975. || fade<=0. || (base.x>3300. && base.y>4000.) ||
+            max(max(h.x,h.y),max(h.z,h.w))-min(min(h.x,h.y),min(h.z,h.w))>25. ||
+            variance<.23+.15*sin(base.x*.028+base.y*.015)) {
+            o.position=float4(2,2,2,1); o.world=foot; o.color=0; return o;
+        }
+        float tree = (6.+11.*variance)*fade;
+        bool high = id%12>=6;
+        float a = float(j)*1.256637+seed*6.28;
+        float radius = tree*(high?.245:.33);
+        float rise = j==5 ? (high?1.:.735) : (high?.36:-.08);
+        p = foot+float3(0,rise*tree,0);
+        if (j!=5) p.xz += float2(cos(a),sin(a))*radius;
+        o.color = mix(float3(.035,.104,.074),float3(.25,.367,.145),seed*.72);
+        o.color *= (high?1.08:.79)*(j==5?1.31:.85);
+    } else if (o.mode == 1) {
         float4 patchData = patches[instance];
         float2 xz = patchData.xy + float2(id%33,id/33)*32.;
         p = float3(xz.x,float(heights[uint(patchData.z)+id])*(1./16.),xz.y);
         o.color = 0;
+        // Use the neighbour's interior for central differences across seams.
+        int base = int(patchData.z), slot = base/1090, x = slot%19, y = slot/19;
+        int k = base+int(id);
+        int l = k-(id%33==0 ? (x==0 ? -18 : 1)*1090-31 : 1);
+        int r = k+(id%33==32 ? (x==18 ? -18 : 1)*1090-31 : 1);
+        int b = k-(id<33 ? (y==0 ? -18 : 1)*19*1090-1023 : 33);
+        int t = k+(id>=1056 ? (y==18 ? -18 : 1)*19*1090-1023 : 33);
+        o.normal = normalize(float3(float(heights[l])-float(heights[r]),1024.,
+                                    float(heights[b])-float(heights[t])));
     } else {
         p = mesh[id].pos.xyz;
         o.color = mesh[id].color.xyz;
+        o.material = mesh[id].color.w;
+        if (o.mode==3 || o.mode==5) {
+            float3 n = unpackNormal(mesh[id].pos.w);
+            if (o.mode==5) n.y /= max(.01,u.gate.x);
+            o.normal = worldVector(n,u);
+        }
     }
     if (o.mode == 2) p = u.gate.xyz + p*u.gate.w;
     if (o.mode == 5) p.y *= u.gate.x;
@@ -64,7 +144,152 @@ float rainLines(float2 uv, float t) {
     return body * smoothstep(.76,1.,h);
 }
 
-fragment half4 paint(Raster in [[stage_in]], constant Uniforms &u [[buffer(1)]]) {
+// Value and analytic gradient of the same cubic lattice used by noise().
+// Reuse its four samples for relief instead of another set for normals.
+float3 reliefNoise(float2 p) {
+    float2 q = fract(p), i = floor(p);
+    float2 t = q*q*(3.-2.*q), d = 6.*q*(1.-q);
+    float a = hash21(i), b = hash21(i+float2(1,0));
+    float c = hash21(i+float2(0,1)), e = hash21(i+1.);
+    float r = mix(a,b,t.x), s = mix(c,e,t.x);
+    return float3(mix(r,s,t.y),d*float2(mix(b-a,e-c,t.y),s-r));
+}
+
+float2 turnField(float2 v) {
+    return float2(.8*v.x-.6*v.y,.6*v.x+.8*v.y);
+}
+
+float3 skyColor(float3 dir, constant Uniforms &u, float3 horizon) {
+    float3 sun = u.light.xyz;
+    float day = u.light.w, t = u.optics.w;
+    float clouds = u.weather.x, rain = u.weather.y, mist = u.weather.z;
+    float overcast = smoothstep(.25,.96,clouds);
+    float warm = (1.-smoothstep(.045,.39,abs(sun.y)))*(1.-overcast);
+    float y = max(0.,dir.y), light = saturate(dot(dir,sun));
+    float3 blue = mix(float3(.007,.018,.058),float3(.065,.295,.611),day);
+    blue = mix(blue,float3(.28,.37,.48)*(.22+.78*day),overcast);
+    float3 sky = mix(horizon,blue,1.-exp(-y*3.55));
+    if (day < .97) {
+        float2 grid = dir.xz/(.6+y)*355.;
+        float star = hash21(floor(grid));
+        float dotMask = saturate(1.-length(fract(grid)-.5)*3.8);
+        sky += dotMask*smoothstep(.991,1.,star)*(1.-day)*smoothstep(.01,.24,y);
+        float moon = saturate(dot(dir,normalize(float3(-.36,.255,1.))));
+        sky += float3(.68,.79,.98)*(smoothstep(.99965,.99971,moon)+.14*pow(moon,122.))*(1.-day);
+    }
+    float3 solar = mix(float3(1.,.945,.86),float3(1.,.605,.295),warm);
+    float shine = day*(1.-overcast)*(1.-mist*.8);
+    sky += solar*shine*(.20*pow(light,14.)+.39*pow(light,138.)+.65*pow(light,1650.));
+    sky = mix(sky,float3(1.,.994,.932),smoothstep(.99982,.99988,light)*shine);
+    if (y > .008) {
+        // A drifting cloud deck. Its footprint follows the eye in world space.
+        float altitude = clamp(3.85-.001*u.eye.y,1.05,3.85);
+        float2 uv = (u.eye.xz*.001+dir.xz*altitude/(y+.055))*float2(.43,.62);
+        uv += t*float2(.009,-.004);
+        float3 low = reliefNoise(uv);
+        float2 midUV = turnField(uv)*2.37+float2(low.x*.5,t*.005);
+        float3 mid = reliefNoise(midUV);
+        float fine = noise(turnField(midUV)*2.71+low.x);
+        float wisps = noise(uv*15.4+mid.x);
+        float mass = dot(float4(low.x,mid.x,fine,wisps),float4(.53,.27,.14,.06));
+        float cut = .53-clouds*.345;
+        float cover = smoothstep(cut,cut+.117,mass)*smoothstep(.008,.16,y);
+        float slope = dot(low.yz,sun.xz)+.74*dot(mid.yz,turnField(sun.xz));
+        float rim = 1.-smoothstep(cut+.05,cut+.19,mass);
+        float lit = saturate(.66-.50*slope+.52*(fine-.5)+.22*(wisps-.5)-.37*rain);
+        float3 base = mix(float3(.037,.067,.121),float3(.46,.565,.69),day);
+        float3 top = mix(float3(.16,.206,.297),float3(1.,.995,.98),day);
+        float3 vapor = mix(base,top,lit)*(1.-.32*rain);
+        vapor = mix(vapor,vapor*float3(1.14,.835,.68),warm);
+        vapor += solar*shine*rim*(.075+.48*pow(light,9.));
+        sky = mix(sky,vapor,cover);
+    }
+    return mix(sky,horizon,mist*.68);
+}
+
+float3 landColor(float3 p, float3 n, float3 dir, float dist, constant Uniforms &u, float3 horizon) {
+    float3 sun = u.light.xyz;
+    float day = u.light.w, t = u.optics.w;
+    float rain = u.weather.y, overcast = smoothstep(.22,.98,u.weather.x);
+    float warm = (1.-smoothstep(.045,.39,abs(sun.y)))*(1.-overcast);
+    float3 tint = mix(float3(.225,.32,.51),float3(1.),day);
+    float3 solar = mix(float3(1.,.976,.92),float3(1.24,.825,.56),warm);
+    float island = smoothstep(2000.,4800.,p.x)*smoothstep(3000.,7500.,-p.z);
+    if (p.y < .83) {
+        // Two wave directions and a finer cross swell, filtered with distance.
+        float2 q = turnField(p.xz);
+        float3 swell = reliefNoise(q*float2(.017,.054)+float2(.13,.21)*t);
+        float3 chop = reliefNoise(p.xz*float2(.071,.221)+float2(-.22,.47)*t+swell.x);
+        float fade = 1.-smoothstep(380.,2350.,dist);
+        float2 tilt = float2(.8*swell.y+.6*swell.z,.8*swell.z-.6*swell.y)*.068;
+        tilt += chop.yz*(.015+fade*.094);
+        if (dist < 720.) {
+            float3 ripple = reliefNoise(q*float2(.39,1.14)+float2(.55,.85)*t+chop.x);
+            tilt += .067*ripple.yz*(1.-smoothstep(130.,720.,dist));
+        }
+        float3 wave = normalize(float3(tilt.x,1.,tilt.y));
+        float3 ray = reflect(dir,wave);
+        float reef = noise(p.xz*.00186+.14*swell.x);
+        float3 deep = mix(float3(.018,.153,.223),float3(.03,.327,.399),reef);
+        float3 lagoon = mix(float3(.016,.29,.4),float3(.09,.724,.676),smoothstep(.19,.87,reef));
+        float3 water = mix(deep,lagoon,island)*tint*(1.-.46*overcast);
+        float glancing = pow(1.-saturate(dot(-dir,wave)),4.);
+        float3 reflection = mix(horizon,float3(.07,.31,.52)*tint,saturate(ray.y*1.56)*(1.-overcast));
+        float3 color = mix(water,reflection,.105+.53*glancing);
+        float sunDot = saturate(dot(ray,sun));
+        float spec = .31*pow(sunDot,38.)+1.34*pow(sunDot,615.);
+        color += solar*spec*day*(1.-overcast);
+        color += (.02+.043*fade)*(swell.x+chop.x-1.)*tint;
+        return color;
+    }
+
+    float north = smoothstep(3000.,7500.,p.z);
+    float desert = smoothstep(2000.,4800.,p.x)*north;
+    float ice = smoothstep(2000.,4800.,-p.x)*north;
+    // A sheared height coordinate keeps variation on near-vertical cliff faces.
+    float2 uv = p.xz+p.y*float2(.37,-.65);
+    float broad = noise(turnField(uv)*.0027);
+    float crag = noise(uv*.013+broad*1.16);
+    float3 chips = reliefNoise(turnField(uv)*.049+crag*.86);
+    float detail = 1.-smoothstep(400.,2400.,dist);
+    float grit = .5;
+    if (detail > 0.) grit += (noise(uv*.228+chips.x)-.5)*detail;
+    float v = .28*broad+.29*crag+.25*chips.x+.18*grit;
+    float ridged = 1.-abs(2.*chips.x-1.);
+    float flatness = smoothstep(.61,.956,n.y+.25*(v-.5));
+    float3 stone = mix(float3(.15,.184,.208),float3(.67,.609,.514),saturate(1.4*v-.17));
+    stone *= .85+.235*ridged+.23*(grit-.5);
+    float meadow = smoothstep(.39,.662,broad*.52+crag*.31+chips.x*.17);
+    float3 green = mix(float3(.084,.192,.125),float3(.458,.524,.248),meadow);
+    green = mix(green,float3(.043,.245,.135)*(.63+.82*v),island);
+    green *= .75+.32*chips.x+.24*grit;
+    float3 base = mix(stone,green,flatness*(1.-smoothstep(405.,1000.,p.y)));
+    if (desert > 0.) {
+        float beds = p.y*.162+broad*5.+crag*1.45+chips.x*.53;
+        float stratum = sin(beds)*.08+sin(.38*beds)*.13+.04*sin(2.72*beds)*detail;
+        float3 clay = mix(float3(.575,.225,.124),float3(.895,.614,.365),flatness);
+        clay *= .98+stratum*(1.-.64*flatness)+.49*(v-.5);
+        base = mix(base,clay,desert);
+    }
+    float snowLine = smoothstep(1080.,1380.,p.y+ice*315.+(v-.5)*470.);
+    float settled = smoothstep(.43,.88,n.y+(crag-.5)*.29+(chips.x-.5)*.32);
+    float3 snow = mix(float3(.595,.687,.791),float3(.959,.981,1.),settled);
+    base = mix(base,snow,snowLine*(.09+.91*settled));
+    float beach = 1.-smoothstep(1.4,10.+island*15.,p.y+(v-.5)*9.);
+    float3 sand = mix(float3(.52,.443,.306),float3(.871,.769,.554),smoothstep(.24,3.,p.y));
+    float foam = 1.-smoothstep(.09,.75,abs(p.y-1.47-.35*sin(t*1.55+p.z*.15)-.73*(chips.x-.5)));
+    sand = mix(sand,float3(.88,.935,.905),.82*foam);
+    base = mix(base,sand*(.86+.25*v),beach);
+    float2 slope = float2(.8*chips.y+.6*chips.z,.8*chips.z-.6*chips.y);
+    n = normalize(n+float3(slope.x,0.,slope.y)*(.058+.17*(1.-flatness))*(.45+.55*detail));
+    float direct = saturate(dot(n,sun));
+    float3 bounce = float3(.405,.482,.588)*(.78+.22*saturate(n.y));
+    float3 lit = bounce+solar*direct*.705;
+    lit = mix(lit,float3(.706,.751,.787),overcast*.89);
+    return base*lit*tint*(1.-rain*.136)+float3(.028,.048,.079)*(1.-direct)*day;
+}
+
+fragment half4 paint(Raster in [[stage_in]],depth2d<float> shadow [[texture(0)]], constant Uniforms &u [[buffer(1)]]) {
     float3 p = in.world;
     float3 ray = in.mode == 0 ? p : (p-u.eye.xyz);
     float dist = length(ray);
@@ -81,99 +306,118 @@ fragment half4 paint(Raster in [[stage_in]], constant Uniforms &u [[buffer(1)]])
     horizon = mix(horizon,float3(.85,.87,.85)*(.3+.7*day),mist*.84);
     float3 rgb;
     if (in.mode == 0) {
-        float y = max(0.,dir.y);
-        float3 zenith = mix(float3(.012,.028,.105),float3(.067,.36,.70),day);
-        zenith = mix(zenith,float3(.28,.37,.47)*(.2+.8*day),overcast);
-        rgb = mix(horizon,zenith,1.-exp(-y*3.8));
-        float shine = (1.-overcast)*(1.-mist*.75);
-        float2 skyUV = dir.xz/(.035+y);
-        if (day < .97) {
-            float2 sidereal = dir.xz/(.6+y)*385.;
-            float star = hash21(floor(sidereal));
-            float twinkle = saturate(1.-length(fract(sidereal)-.5)*3.8);
-            rgb += twinkle*smoothstep(.996,1.,star)*(1.-day)*smoothstep(.01,.24,y);
-            float moon = saturate(dot(dir,normalize(float3(-.36,.255,1.))));
-            rgb += float3(.5,.67,.91)*(smoothstep(.99942,.99953,moon)+.20*pow(moon,97.))*(1.-day);
-        }
-        rgb += float3(1.,.70,.40)*shine*day*(.26*pow(light,27.)+.60*pow(light,450.));
-        rgb = mix(rgb,float3(1,.993,.90),smoothstep(.99934,.99947,light)*day*shine);
-        // Wind advects two scales of cloud detail in world space.
-        float2 uv = (skyUV+u.eye.xz*.00029)*float2(1.32,1.9)+u.optics.w*float2(.012,-.005);
-        float a = noise(uv);
-        float b = noise(uv*2.53+float2(3.,u.optics.w*.009));
-        float c = noise(uv*6.1);
-        float field = a*.54+b*.31+c*.15;
-        float coverage = smoothstep(.585-clouds*.52,.80-clouds*.46,field);
-        float3 white = mix(float3(.18,.24,.37),float3(1.,.982,.944),day);
-        float3 shade = mix(float3(.061,.113,.185),float3(.54,.655,.765),day);
-        float3 vapor = mix(shade,white,saturate(.82+.9*(b-field)-rain*.74));
-        vapor += warm*float3(.2,.086,.028);
-        rgb = mix(rgb,vapor,coverage*smoothstep(.015,.17,y));
-        rgb = mix(rgb,horizon,mist*.68);
+        rgb = skyColor(dir,u,horizon);
     } else {
-        float3 n = normalize(cross(dfdx(p),dfdy(p)));
-        if (dot(n,ray)>0) n = -n;
+        float3 face = cross(dfdx(p),dfdy(p));
+        float3 n = normalize(dot(in.normal,in.normal)>.01 ? in.normal : face);
+        if (dot(n,ray)>0 && in.mode!=1) n = -n;
         float direct = saturate(dot(n,sun));
-        float3 tint = mix(float3(.27,.38,.57),float3(1.),day);
-        tint *= mix(float3(1.),float3(1.16,.90,.73),warm);
-        float irradiance = mix(.63+.55*direct,.78,overcast);
+        float3 tint = mix(float3(.235,.332,.54),float3(1.),day);
+        float3 sunlight = mix(float3(1.,.98,.935),float3(1.30,.795,.49),warm);
+        float beam = day*(1.-overcast)*smoothstep(.0,.145,sun.y);
         if (in.mode == 1) {
-            float island = smoothstep(2000.,4800.,p.x)*smoothstep(3000.,7500.,-p.z);
-            if (p.y < .035) {
-                float2 uv = p.xz*float2(.022,.17);
-                float wave = noise(uv+u.optics.w*.58);
-                float glow = pow(saturate(dot(dir*float3(1,-1,1),sun)),49.);
-                float ripple = .19*sin(p.x*.004+p.z*.003)+.1*wave+.26;
-                rgb = mix(float3(.016,.275,.405),float3(.105,.69,.72),ripple+island*.40);
-                rgb *= tint*(1.-rain*.4);
-                rgb += glow*float3(1.,.79,.47)*(.20+smoothstep(.51,.82,wave))*day*(1.-overcast);
-                rgb = mix(rgb,horizon,.21*pow(saturate(1.-abs(dir.y)),4.));
-            } else {
-                float north = smoothstep(3000.,7500.,p.z);
-                float desert = smoothstep(2000.,4800.,p.x)*north;
-                float ice = smoothstep(2000.,4800.,-p.x)*north;
-                float rock = noise(p.xz*.011+p.y*.002);
-                float grain = noise(p.xz*.052+p.y*.007);
-                float v = .64*rock+.36*grain;
-                float3 base = mix(float3(.19,.26,.31),float3(.55,.51,.43),v);
-                float slope = smoothstep(.58,.95,n.y+v*.11);
-                float3 green = mix(float3(.067,.265,.215),float3(.49,.61,.29),v);
-                base = mix(base,green,slope*(1.-smoothstep(480.,960.,p.y)));
-                base = mix(base,float3(.04,.32,.21)*(.68+v),island*slope);
-                float terrace = .045*sin(p.y*.14+v*3.)+.17*v;
-                float3 clay = mix(float3(.59,.24,.13),float3(.93,.58,.32),slope);
-                base = mix(base,clay*(.84+terrace),desert);
-                float snow = smoothstep(1160.,1480.,p.y+ice*330.+(v-.5)*350.+n.y*100.);
-                float exposure = saturate(1.23*n.y + .54*(rock-.48));
-                float3 glacier = mix(float3(.33,.44,.54),float3(.94,.956,1.),exposure);
-                base = mix(base,glacier,snow);
-                float ridges = saturate(dot(n,normalize(float3(.79,.52,.19))));
-                base *= mix(1.,.69+.49*ridges,ice);
-                base = mix(float3(.87,.76,.53),base,smoothstep(0.,12.+island*15.,p.y));
-                rgb = base*tint*irradiance;
-                rgb += float3(.045,.08,.135)*(1.-direct)*day*(.6+ice);
-            }
-        } else if (in.mode == 4) {
-            rgb = in.color*tint*(.68+.28*saturate(n.y)+.13*direct);
-            if (abs(p.y-5.) < .24) {
-                rgb += (hash21(floor(p.xz*8.))-.5)*.032*(1.-smoothstep(15.,70.,dist));
-                float2 delta = p.xz-u.position.xz+sun.xz*min(11.,(u.position.y-5.)/max(.25,sun.y));
-                float2 uv = float2(dot(delta,u.wing.xz),dot(delta,u.nose.xz));
-                float wing = length(uv/float2(9.,3.9)), body = length(uv/float2(3.5,10.));
-                float shadow = (1.-smoothstep(.36,1.12,min(wing,body)))*(1.-smoothstep(7.,38.,u.position.y));
-                rgb *= 1.-shadow*(.22+.32*day)*(1.-overcast*.61);
-                float dotLight = length(float2(abs(p.x)-38.,fract((p.z+2200.)/50.+.5)*50.-25.));
-                rgb += float3(.78,.91,1.)*(1.-smoothstep(.15,3.5,dotLight))*(1.-day+rain*.4);
-                rgb += rain*.085*pow(light,4.);
-            } else if (in.color.b>.97 || (in.color.r>.95 && in.color.g>.6)) {
-                rgb += in.color*(1.-day*.8);
-            }
+            rgb = landColor(p,n,dir,dist,u,horizon);
+        } else if (in.mode==6) {
+            rgb = in.color*tint*(.57+.51*direct+.15*overcast);
         } else if (in.mode == 2) {
             rgb = in.color;
         } else {
-            rgb = in.color*(.72+.39*direct)*mix(tint,float3(1.),.38);
-            if (in.color.r>.98 && in.color.g>.4) rgb=float3(1,.5+.24*saturate(u.gate.y/190.),.21);
-            if (in.color.g > .96 && in.color.r < .2) rgb=in.color;
+            float3 d = p-u.position.xyz;
+            float lit = 1.;
+            if (beam>.001 && (in.mode!=4 || (abs(p.y-5.)<.25 && dot(d,d)<3600.)))
+                lit = visibility(d+n*(in.mode==4 ? 0. : .054*(1.-direct)),sun,direct,shadow);
+            float3 r = reflect(dir,n);
+            float fresnel = pow(1.-saturate(dot(-dir,n)),5.);
+            float solar = saturate(dot(r,sun));
+            float3 blue = mix(float3(.09,.255,.50),float3(.43,.52,.60),overcast)*tint;
+            float3 env = mix(horizon,blue,smoothstep(.0,.72,r.y));
+            env = mix(float3(.195,.208,.204)*tint,env,smoothstep(-.11,.025,r.y));
+            float3 fill = mix(float3(.375,.361,.335),float3(.57,.66,.79),.5+.5*n.y);
+            fill = mix(fill,float3(.655,.695,.735),overcast*.77);
+            float3 irradiance = fill*tint+sunlight*direct*beam*lit*.49;
+            if (in.mode==4) {
+                rgb = in.color*irradiance;
+                if (in.material==3.) {
+                    rgb = in.color*(1.58-.45*day);
+                } else if (in.material==2.) {
+                    rgb = in.color*.42*tint+env*(.49+.39*fresnel);
+                    rgb += sunlight*pow(solar,180.)*beam;
+                    rgb += (1.-day)*float3(.46,.32,.155)*(.82+.18*sin(p.y));
+                } else if (abs(p.y-5.)<.24) {
+                    float2 uv = p.xz;
+                    float nearFade = 1.-smoothstep(18.,98.,dist);
+                    float grit = noise(uv*9.);
+                    float pebble = hash21(floor(uv*58.));
+                    float rubber = noise(uv*float2(11.2,.42));
+                    float wear = noise(uv*float2(1.2,.038));
+                    float tar = noise(uv*.47);
+                    float2 joints = abs(fract(uv/float2(5.,6.)+.5)-.5);
+                    float seam = (1.-smoothstep(.0,.006,min(joints.x,joints.y)))*nearFade;
+                    float track = abs(abs(uv.x)-2.1);
+                    float skid = (1.-smoothstep(.22,1.7,track))*smoothstep(.24,.95,.55*wear+.45*rubber);
+                    float pavement = 1.-smoothstep(39.,41.,abs(uv.x));
+                    float aggregate = .88+.22*tar+.11*(wear-.5)+(.18*(grit-.5)+.14*(pebble-.5))*nearFade;
+                    rgb *= aggregate*(1.-seam*.27-skid*.32*pavement);
+                    float wetness = rain*smoothstep(.15,.85,.7*tar+.3*wear)*pavement;
+                    rgb = mix(rgb,env,.7*wetness*(.22+.78*fresnel));
+                    rgb += sunlight*lit*beam*(.19*pow(solar,26.)+.04*pow(solar,170.));
+                    float dotLight = length(float2(abs(p.x)-42.,fract((p.z+2200.)/50.+.5)*50.-25.));
+                    rgb += float3(.78,.91,1.)*(1.-smoothstep(.15,3.5,dotLight))*(1.-day+rain*.4);
+                    float2 local = float2(dot(d,u.wing.xyz),dot(d,u.nose.xyz));
+                    float ao = length(local/float2(4.,9.));
+                    float wheels = min(length(local-float2(0,4.65)),
+                                       length(float2(abs(local.x)-1.87,local.y+2.35)));
+                    rgb *= 1.-.68*(1.-smoothstep(.10,.62,wheels))*(1.-smoothstep(7.,7.6,u.position.y));
+                    rgb *= 1.-(.29*(1.-smoothstep(.23,1.15,ao))+.20*(1.-lit)*beam)
+                              *(1.-smoothstep(7.,14.,u.position.y));
+                }
+            } else {
+                float3 local = float3(dot(d,u.wing.xyz),dot(d,u.roof.xyz),dot(d,u.nose.xyz));
+                float facing = saturate(dot(n,u.roof.xyz));
+                float metal = float(in.material==2.);
+                float canopy = float(in.material==3.);
+                float3 clearcoat = env;
+                if (canopy>0. || metal>0.) {
+                    if (r.y>.02) clearcoat = skyColor(r,u,horizon);
+                }
+                float gloss = .048+.22*metal+.36*canopy;
+                float shine = gloss+(1.-gloss)*fresnel*.69;
+                float3 pigment = in.color;
+                if (in.material==1.) {
+                    // Filtered service joints and recessed fasteners, in local metres.
+                    float2 uv = float2(local.z+.38*abs(local.x),abs(local.x)+local.y*.54);
+                    float2 spacing = float2(1.77,1.365);
+                    float2 grid = abs(fract(uv/spacing+.5)-.5)*spacing;
+                    float w = max(.004,dist*.95/u.weather.w);
+                    float line = (1.-smoothstep(.0,w+.008,min(grid.x,grid.y)))*min(1.,.012/w);
+                    float hole = length(float2(grid.x-.042,abs(fract(uv.y*7.)-.5)/7.));
+                    float rivet = (1.-smoothstep(.006,.016+w,hole))*min(1.,.012/w);
+                    pigment *= 1.-.25*line-.29*rivet;
+                }
+                float occ = smoothstep(1.45,2.7,abs(local.x));
+                float root = (1.-occ)*smoothstep(.1,.92,facing)*(1.-smoothstep(.2,.79,local.y));
+                rgb = mix(pigment*irradiance,clearcoat,shine);
+                float spec = pow(solar,128.+metal*76.+canopy*360.);
+                rgb += beam*lit*sunlight*(.17*pow(solar,22.)+spec*(.63+metal*.49+canopy));
+                rgb *= 1.-.30*root;
+                // Roll off intense glints so painted panel detail survives.
+                float3 hot = max(rgb-.805,0.);
+                rgb = min(rgb,.805)+.195*hot/(hot+.195);
+                if (in.material==3.) {
+                    rgb *= float3(.78,.926,1.);
+                    rgb += float3(.084,.176,.18)*(1.-fresnel)*day;
+                }
+                if (in.material==4.) rgb = in.color*1.45;
+                if (in.material==5.) {
+                    float2 uv = float2(abs(local.x)-1.,local.y*1.245);
+                    float radius = length(uv);
+                    float power = saturate(u.gate.y/205.);
+                    float core = (1.-smoothstep(.05,.49,radius))*power;
+                    rgb = float3(.078,.061,.049)+float3(1.,.36,.076)*(.16+.84*power)
+                        *(.38+.62*smoothstep(.395,.48,radius))+float3(1.1,.88,.68)*core;
+                }
+                if (in.material==6.) rgb = pigment*irradiance+env*(.024+.08*fresnel);
+            }
         }
         float fog = 1.-exp(-(.000225+.00031*rain+.00115*mist)*dist);
         fog = mix(fog,1.,smoothstep(5700.,8060.,dist));

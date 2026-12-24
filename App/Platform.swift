@@ -14,11 +14,25 @@ final class Surface: MTKView {
     override func keyDown(with event: NSEvent) {
         if event.modifierFlags.contains(.command) { super.keyDown(with:event); return }
         if event.isARepeat { return }
+        if let g = session, g.inspecting {
+            switch event.keyCode {
+            case 9,53,49: g.inspect()
+            case 123,124: g.orbit.x += event.keyCode == 123 ? -0.2 : 0.2
+            case 125,126: g.orbit.y = min(1.5,max(-0.6,g.orbit.y+(event.keyCode == 125 ? -0.1 : 0.1)))
+            case 24,27: g.orbit.z = min(52,max(12,g.orbit.z+(event.keyCode == 24 ? -2 : 2)))
+            case 4: g.cleanView.toggle()
+            case 17: g.conditions.nextTime(g.hud.seconds)
+            case 16: g.conditions.nextWeather()
+            default: break
+            }
+            return
+        }
         if session?.showAtlas == true {
             if [5,53].contains(event.keyCode) { session?.map() }
             return
         }
         switch event.keyCode {
+        case 9: session?.inspect()
         case 5: session?.map()
         case 17: if let g = session { g.conditions.nextTime(g.hud.seconds) }
         case 16: session?.conditions.nextWeather()
@@ -51,6 +65,8 @@ struct FlightView: PlatformView {
     var phase: Phase
     var conditions: Conditions
     var region: Int
+    var inspecting: Bool
+    var orbit: V3
 
     final class Owner { var renderer: Renderer? }
     func makeCoordinator() -> Owner { Owner() }
