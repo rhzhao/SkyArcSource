@@ -118,6 +118,8 @@ fn pass<'a>(
             MTLStoreAction::Store
         });
     }
+    #[cfg(all(test,target_os="macos"))]
+    super::review::observe(pass,name);
     let e = cmd.new_render_command_encoder(pass);
     e.set_label(name);
     e

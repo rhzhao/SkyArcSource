@@ -99,11 +99,14 @@ fn capture(d: &DeviceRef, q: &CommandQueueRef, s: &mut Scene, dir: &Path) {
                 prime.commit();
                 prime.wait_until_completed();
                 assert_eq!(prime.status(), MTLCommandBufferStatus::Completed);
+                record(n, 0, 0.);
+                eprintln!("allocation[{n:02}] {} B", d.current_allocated_size());
                 for idx in 1..=120 {
                     objc::rc::autoreleasepool(|| {
                         let now = Instant::now();
                         let cmd = q.new_command_buffer();
                         s.encode(d, cmd, &targets, &v, session, false);
+                        let cpu_ms = now.elapsed().as_secs_f64() * 1000.;
                         cmd.commit();
                         cmd.wait_until_completed();
                         let ms = now.elapsed().as_secs_f64() * 1000.;
@@ -113,6 +116,7 @@ fn capture(d: &DeviceRef, q: &CommandQueueRef, s: &mut Scene, dir: &Path) {
                             let end: f64 = msg_send![cmd, GPUEndTime];
                             (end - start) * 1000.
                         };
+                        record(n, idx, cpu_ms);
                         writeln!(out, "{n:02},{idx},{ms:.4},{gpu_ms:.4}").unwrap();
                     });
                 }
@@ -177,6 +181,105 @@ fn review_a1() {
         let d = Device::system_default().unwrap();
         let q = d.new_command_queue();
         let mut scene = Scene::build(&d, &q, Default::default()).unwrap();
+        if std::env::var_os("SKYARC_FRAME_TIMES").is_some() {
+            setup_passes(&d);
+        }
         capture(&d, &q, &mut scene, &dir);
+    });
+}
+
+// Optional real stage timestamps. Only enabled in the serialized Mac
+// benchmark. The retail path never creates or waits on a counter buffer.
+// Vertex and fragment execution (including different passes) can overlap.
+struct PassTimes {
+    counters: CounterSampleBuffer,
+    labels: Vec<String>,
+    file: std::fs::File,
+    ns_per_tick: f64,
+}
+thread_local! {
+    static PASSES: std::cell::RefCell<Option<PassTimes>> = const { std::cell::RefCell::new(None) };
+}
+
+fn setup_passes(d: &DeviceRef) {
+    let Some(path) = std::env::var_os("SKYARC_STAGE_TIMES") else {
+        return;
+    };
+    assert!(d.supports_counter_sampling(MTLCounterSamplingPoint::AtStageBoundary));
+    let sets = d.counter_sets();
+    eprintln!(
+        "GPU counter sets {:?}",
+        sets.iter().map(|s| s.name()).collect::<Vec<_>>()
+    );
+    let desc = CounterSampleBufferDescriptor::new();
+    desc.set_counter_set(
+        sets.iter()
+            .find(|s| s.name().to_ascii_lowercase().contains("timestamp"))
+            .unwrap(),
+    );
+    desc.set_sample_count(32);
+    desc.set_storage_mode(MTLStorageMode::Shared);
+    let counters = d.new_counter_sample_buffer_with_descriptor(&desc).unwrap();
+    let (mut cpu, mut lo, mut hi) = (0, 0, 0);
+    d.sample_timestamps(&mut cpu, &mut lo);
+    let start = Instant::now();
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    d.sample_timestamps(&mut cpu, &mut hi);
+    let ns_per_tick = start.elapsed().as_nanos() as f64 / (hi - lo) as f64;
+    assert!(ns_per_tick.is_finite());
+    eprintln!("GPU timestamp estimate {ns_per_tick:.5} ns/tick");
+    PASSES.with(|s| {
+        *s.borrow_mut() = Some(PassTimes {
+            counters,
+            labels: Vec::new(),
+            file: std::fs::File::create(path).unwrap(),
+            ns_per_tick,
+        })
+    });
+}
+pub(super) fn observe(pass: &RenderPassDescriptorRef, name: &str) {
+    PASSES.with(|p| {
+        let mut p = p.borrow_mut();
+        let Some(s) = p.as_mut() else { return };
+        let index = s.labels.len() as u64 * 4;
+        assert!(index + 4 <= s.counters.sample_count());
+        s.labels.push(name.to_owned());
+        unsafe {
+            let attachments: *mut objc::runtime::Object = msg_send![pass, sampleBufferAttachments];
+            let a: *mut objc::runtime::Object =
+                msg_send![attachments,objectAtIndexedSubscript:0u64];
+            let _: () = msg_send![a,setSampleBuffer:&*s.counters];
+            let _: () = msg_send![a,setStartOfVertexSampleIndex:index];
+            let _: () = msg_send![a,setEndOfVertexSampleIndex:(index+1)];
+            let _: () = msg_send![a,setStartOfFragmentSampleIndex:(index+2)];
+            let _: () = msg_send![a,setEndOfFragmentSampleIndex:(index+3)];
+        }
+    });
+}
+fn record(n: u8, idx: usize, cpu_ms: f64) {
+    use std::io::Write;
+    PASSES.with(|p| {
+        let mut p = p.borrow_mut();
+        let Some(s) = p.as_mut() else { return };
+        let times = s.counters.resolve_counter_range(NSRange {
+            location: 0,
+            length: s.labels.len() as u64 * 4,
+        });
+        for (label, ts) in s.labels.drain(..).zip(times.chunks_exact(4)) {
+            if idx == 0 {
+                continue;
+            }
+            let delta = |a, b| u64::saturating_sub(a, b) as f64 * s.ns_per_tick * 1e-6;
+            assert!(!ts.contains(&u64::MAX), "{label} {ts:?}");
+            writeln!(
+                &mut s.file,
+                "{n:02},{idx},{label},{:.5},{:.5},{:.5},{:.5},{cpu_ms:.5}",
+                delta(ts[1], ts[0]),
+                delta(ts[3], ts[2]),
+                delta(ts[0], times[0]),
+                delta(ts[2], times[0])
+            )
+            .unwrap();
+        }
     });
 }

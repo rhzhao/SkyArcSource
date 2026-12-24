@@ -115,6 +115,124 @@ pub(super) fn texture(
     });
     allocate_texture(d, &t)
 }
+/// Most HUD textures alive at once: one per in-flight frame plus the one
+/// being written. Bounded so a fast-changing HUD cannot grow memory.
+const HUD_SLOTS: usize = 4;
+#[derive(Debug, PartialEq, Eq)]
+enum HudPick {
+    /// Overwrite this idle slot in place (same size).
+    Reuse(usize),
+    /// Allocate a new slot.
+    Grow,
+    /// Reallocate this idle slot at the new size.
+    Replace(usize),
+    /// Everything is in flight: keep showing the last HUD, retry later.
+    Defer,
+}
+/// Pure slot policy. `slots` is (size, idle) per slot. The current slot is
+/// preferred so a static HUD keeps updating one texture.
+fn hud_pick(slots: &[([u32; 2], bool)], current: usize, want: [u32; 2]) -> HudPick {
+    let fits = |i: &usize| slots[*i] == (want, true);
+    if fits(&current) {
+        return HudPick::Reuse(current);
+    }
+    if let Some(i) = (0..slots.len()).find(fits) {
+        return HudPick::Reuse(i);
+    }
+    if slots.len() < HUD_SLOTS {
+        return HudPick::Grow;
+    }
+    // Prefer keeping the visible texture; it is replaced only when idle.
+    (0..slots.len())
+        .filter(|&i| i != current)
+        .chain([current])
+        .find(|&i| slots[i].1)
+        .map_or(HudPick::Defer, HudPick::Replace)
+}
+struct HudSlot {
+    tex: Texture,
+    size: [u32; 2],
+    /// Committed command buffers that sample `tex` and have not finished.
+    users: Vec<CommandBuffer>,
+}
+impl HudSlot {
+    fn idle(&mut self) -> bool {
+        self.users.retain(|c| {
+            !matches!(
+                c.status(),
+                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+            )
+        });
+        self.users.is_empty()
+    }
+    fn write(&self, data: &[u8]) {
+        let [w, h] = self.size.map(u64::from);
+        // Only called on idle slots: no committed GPU work reads `tex`.
+        self.tex.replace_region(
+            MTLRegion::new_2d(0, 0, w, h),
+            0,
+            data.as_ptr().cast(),
+            4 * w,
+        );
+    }
+}
+/// Bounded HUD texture pool. A texture is written by the CPU only when no
+/// committed, unfinished command buffer references it.
+struct Hud {
+    slots: Vec<HudSlot>,
+    current: usize,
+    /// Latest HUD that could not be uploaded yet (all slots busy or
+    /// allocation failed). Only the newest image is kept.
+    pending: Option<([u32; 2], Vec<u8>)>,
+}
+impl Hud {
+    fn texture(&self) -> &TextureRef {
+        &self.slots[self.current].tex
+    }
+    fn used_by(&mut self, cmd: &CommandBufferRef) {
+        self.slots[self.current].users.push(cmd.to_owned());
+    }
+    fn upload(&mut self, d: &DeviceRef, size: [u32; 2], data: &[u8]) -> bool {
+        let state: Vec<_> = self.slots.iter_mut().map(|s| (s.size, s.idle())).collect();
+        let new = |size| texture(d, size, MTLPixelFormat::BGRA8Unorm, true);
+        let i = match hud_pick(&state, self.current, size) {
+            HudPick::Reuse(i) => i,
+            HudPick::Grow => {
+                let Some(tex) = new(size) else { return false };
+                self.slots.push(HudSlot {
+                    tex,
+                    size,
+                    users: Vec::new(),
+                });
+                self.slots.len() - 1
+            }
+            HudPick::Replace(i) => {
+                let Some(tex) = new(size) else { return false };
+                self.slots[i] = HudSlot {
+                    tex,
+                    size,
+                    users: Vec::new(),
+                };
+                i
+            }
+            HudPick::Defer => return false,
+        };
+        self.slots[i].write(data);
+        self.current = i;
+        true
+    }
+    /// Retries a deferred HUD. Returns true when the visible HUD changed.
+    fn retry(&mut self, d: &DeviceRef) -> bool {
+        let Some((size, data)) = self.pending.take() else {
+            return false;
+        };
+        if self.upload(d, size, &data) {
+            return true;
+        }
+        self.pending = Some((size, data));
+        false
+    }
+}
 struct Surface {
     wants_fx: bool,
     output: [u32; 2],
@@ -128,7 +246,7 @@ pub(super) struct Renderer {
     q: CommandQueue,
     overlay: RenderPipelineState,
     surface: Option<Surface>,
-    ui: Texture,
+    ui: Hud,
     scene: Option<Scene>,
     pending: Receiver<Scene>,
     gate: Gate,
@@ -176,7 +294,15 @@ impl Renderer {
             q,
             overlay,
             surface: None,
-            ui,
+            ui: Hud {
+                slots: vec![HudSlot {
+                    tex: ui,
+                    size: [1, 1],
+                    users: Vec::new(),
+                }],
+                current: 0,
+                pending: None,
+            },
             scene: None,
             pending,
             gate,
@@ -226,6 +352,7 @@ impl Renderer {
             }
             self.submitted.pop_front();
         }
+        changed |= self.ui.retry(&self.d);
         if self.scene.is_none() && !self.failed {
             match self.pending.try_recv() {
                 Ok(s) => {
@@ -250,20 +377,24 @@ impl Renderer {
     pub fn supports_rt(&self) -> bool {
         !self.disable_rt && self.scene.as_ref().is_some_and(|s| s.supports_rt())
     }
+    /// Uploads the HUD. If every bounded texture is still read by in-flight
+    /// frames, or allocation fails, the previous HUD stays visible and the
+    /// newest image is retried from `poll`/`draw`.
     pub fn overlay(&mut self, size: [u32; 2], data: &[u8]) {
-        let Some(tex) = texture(&self.d, size, MTLPixelFormat::BGRA8Unorm, true) else {
-            eprintln!("HUD allocation failed");
-            return;
-        };
         let [w, h] = size.map(u64::from);
         assert_eq!(data.len(), (w * h * 4) as usize);
-        tex.replace_region(
-            MTLRegion::new_2d(0, 0, w, h),
-            0,
-            data.as_ptr().cast(),
-            4 * w,
-        );
-        self.ui = tex;
+        if self.ui.upload(&self.d, size, data) {
+            self.ui.pending = None;
+            return;
+        }
+        if self.ui.pending.is_none() {
+            eprintln!("HUD upload deferred {size:?}");
+        }
+        // Reuse the deferred buffer's capacity when possible.
+        let mut buf = self.ui.pending.take().map(|p| p.1).unwrap_or_default();
+        buf.clear();
+        buf.extend_from_slice(data);
+        self.ui.pending = Some((size, buf));
     }
     pub fn draw(
         &mut self,
@@ -315,6 +446,7 @@ impl Renderer {
                 fx,
             });
         }
+        self.ui.retry(&self.d);
         let s = self.surface.as_ref().unwrap();
 
         let cmd = self.q.new_command_buffer();
@@ -350,11 +482,14 @@ impl Renderer {
         let enc = cmd.new_render_command_encoder(pass);
         enc.set_render_pipeline_state(&self.overlay);
         enc.set_fragment_texture(0, Some(base));
-        enc.set_fragment_texture(1, Some(&self.ui));
+        enc.set_fragment_texture(1, Some(self.ui.texture()));
         enc.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
         enc.end_encoding();
         cmd.present_drawable(drawable);
         cmd.commit();
+        // Track only committed work; a frame dropped for lack of a drawable
+        // never reaches the GPU and must not pin the HUD texture.
+        self.ui.used_by(cmd);
         if verify {
             cmd.wait_until_completed();
             eprintln!(
@@ -406,4 +541,28 @@ fn suspend_stops_build_submissions_until_resumed_or_closed() {
             assert_eq!(status, MTLCommandBufferStatus::Completed);
         }
     }
+}
+
+#[test]
+fn hud_pool_reuses_idle_and_never_writes_busy_slots() {
+    use HudPick::*;
+    let a = [8, 4];
+    let b = [16, 4];
+    // Idle current slot of the same size is updated in place.
+    assert_eq!(hud_pick(&[(a, true)], 0, a), Reuse(0));
+    // Busy current slot is never written; another idle same-size slot is.
+    assert_eq!(hud_pick(&[(a, false), (a, true)], 0, a), Reuse(1));
+    // Busy or wrong size with room left grows the pool.
+    assert_eq!(hud_pick(&[(a, false)], 0, a), Grow);
+    assert_eq!(hud_pick(&[(a, true)], 0, b), Grow);
+    // Full pool: reallocate an idle non-current slot, else defer.
+    let full = [(a, true), (b, false), (b, false), (b, false)];
+    assert_eq!(hud_pick(&full, 1, a), Reuse(0));
+    let full = [(a, false), (b, true), (b, false), (b, false)];
+    assert_eq!(hud_pick(&full, 0, [1, 1]), Replace(1));
+    let busy = [(a, false); HUD_SLOTS];
+    assert_eq!(hud_pick(&busy, 0, a), Defer);
+    // An idle current slot is reallocated only as a last resort.
+    let full = [(a, true), (b, false), (b, false), (b, false)];
+    assert_eq!(hud_pick(&full, 0, [1, 1]), Replace(0));
 }
