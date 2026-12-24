@@ -2,8 +2,8 @@ import * as T from 'three'
 import {RoundedBoxGeometry} from 'three/addons/geometries/RoundedBoxGeometry.js'
 import {compassMap} from './map.js'
 import {trim} from './cabinTrim.js'
-import {refresh} from './cabinDisplays.js'
-import {finishes,surface,standby,optics,placard} from './cabin.js'
+import {refresh,boostState} from './cabinDisplays.js'
+import {finishes,boostLenses,surface,standby,optics,placard} from './cabin.js'
 
 function display(w,h){
   const c=document.createElement('canvas')
@@ -167,10 +167,13 @@ export class Cockpit{
       screw(side*.241,-.126,-.998)
       screw(side*.355,-.167,-.89)
       screw(side*.186,-.195,-.898)
+      // Response bars flank the command strip, filling outwards from centre.
+      box(side*.229,-.196,-.9,.058,.027,.009,1,.004)
+      box(side*.229,-.196,-.895,.054,.022,.005,3,.002)
       for(let j=0;j<4;j++){
-        const x=side*(.211+.012*j)
-        box(x,-.196,-.897,.008,.017,.003,3)
-        box(x,-.196,-.895,.004,.012,.002,j<3?9:1)
+        const x=side*(.2095+.013*j)
+        box(x,-.196,-.892,.009,.016,.003,boostLenses[j],.0014)
+        box(x,-.1875,-.891,.005,.001,.001,2)
       }
     }
     const annunciator=display(768,64)
@@ -237,8 +240,9 @@ export class Cockpit{
       const mesh=box(x,y,z,w,h,d,i,r);lower.add(mesh);return mesh
     }
     panel(0,-1.61,-1.18,4.7,2.17,.22,3)
-    panel(0,-.73,-1.02,.39,.38,.068,1,.019)
-    panel(0,-.702,-.966,.35,.286,.058,0,.016)
+    // Keep the raised keypad surround below the SA-07 plate on touch screens.
+    panel(0,-.742,-1.02,.39,.314,.068,1,.019)
+    panel(0,-.719,-.966,.35,.267,.058,0,.016)
     for(let i=0;i<5;i++)for(let j=0;j<4;j++){
       const x=(i-2)*.062,y=-.619-j*.059
       panel(x,y,-.92,.047,.044,.02,3,.004)
@@ -262,7 +266,7 @@ export class Cockpit{
       }
       for(let j=0;j<4;j++)screw(.462*side,-.626-j*.071,-.978,lower)
     }
-    const finish=surface(sun)
+    const finish=this.finish=surface(sun)
     for(const {needle} of this.standby)batch(needle,mats,finish)
     for(const group of [s,dash,lower])batch(group,mats,finish)
     // The lower console enters the field of view in portrait and wide touch
@@ -270,7 +274,8 @@ export class Cockpit{
     const handle=this.handle=new T.Group(),lever=this.lever=new T.Group()
     lower.add(handle,lever)
     handle.position.set(.265,-.968,-.873)
-    lever.position.set(-.266,-.963,-.878)
+    // Keep the raised grips clear of the panel throughout the extended arc.
+    lever.position.set(-.266,-.883,-.786)
     const item=(parent,x,y,z,w,h,d,i,r=.006)=>parent.add(box(x,y,z,w,h,d,i,r))
     item(handle,0,.076,0,.033,.165,.036,2)
     item(handle,0,.175,0,.069,.179,.061,0,.018)
@@ -278,10 +283,21 @@ export class Cockpit{
     item(handle,.014,.273,.042,.028,.023,.014,4)
     item(handle,-.038,.253,.042,.021,.013,.012,2)
     for(let i=0;i<4;i++)item(handle,0,.133+i*.021,.032,.056,.009,.007,2,.003)
+    // Paired grips share a pivot. Recessed amber witness marks and the two
+    // four-cell repeaters remain visible as the handles tip forwards.
+    item(lever,0,.15,0,.106,.019,.032,6,.006)
+    item(lever,0,.002,0,.119,.053,.068,6,.015)
     for(const s of [-1,1]){
+      const x=s*.035
       item(lever,s*.03,.09,0,.024,.19,.029,2)
-      item(lever,s*.035,.194,0,.067,.079,.114,1,.017)
-      item(lever,s*.035,.194,.057,.058,.012,.005,4,.002)
+      item(lever,s*.03,.094,.015,.011,.104,.003,1,.001)
+      item(lever,s*.03,.123,.017,.011,.009,.002,4,.001)
+      item(lever,x,.194,0,.067,.079,.114,1,.017)
+      item(lever,x,.194,.055,.056,.05,.006,6,.002)
+      item(lever,x,.194,.059,.056,.008,.005,4,.002)
+      item(lever,x,.224,.052,.054,.014,.008,3,.002)
+      for(let j=0;j<4;j++)item(lever,x+s*(j-1.5)*.012,.224,.057,.009,.009,.003,boostLenses[j],.001)
+      screw(s*.04,.002,.034,lever)
     }
     batch(handle,mats,finish);batch(lever,mats,finish)
     this.trim=trim(this,finish,fasteners)
@@ -294,7 +310,7 @@ export class Cockpit{
     profile.lineTo(-.25,.17);profile.lineTo(.25,.17)
     profile.lineTo(.301,.116);profile.lineTo(.273,-.165);profile.closePath()
     const laminate=new T.ExtrudeGeometry(profile,{depth:.0038,bevelSize:.002,bevelThickness:.0018,bevelSegments:2})
-    const pane=new T.Mesh(laminate,optics(sun))
+    const pane=new T.Mesh(laminate,optics(sun,finish.uniforms.boost))
     pane.position.set(0,.022,-1.079);pane.rotation.x=-.17
     const edge=new T.LineSegments(new T.EdgesGeometry(new T.ShapeGeometry(profile)),new T.LineBasicMaterial({color:0xc5f6e9,transparent:true,opacity:.43}))
     pane.renderOrder=2;edge.renderOrder=3;glass.renderOrder=4
@@ -307,10 +323,13 @@ export class Cockpit{
     sun.color.setRGB(light.u.uWarm.value.x,light.u.uWarm.value.y,light.u.uWarm.value.z)
     this.standby[0].point(f.load)
     this.standby[1].point(f.v.y)
-    const portrait=aspect<.87
-    if(Math.abs(f.time-this.last)>.049||this.portrait!==portrait){
-      this.last=f.time;this.portrait=portrait
-      refresh(this,f,portrait)
+    const portrait=aspect<.87,boost=boostState(f)
+    this.finish.uniforms.boost.value=boost.level
+    // Switch badges immediately across the detent, keeping the normal 20 Hz
+    // texture budget for gauge animation and small lever movements.
+    if(Math.abs(f.time-this.last)>.049||this.portrait!==portrait||this.touch!==touch||this.ab!==boost.active){
+      this.last=f.time;this.portrait=portrait;this.touch=touch;this.ab=boost.active
+      refresh(this,f,portrait,boost,touch)
     }
     const landscapeTouch=touch&&aspect>=1.45
     const scale=portrait?Math.min(.397,aspect*.787):landscapeTouch?.776:1
@@ -319,7 +338,9 @@ export class Cockpit{
     this.lower.visible=scale<1
     for(const layer of this.trim)layer.visible=!light.u.uLow?.value
     this.handle.rotation.set(f.stickPitch*.26,0,-f.stickRoll*.26)
-    this.lever.rotation.x=.45-.93*f.throttle
+    // The last 20% has its own travel and a gentle lift over the detent.
+    this.lever.rotation.x=.43-.8*Math.min(1,boost.command)-.24*boost.requested
+    this.lever.position.y=-.883+.014*T.MathUtils.smoothstep(boost.requested,0,.25)
     this.camera.fov=portrait?62:64
     this.camera.aspect=aspect;this.camera.updateProjectionMatrix()
     renderer.autoClear=false;renderer.clearDepth();renderer.render(this.scene,this.camera);renderer.autoClear=true

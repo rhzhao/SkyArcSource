@@ -1,3 +1,4 @@
+import {Maritime} from './maritime.js'
 import {Harbour} from './harbour.js'
 import {buildAirport} from './airport.js'
 import {buildCity} from './districts.js'
@@ -42,8 +43,9 @@ export class Scenery{
     const {airport,ramp,airportBlocks}=buildAirport(scene,lightSource,mat,ground,random)
     this.airportBlocks=airportBlocks
     this.airport=airport;this.ramp=ramp
-    const {city,roofTiles,urban}=buildCity(scene,lightSource,mat,this.blocks,ground,random)
-    this.city=city;this.roofTiles=roofTiles
+    const {city,roofTiles,urban,updateCity}=buildCity(scene,lightSource,mat,this.blocks,ground,random)
+    this.updateCity=updateCity;this.city=city;this.roofTiles=roofTiles
+    this.maritime=new Maritime(scene,lightSource,ground,random)
     this.harbour=new Harbour(scene,lightSource,ground,random)
     this.scree=new Scree(scene,lightSource,ground,random)
     this.forest=new Forest(scene,lightSource,ground,random,urban)
@@ -57,10 +59,17 @@ export class Scenery{
   update(f,low){
     const {x,y,z}=f.p
     this.harbour.update(f.p,low)
+    this.maritime.update(f.p,low)
+    // A narrow mast collider; the translucent wake and spinning blade disks
+    // do not block the whole channel.
+    if(!f.ended&&y<140)for(const [tx,tz,r] of this.maritime.towers){
+      if((x-tx)**2+(z-tz)**2<(r+3)**2){f.ended='触及风机';break}
+    }
     this.scree.update(f.p,low)
     this.airport.visible=Math.hypot(x-1160,z-6200)<18100
     const dist=Math.hypot(x-2500,z+3000)
     this.city.visible=dist<13500
+    if(this.city.visible)this.updateCity(f.p,low)
     for(const mesh of this.ramp)mesh.visible=Math.hypot(x-1320,y-42,z-6140)<(low?2100:4650)
     for(const tile of this.roofTiles){
       const bounds=tile.boundingSphere

@@ -7,6 +7,7 @@ export {lettering} from './livery.js'
 const graphite=[.074,.091,.116,2],silver=[.681,.704,.734,2],titanium=[.336,.372,.42,2]
 const rubber=[.043,.059,.063,1],amber=[1,.391,.028,1],navy=[.043,.086,.13,1]
 const cream=[.86,.83,.71,1],bronze=[.49,.361,.262,2],carbon=[.022,.029,.042,2]
+const hotCeramic=[1,.477,.107,8]
 const tau=2*Math.PI
 const cube=new T.BoxGeometry(),sphere=new T.SphereGeometry(1,44,24)
 const button=new T.SphereGeometry(1,16,8)
@@ -87,6 +88,21 @@ function nacelle({add,quad},s){
   for(let j=0;j<count;j++){
     const p=(a,w,h,z)=>ellipse(s,w,h,z,step*(j+a))
     const row=(w,h,z,r)=>[p(.03,w,h,z),p(.15,w+r,h+r,z),p(.74,w+r,h+r,z),p(.96,w,h,z)]
+    // Brushed collar and alternating enamel alignment marks at the shoulder.
+    const tag=j%8===0?amber:j%4===0?silver:graphite
+    quad(tag,p(.18,.897,.787,5.365),p(.79,.897,.787,5.365),
+      p(.79,.897,.787,5.431),p(.18,.897,.787,5.431))
+    // Recessed ceramic lining. Light catches the two chamfers differently
+    // as the camera crosses the nozzle, with a dark kerf between segments.
+    const arc=(w,h,z)=>[p(.074,w,h,z),p(.91,w,h,z)]
+    const bands=[arc(.656,.534,7.137),arc(.65,.529,7.158),arc(.623,.506,7.158),
+      arc(.607,.494,7.145),arc(.595,.484,7.112),arc(.593,.48,7.036),arc(.558,.456,6.923)]
+    const coatings=[titanium,j%4?graphite:bronze,silver,carbon,hotCeramic,graphite]
+    for(let k=0;k<coatings.length;k++){
+      quad(coatings[k],bands[k][0],bands[k][1],bands[k+1][1],bands[k+1][0])
+    }
+    quad(hotCeramic,p(.26,.624,.507,7.159),p(.60,.624,.507,7.159),
+      p(.60,.649,.53,7.159),p(.26,.649,.53,7.159))
     const rows=[row(.866,.752,5.64,.018),row(.85,.735,5.875,.029),
       row(.777,.655,6.72,.019),row(.768,.637,6.81,.011),
       row(.749,.617,7.087,.013),row(.729,.601,7.144,.006),row(.669,.547,7.142,.003),
@@ -96,6 +112,12 @@ function nacelle({add,quad},s){
       const face=[null,bronze,j%4?titanium:graphite,graphite,j%2?titanium:bronze,graphite,silver,bronze,graphite][i]
       for(let k=0;k<3;k++)quad(k===1?face:k===0?titanium:graphite,prev[k],prev[k+1],next[k+1],next[k])
     }
+    // Raised ribs taper into the outer plates. A small bronze shoulder
+    // surrounds the channel so the rib reads in both sun and silhouette.
+    const base=p(.38,.865,.742,5.93),crest=p(.445,.867,.746,5.93)
+    const tip=p(.445,.801,.679,6.65)
+    quad(bronze,base,crest,tip,p(.399,.797,.674,6.65))
+    quad(graphite,crest,p(.522,.865,.742,5.93),p(.494,.797,.674,6.65),tip)
     const stud=p(.46,.876,.763,5.784)
     // The countersunk washer follows the elliptical shell normal.
     const angle=step*(j+.46)
@@ -142,6 +164,12 @@ function trim({add,box,tube,quad},s){
     box(carbon,s*1.154,y,z,w,.024,.066,0,-s*.104)
     box(titanium,s*1.154,y+.014,z-.014,w,.014,.027,.27,-s*.104)
   }
+  // A flush cover inside the painted maintenance hatch, with quarter
+  // turn latch and a twin ring that follows the slope of each fairing.
+  add(sphere,graphite,s*1.11,.849,3.956,.136,.015,.136,.046)
+  add(ring,titanium,s*1.11,.86,3.956,.121,.121,.14,Math.PI/2+.04)
+  add(bead,silver,s*1.11,.865,3.956,.093,.093,.116,Math.PI/2+.04)
+  box(bronze,s*1.11,.868,3.956,.115,.012,.025,.042,s*.41)
   tube(titanium,.013,[[s*.218,.926,1.025],[s*.227,.889,1.59],[s*.219,.842,2.25],[s*.155,.784,2.87]],13)
 }
 

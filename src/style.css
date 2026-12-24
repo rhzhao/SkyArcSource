@@ -260,3 +260,14 @@ body:not(.virtual) #power{display:block;max-width:18vw}
 #sights:hover{background:#172739c9}
 @media(max-width:560px){.overline{gap:10px}.overline em{width:19px}#sights{font-size:12px;padding:7px 9px;gap:5px}#sights svg{width:14px;height:14px}}
 @media(max-width:360px){.overline{gap:8px}#sights{letter-spacing:0}.overline em{display:none}}
+
+/* Secondary thrust gate. The underline follows the simulated stage, not the switch. */
+#boost{position:relative;border-radius:8px;padding:0 12px;height:32px;min-width:48px;white-space:nowrap;color:#ffd9ad;border:1px solid #f6ad6373;background:#3e2b2061;font-size:13px;font-weight:600;overflow:hidden}
+#boost:after{content:'';position:absolute;bottom:0;left:0;height:3px;width:var(--burn,0%);background:#ffe7a2}
+#boost[aria-pressed=true]{background:#ec6420;border-color:#ffb769;color:white;box-shadow:0 0 16px #e9622257}
+.burning #thrust{color:#ffb26b}.burning #power{accent-color:#ff8737}
+.virtual #touchPower:before{content:'AB';position:absolute;top:0;left:0;right:0;height:16.66667%;box-sizing:border-box;z-index:1;background:#d85d2977;border-bottom:2px solid #ffcba1;color:#fff6e7;font-weight:750;font-size:10px;letter-spacing:.1em;display:grid;place-items:center;pointer-events:none}
+.virtual.burning #touchPower:before{background:#f36925ce}
+.virtual #touchPower i{z-index:2}.virtual #boost{min-width:38px;padding:0 7px;font-size:12px}
+@media(max-width:420px){.virtual #instruments{gap:4px;padding:5px 7px}.virtual #gear button{width:40px}}
+@media(max-width:370px){.virtual #gearValue{display:none}}

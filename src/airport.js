@@ -1,5 +1,7 @@
 import * as T from 'three'
 import {Kit,tau,white,alum,steel,frame,navy,glass,ink,gold,red,aqua} from './apronKit.js'
+import {flyingClub} from './apronClub.js'
+import {signs} from './apronSigns.js'
 import {surface,fieldLights} from './apronSurface.js'
 import {aircraft,jetway,vehicle,beltLoader} from './apronFleet.js'
 
@@ -307,12 +309,7 @@ function fieldFurniture(main,fine,ground){
       const a=j*tau/8
       b(x+4.7*Math.sin(a),y+.08,z+4.7*Math.cos(a),3.91,.15,.73,white,a)
     }
-    for(let i=0;i<8;i++){
-      const pz=6200+side*(1470-i*189)
-      b(1091,25.07,pz,4.1,2.02,.69,frame)
-      b(1091,25.78,pz,3.91,.24,.8,gold)
-      for(let k=0;k<3;k++)b(1089.83+1.14*k,25.01,pz,.39,.66,.8,white)
-    }
+
   }
 }
 
@@ -324,10 +321,11 @@ export function buildAirport(scene,lightSource,mat,ground,random){
   fieldLights(airport,lightSource,fixtures,ground)
   fieldFurniture(main,fixtures,ground)
   terminal(main,fine,false);terminal(main,fine,true)
+  flyingClub(main,fine)
   controlTower(main,fine);maintenance(main,fine);freight(main,fine,random(516))
   // Keep the static-caster layer independent from near-detail visibility.
   main.draw(airport,mat)
-  const ramp=[...fine.draw(airport,mat,false),...fixtures.draw(airport,mat,false)]
+  const ramp=[signs(airport,lightSource,fixtures),...fine.draw(airport,mat,false),...fixtures.draw(airport,mat,false)]
   // Ground-based collision volumes use the same [cx,cz,halfX,halfZ,top]
   // convention as the city. Split the tower at its setbacks and the two
   // departure halls along the roof crowns, keeping the taxi lane clear.

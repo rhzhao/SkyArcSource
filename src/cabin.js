@@ -8,6 +8,11 @@ export const finishes=[
   [0xebeeeb,.09],[0x77e7d2,2],[0xffbe4d,2],[0x253540,.12]
 ].map(([color,finish])=>({color:new T.Color(color),finish}))
 
+// Finishes 3 through 6 encode four smoked lens channels. The meter inherits
+// the existing body shader so all lenses stay in the static geometry batches.
+export const boostLenses=[0xff962e,0xffb136,0xffc751,0xffdd8a].map((color,i)=>
+  finishes.push({color:new T.Color(color),finish:3+i})-1)
+
 export function surface(sun){
   // Seeded powder-coat grain. Let the sampler average fine detail away on phones.
   const grain=new Uint8Array(128*128)
@@ -21,7 +26,7 @@ export function surface(sun){
   map.generateMipmaps=true;map.minFilter=T.LinearMipmapLinearFilter
   map.magFilter=T.LinearFilter;map.needsUpdate=true
   return new T.ShaderMaterial({
-    uniforms:{sun:{value:sun.position},warm:{value:sun.color},grain:{value:map}},
+    uniforms:{sun:{value:sun.position},warm:{value:sun.color},grain:{value:map},boost:{value:0}},
     vertexShader:`
       attribute vec4 finish;
       varying vec4 vFinish;
@@ -44,6 +49,7 @@ export function surface(sun){
     fragmentShader:`
       uniform vec3 sun,warm;
       uniform sampler2D grain;
+      uniform float boost;
       varying vec4 vFinish;
       varying vec3 vN,vP;
       varying vec2 vUv;
@@ -65,7 +71,12 @@ export function surface(sun){
         c+=env*(.018+.18*metal*metal+.16*rim)*(.93+.08*grainValue);
         c+=warm*(.046*pow(glint,12.)+(.078+.62*metal)*pow(glint,33.+125.*metal));
         c+=vec3(.28,.64,.76)*.008*smoothstep(-.34,-.14,vP.y);
-        gl_FragColor=vec4(mix(c,vFinish.rgb,step(1.5,vFinish.a)),1.);
+        if(vFinish.a>2.5){
+          float lamp=clamp(boost*4.-(vFinish.a-3.),0.,1.);
+          vec3 glass=vec3(.024,.018,.015)+env*(.04+.17*rim);
+          c=mix(glass,vFinish.rgb,sqrt(lamp))+.08*rim*lamp;
+        }else if(vFinish.a>1.5)c=vFinish.rgb;
+        gl_FragColor=vec4(c,1.);
         #include <colorspace_fragment>
       }`
   })
@@ -127,10 +138,10 @@ export function standby(dash,side,box,disc,screw){
 
 // The combiner's polished perimeter can catch the sun. Keep central glass
 // transmission high, especially in the two low-sun environments.
-export function optics(sun){
+export function optics(sun,boost={value:0}){
   return new T.ShaderMaterial({
     transparent:true,depthWrite:false,
-    uniforms:{sun:{value:sun.position},warm:{value:sun.color}},
+    uniforms:{sun:{value:sun.position},warm:{value:sun.color},boost},
     vertexShader:`
       varying vec3 vP;
       varying vec2 glassXY;
@@ -143,6 +154,7 @@ export function optics(sun){
       }`,
     fragmentShader:`
       uniform vec3 sun,warm;
+      uniform float boost;
       varying vec3 vP;
       varying vec2 glassXY;
       varying float edge;
@@ -153,7 +165,11 @@ export function optics(sun){
         float mask=smoothstep(.13,.29,abs(glassXY.x));
         vec3 tint=mix(vec3(.067,.51,.46),vec3(.46,.79,.92),band*.7+edge*.3);
         float alpha=.037+.028*mask+.021*band+.035*shine+.26*edge;
-        gl_FragColor=vec4(mix(tint,warm,.6*shine),alpha);
+        // Faint reflections of the paired lamps at the foot of the glass.
+        vec2 lamp=vec2(abs(glassXY.x)-.213,(glassXY.y+.123)*2.6);
+        float spill=boost*(1.-smoothstep(.009,.065,length(lamp)));
+        vec3 coating=mix(mix(tint,warm,.6*shine),vec3(1.,.39,.07),spill);
+        gl_FragColor=vec4(coating,alpha+.093*spill);
         #include <colorspace_fragment>
       }`
   })

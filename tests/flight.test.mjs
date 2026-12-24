@@ -64,7 +64,7 @@ test('Controls pull and push, turn both ways, throttle holds and clamps',()=>{
  const t=f.throttle
  advance(f,2);assert.equal(f.throttle,t)
  advance(f,3,{power:-1});assert.equal(f.throttle,0)
- advance(f,3,{power:1});assert.equal(f.throttle,1)
+ advance(f,3,{power:1});assert.equal(f.throttle,1.2)
 })
 test('Takeoff, ground lock, auto and reversible manual gear',()=>{
  const f=new Flight(floor,2);assert.equal(f.setGear('up'),false)

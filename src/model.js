@@ -1,3 +1,4 @@
+import {exhaust} from './plume.js'
 import {curvedSurface} from './livery-curves.js'
 import {fittings,lettering,wheels} from './airframe.js'
 import * as T from 'three'
@@ -55,7 +56,7 @@ void main(){
 const fragment=`
 varying vec3 vP,vN,vLocal;
 varying vec4 vC;
-uniform float uHeat;
+uniform float uHeat,uBoost,uFlash;
 uniform sampler2D uLetters;
 vec3 label(vec3 base,vec2 uv,float row){
   if(min(uv.x,uv.y)<.0||max(uv.x,uv.y)>1.)return base;
@@ -155,15 +156,29 @@ void main(){
     vec2 q=vec2((s-1.)/.663,p.y/.54);
     float rim=length(q);
     float bore=(1.-smoothstep(.948,1.025,rim))*smoothstep(6.41,6.7,z);
-    colour*=1.-.48*bore;
-    colour+=vec3(1.,.315,.046)*(.117+.627*uHeat)*bore;
-    colour+=.066*(noise(vec2(atan(p.y,s-1.),p.z)*vec2(.14,.81))-.51);
+    colour*=1.-.51*bore;
+    vec3 glow=mix(vec3(1.,.315,.046),vec3(.47,.671,1.),uBoost);
+    colour+=glow*(.085+.612*uHeat+.429*uBoost)*bore;
+    // Cool reflected light grazes the lip and the back of each rib.
+    float spill=exp(-abs(rim-1.01)*7.)*smoothstep(6.45,7.16,z);
+    colour+=glow*spill*(.126*uHeat+.38*uBoost+.09*uFlash);
+    float azimuth=atan(p.y,s-1.);
+    float stria=texture2D(uNoise,vec2(azimuth*.058,p.z*.427)).b-.5;
+    colour+=.066*stria*(.35+.65*hot);
+    vec3 temper=mix(vec3(.034,.023,-.015),vec3(-.039,.005,.058),smoothstep(6.08,6.78,z));
+    colour+=temper*(1.-bore)*smoothstep(5.58,5.79,z);
+  }
+  if(z>5.62&&s>1.85&&s<3.22){
+    float tailLight=smoothstep(5.62,7.27,z)*exp(-1.91*(s-1.85));
+    colour+=tailLight*mix(vec3(.127,.037,.015)*uHeat,vec3(.108,.142,.278),uBoost);
   }
   colour+=vec3(1.,.85,.64)*.17*fres*max(dot(N,L)+.4,0.);
   if(glass>.5){
     vec3 tint=mix(vec3(.012,.051,.066),vec3(.09,.198,.23),sky);
     vec3 coating=mix(vec3(.64,.861,.91),vec3(1.18,.797,.435),smoothstep(.065,.7,fres+.26*(R.y+.4)));
-    colour=mix(tint,reflection*coating,.42+.54*fres);
+    float crown=smoothstep(.832,1.81,p.y);
+    vec3 laminate=mix(vec3(.82,.937,1.13),vec3(1.05,.962,.883),crown);
+    colour=mix(tint,reflection*coating*laminate,.42+.54*fres);
     colour+=lit*uWarm*(spec*.87+pow(sat(dot(R,L)),62.));
     colour+=vec3(.33,.163,.054)*pow(sat(1.-abs(R.y)),8.);
     colour+=vec3(.09,.14,.184)*noise(R.xy*.57)*smoothstep(.05,.22,R.y);
@@ -173,10 +188,14 @@ void main(){
     float angle=atan(q.y,q.x);
     float pulse=1.+.039*sin(uTime*24.+p.x*6.)+.012*sin(uTime*31.);
     float core=exp(-abs(radius-.47)*12.)+.74*exp(-abs(radius-.833)*29.);
-    float energy=(.162+1.025*uHeat)*pulse;
-    float ribs=.82+.18*cos(32.*angle+radius*3.);
-    colour=vec3(.146,.058,.039)+vec3(1.,.325,.079)*energy*(.85+core)*ribs;
+    float energy=(.121+.829*uHeat+.43*uBoost+.067*uFlash)*pulse;
+    float ribs=.79+.21*cos(32.*angle+radius*3.);
+    vec3 liner=mix(vec3(1.,.288,.059),vec3(.416,.568,1.),uBoost);
+    colour=vec3(.107,.045,.033)+liner*energy*(.75+core)*ribs;
     colour+=vec3(1.,.855,.44)*energy*energy*core;
+  }else if(vC.a>7.5){
+    vec3 arc=mix(albedo,vec3(.36,.705,1.),uBoost);
+    colour=vec3(.092,.07,.055)+arc*(.051+.421*uHeat+.819*uBoost+.142*uFlash);
   }else if(vC.a>6.5){
     colour=albedo*(.75+.618*sky+.65*lit*nl)+vec3(.108,.124,.136)*fres;
   }else if(vC.a>5.5){
@@ -209,7 +228,8 @@ function splitGlass(hull){
 export class Plane {
   root=new T.Group()
   constructor(scene,light){
-    const uniforms={uHeat:{value:.5},uStick:{value:new T.Vector3()},uLetters:{value:lettering()}}
+    const output={uHeat:{value:.5},uBoost:{value:0},uFlash:{value:0},uReach:{value:.82}}
+    const uniforms={...output,uStick:{value:new T.Vector3()},uLetters:{value:lettering()}}
     const m=this.material=light.material(vertex,fragment,uniforms)
     const hull=curvedSurface(convert(arc),true),window=splitGlass(hull)
     this.model=new T.Mesh(hull,m)
@@ -228,22 +248,9 @@ export class Plane {
     this.gear=wheels(convert(gear),m)
     this.lastTime=0
     this.root.add(this.model,this.gear)
-    const n=96,img=new Uint8Array(n*n)
-    for(let j=0;j<n;j++)for(let i=0;i<n;i++){
-      let d=Math.hypot(i-47.5,j-47.5)/48
-      img[j*n+i]=255*Math.max(0,Math.exp(-d*d*7)-.001)
-    }
-    const t=new T.DataTexture(img,n,n,T.RedFormat);t.needsUpdate=true;t.magFilter=T.LinearFilter
-    this.glows=[]
-    for(const s of [-1,1]){
-      const glow=new T.Mesh(new T.PlaneGeometry(4.9,4.2),light.material(`
-        varying vec2 vUv;void main(){vUv=uv;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}
-        `,`uniform sampler2D aura;uniform float power;varying vec2 vUv;
-        void main(){gl_FragColor=vec4(1.,.276,.036,texture2D(aura,vUv).r*power);}`,
-      {aura:{value:t},power:{value:1}},{blending:T.AdditiveBlending,depthWrite:false,transparent:true,side:T.FrontSide}))
-      glow.position.set(s,0,7.15);glow.renderOrder=9;this.root.add(glow)
-      this.glows.push(glow)
-    }
+    this.glows=exhaust(light,output)
+    this.root.add(...this.glows)
+    this.effectTime=0
     scene.add(this.root)
   }
   pose(f,preview,blend=1){
@@ -253,9 +260,20 @@ export class Plane {
       obj.rotateZ((f.route===1?.31:-.33)*blend)
       obj.rotateX(.122*blend)
     }
-    const heat=f.power*(f.ground?.17:1)
-    this.material.uniforms.uHeat.value=heat
-    this.material.uniforms.uStick.value.set(f.stickRoll,f.stickPitch,f.brakeRatio)
+    const u=this.material.uniforms
+    const heat=T.MathUtils.clamp(f.power,0,1)
+    const boost=T.MathUtils.clamp(f.afterburn??0,0,1)
+    const clock=u.uTime?.value??f.time
+    const elapsed=Math.max(0,clock-this.effectTime)
+    // A brief shimmer on ignition. The shared light clock freezes when paused.
+    const rise=Math.max(0,boost-u.uBoost.value)
+    const flash=f.time<this.lastTime?0:Math.min(1,u.uFlash.value*Math.exp(-elapsed*7.7)+rise*1.72)
+    this.effectTime=clock
+    u.uFlash.value=flash
+    u.uHeat.value=heat
+    u.uBoost.value=boost
+    u.uReach.value=.48+1.21*heat*heat+boost*(5.31+.49*flash+.058*Math.sin(clock*19.))
+    u.uStick.value.set(f.stickRoll,f.stickPitch,f.brakeRatio)
     if(this.vectors.visible){
       for(let i=0;i<2;i++){
         const arrow=this.vectors.children[i]
@@ -265,7 +283,6 @@ export class Plane {
       }
       this.drag.setLength(.35+Math.min(7,Math.abs(f.dragForce)*.00015),.65,.34)
     }
-    for(const g of this.glows)g.material.uniforms.power.value=.051+heat*.735
     // Compress the oleo independently from the tire. Both parts then swing
     // around the upper pin. Driving this from gear travel also handles reversal.
     this.gear.visible=f.gear>.01

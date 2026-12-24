@@ -15,14 +15,33 @@ export function forestAtlas(r){
     c.strokeStyle=color(l,wood);c.lineWidth=w;c.beginPath()
     c.moveTo(x,y);c.lineTo(u,v);c.stroke()
   }
-  function leaf(x,y,w,l){
+  // Long terminal tips and side lobes break the clean outlines of the
+  // broadleaf clusters. Use the simpler shape for shaded interior leaves.
+  const lobes=[[-.86,0],[-.58,-.72],[-.19,-.41],[.12,-1],[.35,-.37],[1.12,0],
+    [.34,.31],[.08,.94],[-.23,.41],[-.58,.7]]
+  function leaf(x,y,w,l,maple){
     c.fillStyle=color(l)
-    c.beginPath();c.ellipse(x,y,w,w*(.36+.55*r()),r()*Math.PI,0,2*Math.PI);c.fill()
+    const h=w*(.36+.55*r()),a=r()*Math.PI
+    if(w<8){
+      c.beginPath();c.ellipse(x,y,w,h,a,0,2*Math.PI);c.fill()
+      return
+    }
+    const u=Math.cos(a),v=Math.sin(a)
+    c.beginPath()
+    if(maple){
+      for(const [dx,dy] of lobes)c.lineTo(x+w*u*dx-h*v*dy,y+w*v*dx+h*u*dy)
+    }else{
+      c.moveTo(x-u*w,y-v*w)
+      c.quadraticCurveTo(x-h*v*1.7,y+h*u*1.7,x+u*w,y+v*w)
+      c.quadraticCurveTo(x+h*v*1.5,y-h*u*1.5,x-u*w,y-v*w)
+    }
+    c.fill()
+    line(x-u*w*.82,y-v*w*.82,x+u*w*.76,y+v*w*.76,.81,l*1.23)
   }
-  function tuft(x,y,radius,light){
+  function tuft(x,y,radius,light,maple){
     for(let i=0;i<34;i++){
       const a=i*2.4,d=radius*Math.sqrt(r())
-      leaf(x+Math.cos(a)*d,y+Math.sin(a)*d,radius*(.14+.32*r()),light*(.66+.56*r()))
+      leaf(x+Math.cos(a)*d,y+Math.sin(a)*d,radius*(.14+.32*r()),light*(.66+.56*r()),maple)
     }
   }
   function feathers(){
@@ -47,7 +66,7 @@ export function forestAtlas(r){
     else{
       for(let i=0;i<97;i++){
         const a=i*2.4,d=93*Math.sqrt(r())
-        tuft(128+Math.cos(a)*d,128+Math.sin(a)*d,15+18*r(),119+61*r()-d*Math.sin(a)*.37)
+        tuft(128+Math.cos(a)*d,128+Math.sin(a)*d,15+18*r(),119+61*r()-d*Math.sin(a)*.37,k===2)
       }
     }
     c.restore()
@@ -55,7 +74,7 @@ export function forestAtlas(r){
     source.drawImage(canvas,k*256,512,256,256,0,0,256,256)
     c.save();c.translate(k*256,768)
     c.beginPath();c.rect(0,0,256,256);c.clip()
-    for(let i=0;i<130;i++)tuft(254*r(),254*r(),15+17*r(),102+94*r())
+    for(let i=0;i<130;i++)tuft(254*r(),254*r(),15+17*r(),102+94*r(),k===2)
     c.restore()
     // Reuse the same feathers and leaf clusters in the distant silhouettes.
     function stamp(x,y,w,h,a,l){

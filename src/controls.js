@@ -1,3 +1,4 @@
+import {sliderCommand} from './power.js'
 import {clamp} from './physics.js'
 
 // agy FlightInputController.sampleInputs, adapted to the fixed 120 Hz clock.
@@ -33,7 +34,7 @@ export class Controls{
   poll(pad,action){
     this.pad=pad
     let buttons=0
-    for(const i of [0,3,4,5])if(button(pad,i)){
+    for(const i of [0,3,4,5,10])if(button(pad,i)){
       buttons|=1<<i
       if(!(this.lastButtons&(1<<i)))action(i)
     }
@@ -90,7 +91,7 @@ export function connectTouch(controls,f){
       stick.firstElementChild.style.transform='translate('+t.roll*a+'px,'+t.pitch*a+'px)'
     }else if(e.pointerId===pid){
       const r=lever.getBoundingClientRect()
-      f.throttle=clamp((r.bottom-e.clientY)/r.height)
+      f.throttle=sliderCommand((r.bottom-e.clientY)/r.height)
     }
   }
   function down(e){

@@ -1,5 +1,6 @@
 // Each lookout is tied to one playable departure. Its orbit is centred on
 // a world-space subject, and does not move the stored aircraft or flight path.
+import {ferryPose} from './maritime.js'
 export const lookouts=[
   {name:'临海航站',route:2,eye:[1215,58,6512],target:[1321,38,6415],light:1},
   {name:'港城天际',route:1,eye:[1510,330,-2120],target:[2180,154,-2900],light:1},
@@ -12,9 +13,23 @@ export const lookouts=[
   {name:'灯塔渔港',route:8,eye:[-1680,102,3905],target:[-1480,34,3760],light:1},
   {name:'金叶山谷',route:4,eye:[3738,210,3054],target:[3767,184,3107],light:1},
   {name:'湖畔木屋',route:9,eye:[-7660,843,4400],target:[-7430,755,4150],light:1},
-  {name:'浮冰浅滩',route:10,eye:[8590,1470,-9180],target:[8190,1290,-9540],light:1}
+  {name:'浮冰浅滩',route:10,eye:[8590,1470,-9180],target:[8190,1290,-9540],light:1},
+  {name:'金岬沙滩',route:8,eye:[3794,112,1050],target:[3715,11,1285],light:1},
+  {name:'海上风场',route:11,eye:[-646,124,8772],target:[-1040,94,8430],light:1},
+  {name:'海峡渡轮',route:11,eye:[-148,49,8536],target:[-53,12,8420],light:0,follow:true},
+  {name:'镜湾航标',route:8,eye:[-181,8,8512],target:[-158,6,8490],light:1},
+  {name:'暮色大道',route:1,eye:[1948,47,-2565],target:[1954,26,-2622],light:2},
+  {name:'跑道印迹',route:2,eye:[1186,30,7612],target:[1154,24,7470],light:0},
+  {name:'山花草甸',route:4,eye:[3782.7,159.15,2998.3],target:[3789.5,158.17,3007.9],light:1},
+  {name:'灯火航站',route:2,eye:[1210,48,6492],target:[1323,39,6470],light:2}
 ]
-export function compose(camera,orbit,floor,spot){
+const ferry={}
+export function compose(camera,orbit,floor,spot,time=0){
+  if(spot.follow){
+    const {x,z,yaw}=ferryPose(time,ferry),s=Math.sin(yaw),c=Math.cos(yaw)
+    spot.eye[0]=x-116*c-95*s;spot.eye[2]=z+116*s-95*c
+    spot.target[0]=x;spot.target[2]=z
+  }
   const [x,y,z]=spot.target
   const a=spot.eye[0]-x,b=spot.eye[1]-y,c=spot.eye[2]-z
   const distance=Math.hypot(a,b,c)*orbit.distance

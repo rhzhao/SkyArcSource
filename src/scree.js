@@ -105,7 +105,8 @@ export class Scree{
     for(let i=0;i<clusters;i++){
       const x=(ix+rng())*pitch,z=(iz+rng())*pitch
       const y=ground(x,z)
-      if(y<waterLevel(x,z)+2||x>760&&x<1580&&z>4170&&z<8260||
+      // Wave-worn shingle and basalt take over below the beach berm.
+      if(y<Math.max(17,waterLevel(x,z)+2)||x>760&&x<1580&&z>4170&&z<8260||
         Math.hypot((x-2530)/1600,(z+3000)/2420)<.86)continue
       const dx=ground(x+9,z)-ground(x-9,z),dz=ground(x,z+9)-ground(x,z-9)
       const slope=Math.hypot(dx,dz)/18
@@ -119,7 +120,7 @@ export class Scree{
         const u=x+Math.sin(angle)*offset+(rng()-.5)*size*.73
         const v=z+Math.cos(angle)*offset+(rng()-.5)*size*.73
         const h=ground(u,v)
-        if(h<waterLevel(u,v)+2)continue
+        if(h<Math.max(14,waterLevel(u,v)+2))continue
         const height=mossy?.46+rng()*.31:.29+rng()*.51
         site.setXYZW(n,u,h-size*.21,v,size)
         shape.setXYZW(n,height,-angle+rng()*.39-.195,mossy?1:0,tint+rng()*.18)

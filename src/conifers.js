@@ -3,6 +3,7 @@ import {waterLevel} from './ground.js'
 import {forestAtlas} from './forestAtlas.js'
 import {crown} from './forestModels.js'
 import {forestMaterials} from './forestShaders.js'
+import {Meadow} from './meadow.js'
 
 const pitch=1200,reach=375
 function silhouettes(){
@@ -41,6 +42,7 @@ export function plant(ground,random,urban){
     // The fishing village has hand-placed trees along its lanes. Leave its
     // footprint clear without changing any of the surrounding grove seeds.
     if(!urbanTree&&x>=-1730&&x<=-1030&&z>=3560&&z<=3970)return
+    if(!urbanTree&&y<17)return
     const i=Math.floor(x/pitch),j=Math.floor(z/pitch),id=100*i+j
     let tile=tiles.get(id)
     if(!tile){
@@ -107,6 +109,7 @@ export function plant(ground,random,urban){
 export class Forest{
   tiles=[];pools=[];focus=new T.Vector4()
   constructor(scene,light,ground,random,urban=[]){
+    this.meadow=new Meadow(scene,light,ground,random)
     const r=random(961)
     const mats=forestMaterials(light,forestAtlas(random(113)),this.focus)
     const shape=silhouettes(),patch=new T.PlaneGeometry(2,2,3,3)
@@ -139,6 +142,7 @@ export class Forest{
     }
   }
   update(eye,low){
+    this.meadow.update(eye,low)
     const focus=this.focus,limit=low?213:reach,far=low?3400:5600
     if(focus.w===limit&&(focus.x-eye.x)**2+(focus.y-eye.y)**2+(focus.z-eye.z)**2<14**2)return
     focus.set(eye.x,eye.y,eye.z,limit)

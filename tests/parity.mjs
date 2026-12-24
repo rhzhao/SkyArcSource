@@ -1,3 +1,4 @@
+import {pilotCommand} from '../src/power.js'
 import {execFileSync} from 'node:child_process'
 import {mkdirSync,readdirSync} from 'node:fs'
 import assert from 'node:assert/strict'
@@ -11,7 +12,7 @@ const tests=[
  ['roll',0,6,(t)=>({roll:t<2.45?.78:t<3.3?-.25:0})],
  ['yaw',0,6,(t)=>({yaw:t<2?-.76:t<4?.62:0})],
  ['direct',0,4,t=>({pitch:.22*Math.sin(3*t),roll:.3*Math.cos(t),yaw:.08})],
- ['takeoff',2,14,t=>({throttle:Math.min(1,t*.45),pitch:t>8.9&&t<9.95?.43:0,gear:t<11})],
+ ['takeoff',2,14,t=>({throttle:Math.min(1.2,t*.45),pitch:t>8.9&&t<9.95?.43:0,gear:t<11})],
  ['landing',7,14,t=>({throttle:t<5?.12:0,wheelBrake:t>=5})],
  ['transonic',5,9,t=>({})]
 ]
@@ -26,7 +27,7 @@ for(const [name,idx,secs,input] of tests){
   const c=input(i/120)
   if('gear'in c)f.setGear(c.gear?'down':'up')
   if('throttle'in c)f.throttle=c.throttle
-  stdin+=[c.pitch||0,c.roll||0,c.yaw||0,f.throttle,+!!c.airbrake,+!!c.wheelBrake,+f.gearCmd,+f.sas].join(' ')+'\n'
+  stdin+=[c.pitch||0,c.roll||0,c.yaw||0,pilotCommand(f.throttle),+!!c.airbrake,+!!c.wheelBrake,+f.gearCmd,+f.sas].join(' ')+'\n'
   f.step(c)
   assert.equal(f.ended,'',name+' step '+i)
   frames.push([...f.p,...f.v,...f.w,...f.q,f.gear,f.stickPitch,f.stickRoll,f.mach,f.load,+f.ground])

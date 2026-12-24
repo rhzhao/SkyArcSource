@@ -2,6 +2,7 @@ import {Mirror,mirrorShader} from './mirror.js'
 import {rockVertex,rock,Alpine} from './alpine.js'
 import {cloudVertex,cloudFrag,extraClouds} from './skyclouds.js'
 import {Lakes} from './lakes.js'
+import {seaGrid,oceanVertex} from './tide.js'
 import {ocean} from './water.js'
 import * as T from 'three'
 import data from '../assets/terrain.bin'
@@ -89,17 +90,23 @@ export class World{
     const terrain=light.material(rockVertex,rock)
     this.grid=patchGrid()
     for(let z=0;z<1024;z+=64)for(let x=0;x<1024;x+=64){
-      let peak=-Infinity
-      for(let j=z;j<=z+64;j++)for(let i=x;i<=x+64;i++)peak=Math.max(peak,node(i,j))
+      let peak=-Infinity,lowest=Infinity
+      for(let j=z;j<=z+64;j++)for(let i=x;i<=x+64;i++){
+        const h=node(i,j)
+        peak=Math.max(peak,h);lowest=Math.min(lowest,h)
+      }
       if(peak<0)continue
       const p=new T.Mesh(this.grid[3],terrain)
+      // A moving LOD threshold must never move the mean high-water
+      // line. Include a dry margin to preserve sloping beaches.
+      p.userData.coastal=lowest<=8
       p.position.set((x-480)*32,0,(z-480)*32)
       p.boundingSphere=new T.Sphere(new T.Vector3(0,peak*.5,0),Math.hypot(1450,peak*.5+390))
       p.updateMatrix();p.matrixAutoUpdate=false
       this.patches.push(p);scene.add(p)
     }
-    const sea=this.sea=new T.Mesh(new T.PlaneGeometry(60000,60000).rotateX(-Math.PI/2),light.material(pass,mirrorShader+ocean,this.mirror.uniforms))
-    sea.renderOrder=2;scene.add(sea)
+    const sea=this.sea=new T.Mesh(seaGrid(),light.material(oceanVertex,mirrorShader+ocean,this.mirror.uniforms))
+    sea.frustumCulled=false;sea.renderOrder=2;scene.add(sea)
     const sky=this.sky=new T.Mesh(new T.SphereGeometry(34000,40,28),light.material(pass,skyFrag,{}, {depthWrite:false,side:T.BackSide}))
     sky.renderOrder=3;scene.add(sky)
     const g=new T.InstancedBufferGeometry(),plane=new T.PlaneGeometry(1,1)
@@ -135,7 +142,7 @@ export class World{
     for(const p of this.patches){
       const d=Math.hypot(p.position.x-eye.x,p.position.z-eye.z)
       p.visible=d<17400
-      if(p.visible)p.geometry=this.grid[d<(this.low?3200:5900)?0:d<(this.low?4600:9400)?1:d<13400?2:3]
+      if(p.visible)p.geometry=this.grid[p.userData.coastal||d<(this.low?3200:5900)?0:d<(this.low?4600:9400)?1:d<13400?2:3]
     }
     const a=this.clouds.geometry.attributes
     const on=this.clouds.visible=this.light.u.uClouds.value>.01

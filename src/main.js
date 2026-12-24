@@ -140,9 +140,15 @@ function state(hangar){
   document.activeElement?.blur()
   if(!menu){
     updateHud()
-    if(route===2)toast(isAgy()?(touchUI()?'油门推至顶部 · '+(prefs.reverse?'上推抬头':'下拉抬头'):'按住 Shift 增加油门 · S 抬头'):'保持油门 · 下方向键抬头')
+    if(route===12){
+      // Side view keeps the leading arc, wing and tail in frame together.
+      cam=2;intro=0;orbitStart+=.28
+      toast(weather?'海上加力试飞 · 拖动环绕观察 · C 切换视角':'晴朗干燥 · 切换至疏云或多云观察凝结')
+    }
+    else if(route===2)toast(isAgy()?(touchUI()?'油门推至顶部 · '+(prefs.reverse?'上推抬头':'下拉抬头'):'按住 Shift 加油 · Z 加力 · S 抬头'):'保持油门 · 下方向键抬头')
     else if(route===3)toast('依次飞过 8 个光环')
-    else if(route===5)toast('保持油门 · 观察马赫数与翼身凝结云')
+    else if(route===11)toast('镜湾风场 · 沿风机间的开阔水道巡航')
+    else if(route===5)toast('加力试飞 · 观察翼身凝结云 · Z 切回常规')
     else if(route===6)toast('向前穿云 · 环绕视角可观察尾涡')
     else if(route===8)toast('沿海湾低飞 · 拖动画面观察水面')
     else if(route===9)toast('翡翠湖 · 环绕视角可俯瞰木屋与岛屿')
@@ -169,7 +175,13 @@ function toggleAssist(){
   f.sas=!f.sas;toast(f.sas?'agy 增稳已开启':'agy 手动操纵')
 }
 function toggleVectors(){plane.vectors.visible=!plane.vectors.visible;toast(plane.vectors.visible?'显示气动力方向':'隐藏气动力方向')}
+function toggleBoost(){
+  f.toggleAfterburn()
+  updateHud()
+  toast(f.throttle>1?'加力 · 120%':'常规满推 · 100%')
+}
 function padAction(button){
+  if(button===10)toggleBoost()
   if(button===0)toggleGear()
   if(button===3)toggleCam()
   if(button===4)toggleAssist()
@@ -204,7 +216,7 @@ function openDialog(type){
       (isAgy()?row('低头 / 抬头','W ↑','S ↓')+row('左倾 / 右倾','A ←','D →')+row('增加 / 减少油门','Shift 或 =','Ctrl 或 −')+
       row('减速板 / 轮刹','X','B 或空格')+row('起落架 / 增稳 / 力向量','G','F','V')+row('视角 / 地图 / 暂停','C','Tab','Esc')+row('跑道 / 巡航 / 低空','1','2','3'):
       row('俯仰 / 滚转','↑ ↓','← →')+row('增加 / 减少油门','W','S')+row('满推 / 怠速 / 制动','=','−','B')+row('收轮 / 放轮 / 自动','U','J','A')+row('视角 / 地图 / 暂停','C','G','Esc'))+
-      row('翡翠群岛 / 冰川蓝湖','0','L')+row('选景页地景巡览','P')+row('左舵 / 右舵','Q','E')+row('破音 / 穿云 / 进近 / 掠海','6','7','8','9')+
+      row('掠海凝结 / 高空破音','5','6')+row('加力 120% / 常规 100%','Z')+'<p>按住加油键越过 100% 卡点，或把触屏油门推入橙色区。松开保持当前档位。手柄可按下左摇杆切换。</p>'+row('翡翠群岛 / 冰川蓝湖','0','L')+row('镜湾风场 / 选景页巡览','O','P')+row('左舵 / 右舵','Q','E')+row('破音 / 穿云 / 进近 / 掠海','6','7','8','9')+
       '<p>默认支持三轴连续 360°。轻推微调，深拉或深推可加快俯仰。持续满舵可转满一圈。可在高空用环绕视角观察，注意预留高度。</p>'+btn('ok','知道了',true)
     el('ok').onclick=close
   }else if(type==='settings'){
@@ -215,7 +227,7 @@ function openDialog(type){
       ()=>options('时段','light',skies.map(s=>s.name),light.index)+options('云量','weather',cloudOptions,weather)+
         pick('渲染质量','quality',['自动','流畅','极致'])+pick('局部光追反射','trace',['自动','关闭','开启'])+'<p>极致画质开启近景遮蔽、阳光散射和高精度反射。自动模式会根据设备和帧耗时调节反射、分辨率和远景。</p>',
       ()=>pick('操纵预设','profile',['agy · RaptorAero','SkyArc 经典'])+
-        (isAgy()?row('低头 / 抬头','W','S')+row('左倾 / 右倾','A','D')+row('加油 / 减油','Shift','Ctrl')+row('起落架 / 增稳','G','F')+row('减速板 / 轮刹','X','空格')+row('视角 / 地图','C','Tab'):
+        (isAgy()?row('低头 / 抬头','W','S')+row('左倾 / 右倾','A','D')+row('加油 / 减油','Shift','Ctrl')+row('起落架 / 增稳','G','F')+row('减速板 / 轮刹','X','空格')+row('视角 / 地图','C','Tab')+row('加力 / 常规满推','Z'):
         row('俯仰 / 滚转','↑ ↓','← →')+row('加油 / 减油','W','S')+row('视角 / 地图','C','G'))+
         '<p>切换预设会重置摇杆布局与方向，可在「触屏摇杆」中单独调整。</p>',
       ()=>pick('显示触控','show',['自动','常开','关闭'])+pick('飞行摇杆','stick',['浮动','固定'])+pick('摇杆位置','hand',['右手','左手'])+pick('灵敏度','gain',['柔和','标准','灵敏'])+pick('俯仰方向','reverse',['下拉抬头','上推抬头'])+
@@ -284,6 +296,7 @@ el('full').onclick=full;el('help').onclick=()=>openDialog('help');el('settings')
 el('play').onclick=()=>state(false)
 el('close').onclick=close
 el('scrim').onclick=e=>{if(e.target===el('scrim')&&dialog!=='finish')close()}
+el('boost').onclick=toggleBoost
 el('power').oninput=e=>f.throttle=Number(e.target.value)/100
 const gears=[...document.querySelectorAll('[data-gear]')]
 gears.forEach(b=>b.onclick=()=>setGear(b.dataset.gear))
@@ -308,6 +321,8 @@ window.addEventListener('keydown',e=>{
   if(k.startsWith('Arrow')||k==='Space'||!menu&&isAgy()&&k==='Tab')e.preventDefault()
   if(e.repeat)return
   keys.add(k)
+  if(k==='Digit5'){select(12);state(false);return}
+  if(k==='KeyO'){select(11);state(false);return}
   if(k==='Digit0'||k==='KeyL'){select(k==='Digit0'?9:10);state(false);return}
   if(['Digit6','Digit7','Digit8','Digit9'].includes(k)){select(Number(k.at(-1))-1);state(false);return}
   if(k==='KeyH')openDialog('help')
@@ -321,6 +336,7 @@ window.addEventListener('keydown',e=>{
     if(k==='Space'||k==='Enter'&&document.activeElement===document.body)state(false)
   }else{
     if(k==='Escape'||(!isAgy()&&k==='Space')||k==='KeyP')openDialog('pause')
+    if(k==='KeyZ')toggleBoost()
     if(k==='KeyC')toggleCam()
     if(k==='KeyU')setGear('up')
     if(k==='KeyJ')setGear('down')
@@ -396,8 +412,13 @@ function updateHud(){
   speed.previousElementSibling.previousElementSibling.style.backgroundPositionY=(v*1.2%12)+'px'
   height.previousElementSibling.previousElementSibling.style.backgroundPositionY=(h*.6%12)+'px'
   text('thrust',power+'%');el('power').value=power
-  el('touchPower').firstElementChild.style.height=power+'%'
-  el('touchPower').lastElementChild.style.bottom=clamp(power,5,95)+'%'
+  const boost=f.throttle>1
+  el('boost').setAttribute('aria-pressed',String(boost))
+  el('boost').style.setProperty('--burn',Math.round(100*f.afterburn)+'%')
+  el('boost').title=boost?'点击退回 100% · Z':'点击加力至 120% · Z'
+  document.body.classList.toggle('burning',boost)
+  el('touchPower').firstElementChild.style.height=power/1.2+'%'
+  el('touchPower').lastElementChild.style.bottom=clamp(power/1.2,4,96)+'%'
   text('gearValue',f.gear<=.001?'已收起':f.gear>=.999?'已放下':f.gearCmd?'放轮中':'收轮中')
   if(didGear!==f.gearMode){
     for(const b of gears){b.classList.toggle('active',f.gearMode===b.dataset.gear);b.setAttribute('aria-pressed',String(f.gearMode===b.dataset.gear))}
@@ -422,7 +443,7 @@ function follow(delta){
   if(!drag&&cam===0&&!menu){
     orbit.angle*=Math.exp(-delta*3);orbit.elevation*=Math.exp(-delta*3)
   }
-  if(sight>=0)compose(camera,orbit,floor,lookouts[sight])
+  if(sight>=0)compose(camera,orbit,floor,lookouts[sight],skyTime)
   else if(menu){
     const theta=routes[route].angle+orbit.angle-f.heading+Math.sin(skyTime*.128)*.037
     const elv=t+orbit.elevation+.008*Math.cos(skyTime*.173)

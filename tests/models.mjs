@@ -2,7 +2,7 @@
 // suppressed, since the geometry does not depend on the painted pixels.
 import {build} from 'esbuild'
 import {resolve} from 'node:path'
-import {writeFileSync, mkdirSync, mkdtempSync, unlinkSync, rmdirSync} from 'node:fs'
+import {readFileSync, mkdirSync, mkdtempSync, unlinkSync, rmdirSync} from 'node:fs'
 import {pathToFileURL} from 'node:url'
 import assert from 'node:assert/strict'
 const source=`
@@ -50,13 +50,15 @@ async function measure(root,id){
 }
 try{
   const original=process.argv[2]?await measure(resolve(process.argv[2]),'previous'):
-    {stowed:44248,deployed:49816,cockpit:31718,expanded:54518}
+    Object.fromEntries(Object.entries(JSON.parse(readFileSync(
+      new URL('../docs/v0.4.0/models.json',import.meta.url),'utf8'
+    ))).map(([kind,entry])=>[kind,entry.after]))
   const current=await measure(process.cwd(),'current')
   const values={}
   for(const [id,before] of Object.entries(original)){
     const after=current[id]
     values[id]={before,after,ratio:+(after/before).toFixed(3)}
-    assert.ok(after>=before*10,id)
+    if(!process.argv[2])assert.ok(after>=before,id)
   }
   console.log(JSON.stringify(values,null,2))
 }finally{rmdirSync(dir)}

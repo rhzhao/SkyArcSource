@@ -1,3 +1,5 @@
+import {roads} from './urbanRoads.js'
+import {traffic} from './urbanTraffic.js'
 import {F,fabric} from './urbanMaterial.js'
 import {skyline,pearl,sand,stone,steel,metal,ink,gold,blue,aqua,pool,oxide,copper,green,wood,red} from './urbanSkyline.js'
 
@@ -16,49 +18,31 @@ const anchors=new Map([
   ['4/13','beacon'],['6/13','gateway'],['3/11','sail'],['9/12','observation'],
   ['6/10','spiral'],['3/14','wheel'],['4/16','stadium']
 ])
-function publicWorks({add:b,fine:s,blocks,urban}){
-  function vehicle(x,y,z,r,across,sign){
-    const bus=r()<.081,col=bus?(r()>.5?gold:aqua):pick(r,cars)
-    const len=bus?10.2:3.86+r()*.89,w=bus?2.52:1.88
-    function part(dx,dy,dz,a,h,d,c,mode=0){
-      if(across)s(x+sign*dz,y+dy,z-sign*dx,d,h,a,c,mode)
-      else s(x+sign*dx,y+dy,z+sign*dz,a,h,d,c,mode)
-    }
-    part(0,.193,0,w+.08,.341,len+.28,ink)
-    part(0,.663,0,w,bus?1.35:.87,len,col)
-    part(0,bus?1.98:1.29,bus?0:-.18,w-.15,bus?1.39:.76,len*(bus?.97:.65),ink)
-    part(0,bus?2.71:1.716,bus?0:-.21,w-.09,.16,len*(bus?.99:.484),col)
-    if(bus)part(0,3.04,-1.7,1.43,.61,3.39,stone)
-    for(const k of sides){
-      part(k*w*.349,.75,len*.5,.35,.243,.121,pearl,F.lamp)
-      part(k*w*.349,.7,-len*.5,.32,.25,.147,red,F.lamp)
-    }
+function publicWorks({add:b,fine:s,blocks,urban},parked,parkable){
+  function parkCar(x,y,z,r,across,sign,eligible=true){
+    const delivery=r()<.081
+    const tint=delivery?(r()>.5?gold:aqua):pick(r,cars)
+    const model=delivery?1:r()
+    if(eligible)parked.push({x,y,z,tint,type:model>.894?2:0,yaw:across?sign*Math.PI*.5:sign<0?Math.PI:0})
   }
-  function streets(x,h,z,r,canal,i){
-    b(x,h+.125,z,144,.25,140,asphalt,F.road)
-    if(!canal)b(x,h+.44,z,130,.449,126,pick(r,[paved,tile,paved,stone]),F.paver)
+  function streets(x,h,z,r,canal,street){
+    if(!canal)b(x,h+.322,z,130,.685,126,pick(r,[paved,tile,paved,stone]),F.paver)
     for(const sign of sides){
-      // One lane each side in both directions. Each block owns its two
-      // half-streets, so no coincident crossroads or duplicated cars.
+      // Short outer return links stay clear. On internal streets leave
+      // gaps between parked cars and keep all crosswalks unobstructed.
+      const side=sign>0?2:0
       for(let l=-2;l<=2;l++){
-        const bridge=canal&&Math.abs(l)<=1&&(sign<0?i>2:i<11)
-        if(r()<.4)vehicle(x+sign*69.42,h+(bridge?.845:.25),z+l*21+r()*5,r,false,sign)
-        if(r()<.42)vehicle(x+l*21+r()*5,h+.25,z+sign*67.53,r,true,-sign)
+        const a=r()
+        if(a<.4)parkCar(x+sign*66.82,h+.25,z+l*21+r()*5,r,false,sign,parkable.has(street[side])&&a<.18)
+        const c=r()
+        if(c<.42)parkCar(x+l*21+r()*5,h+.25,z+sign*64.82,r,true,-sign,parkable.has(street[side+1])&&c<.199)
       }
       for(let l=-48;l<=48;l+=16){
-        if((!canal||Math.abs(l)>26)&&r()<.79)urban.push(x+sign*60,h+.64,z+l,9+r()*8)
-        if(r()<.72)urban.push(x+l,h+.64,z+sign*58,8+r()*9)
-      }
-      for(const j of sides){
-        const xx=x+sign*63.1,zz=z+j*53
-        s(xx,h+4.51,zz,.286,8.6,.286,metal)
-        s(xx+sign*1.4,h+8.85,zz,3.14,.33,.43,steel)
-        s(xx+sign*2.65,h+8.62,zz,1.46,.35,.68,[1,.816,.459],F.lamp)
-        s(xx,h+4.81,zz,.41,1.64,1.37,j===1?oxide:aqua)
+        if((!canal||Math.abs(l)>26)&&r()<.79)urban.push(x+sign*59,h+.64,z+l,9+r()*8)
+        if(r()<.72)urban.push(x+l,h+.64,z+sign*57,8+r()*9)
       }
     }
   }
-
   function canal(x,h,z,i,r){
     const bank=i===2||i===11?9:0
     const center=x+(i===2?bank*.5:i===11?-bank*.5:0)
@@ -74,7 +58,6 @@ function publicWorks({add:b,fine:s,blocks,urban}){
         s(x+12*j,h+1.76,z+k*28.5,3.7,.82,.17,wood)
       }
       if(i!==2){
-        b(x-72,h+.54,z,15,.61,52,asphalt)
         b(x-72+k*7.5,h+1.16,z,1.11,1.65,49,stone)
         for(let j=-2;j<=2;j++)s(x-72+k*7.5,h+2.48,z+j*9,1.37,1.52,1.24,sand)
       }
@@ -105,9 +88,39 @@ function publicWorks({add:b,fine:s,blocks,urban}){
         urban.push(x+u,y+.11,z+v,10+r()*15)
     }
     b(x,y+.355,z,61,.27,61,sand,F.paver,'drum')
+    // Seating is laid out on the stone promenade between the diagonals.
+    // Keep tree positions and the central plaza clear.
+    for(let i=0;i<8;i++){
+      const a=(i+.5)*tau/8,u=Math.sin(a),v=Math.cos(a)
+      const at=(offset,up,rad,w,h,d,c)=>{
+        s(x+u*rad+v*offset,y+up,z+v*rad-u*offset,w,h,d,c,0,'box',a)
+      }
+      if(i%3===0&&type>.46){
+        const xx=x+u*26,zz=z+v*26
+        s(xx,y+1.405,zz,2.46,.178,2.46,wood,0,'tank')
+        s(xx,y+2.19,zz,.165,3.51,.165,metal)
+        s(xx,y+4.13,zz,5.84,1.26,5.84,i%2?oxide:aqua,0,'cone')
+        s(xx,y+3.49,zz,5.89,.172,5.89,sand,0,'drum')
+        for(const k of sides)at(k*1.95,.87,26,.76,.764,1.86,wood)
+      }else{
+        for(const k of sides)at(k*1.461,.788,28,.261,.62,.975,steel)
+        at(0,1.152,28,4.29,.193,1.076,wood)
+        at(0,1.627,28.45,4.28,.74,.188,wood)
+      }
+    }
     if(type<.46){
       b(x,y+.816,z,51,1.06,51,stone,0,'drum')
       b(x,y+1.38,z,48,.26,48,pool,F.water,'drum')
+      for(let j=0;j<16;j++){
+        const a=tau*j/16,u=Math.sin(a),v=Math.cos(a)
+        s(x+u*18,y+1.661,z+v*18,1.65,.34,1.65,stone,0,'tank')
+        s(x+u*18,y+1.906,z+v*18,.753,.293,.753,[.479,.822,.895],F.lamp,'tank')
+        for(let k=0;k<5;k++){
+          const t=(k+.5)/5,du=1.953,dv=11.2*(1-2*t)/5
+          const rad=18-9.763*t
+          s(x+u*rad,y+1.969+11.2*t*(1-t)-.112,z+v*rad,.305,.304,Math.hypot(du,dv)+.055,[.493,.841,.903],F.water,'box',a,0,Math.atan2(dv,du))
+        }
+      }
       for(let j=0;j<3;j++){
         const yy=y+2+j*2.41
         b(x,yy,z,3.38,4.27,3.38,sand,0,'tank')
@@ -149,7 +162,7 @@ function publicWorks({add:b,fine:s,blocks,urban}){
       blocks.push([x+37,v,11,11,y+27])
     }
     b(x-7,y+.112,z+43,84,.192,10,asphalt,F.parking)
-    for(let j=-12;j<=12;j++)if(r()<.58)vehicle(x-7+j*3+1.5,y+.213,z+43,r,false,1)
+    for(let j=-12;j<=12;j++)if(r()<.58)parkCar(x-7+j*3+1.5,y+.213,z+43,r,false,1)
     for(let j=0;j<2;j++){
       const u=x-45+j*18
       s(u,y+1.87,z+30,11.54,3.72,3.35,j?oxide:aqua,F.vent)
@@ -162,16 +175,21 @@ function publicWorks({add:b,fine:s,blocks,urban}){
 export function buildCity(scene,lightSource,_material,blocks,ground,random){
   const urban=[]
   const parts={...fabric(scene,lightSource),blocks,urban}
-  const towers=skyline(parts),civic=publicWorks(parts)
+  const lots=[],parked=[]
   const b=parts.add
   for(let i=0;i<16;i++)for(let j=0;j<25;j++){
     const x=1450+144*i,z=-4640+140*j
     if(Math.hypot((x-2530)/1600,(z+3000)/2420)>.738)continue
+    lots.push({i,j,x,z})
+  }
+  const {parkable,stats}=roads(parts,lots)
+  const towers=skyline(parts),civic=publicWorks(parts,parked,parkable)
+  for(const {i,j,x,z,street} of lots){
     // Independent streams keep a change to a single lot from reshuffling
     // every other neighbourhood or changing the street trees.
     const index=1+i*25+j,r=random((index*2654435761)>>>0)
     const h=ground(x,z),y=h+.664,canal=j===15&&i>=2&&i<=11
-    civic.streets(x,h,z,random((index*155111263)>>>0),canal,i)
+    civic.streets(x,h,z,random((index*155111263)>>>0),canal,street)
     if(canal){civic.canal(x,h,z,i,r);continue}
     const anchor=anchors.get(i+'/'+j)
     if(anchor){towers[anchor](x,y,z);continue}
@@ -222,5 +240,8 @@ export function buildCity(scene,lightSource,_material,blocks,ground,random){
       towers.building(x+u,y,z+v,w+r()*6-5,d+r()*5-4,height,style,pick(r,cladding),r)
     })
   }
-  return {...parts.finish(),urban}
+  const {city,roofTiles}=parts.finish()
+  city.userData.roads=stats
+  const updateCity=traffic(city,lightSource,lots,parked,random)
+  return {city,roofTiles,urban,updateCity}
 }

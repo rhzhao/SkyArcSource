@@ -36,6 +36,14 @@ const script=`<script>
    }
    await fetch('/'+name+'?d='+encodeURIComponent([el('place').textContent,el('flowState').textContent,el('mach').textContent,el('scene').getContext('webgl2').getError()].join(' / ')))
  }
+ window.dispatchEvent(new KeyboardEvent('keydown',{code:'KeyO'}))
+ await wait(2200)
+ await fetch('/offshore?d='+encodeURIComponent([el('place').textContent,el('scene').getContext('webgl2').getError()].join(' / ')))
+ el('boost').click()
+ await wait(1900)
+ await fetch('/boost?d='+encodeURIComponent([el('thrust').textContent,el('boost').getAttribute('aria-pressed'),el('scene').getContext('webgl2').getError()].join(' / ')))
+ el('boost').click()
+ if(el('thrust').textContent!=='100%')await fetch('/boost?d=invalid-exit')
  await trace(6,'凝结云','transonic')
  await trace(7,'穿云','cloud')
  const key=(code,type='keydown')=>window.dispatchEvent(new KeyboardEvent(type,{code}))
@@ -66,8 +74,10 @@ const script=`<script>
 </script>`
 const page=readFileSync('dist/index.html','utf8').replace('</body>',()=>script+'</body>')
 const timeout=setTimeout(()=>{console.log('Timed out');process.exit(1)},195000)
-const names={flight:'13-safari-flight',instruments:'14-safari-cockpit',transonic:'35-safari-transonic',cloud:'36-safari-cloud',yaw:'42-safari-yaw',pitch:'49-safari-pitch',ground:'50-safari-ground',emerald:'73-safari-emerald',glacier:'74-safari-glacier'}
+const names={boost:'106-safari-afterburn',offshore:'107-safari-wind',flight:'13-safari-flight',instruments:'14-safari-cockpit',transonic:'35-safari-transonic',cloud:'36-safari-cloud',yaw:'42-safari-yaw',pitch:'49-safari-pitch',ground:'50-safari-ground',emerald:'73-safari-emerald',glacier:'74-safari-glacier'}
 const expected={flight:/flight.*已放下/,instruments:/cockpit.* \/ 0 \/ [01]/,transonic:/凝结云.* \/ 0$/,cloud:/穿云.* \/ 0$/,yaw:/偏航 (?:3[6-9][0-9]|[4-9][0-9][0-9])° \/ 0$/}
+expected.boost=/120% . true . 0$/
+expected.offshore=/镜湾风场 . 0$/
 expected.pitch=new RegExp(expected.yaw.source.replace('偏航','俯仰'))
 expected.ground=/云杉溪谷 \/ [0-9]+ \/ 0$/
 expected.emerald=/翡翠群岛 \/ [0-9]+ \/ 1 \/ 0$/

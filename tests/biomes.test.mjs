@@ -52,8 +52,8 @@ test('Each high lake has a dry rim, a matching water contact and clear 30 s depa
     assert.ok(r.minimumClearance>55&&r.secondsOverWater>14)
   }
 })
-test('All 12 lookout cameras start above the ground and link to a valid departure',()=>{
-  assert.equal(new Set(lookouts.map(s=>s.name)).size,12)
+test('All 20 lookout cameras start above the ground and link to a valid departure',()=>{
+  assert.equal(new Set(lookouts.map(s=>s.name)).size,20)
   for(const {route,eye:[x,y,z]} of lookouts){
     assert.ok(routes[route])
     assert.ok(floor(x,z)<y)

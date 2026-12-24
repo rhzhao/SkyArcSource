@@ -50,6 +50,17 @@ export function mapView(canvas,flight,history){
   ctx.shadowColor='#021323';ctx.shadowBlur=9
   ctx.font='600 27px system-ui'
   for(const [name,x,y] of [['雪岭海湾',310,471],['港湾新城',640,432],['海岛机场',570,723],['峡湾航道',326,658],['云杉溪谷',678,632],['翡翠群岛',193,724],['冰川蓝湖',701,171],['灯塔渔港',363,621]])ctx.fillText(name,x,y)
+  ctx.font='600 23px system-ui'
+  ctx.fillStyle='#ade8e2';ctx.fillText('镜湾风场',346,787)
+  for(const [x,z] of [[-1257,7699],[2272,9734],[-2430,5721]]){
+    ctx.save();ctx.translate(512+x/32,512+z/32)
+    ctx.strokeStyle='#ade8e2';ctx.lineWidth=4;ctx.lineCap='round'
+    for(let i=0;i<3;i++){
+      ctx.beginPath();ctx.moveTo(0,0);ctx.lineTo(0,-12);ctx.stroke()
+      ctx.rotate(Math.PI*2/3)
+    }
+    ctx.restore()
+  }
   ctx.restore()
   ctx.translate(512,512)
   if(flight.route===3){

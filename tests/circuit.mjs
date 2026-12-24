@@ -33,7 +33,7 @@ try{
  await shot(null)
  await p.evaluate(()=>document.querySelector('#sights').click())
  for(let i=0;i<await p.evaluate(()=>parseInt(document.getElementById('total').innerText.split('/')[1]));i++){
-   await shot(['75-terminal-close',null,'76-city-dusk',null,null,null,null,'80-approach','79-village','77-evergreen-close','78-shore-close',null][i])
+   await shot(['75-terminal-close',null,'76-city-dusk',null,null,null,null,'109-runway-night','79-village','77-evergreen-close','78-shore-close',null,null,null,null,null,null,null,null,'108-docks'][i])
    await p.keyboard.press('ArrowRight')
  }
  await p.keyboard.press('Escape')

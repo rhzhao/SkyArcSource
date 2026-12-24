@@ -2,6 +2,16 @@ import {gates} from './physics.js'
 
 const mint='#79f1d7',amber='#ffca70',white='#edfcff',ice='#a3c7d2'
 const degree=Math.PI/180
+const gold='#ffb449',dark='#131e2a'
+
+// The command moves immediately. The response comes from the simulation and
+// can continue fading after the lever has crossed the 100% mark on return.
+export function boostState(f){
+  const command=Math.max(0,Math.min(1.2,f.throttle))
+  const requested=Math.max(0,(command-1)*5)
+  const level=Math.max(0,Math.min(1,f.afterburn??0))
+  return {command,requested,level,active:requested>0,percent:Math.round(command*100)+'%'}
+}
 
 function words(c,x,y,value,size=24,tint=white,width=512){
   c.fillStyle=tint;c.font='600 '+size+'px Menlo,Consolas,monospace'
@@ -13,11 +23,16 @@ function line(c,x,y,a,b,col=white,width=2){
 function arc(c,x,y,r,col,width=2,start=0,end=Math.PI*2){
   c.strokeStyle=col;c.lineWidth=width;c.beginPath();c.arc(x,y,r,start,end);c.stroke()
 }
-function annunciator(c,f){
+function annunciator(c,f,boost){
   c.fillStyle='#06121a';c.fillRect(0,0,768,64)
   const brakes=f.ground?f.wheelBrake:f.airbrake
-  const labels=[f.sas?'STAB':'MAN',f.gearCmd?'DOWN':'UP',brakes?'BRK':'NAV',Math.round(f.throttle*100)+'%']
+  const labels=[f.sas?'STAB':'MAN',f.gearCmd?'DOWN':'UP',brakes?'BRK':'NAV',boost.percent]
   for(const [i,txt] of labels.entries()){
+    if(i===3&&boost.active){
+      c.fillStyle=gold;c.fillRect(580,3,184,58)
+      words(c,672,48,txt,46,dark)
+      continue
+    }
     const on=i===1&&f.gearCmd||i===2&&brakes
     c.fillStyle=on?'#443523':'#152f39';c.fillRect(192*i+4,3,184,58)
     c.fillStyle=on?amber:mint;c.fillRect(192*i+10,15,7,34)
@@ -109,33 +124,78 @@ function attitude(c,f){
   words(c,256,34,String((Math.round(f.heading/degree)+360)%360).padStart(3,'0')+'°',32)
   words(c,256,339,'AGL '+Math.round(f.agl)+' M',24,mint,199)
 }
+// Filled cells show actual boost. The small white index marks the command.
+function boostTape(c,x,y,w,h,boost){
+  const step=w/10,gap=step*.18
+  for(let i=0;i<10;i++){
+    const q=Math.min(1,boost.level*10-i),left=x+i*step
+    c.fillStyle=boost.active?'#715037':'#32414a'
+    c.fillRect(left,y,step-gap,h)
+    if(q>0){
+      c.fillStyle=i<7?gold:'#ffe392'
+      c.fillRect(left,y,(step-gap)*q,h)
+    }
+  }
+  if(boost.active){
+    const u=x+(w-gap)*boost.requested
+    line(c,u,y-3,u,y+h+3,white,3)
+  }
+}
 function dial(c,x,y,r,ratio,label){
   c.save();c.translate(x,y)
+  const start=Math.PI*.76,sweep=Math.PI*1.48
   for(let i=0;i<=30;i++){
-    const a=Math.PI*(.76+i/30*1.48),dx=Math.cos(a),dy=Math.sin(a)
+    const a=start+i/30*sweep,dx=Math.cos(a),dy=Math.sin(a)
     const k=i%5?6:14
-    line(c,dx*(r+8),dy*(r+8),dx*(r+k+8),dy*(r+k+8),i>25?amber:ice,i%5?2:3)
+    line(c,dx*(r+8),dy*(r+8),dx*(r+k+8),dy*(r+k+8),i%5?ice:white,i%5?2:3)
   }
-  const a=Math.PI*(.76+1.48*ratio)
-  arc(c,0,0,r,'#294a56',12,Math.PI*.76,Math.PI*2.24)
-  arc(c,0,0,r,'#59eacd',12,Math.PI*.76,a)
-  line(c,Math.cos(a)*(r-16),Math.sin(a)*(r-16),Math.cos(a)*(r+10),Math.sin(a)*(r+10),'#fff4bc',5)
+  const a=start+sweep*ratio
+  arc(c,0,0,r,'#294a56',12,start,start+sweep)
+  arc(c,0,0,r,'#59eacd',12,start,a)
+  arc(c,0,0,r-10,'#274252',2,start,start+sweep)
+  line(c,Math.cos(a)*(r-14),Math.sin(a)*(r-14),Math.cos(a)*(r+10),Math.sin(a)*(r+10),'#fff4bc',5)
   words(c,0,13,Math.round(ratio*100)+'%',38)
   words(c,0,r-2,label,20,ice);c.restore()
 }
-function engines(c,f){
+function engines(c,f,boost){
   c.fillStyle='#081723';c.fillRect(0,0,512,352)
-  c.fillStyle='#122c3c';c.fillRect(0,0,512,43);c.fillRect(0,295,512,57)
-  words(c,106,30,'ENG  1 + 2',23);words(c,420,30,f.sas?'STAB':'MANUAL',23,mint)
-  for(let i of [0,1])dial(c,133+246*i,154,78,f.power,'PWR '+(i+1))
-  line(c,256,57,256,278,'#304855',2)
-  words(c,130,275,'THR '+Math.round(f.throttle*100)+'%',25,ice)
-  words(c,381,275,'M '+f.mach.toFixed(2),25,ice)
+  c.fillStyle='#122c3c';c.fillRect(0,0,512,48);c.fillRect(0,297,512,55)
+  words(c,64,33,'ENG',25);words(c,443,33,f.sas?'STAB':'MAN',24,mint)
+  const lit=boost.active||boost.level>.01
+  c.fillStyle=lit?'#382719':'#0c1e2a';c.fillRect(124,4,264,40)
+  words(c,166,34,'加力',26,lit?amber:ice,66)
+  boostTape(c,210,15,166,18,boost)
+  for(let i of [0,1])dial(c,133+246*i,157,77,f.power,'PWR '+(i+1))
+  line(c,256,59,256,282,'#304855',2)
+  if(boost.active){
+    c.fillStyle=gold;c.fillRect(18,243,224,45)
+    words(c,130,277,'THR '+boost.percent,31,dark,212)
+  }else words(c,130,277,'THR '+boost.percent,28,ice)
+  words(c,381,277,'M '+f.mach.toFixed(2),28,ice)
   words(c,128,332,'GEAR '+(f.gear<.04?'UP':f.gear>.96?'DOWN':' ...'),25,f.gear>.04?amber:mint)
   words(c,381,332,'VS '+Math.round(f.v.y)+' M/S',23,white,225)
 }
 
-function combiner(c,f,portrait){
+// In the independent combiner texture the top of the actual glass is y≈76.
+// Keep the badge well above the fixed flight symbol and crop pitch ticks
+// beneath it so it remains readable through a steep bank.
+function boostBadge(c,boost,touch){
+  const w=touch?230:196,h=touch?71:59
+  const x=360-w/2,y=87
+  c.save();c.translate(x,y)
+  c.fillStyle='#081521ed';c.beginPath()
+  c.moveTo(0,0);c.lineTo(w,0);c.lineTo(w,h-10)
+  c.lineTo(w-10,h);c.lineTo(10,h);c.lineTo(0,h-10);c.closePath()
+  c.fill();c.strokeStyle=amber;c.lineWidth=2;c.stroke()
+  c.shadowBlur=0
+  c.fillStyle=gold;c.fillRect(5,5,w*.30,h-23)
+  const size=touch?42:33
+  words(c,5+w*.15,h-27,'AB',size,dark,w*.27)
+  words(c,w*.665,h-27,boost.percent,size,white,w*.59)
+  boostTape(c,10,h-13,w-17,8,boost)
+  c.restore()
+}
+function combiner(c,f,portrait,boost,touch){
   const col='#aeffec'
   c.clearRect(0,0,720,420);c.shadowColor='#022821';c.shadowBlur=3
   // Compensate for the independent overlay FOV, and project angles through
@@ -157,13 +217,14 @@ function combiner(c,f,portrait){
   c.restore()
   arc(c,360,258,12,col,2.7)
   line(c,325,258,348,258,col,2.7);line(c,372,258,395,258,col,2.7)
+  if(boost.active)boostBadge(c,boost,touch||portrait)
 }
-export function refresh(cabin,f,portrait){
+export function refresh(cabin,f,portrait,boost=boostState(f),touch=false){
   const [a,c,e]=cabin.displays
-  annunciator(cabin.flags.c,f)
+  annunciator(cabin.flags.c,f,boost)
   navigation(a.c,f,cabin.map)
   attitude(c.c,f)
-  engines(e.c,f)
+  engines(e.c,f,boost)
   for(const screen of cabin.displays){
     const ctx=screen.c
     if(!screen.reflection){
@@ -174,6 +235,6 @@ export function refresh(cabin,f,portrait){
     ctx.fillStyle=screen.reflection;ctx.fillRect(0,0,512,352)
     ctx.strokeStyle='#020d1c80';ctx.lineWidth=8;ctx.strokeRect(0,0,512,352)
   }
-  combiner(cabin.hud.c,f,portrait)
+  combiner(cabin.hud.c,f,portrait,boost,touch)
   for(const m of [...cabin.displays,cabin.hud,cabin.flags])m.texture.needsUpdate=true
 }

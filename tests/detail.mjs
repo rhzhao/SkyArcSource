@@ -9,6 +9,8 @@ import {buildAirport} from '../src/airport.js'
 import {Harbour} from '../src/harbour.js'
 import {plant} from '../src/conifers.js'
 import {crown} from '../src/forestModels.js'
+import {Maritime} from '../src/maritime.js'
+import {Coast} from '../src/coast.js'
 import {fittings} from '../src/airframe.js'
 
 const random=seed=>()=>{seed^=seed<<13;seed^=seed>>>17;seed^=seed<<5;return (seed>>>0)/4294967296}
@@ -58,6 +60,30 @@ export function lakeRuns(){
     return {route:i+10,elevation:b.y,areaKm2:+(area*1e-6).toFixed(3),maxDepth:+depth.toFixed(1),time:f.time.toFixed(2),minimumClearance:+min.toFixed(1),secondsOverWater:+(over/120).toFixed(2),ended:f.ended}
   })
 }
+function marineReport(){
+  const light={u:{uTime:{value:0},uSun:{value:new T.Vector3(.3,.8,.25)}},material:()=>new T.MeshBasicMaterial()}
+  const scene=new T.Scene(),ocean=new Maritime(scene,light,ground,random)
+  const shore=new Coast(scene,light,ground,random)
+  const sites=small=>shore.tiles.filter(s=>s.small===small).reduce((sum,s)=>sum+s.count,0)
+  return {windTurbines:ocean.towers.length,buoys:ocean.buoys.reduce((n,c)=>n+c.sites.length,0),
+    shipRoutes:ocean.fleets.map(({mesh,routes})=>({model:mesh.name,count:routes.length,
+      minDepthM:+Math.min(...routes.map(r=>{
+        let d=Infinity
+        for(let i=0;i<4096;i++){
+          const {x,z}=r.pose(i/4096*r.period)
+          d=Math.min(d,-ground(x,z))
+        }
+        return d
+      })).toFixed(3)})),rocks:sites(false),pebbles:sites(true)}
+}
+function powerRuns(){
+  return [1,1.1,1.2].map(throttle=>{
+    const f=new Flight(floor)
+    f.throttle=throttle
+    for(let i=0;i<480;i++)f.step()
+    return {lever:throttle,seconds:4,stage:+f.afterburn.toFixed(4),kmh:+(f.speed*3.6).toFixed(3)}
+  })
+}
 if(process.argv[1]===fileURLToPath(import.meta.url)){
   const {airport,airportBlocks,city,blocks,roofTiles,port,woodland,urban}=setup()
   const species=['spruce','pine','maple','aspen'].map((name,i)=>({
@@ -67,6 +93,7 @@ if(process.argv[1]===fileURLToPath(import.meta.url)){
   console.log(JSON.stringify({
     airport:measure(airport),airportBounds:airportBlocks.length,
     city:measure([city,...roofTiles]),cityBounds:blocks.length,harbour:measure(port.group),
+    roads:city.userData.roads,traffic:city.userData.traffic,sea:marineReport(),power:powerRuns(),
     species,trees:species.reduce((sum,v)=>sum+v.count,0),urban:urban.length/4,
     airframeFittings:fittings().index.count/3,lakes:lakeRuns()
   },null,2))

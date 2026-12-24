@@ -67,12 +67,14 @@ export function crown(kind,fine,random){
     }
     if(fine&&!low){
       for(let j=0;j<n;j++){
-        const a=tau*j/n,c=Math.cos(a),s=Math.sin(a)
+        const a=tau*(j+.39*r())/n,c=Math.cos(a),s=Math.sin(a)
         // Leaf sprays lean out from the edge of the solid crown.
-        const half=w*(.52+.47*r()),dx=x+w*c*.89,dz=z+w*s*.89
+        const extension=.76+.27*r(),lift=h*(r()-.47)*.83
+        const half=w*(.45+.48*r()),dx=x+w*c*extension,dz=z+w*s*extension
+        const tilt=.11+.46*r(),length=.48+.34*r()
         const first=vertices.length/3
         for(const [u,v] of [[-1,-1],[1,-1],[1,1],[-1,1]]){
-          point(dx+half*s*u-w*c*v*.32,y+h*.71*v,dz-half*c*u-w*s*v*.32,
+          point(dx+half*s*u-w*c*v*tilt,y+lift+h*length*v,dz-half*c*u-w*s*v*tilt,
             c+s*u*.48,.35+.51*v,s-c*u*.48,.5+.5*u,.5+.5*v,2,.97+v*.12)
         }
         index.push(first,first+1,first+2,first,first+2,first+3)
@@ -86,15 +88,21 @@ export function crown(kind,fine,random){
       const t=i/levels,y=base+(.97-base)*t
       const n=fine?9:6
       for(let j=0;j<n;j++){
-        const a=tau*j/n+i*2.29+.21*r(),height=y+.067*(r()-.41)
-        const d=radius*(.81+.24*r())*Math.pow(1-t,kind===0?.74:.55)
+        const a=tau*j/n+i*2.29+.32*r(),height=y+.072*(r()-.41)
+        const d=radius*(.67+.46*r())*Math.pow(1-t,kind===0?.74:.55)
         const dy=(kind===0?-.048:.006)+.070*(t+r()-.52)
         bough(a,height,d,dy,d*(fine?.59:.77))
         // Secondary whorls tilt down so that a low pass sees a dense
         // mass of needles instead of a stack of flat rings.
         if(fine&&j%2===1)bough(a+.29,height+.009,d*.85,dy-.061,d*.35)
         if(fine&&i<4&&j%2===0){
-          wood(0,height,0,Math.cos(a)*d*.81,height+dy*.78,Math.sin(a)*d*.81,.007,.002,3)
+          const x=Math.cos(a)*d,z=Math.sin(a)*d
+          wood(0,height,0,x*.81,height+dy*.78,z*.81,.007,.002,3)
+          if(j===2||j===6){
+            wood(x*.47,height+dy*.45,z*.47,x*.71-z*.27,height+dy-.046,
+              z*.71+x*.27,.004,.0014,3)
+            bough(a+.28,height-.008,d*.78,dy-.04,d*.21)
+          }
         }
       }
     }
@@ -117,6 +125,17 @@ export function crown(kind,fine,random){
     lobe(0,.86,0,radius*.48,.14)
   }
   if(fine){
+    // Buttress roots widen the foot of the trunk. Small broken branches
+    // interrupt its bare lower section before the living wood starts.
+    for(let j=0;j<6;j++){
+      const a=tau*j/6+.25*r(),c=Math.cos(a),s=Math.sin(a)
+      const root=.04+.054*r()
+      wood(c*.006,.062+.054*r(),s*.006,c*root,-.026,s*root,.014,.004,4)
+      if(j%2===0){
+        const y=.076+.022*j+.022*r()
+        wood(0,y,0,c*.034,y+.016+r()*.027,s*.034,.0046,.0021,4)
+      }
+    }
     // Low, overlapping hummocks are embedded far enough to follow slopes.
     for(let i=0;i<3;i++){
       const a=i*2.4,d=.065+r()*.082

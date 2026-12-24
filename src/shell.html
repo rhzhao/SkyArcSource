@@ -21,7 +21,7 @@
 </header>
 <div id="menu" class="menu">
   <div class="select">
-    <div class="overline"><span id="mode">自由飞行</span><em></em><span><b id="num">01</b><span id="total" class="muted"> / 11</span></span><button id="sights" aria-pressed="false" title="地景巡览 P"><i data-icon="camera"></i><span>地景巡览</span></button></div>
+    <div class="overline"><span id="mode">自由飞行</span><em></em><span><b id="num">01</b><span id="total" class="muted"> / 13</span></span><button id="sights" aria-pressed="false" title="地景巡览 P"><i data-icon="camera"></i><span>地景巡览</span></button></div>
     <div class="chooser"><h1 id="title">雪岭海湾</h1><button id="prev" class="round" data-icon="prev" aria-label="上一个场景"></button><button id="next" class="round" data-icon="next" aria-label="下一个场景"></button></div>
     <div class="metadata">
       <div><i data-icon="mountain"></i><span id="elevation"></span></div><s></s>
@@ -39,7 +39,8 @@
   <div id="target"><div id="dot"></div><span></span></div>
   <div id="alerts"></div>
   <div id="instruments">
-    <label>油门 <b id="thrust"></b></label><input type="range" id="power" min="0" max="100" step="1" aria-label="油门">
+    <label>油门 <b id="thrust"></b></label><input type="range" id="power" min="0" max="120" step="1" aria-label="油门，超过 100% 启用加力">
+    <button id="boost" aria-label="切换加力 Z" title="加力 120% / 常规 100% · Z" aria-pressed="false">加力</button>
     <div id="gear"><button data-gear="up">收轮</button><button data-gear="down">放轮</button><button data-gear="auto">自动</button></div>
     <small id="gearValue"></small>
   </div>
@@ -48,7 +49,7 @@
   <div id="touchArea"><div id="stick"><div></div></div></div>
   <button id="touchBrake" aria-label="按住减速或刹车">减速</button>
   <div id="flightMode"></div>
-  <div id="touchPower"><span></span><i></i></div>
+  <div id="touchPower" aria-label="油门，上方橙色区为加力"><span></span><i></i></div>
 </section>
 <div id="toast" role="status"></div>
 <div id="scrim" hidden><section id="dialog" role="dialog" aria-modal="true" aria-labelledby="dTitle">

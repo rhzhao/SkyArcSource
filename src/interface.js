@@ -46,10 +46,10 @@ export class EngineSound{
   }
   sync(f,active){
     if(!this.ctx)return
-    const t=this.ctx.currentTime,p=f.power
-    this.master.gain.setTargetAtTime(this.enabled&&active?.13+p*.29:0,t,.088)
+    const t=this.ctx.currentTime,p=f.power,boost=f.afterburn
+    this.master.gain.setTargetAtTime(this.enabled&&active?.13+p*.29+.115*boost:0,t,.088)
     if(!this.enabled||!active)return
-    this.lp.frequency.setTargetAtTime(230+p*980+f.speed*1.6,t,.134)
-    for(const {source,hz} of this.tones)source.frequency.setTargetAtTime(hz*(1+p*1.63),t,.14)
+    this.lp.frequency.setTargetAtTime(230+p*980+f.speed*1.6+boost*1020,t,.134)
+    for(const {source,hz} of this.tones)source.frequency.setTargetAtTime(hz*(1+p*1.63+boost*.21),t,.14)
   }
 }

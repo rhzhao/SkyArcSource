@@ -7,7 +7,7 @@ import {fittings} from './urbanJoinery.js'
 export const F={
   plain:0, curtain:1, ribbon:2, brick:3, deco:4, glass:5, slate:6, paver:7,
   road:8, lawn:9, water:10, solar:11, shingle:12, lamp:13, vent:14,
-  landing:15, pitch:16, fan:17, seat:18, parking:19
+  landing:15, pitch:16, fan:17, seat:18, parking:19, signalX:20, signalZ:21, banner:22, shop:23
 }
 const vertex=`
 attribute vec2 cladding;
@@ -120,16 +120,38 @@ void main(){
     c*=.91+.12*noise(P.xz*.074)-.17*lineAt(min(grid.x,grid.y),.009,.02)*detail;
     if(mode<6.5)c*=.82+.18*smoothstep(.0,2.,min(.5*span.x-abs(q.x),.5*span.y-abs(q.y)));
   }else if(mode>7.5&&mode<8.5&&n.y>.9){
-    vec2 edge=span*.5-abs(q);
-    float a=min(edge.x,edge.y),b=max(edge.x,edge.y);
-    float straight=smoothstep(7.,9.,b);
-    float crossing=lineAt(b-10.,1.73,aa)*lineAt(mod(a+.72,1.44)-.72,.385,aa)*step(a,5.65);
-    float shoulders=lineAt(a-6.25,.14,aa)*straight;
-    float lane=lineAt(a-3.48,.1,aa)*lineAt(mod(b,8.)-4.,1.84,aa);
-    float stop=lineAt(b-13.,.21,aa)*step(a,6.);
-    float yellow=lineAt(a-.22,.078,aa)*smoothstep(12.,13.,b);
-    c*=.932+.21*grain-.11*lineAt(a-2.4,.85,aa)*straight;
-    c+=detail*(vec3(.49,.47,.42)*(crossing+shoulders+stop+lane*straight)+vec3(.76,.51,.13)*yellow);
+    // World-space paint is continuous across separate approach slabs,
+    // bridge decks and intersection polygons. The sign of side*along
+    // identifies incoming traffic in the right-hand through lane.
+    vec2 pitch=vec2(144.,140.);
+    vec2 g=mod(P.xz-vec2(1378.,-4710.)+.5*pitch,pitch)-.5*pitch;
+    bool east=abs(g.x)>abs(g.y);
+    vec2 e=east?g:vec2(g.y,-g.x);
+    float a=abs(e.y),b=abs(e.x),incoming=step(e.x*e.y,0.);
+    float straight=smoothstep(7.,8.,b);
+    float mask=lineAt(a,6.44,aa);
+    float zebra=lineAt(b-10.4,1.95,aa)*lineAt(mod(a+.665,1.33)-.665,.357,aa)*mask;
+    float shoulders=lineAt(a-6.44,.143,aa)*straight;
+    float lane=lineAt(a-3.52,.109,aa)*lineAt(mod(b,8.)-4.,1.93,aa)*step(14.,b);
+    float stop=lineAt(b-13.68,.228,aa)*mask*incoming;
+    float yellow=lineAt(a-.182,.083,aa)*smoothstep(13.,14.,b);
+    float stem=lineAt(b-25.,2.36,aa)*lineAt(a-1.81,.19,aa);
+    float chevron=lineAt(abs(a-1.81)-.417*(b-20.4),.185,aa)*lineAt(b-21.66,1.36,aa);
+    float arrow=max(stem,chevron)*incoming;
+    float asphaltPatch=noise(P.xz*.019);
+    float rubber=lineAt(abs(a-1.85)-.81,.325,aa)*straight;
+    float grit=noise(P.xz*.48);
+    c*=.776+.28*asphaltPatch+.26*grain+.16*grit-.147*rubber;
+    c*=1.-.33*smoothstep(6.25,7.,a)*straight;
+    float paint=clamp(zebra+shoulders+stop+lane+arrow,0.,1.);
+    float coverage=detail*(.79+.2*grit);
+    c=mix(c,vec3(.927,.912,.82),coverage*paint);
+    c=mix(c,vec3(.991,.664,.137),coverage*yellow);
+    // Warm pools are centred beneath the cantilevers on both verges.
+    float halfBlock=east?72.:70.;
+    float lampDist=min(abs(b-halfBlock),abs(b-halfBlock+50.));
+    vec2 d=vec2(lampDist,(a-5.56)*1.22);
+    glow+=vec3(.46,.241,.095)*dusk*exp(-.025*dot(d,d))*detail;
   }else if(mode>8.5&&mode<9.5){
     c*=.79+.3*noise(P.xz*.022)+.23*grain;
   }else if(mode>9.5&&mode<10.5){
@@ -165,8 +187,29 @@ void main(){
     c*=.7+.38*step(.49,fract(atan(h.x,h.y+.00001)*1.92))+.26*step(.42,fract(length(h)*18.));
   }else if(mode>17.5&&mode<18.5){
     c*=.68+.37*step(.41,fract(st.y*9.));
-  }else if(mode>18.5){
+  }else if(mode>18.5&&mode<19.5){
     c+=vec3(.43)*detail*max(lineAt(mod(q.x,3.)-1.5,.087,aa),lineAt(abs(q.y)-4.,.08,aa));
+  }
+  if(mode>19.5&&mode<21.5&&abs(n.y)<.1){
+    float phase=mod(uTime+(mode>20.5?7.:0.),14.);
+    float lens=floor(st.y*3.);
+    vec2 uv=vec2(st.x-.5,fract(st.y*3.)-.5);
+    float lit=1.-step(.5,abs(lens-(phase<6.1?0.:phase<7.?1.:2.)));
+    vec3 tint=lens<.5?vec3(.024,.969,.479):lens<1.5?vec3(.971,.583,.102):vec3(.976,.063,.037);
+    float glass=1.-smoothstep(.292,.422,length(uv));
+    c=mix(c,.27*tint,glass);
+    glow=tint*lit*(.42+1.17*glass);
+  }
+  if(mode>21.5&&mode<22.5&&abs(n.y)<.5){
+    vec2 m=abs(st-.5);
+    float border=lineAt(max(m.x,m.y)-.435,.023,.013);
+    float stripe=lineAt(m.y-.097,.042,.013)*lineAt(m.x,.28,.012);
+    c=mix(c,vec3(.92,.913,.839),max(stripe,border));
+  }
+  if(mode>22.5){
+    float strip=step(.46,fract(st.x*11.));
+    c=mix(c,vec3(.897,.829,.688),strip*.84);
+    glow+=dusk*c*.12;
   }
   c*=1.+grain*.074*detail;
   gl_FragColor=vec4(air(c*illum*(1.-planeShadow(P))+glow,P),1.);

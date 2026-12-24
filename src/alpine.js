@@ -1,5 +1,7 @@
 import * as T from 'three'
 import {waterLevelGLSL} from './ground.js'
+import {meadowFloor} from './meadow.js'
+import {Coast,coastalSand} from './coast.js'
 
 // One structural coordinate for the folded beds. The close-up relief and
 // the material on the whole mountain follow the same dip and strike.
@@ -15,10 +17,15 @@ varying vec3 vP,vN;
 varying vec2 vLand;
 uniform sampler2D uTerrain;
 vec4 nodeAt(vec2 xz){
+  return texelFetch(uTerrain,clamp(ivec2(floor(xz/32.+512.5)),ivec2(0),ivec2(1024)),0);
+}
+// Curvature is a smooth lighting mask also sampled on the 4 m overlay.
+vec4 filteredNode(vec2 xz){
   return textureLod(uTerrain,(xz/32.+512.5)/1025.,0.);
 }
 float elevation(vec4 raw){
-  return dot(raw.rg,vec2(4080.,15.9375))-256.;
+  vec2 bytes=floor(raw.rg*255.+.5);
+  return dot(bytes,vec2(16.,.0625))-256.;
 }
 vec3 unpackNormal(vec4 raw){
   vec2 oct=raw.ba*2.-1.;
@@ -28,8 +35,9 @@ vec3 unpackNormal(vec4 raw){
 // drives both sky occlusion and the deposition of snow below ridgelines.
 float hollow(vec2 xz,float h){
   vec2 d=vec2(96.,0.);
-  vec4 mean=.25*(nodeAt(xz+d)+nodeAt(xz-d)+nodeAt(xz+d.yx)+nodeAt(xz-d.yx));
-  return clamp((elevation(mean)-h)*.021,-1.,1.);
+  vec4 mean=.25*(filteredNode(xz+d)+filteredNode(xz-d)+filteredNode(xz+d.yx)+filteredNode(xz-d.yx));
+  float hMean=dot(mean.rg,vec2(4080.,15.9375))-256.;
+  return clamp((hMean-h)*.021,-1.,1.);
 }
 `
 export const rockVertex=terrainFrame+`
@@ -88,7 +96,7 @@ void main(){
 }
 `
 
-export const rock=folds+waterLevelGLSL+`
+export const rock=folds+waterLevelGLSL+meadowFloor+coastalSand+`
 varying vec3 vP,vN;
 varying vec2 vLand;
 
@@ -101,13 +109,14 @@ float seam(float phase,float width){
   return (1.-smoothstep(width-aa,width+aa,d))*(1.-smoothstep(.20,.57,footprint));
 }
 void main(){
-  if(vP.y<-.6)discard;
+  if(vP.y<-.02)discard;
   vec3 p=vP,N=normalize(vN);
   // Leave depth to the flat runways. At long distances the asphalt and
   // the ground can otherwise fall into the same depth-buffer bin.
   vec2 field=abs(p.xz-vec2(1160.,6200.));
   if((field.x<58.97&&field.y<1629.98)||
-     (abs(p.x-1321.)<96.98&&abs(p.z-6140.)<929.98))discard;
+     (abs(p.x-1321.)<96.98&&abs(p.z-6140.)<929.98)
+     ||(p.x>1218.96&&p.x<1224.04&&min(abs(p.z-5300.),min(abs(p.z-6140.),abs(p.z-7000.)))<33.47))discard;
   float dist=distance(cameraPosition,p);
   float valley=vLand.x;
   float nearRock=1.-smoothstep(1180.,4100.,dist);
@@ -160,6 +169,15 @@ void main(){
   stone*=1.04+.26*(flute.r-.5)+.32*(face.g-.46)-.28*cut-.25*cavity;
   stone*=1.-(.18*fault+.14*shale)*(.24+.76*deposit);
   stone+=vec3(.137,.13,.10)*vein*deposit;
+  // Broad ochre beds are cut by the fault network; the denser grey
+  // intrusions break along mostly vertical joints instead.
+  float diabase=smoothstep(.37,.72,.69*region.g+.31*region.b-.21*deposit);
+  float ledge=seam(phase*.47+.18*flute.r,.091);
+  float joint=seam(.023*pillar.x+.73*flute.r+.38*face.g,.069);
+  vec3 basalt=mix(vec3(.161,.197,.217),vec3(.405,.398,.362),face.r);
+  basalt*=.99+.35*(flute.g-.41)-.33*joint-.19*cut;
+  stone=mix(stone,basalt,diabase*(.43+.44*exposed));
+  stone+=vec3(.123,.062,.029)*ledge*deposit*(1.-diabase);
   // Cushion plants and scree give way to grassy slopes, cool forest in
   // ravines, and warmer dry meadows on the exposed shoulders of valleys.
   float lee=dot(N.xz,vec2(.46,.88));
@@ -176,6 +194,7 @@ void main(){
   grass=mix(grass,grove,.92*stand);
   vec3 base=mix(stone,grass,meadow);
   base=mix(base,vec3(.69,.63,.49),1.-smoothstep(2.,14.,p.y+n*5.));
+  base=meadowColour(base,p,meadow,stand,dist);
 
   // Snow is deposited in concave, sheltered chutes and on top of ledges.
   // At high elevations the steepest ribs still shed their snow. Ice shows
@@ -187,8 +206,13 @@ void main(){
   snow*=smoothstep(cling-.121,cling+.096,slope+.075*valley-.109*cavity);
   float glacier=smoothstep(1410.,1890.,p.y)*smoothstep(.08,.83,valley+.23*lee);
   float crevasse=seam(.042*strike-.013*bed+.58*flute.r+.27*layers.r,.069)*glacier;
+  float shear=seam(.014*pillar.x+.006*bed+.48*a.r+.42*face.r,.083);
+  float driftLip=seam(.027*bed-.013*strike+.84*b.r+.24*flute.g,.18);
+  float moraineIce=shear*glacier*smoothstep(.23,.65,flute.g);
+  snow*=1.-.31*moraineIce-.193*cut*exposed;
   vec3 firn=mix(vec3(.896,.932,.97),vec3(.42,.719,.805),glacier*(.46+.54*crevasse));
-  firn*=.97+.09*(b.r-.47)+.069*(layers.g-.49)-.094*cut-.23*crevasse;
+  firn*=.97+.09*(b.r-.47)+.069*(layers.g-.49)-.094*cut-.23*crevasse-.14*moraineIce;
+  firn+=vec3(.052,.046,.026)*driftLip*(1.-glacier);
   base=mix(base,firn,snow);
 
   float lake=waterLevel(p.xz);
@@ -220,6 +244,16 @@ void main(){
     float grassTips=smoothstep(.42,.76,.19*b.a+.51*grain.r+.30*grit.g);
     base+=vec3(.064,.054,.015)*grassTips*meadow*closeUp*(1.-.67*stand);
   }
+  float wetBeach=0.;
+  if(p.y<33.){
+    float coastal=smoothstep(0.,73.,max(field.x-495.,field.y-2010.));
+    coastal*=smoothstep(.84,.99,length((p.xz-vec2(2530.,-3000.))/vec2(1600.,2420.)));
+    vec3 inland=base;
+    float dryBump=bump;
+    wetBeach=tidalZone(p,N,region,a,b,c,grain,stone,base,bump)*coastal;
+    base=mix(inland,base,coastal);
+    bump=mix(dryBump,bump,coastal);
+  }
   vec3 rx=cross(dy,normal0),ry=cross(normal0,dx);
   float det=dot(dx,rx);
   vec3 gradient=sign(det)*(rx*dFdx(bump)+ry*dFdy(bump))/max(.000001,abs(det));
@@ -237,6 +271,11 @@ void main(){
   vec3 col=base*diffuse;
   vec3 eye=normalize(cameraPosition-p);
   float shine=max(0.,dot(reflect(-uSun,hn),eye));
+  if(wetBeach>0.){
+    float fresnel=pow5(1.-sat(dot(hn,eye)));
+    col=mix(col,horizon(reflect(-eye,hn)),wetBeach*(.062+.355*fresnel));
+    col+=wetBeach*uRadiance*pow(shine,54.)*.36*(1.-s);
+  }
   float glint=pow(shine,24.)*(.045+.135*glacier);
   col+=uRadiance*snow*sunlight*(1.-s)*(glint+.028*pow5(1.-sat(dot(hn,eye))));
   // Keep facets visible on sunlit snow even at noon.
@@ -288,6 +327,7 @@ export class Alpine{
   limit={value:0}
   constructor(scene,light,ground,random){
     this.ground=ground
+    this.coast=new Coast(scene,light,ground,random)
     this.surfaces=surfaces()
     const material=light.material(faceVertex,rock,{uRockRange:this.limit})
     for(let i=0;i<49;i++){
@@ -318,6 +358,7 @@ export class Alpine{
     obj.boundingSphere.radius=Math.hypot(pitch*.708,(max-min)*.5+8)
   }
   update(eye,low){
+    this.coast.update(eye,low)
     const range=low?2:3,limit=this.limit.value=low?394:690
     const nearX=Math.floor(eye.x/pitch),nearZ=Math.floor(eye.z/pitch)
     if(this.x!==nearX||this.z!==nearZ||this.range!==range){

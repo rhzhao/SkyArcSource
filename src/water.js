@@ -1,6 +1,8 @@
+import {bottomGLSL} from './tide.js'
+import {swellGLSL} from './swells.js'
 // Ocean shading is evaluated in world metres. Reuse the terrain, weather,
 // noise and height-field reflection. Low flybys also use the planar mirror.
-export const ocean=`
+export const ocean=bottomGLSL+swellGLSL+`
 varying vec3 vP;
 
 void main(){
@@ -14,7 +16,8 @@ void main(){
   mat2 wind=mat2(.894427,.447214,-.447214,.894427);
   vec2 s=q*wind,dx=dFdx(s),dy=dFdy(s);
   float footprint=max(length(dx),length(dy));
-  float depth=max(0.,-altitude(q));
+  float bed=seaBed(q);
+  float depth=max(0.,-bed);
   float shoreWidth=min(3.,fwidth(depth)*.55);
   vec2 gustUV=s*vec2(.00034,.00019)-vec2(.00072,.00009)*t;
   vec3 gust=texture2D(uNoise,gustUV).rgb-vec3(.57,.41,.5);
@@ -40,6 +43,13 @@ void main(){
     grain+=fine*(cap.b+.41*cap.r);
   }
   vec2 slope=wind*(largeSlope+ripple*(.68+.46*gust.g));
+  // Physical swell and its specular normal must share the same phase.
+  float amp=smoothstep(1.45,12.,depth);
+  vec2 longSlope=seaSlope(q,t)*amp*(1.-smoothstep(15.,68.,footprint));
+  slope=mix(.23,1.,smoothstep(.15,4.,depth))*slope+longSlope;
+  // Keep derivatives above the dry-pixel test. A fixed ownership rule on
+  // the original shoreline prevents depth ties even with the long far clip.
+  if(bed>=0.)discard;
   vec3 normalSea=normalize(vec3(-slope.x,1.,-slope.y));
   float nv=sat(dot(eye,normalSea));
   float grazing=1.-smoothstep(.02,.175,eye.y);
@@ -52,10 +62,13 @@ void main(){
   water*=.58+.44*uWarm.b;
   float cloud=1.-.19*uClouds*smoothstep(.54,.79,noise(q*.000115+uTime*.00049));
   water*=cloud;
+  float shoal=(1.-smoothstep(.1,7.2,depth))*(.7+.29*chop.g);
+  vec3 bedColour=mix(vec3(.69,.605,.436),vec3(.214,.618,.561),smoothstep(.06,4.8,depth));
+  water=mix(water,bedColour*(.46+.54*uWarm)*cloud,shoal);
 
   // Filter the reflected horizon more strongly than the small bright
   // glints, so distant coastlines don't shimmer on individual ripples.
-  vec2 slopeR=wind*(largeSlope+ripple*.22);
+  vec2 slopeR=wind*(largeSlope+ripple*.22)+longSlope;
   vec3 ray=reflect(-eye,normalize(vec3(-slopeR.x,1.,-slopeR.y)));
   float skyAngle=max(.0,ray.y);
   vec3 reflection=mix(horizon(ray),uDeep,1.-exp(-skyAngle*4.8));
@@ -65,7 +78,9 @@ void main(){
     vec3 traced=bounce(p+vec3(0.,2.,0.),ray,reflection);
     reflection=mix(reflection,traced,traceWeight);
   }
-  reflection=reflectScene(p,slope,reflection);
+  // Project the mirror onto the mean sea plane, not a second distorted
+  // plane. Let the slope, not a discontinuous height test, move its image.
+  reflection=reflectScene(vec3(q.x,0.,q.y),slope,reflection);
   reflection=mix(reflection,horizon(ray)*.81,grazing*(.39+.52*sat(footprint*.046)));
   vec3 col=mix(water,reflection,.107+.73*fresnel+.069*(1.-sand));
   // A broader, lower sun lobe represents unresolved waves in distant water.
@@ -88,6 +103,17 @@ void main(){
     foam*=1.-.67*smoothstep(1.,14.,footprint);
     col=mix(col,vec3(.82,.924,.933)*(.58+.42*uWarm)*cloud,sat(foam));
   }
+  // Wind streaks and aerated crests. Strand the white edge in the
+  // shallows while the rest of each breaker moves toward the beach.
+  float crest=smoothstep(.46,.87,p.y+.63*chop.r+.38*gust.g);
+  float spindrift=smoothstep(-.058,.24,grain+chop.g*.37);
+  float outer=1.-smoothstep(5.,13.,depth);
+  float swellLine=depth*.275+t*.244+.32*gust.r+.13*chop.b;
+  float rim=abs(fract(swellLine)-.5);
+  float wash=(1.-smoothstep(.022,.103+shoreWidth*.04,rim))*outer;
+  float foamCover=crest*spindrift*.65+wash*(.21+.6*spindrift);
+  foamCover*=1.-smoothstep(.9,7.2,footprint);
+  col=mix(col,vec3(.87,.95,.974)*(.53+.47*uWarm)*cloud,sat(foamCover));
   col*=1.-planeShadow(p);
   gl_FragColor=vec4(air(col,p),1.);
 }

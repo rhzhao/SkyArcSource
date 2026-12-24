@@ -132,9 +132,28 @@ export function skyline({add:b,fine:s,fitting:fit,beam,blocks}){
     const trim=style===3?copper:hotel?pearl:brick?sand:steel
     const attached=r()>.52?1:-1
     frontage(x,y,z,w,d,h,style,attached)
-    s(x,y+3.94,z+attached*(d/2+1.1),w*.54,.42,3.9,brick?(r()<.5?aqua:oxide):trim)
+    // A recessed two-leaf vestibule under the arcade. Low shop buildings
+    // carry a sloping fabric canopy, while offices have a projecting metal
+    // marquee and a warm strip over the door.
+    const walnut=[.388,.245,.153]
+    const brand=brick?(r()<.5?aqua:oxide):trim
+    const entry=(dx,up,out,width,rise,depth,c,mode=0,angle=0)=>{
+      s(x+dx,y+up,z+attached*(d/2+out),width,rise,depth,c,mode,'box',0,0,attached*angle)
+    }
+    entry(0,1.621,-.268,4.51,3.24,.588,metal)
+    entry(0,3.59,.15,5.51,.771,.593,brand,F.banner)
+    entry(0,3.181,.186,4.84,.139,.571,[.973,.751,.415],F.lamp)
+    entry(0,.097,1.33,5.44,.217,2.96,stone)
+    entry(0,.204,.779,5.31,.168,1.77,pearl)
+    entry(0,3.971,3.275,brick?w*.47:w*.397,.267,2.4,brand,brick?F.shop:F.plain,brick?.179:.017)
+    if(brick)entry(0,3.651,4.425,w*.471,.383,.148,brand,F.shop)
     for(const side of sides){
-      s(x+side*w*.23,y+1.98,z+attached*(d/2+2.42),.47,3.96,.47,steel)
+      entry(side*1.081,1.677,.056,2.016,2.936,.125,blue,F.glass)
+      entry(side*.265,1.416,.191,.104,.834,.147,pearl)
+      entry(side*w*.164,1.877,4.08,.265,3.782,.268,steel)
+      entry(side*w*.344,2.89,.176,w*.145,.797,1.57,brand,brick?F.shop:F.banner,brick?.181:0)
+      entry(side*w*.353,.456,3.77,w*.168,.819,1.39,brick?walnut:stone)
+      entry(side*w*.353,1.033,3.77,w*.15,.632,1.22,green,F.lawn)
       if(h>38||style===3){
         b(x+side*(w*.5-.61),y+h*.5,z,1.69,h+.55,d+1.03,trim)
         if(style===0||style===5)b(x+side*w*.5,y+h*.5,z,1.58,h+1,d*.22,metal)

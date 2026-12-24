@@ -1,3 +1,4 @@
+import {pilotCommand,moveThrottle,throttleLimit} from './power.js'
 import {waterLevel} from './lakebeds.js'
 import {PitchResponse,smooth} from './response.js'
 import {Vector3,Quaternion} from 'three'
@@ -10,12 +11,14 @@ export const routes=[
   {name:'海岛机场',type:'跑道起飞',at:[1160,25.84,7610],speed:0,yaw:0,light:2,angle:.96,throttle:0},
   {name:'峡湾竞速',type:'穿环计时',at:[180,510,4220],speed:153,yaw:0,light:1,angle:.62,throttle:.31},
   {name:'云杉溪谷',type:'林海低飞',at:[4250,625,4750],speed:165,yaw:.165,light:1,angle:.73,throttle:.54},
-  {name:'云海破音',type:'跨音速试飞',at:[-240,3630,6840],speed:291,yaw:0,light:0,angle:1.05,throttle:1},
+  {name:'云海破音',type:'跨音速试飞',at:[-240,3630,6840],speed:291,yaw:0,light:0,angle:1.05,throttle:1.2},
   {name:'穿云长廊',type:'云层穿越',at:[-500,2170,-4290],speed:214,yaw:0,light:1,angle:.94,throttle:.52},
   {name:'海岛进近',type:'着陆练习',at:[1160,44,7940],speed:104,yaw:0,light:1,angle:.86,throttle:.12},
   {name:'镜湾掠海',type:'海面低飞',at:[-270,49,9030],speed:267,yaw:-.038,light:0,angle:.6,throttle:.165},
   {name:'翡翠群岛',type:'高湖巡航',at:[-8500,1002,4820],speed:148,yaw:-1.36,light:1,angle:.54,throttle:.32},
-  {name:'冰川蓝湖',type:'雪山巡航',at:[9630,1545,-6780],speed:164,yaw:.735,light:0,angle:-.415,throttle:.37}
+  {name:'冰川蓝湖',type:'雪山巡航',at:[9630,1545,-6780],speed:164,yaw:.735,light:0,angle:-.415,throttle:.37},
+  {name:'镜湾风场',type:'海岛巡航',at:[-1048,168,9460],speed:152,yaw:0,light:1,angle:.74,throttle:.27},
+  {name:'掠海凝结',type:'海上试飞',at:[-460,116,10900],speed:298,yaw:0,light:1,angle:1.21,throttle:1.2}
 ]
 export const gates=[[180,510,3450],[180,510,2550],[65,545,1640],[-135,570,670],[-260,575,-280],[-190,540,-1210],[30,530,-2220],[200,560,-3250]]
 export const runway=(x,z)=>Math.abs(x-1160)<=59 && Math.abs(z-6200)<=1630
@@ -36,7 +39,7 @@ export class Flight {
   reset(route=this.route){
     const {at,speed,yaw,throttle}=routes[route]
     this.route=route;this.time=0;this.gate=0;this.ended=''
-    this.throttle=throttle;this.ground=!speed;this.tookOff=!!speed
+    this.throttle=throttle;this.notch=0;this.notchDir=0;this.ground=!speed;this.tookOff=!!speed
     this.sas=true;this.turn.setScalar(0);this.pitchControl.update(0,0,0,0)
     this.axisName="";this.axisArc=0;this.axisTime=-1
     this.gearCmd=this.ground||route===7;this.gearMode=this.gearCmd?'down':'up'
@@ -50,6 +53,10 @@ export class Flight {
       this.api.setBody()
     }
     this.read()
+  }
+  toggleAfterburn(){
+    this.throttle=this.throttle>1?1:throttleLimit
+    this.notch=0
   }
   setGear(mode){
     if(mode==='up'&&(this.ground||this.agl<4))return false
@@ -71,7 +78,7 @@ export class Flight {
     this.p.fromArray(a);this.v.fromArray(a,3);this.w.fromArray(a,6)
     this.q.fromArray(a,9).normalize()
     this.inverse.copy(this.q).conjugate()
-    this.gear=a[13];this.spool=a[14];this.reheat=a[15];this.power=.8*a[14]+.2*a[15]
+    this.gear=a[13];this.spool=a[14];this.afterburn=this.reheat=a[15];this.power=.8*a[14]+.2*a[15]
     this.mach=a[16];this.load=a[17];this.aoa=a[18];this.slip=a[19]
     this.dragForce=a[20];this.leftLift=a[21];this.rightLift=a[22]
     this.stickPitch=a[23];this.stickRoll=a[24];this.pedal=a[25];this.brakeRatio=a[26]
@@ -134,7 +141,7 @@ export class Flight {
     if(!(elapsed>0)||this.ended)return carry
     const delta=clamp(elapsed,1/240,.05)
     const cmd=controls.sample(delta,orbit)
-    this.throttle=clamp(this.throttle+cmd.throttleRate*delta)
+    moveThrottle(this,cmd.throttleRate,delta)
     carry+=delta
     while(carry+1e-10>=dt){
       this.step(cmd,dt,true)
@@ -146,7 +153,7 @@ export class Flight {
     if(this.ended)return
     const pitch=clamp(input.pitch||0,-1,1),roll=clamp(input.roll||0,-1,1),yaw=clamp(input.yaw||0,-1,1)
     this.time+=h
-    if(!hasThrottle)this.throttle=clamp(this.throttle+(input.throttleRate??((input.power||0)*.45))*h)
+    if(!hasThrottle)moveThrottle(this,input.throttleRate??((input.power||0)*.45),h)
     this.airbrake=!!(input.airbrake??input.brake)
     this.wheelBrake=!!(input.wheelBrake??input.brake)
     if(this.gearMode==='auto'){
@@ -160,7 +167,7 @@ export class Flight {
     const airborne=wasGround?0:smooth(near,near+24,this.agl)
     // This game's ambient wind is zero. The solver and rendering share TAS.
     this.pitchControl.update(pitch,this.speed,pitch&&airborne?this.api.density(this.p.y):0,airborne,this.sas)
-    this.api.step(this.pitchControl.command,roll,yaw,this.throttle,+this.airbrake,+this.wheelBrake,+this.gearCmd,+this.sas,h)
+    this.api.step(this.pitchControl.command,roll,yaw,pilotCommand(this.throttle),+this.airbrake,+this.wheelBrake,+this.gearCmd,+this.sas,h)
     const scale=this.extendTurn(this.pitchControl.extra,yaw,h,airborne)
     this.read()
     this.ground=!!this.state[27]

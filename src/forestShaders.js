@@ -23,11 +23,15 @@ void main(){
   vec3 p=position,n=normal;
   float row=surface.z,ao=surface.w;
   vec2 uv=surface.xy;
+  float age=fract(h*3.857+angle*1.311);
+  float exposed=traits.w<0.?.28:1.;
+  vec2 axis=vec2(cos(angle),sin(angle));
+  float aspect=fract(angle*7.519);
   #ifdef DISTANT
     vec3 eye=cameraPosition-tree.xyz;
     vec2 look=normalize(eye.xz+vec2(.0001,0.));
     vec2 right=vec2(look.y,-look.x);
-    float radius=traits.y*crownRadius(k);
+    float radius=traits.y*crownRadius(k)*(.9+.2*aspect);
     p.xz=right*p.x*radius;
     if(row>.5){
       p.xz+=look*radius*position.z;
@@ -41,16 +45,25 @@ void main(){
       ao=.61+.61*tip;
     }
   #else
-    mat2 rotate=mat2(cos(angle),sin(angle),-sin(angle),cos(angle));
-    p.xz=rotate*p.xz*traits.y;
+    mat2 rotate=mat2(axis.x,axis.y,-axis.y,axis.x);
+    // Local growth direction changes with age. Apply the same continuous
+    // deformation to forks, needles and leaf clusters so they stay joined.
+    float twist=sin(tip*12.+angle*3.);
+    vec2 breadth=vec2(.77+.42*aspect,1.13-.24*aspect);
+    float reach=1.+.081*twist+exposed*.48*dot(p.xz,axis);
+    p.y+=exposed*.166*dot(p.xz,axis)*(.58+.42*twist);
+    p.xz=rotate*(p.xz*breadth)*traits.y*reach;
     n.xz=rotate*n.xz;
     if(row>4.5){
       if(traits.w<0.)p=vec3(0.);
       row=3.;
     }else ao*=.76+.42*tip;
   #endif
+  p.y+=tip*(1.-tip)*(.49*age-.245);
+  p.xz+=exposed*axis*(.156*(age-.5)*tip*tip);
   vP=tree.xyz+h*p;
-  vP.xz+=tip*tip*vec2(.18,.075)*sin(tree.z*.084+uTime*1.41+angle);
+  float breeze=sin(dot(tree.xz,vec2(.027,.044))+uTime*1.27);
+  vP.xz+=tip*tip*vec2(.23,.075)*(breeze+.28*sin(tree.z*.13+uTime*2.35+angle));
   float t=traits.z;
   if(k<.5)vColor=mix(vec3(.048,.132,.117),vec3(.187,.326,.207),t);
   else if(k<1.5)vColor=mix(vec3(.092,.183,.115),vec3(.277,.378,.153),t);
@@ -58,6 +71,7 @@ void main(){
       vec3(.686,.244,.072),smoothstep(.72,.99,t));
   else vColor=mix(vec3(.164,.284,.123),vec3(.713,.562,.136),t*t);
   if(surface.z>4.5)vColor=vec3(.144,.247,.081);
+  vColor*=mix(vec3(.888,.944,1.036),vec3(1.115,1.046,.909),age);
   float sun=max(0.,dot(normalize(n),uSun));
   vLight=vec2(sun,ao);
   vSample=vec4(tile(uv,min(3.,row)),row,k);
@@ -82,8 +96,18 @@ void main(){
   float grain=1.;
   #ifndef DISTANT
     vec2 q=vec2(vP.x+vP.z*.63,vP.y);
-    if(bark)grain=.62+.67*noise(q*vec2(.087,.012));
-    else grain=.78+.46*noise(q*.067+vP.z*.04);
+    if(bark){
+      vec4 ridges=texture2D(uNoise,q*vec2(.107,.014));
+      float groove=smoothstep(.49,.72,.82*ridges.r+.18*ridges.g);
+      grain=.72+.52*ridges.g-.32*groove;
+      float lichen=smoothstep(.57,.81,ridges.b+.21*ridges.a);
+      wood=mix(wood,vec3(.304,.342,.183),lichen*.38);
+    }else{
+      vec4 tips=texture2D(uNoise,q*.067+vP.z*.04);
+      grain=.72+.51*tips.r+.16*tips.g;
+      float backlight=pow5(max(0.,dot(normalize(vP-cameraPosition),uSun)));
+      grain+=.44*backlight*(1.-shadow);
+    }
     if(vP.z<0.&&vP.x>1000.)shadow=max(shadow,cityShade(vP));
   #endif
   vec3 albedo=mix(vColor,wood,leaf.g)*(.48+.99*leaf.r)*grain;
