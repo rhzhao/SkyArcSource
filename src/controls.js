@@ -7,12 +7,12 @@ const axis=x=>clamp(x,-1,1)
 const dz=(x=0,d=.08)=>Math.sign(x)*Math.max(0,(Math.abs(x)-d)/(1-d))
 const pressed=(keys,a,b)=>keys.has(a)||keys.has(b)
 const button=(pad,i)=>!!pad?.buttons[i]?.pressed
-export const defaults={airTemp:0,raw:0,profile:0,stick:0,hand:0,gain:1,reverse:0,show:0,gi:0,trace:0,quality:2,livery:0}
-export function preferences(){
-  const options={...defaults}
+export const defaults={airTemp:0,raw:0,profile:0,stick:0,hand:0,gain:1,reverse:0,show:0,gi:0,trace:0,quality:2,monitor:0,livery:0}
+export function preferences(touch=false){
+  const options={...defaults,quality:touch?0:defaults.quality}
   try{
     const saved=JSON.parse(localStorage.getItem('skyarc.prefs.v2'))
-    for(const k in options)if(Number.isInteger(saved?.[k])&&saved[k]>=0&&saved[k]<=(['raw','profile','hand','reverse','stick'].includes(k)?1:2))options[k]=saved[k]
+    for(const k in options)if(Number.isInteger(saved?.[k])&&saved[k]>=0&&saved[k]<=(['raw','profile','hand','reverse','stick','monitor'].includes(k)?1:2))options[k]=saved[k]
   }catch{}
   return options
 }

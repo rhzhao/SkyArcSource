@@ -55,8 +55,13 @@ vec3 scatterCloud(vec3 ray,float skylight,float sunlit,float height,float opacit
   vec3 direct=mix(vec3(1.12,.89,.704),vec3(1.055,1.05,1.018),day);
   direct=mix(vec3(1.07,.694,.54),direct,smoothstep(.05,.15,uSun.y));
   float exposure=smoothstep(.025,.96,.87*sunlit+.19*skylight);
-  vec3 col=mix(diffuse,direct,exposure);
+  // Broad sky fill in the core, warm second-order light on the rim.
+  float spill=sqrt(max(sunlit,0.))*(1.-exposure)*(.24+.76*skylight);
+  vec3 col=mix(diffuse*(.87+.13*indirect),direct,exposure);
+  col+=.21*spill*mix(upper,uRadiance,.54)*uStrength;
   float edge=1.-opacity;
+  float rim=pow5(forward)*smoothstep(.06,.61,skylight+sunlit)*edge;
+  col+=rim*uRadiance*.59*uStrength;
   col+=uRadiance*(.063*sunlit+forward*(.054+.18*sunlit+.42*edge)
       +pow5(forward)*(.15+.38*edge))*uStrength;
   float haze=smoothstep(1350.,21600.,range*uAir);

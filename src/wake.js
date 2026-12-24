@@ -91,7 +91,7 @@ export class Wake{
   reset(){
     this.mesh.visible=false;this.geometry.instanceCount=0
     this.count=this.head=0;this.next=0
-    this.prev.t=-1;this.prev.d=0;this.lastShed=this.lastEmission=-Infinity
+    this.lastWet=-Infinity;this.prev.t=-1;this.prev.d=0;this.lastShed=this.lastEmission=-Infinity
   }
   update(f,dt,low,cloud,moisture,active,shed=0){
     if(!active){this.reset();return}
@@ -111,6 +111,7 @@ export class Wake{
     const wet=flow*ramp(.005,.83,clamp(cloud))
     b.p.copy(f.p);b.q.copy(f.q);b.t=f.time;b.d=a.d+step
     b.cloud=wet;b.shed=shed
+    if(wet>.01)this.lastWet=b.t
     b.tip=Math.max(wet,flow*high*(.03+.97*humid))
     b.root=Math.max(.58*wet,flow*(.03+.97*humid)*Math.max(ramp(.085,.29,angle),ramp(2.25,6,load)))
     b.lift=Math.tanh((f.load||0)*.9)
@@ -127,7 +128,7 @@ export class Wake{
     if(b.t-this.lastEmission<LIFE){
       for(let side=-1;side<=1;side+=2){
         this.strand(side,0,low?2:1)
-        if(!low)this.strand(side,1,1)
+        if(!low||b.cloud>.01||b.t-this.lastWet<1.3)this.strand(side,1,low?3:1)
         this.strand(side,2,1)
         if(b.t-this.lastShed<.23){
           for(let arm=0;arm<(low?2:4);arm++)this.peel(side,arm)
@@ -187,9 +188,9 @@ export class Wake{
       if(age>LIFE||d>limit+stride*SPACING)break
       if(i>=0&&d<.06)continue
       const wet=s.cloud
-      const swirl=(root?.68:.37)*d+age*3.1
+      const swirl=(root?.68:.37-.19*wet)*d+age*(3.1+wet*6.4)
       const phase=swirl+.36*Math.sin(s.d*.117+side*.67)+.14*Math.sin(s.d*.61)
-      const spiralRadius=(root?.26:spiral?.73+wet*.89:.19+wet*.23)*ramp(0,root?6:16,d)
+      const spiralRadius=(root?.26:spiral?.73+wet*(1.18+age*1.32):.19+wet*.23)*ramp(0,root?6:16,d)
       // The SA-07 mesh's trailing-edge corners and inner leading edges.
       const x=root?2.081+.84*(1-Math.exp(-d*.18)):7.38-.88*(1-Math.exp(-d*.042))
       const y=root?.107+.28*s.lift*ramp(0,5,d):-.25-s.lift*(age*1.7+.012*d)
@@ -200,8 +201,8 @@ export class Wake{
       point.y+=age*.33*Math.cos(.085*s.d-.4*side)
       const lifetime=root?.24:.68+wet*.97
       const fade=(1-ramp(.05*limit,limit,d))*(1-ramp(.24*lifetime,lifetime,age))
-      const opacity=(root?s.root*.41:spiral?s.tip*.32:s.tip*.37)*fade
-      const radius=root?.18+.027*d:spiral?.15+.012*d+.23*wet:.145+.013*d+wet*(.25+.014*d)
+      const opacity=(root?s.root*.41:spiral?s.tip*(.32+.22*wet):s.tip*.37)*fade
+      const radius=root?.18+.027*d:spiral?.15+.012*d+.34*wet:.145+.013*d+wet*(.25+.014*d)
       if(i>=0&&opacity+previous>.008&&last.distanceToSquared(point)>.0001){
         const k=this.geometry.instanceCount++*8
         array[k]=last.x;array[k+1]=last.y;array[k+2]=last.z;array[k+3]=(width+radius)*.5

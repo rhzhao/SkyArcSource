@@ -1,3 +1,5 @@
+import {CloudPass} from './cloudPass.js'
+import {FramePacing,renderScale} from './pacing.js'
 import {flightPanel} from './flightPanel.js'
 import {sceneNear} from './precision.js'
 import {Optics} from './optics.js'
@@ -20,6 +22,7 @@ const canvas=el('scene')
 const renderer=new T.WebGLRenderer({canvas,antialias:true,alpha:false,powerPreference:'high-performance'})
 const scene=new T.Scene(),camera=new T.PerspectiveCamera(43,1,.38,42000)
 const light=new Lighting(),world=new World(scene,light),plane=new Plane(scene,light),f=new Flight(floor)
+const cloudPass=new CloudPass(scene,world.volume)
 const shadow=new AircraftShadow(plane,light)
 const airFX=new Atmospherics(scene,light,plane.root),chase=new Chase()
 let orbitStart=0
@@ -28,7 +31,13 @@ const cityShadow=new CityShadow(scenery,light),optics=new Optics(light)
 const observer={p:camera.position,route:-1,ended:'观景'}
 let sight=-1,origin=0,oldSky=0
 const orbit={angle:0,elevation:0,distance:1}
-const prefs=preferences(),controls=new Controls(prefs),keys=controls.keys,mouse=new Map()
+const coarse=matchMedia('(pointer:coarse)').matches
+const touchDevice=coarse||navigator.maxTouchPoints>0
+const pacing=new FramePacing()
+const meter=document.createElement('div')
+meter.id='perfMeter'
+document.body.append(meter)
+const prefs=preferences(touchDevice),controls=new Controls(prefs),keys=controls.keys,mouse=new Map()
 plane.setStyle(prefs.livery)
 streetChart(scenery.city.userData.roadSegments)
 connectTouch(controls,f)
@@ -37,8 +46,7 @@ const airOffsets=[0,-15,20]
 f.setTemperature(airOffsets[prefs.airTemp])
 f.assisted=!prefs.raw
 const isAgy=()=>!prefs.profile
-const coarse=matchMedia('(pointer:coarse)').matches
-const touchDevice=coarse||navigator.maxTouchPoints>0
+
 const touchUI=()=>prefs.show===1||prefs.show===0&&(touchDevice||innerWidth<=760)
 function layout(){
   const body=document.body
@@ -56,7 +64,7 @@ try{gamepads?.()}catch{gamepads=null}
 const track=[]
 let intro=0,previewAngle=0,previewEl=0
 let cockpit,menu=true,dialog='',route=0,cam=0,drag=false,quality=prefs.quality,weather=1,skyTime=0
-let last=0,carry=0,frames=0,windowTime=0,uiTime=0,scale=1,adapt=1,toastID
+let last=0,carry=0,uiTime=0,toastID
 let didGear=-1,headingID=-1,lastFocus=null
 const cloudOptions=['晴朗','疏云','多云']
 const clock=t=>String(Math.floor(t/60)).padStart(2,'0')+':'+String(Math.floor(t%60)).padStart(2,'0')
@@ -68,16 +76,17 @@ function toast(message){
 function resize(){
   layout()
   camera.aspect=innerWidth/innerHeight
-  const ratio=quality===1?.86:quality===2?Math.min(devicePixelRatio*1.3,2):Math.max(1,Math.min(1.67,devicePixelRatio*1.24))
-  const pixels=quality===2?5000000:quality===1?1220000:touchDevice?1710000:2960000
-  scale=Math.min(ratio,Math.sqrt(pixels/(innerWidth*innerHeight)))*(quality===0?adapt:1)
-  world.low=quality===1||quality===0&&(touchDevice||adapt<.9)
+  const scale=renderScale(quality,touchDevice,devicePixelRatio,innerWidth,innerHeight,pacing.factor)
+  world.low=quality===1||quality===0&&(touchDevice||pacing.factor<.9)
+  renderer.info.autoReset=!prefs.monitor
+  meter.hidden=!prefs.monitor
   light.u.uLow.value=+world.low
   light.u.uGI.value=+(prefs.gi===2||prefs.gi===0&&!world.low)
   document.body.dataset.gi=String(light.u.uGI.value)
   light.u.uTrace.value=+(prefs.trace===2||prefs.trace===0&&!world.low)
   document.body.dataset.trace=String(light.u.uTrace.value)
-  renderer.setPixelRatio(scale);renderer.setSize(innerWidth,innerHeight,false)
+  if(renderer.getPixelRatio()!==scale||canvas.width!==Math.floor(innerWidth*scale)||canvas.height!==Math.floor(innerHeight*scale))
+    renderer.setDrawingBufferSize(innerWidth,innerHeight,scale)
 }
 function changeSky(i=light.index,w=weather){
   light.set(i);weather=w
@@ -123,6 +132,7 @@ function select(i){
   if(!matchMedia('(prefers-reduced-motion: reduce)').matches)el('title').animate([{opacity:0,transform:'translateY(6px)'},{opacity:1,transform:'none'}],{duration:290})
 }
 function close(){
+  pacing.restart();meter.textContent=''
   el('scrim').hidden=true;dialog=''
   clearInput();carry=0;last=performance.now()
   if(lastFocus?.isConnected)lastFocus.focus({preventScroll:true})
@@ -133,7 +143,7 @@ function resetAircraft(){
     if(route!==7)f.setGear('auto')
     if(f.ground)f.throttle=.86
   }
-  chase.reset(f.q);airFX.reset();world.pass.clear()
+  chase.reset(f.q);airFX.reset();cloudPass.reset();world.pass.clear()
   orbitStart=-f.heading
 }
 function state(hangar){
@@ -245,7 +255,7 @@ function openDialog(type){
     const pages=[
       ()=>options('时段','light',skies.map(s=>s.name),light.index)+options('云量','weather',cloudOptions,weather)+
         pick('气温偏差 · ISA','airTemp',['标准','冷 −15 °C','热 +20 °C'])+
-        pick('机身涂装','livery',planeStyles)+pick('渲染质量','quality',['自动','流畅','极致'])+pick('全局光照','gi',['自动','关闭','开启'])+pick('局部光追反射','trace',['自动','关闭','开启'])+'<p>全局光照模拟地面与建筑的间接反光。光追反射沿光线查找楼群和地形。自动模式在流畅画质下关闭这两项。</p>',
+        pick('机身涂装','livery',planeStyles)+pick('渲染质量','quality',['自动','流畅','极致'])+pick('全局光照','gi',['自动','关闭','开启'])+pick('局部光追反射','trace',['自动','关闭','开启'])+pick('性能监测','monitor',['关闭','开启'])+'<p>手机建议自动画质，目标 60 FPS。性能监测显示帧率、P95 帧间隔、分辨率、绘制次数和三角形数。</p><p>全局光照模拟地面与建筑的间接反光。光追反射沿光线查找楼群和地形。自动模式在流畅画质下关闭这两项。</p>',
       ()=>pick('操纵预设','profile',['agy · RaptorAero','SkyArc 经典'])+pick('飞行响应','raw',['默认 · 连续旋转','agy · 原始解算'])+'<p>原始解算保留 agy 的原始响应。默认模式在持续大杆量时辅助转圈，高速回中时抑制抖动。</p>'+
         (isAgy()?row('低头 / 抬头','W','S')+row('左倾 / 右倾','A','D')+row('加油 / 减油','Shift','Ctrl')+row('起落架 / 增稳','G','F')+row('减速板 / 轮刹','X','空格')+row('视角 / 地图','C','Tab')+row('加力 / 常规满推','Z'):
         row('俯仰 / 滚转','↑ ↓','← →')+row('加油 / 减油','W','S')+row('视角 / 地图','C','G'))+
@@ -273,8 +283,8 @@ function openDialog(type){
           if(name==='airTemp')f.setTemperature(airOffsets[v])
           if(name==='raw'){f.assisted=!v;f.resetAssist()}
           if(name==='livery')plane.setStyle(v)
-          if(name==='quality'){quality=v;adapt=1}
-          if(name==='quality'||name==='trace'||name==='gi')resize()
+          if(name==='quality'){quality=v;pacing.reset()}
+          if(name==='quality'||name==='trace'||name==='gi'||name==='monitor')resize()
           else layout()
           try{localStorage.setItem('skyarc.prefs.v2',JSON.stringify(prefs))}catch{}
         }
@@ -530,6 +540,7 @@ function render(now){
   if(dialog&&dialog!=='settings'&&elapsed>0&&elapsed<.185)return
   if((menu||dialog)&&elapsed>0&&elapsed<.031)return
   last=now
+  if(prefs.monitor)renderer.info.reset()
   const delta=Math.max(0,Math.min(.125,elapsed))
   if(!dialog){
     skyTime+=delta;intro=Math.max(0,intro-delta/1.33)
@@ -546,7 +557,7 @@ function render(now){
   light.u.uTime.value=skyTime
   world.pass.tick(skyTime,menu?null:f)
   const subject=sight>=0?observer:f
-  world.update(camera.position,subject.p);scenery.update(subject,world.low,camera.position)
+  world.update(camera.position,subject.p,camera);scenery.update(subject,world.low,camera.position)
   airFX.update(f,dialog?0:delta,world.low,world.cloudContact,weather,!menu&&intro<.18,cam===1)
   if(!menu){
     if(now-uiTime>45){updateHud();uiTime=now}
@@ -559,24 +570,29 @@ function render(now){
   }
   cityShadow.update(renderer,scene)
   shadow.update(renderer,scene,plane.root.visible&&!world.low)
+  cloudPass.quad.visible=false
+  world.volume.trail.read(airFX.wake)
   world.reflect(renderer,scene,camera)
+  cloudPass.draw(renderer,camera,world.volume,skyTime,weather,light.index)
   optics.draw(renderer,scene,camera,world.low)
   airFX.refract(renderer,camera)
   if(!menu&&cam===1)cockpit.paint(renderer,f,camera.aspect,light,touchUI())
   if(audio.ctx)audio.sync(f,!menu&&!dialog)
-  if(!menu&&!dialog&&quality===0&&elapsed>0){
-    windowTime+=elapsed;frames++
-    if(windowTime>2.1){
-      const fps=frames/windowTime,old=adapt
-      adapt=clamp(adapt+(fps<41?-.1:fps>56?.05:0),.62,1)
-      if(old!==adapt)resize()
-      frames=0;windowTime=0
+  if(!menu&&!dialog&&(quality===0||prefs.monitor)){
+    const old=pacing.factor
+    if(pacing.sample(elapsed,quality===0)){
+      if(prefs.monitor){
+        const {calls,triangles}=renderer.info.render
+        meter.textContent=Math.round(pacing.fps)+' FPS · P95 '+pacing.p95.toFixed(1)+' ms\n'+canvas.width+'×'+canvas.height+' · '+calls+' draws · '+Math.round(triangles/1000)+'k △'
+      }
+      if(old!==pacing.factor)resize()
     }
   }
 }
 resize();select(0)
 const entry=new URLSearchParams(location.search).get('bay')
-if(entry==='surf')select(15)
+if(entry==='cloud')select(6)
+else if(entry==='surf')select(15)
 else if(entry==='fly')select(14)
 else if(entry&&Number.isInteger(+entry)&&+entry>=36&&+entry<=lookouts.length){
   origin=route;oldSky=light.index;lookout(+entry-1)

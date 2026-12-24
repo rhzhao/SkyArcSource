@@ -344,3 +344,5 @@ body:not(.virtual) #power{display:block;max-width:18vw}
  #systems .fuelChoice{margin:8px 0}
  #systems .sysHeading{margin-bottom:5px}
 }
+#perfMeter{position:fixed;z-index:8;left:max(12px,env(safe-area-inset-left));top:calc(var(--top) + 51px);pointer-events:none;white-space:pre;font:11px/1.45 ui-monospace,monospace;color:#acfff2;background:#071925cc;padding:5px 8px;border-radius:5px}
+#perfMeter:empty,body:not([data-state=flight]) #perfMeter,body:has(dialog[open]) #perfMeter{display:none}

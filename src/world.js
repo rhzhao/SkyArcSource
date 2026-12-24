@@ -1,3 +1,4 @@
+import {SeaTiles} from './seaTiles.js'
 import {coastMap,shorePatch} from './shoreMesh.js'
 import {SeaPass} from './seaPass.js'
 import {windTexture} from './seaTexture.js'
@@ -142,7 +143,21 @@ export class World{
   reflect(renderer,scene,camera){
     this.mirror.draw(renderer,scene,camera,this.sea,this.lakes,this.low)
   }
-  update(eye,aircraft){
+  update(eye,aircraft,camera){
+    // The high-quality mirror hides the original mesh. Tiles are used
+    // only on the low path, where there is no secondary reflection pass.
+    if(this.low&&camera){
+      if(!this.tiles){
+        this.tiles=new SeaTiles(this.sea.geometry,this.sea.material)
+        this.sea.parent.add(this.tiles.group)
+      }
+      this.sea.visible=false
+      this.tiles.group.visible=true
+      this.tiles.update(camera)
+    }else if(this.tiles){
+      this.tiles.group.visible=false
+      this.sea.visible=true
+    }
     this.sky.position.copy(eye)
     this.alpine.update(eye,this.low)
     this.lakes.update(eye,this.low)

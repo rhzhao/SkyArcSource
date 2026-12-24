@@ -1,7 +1,7 @@
 {
   "name": "skyarc-web",
   "private": true,
-  "version": "0.7.4",
+  "version": "0.7.6",
   "type": "module",
   "scripts": {
     "build": "node tools/build.mjs",
@@ -34,7 +34,8 @@
     "qa:stability": "node tests/stability.mjs",
     "qa:movie": "node tests/views.mjs --movie",
     "qa:showcase": "node tests/showcase.mjs",
-    "geology": "node tests/geology.mjs"
+    "geology": "node tests/geology.mjs",
+    "qa:cloud": "node tests/cloudFlight.mjs"
   },
   "dependencies": {
     "three": "0.180.0"
