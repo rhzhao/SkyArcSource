@@ -38,7 +38,8 @@ pub(crate) struct Step {
 }
 
 /// Only the committed pass stores panel and contact results in the model.
-pub(crate) fn forces(m: &mut Model, b: &mut Body, step: Step, air: &Air, commit: bool) {
+/// Return the sampled ground height for instruments at this position.
+pub(crate) fn forces(m: &mut Model, b: &mut Body, step: Step, air: &Air, commit: bool) -> f32 {
     let Step {
         yaw,
         brake,
@@ -83,10 +84,8 @@ pub(crate) fn forces(m: &mut Model, b: &mut Body, step: Step, air: &Air, commit:
         } else {
             (1.0, 1.0)
         };
-        let mut trial = *s;
-        let target = if commit { s } else { &mut trial };
-        let force = surface::evaluate(target, &state, drag, lift);
-        b.add_force_at(force, target.local_position);
+        let force = surface::evaluate(s, &state, drag, lift, commit);
+        b.add_force_at(force, s.local_position);
     }
 
     // Parasitic drag of the landing gear and bay doors.
@@ -99,10 +98,8 @@ pub(crate) fn forces(m: &mut Model, b: &mut Body, step: Step, air: &Air, commit:
 
     // 2. Engine thrust.
     for t in &mut m.thrusters[..m.thruster_count] {
-        let mut trial = *t;
-        let target = if commit { t } else { &mut trial };
-        let force = propulsion::force(target, air, tas, mach, alpha, beta);
-        b.add_force_at(force, target.local_nozzle_pos);
+        let force = propulsion::force(t, air, tas, mach, alpha, beta, commit);
+        b.add_force_at(force, t.local_nozzle_pos);
     }
 
     // Arc 07 assistance: a small damped moment on every trial body, never a
@@ -122,10 +119,16 @@ pub(crate) fn forces(m: &mut Model, b: &mut Body, step: Step, air: &Air, commit:
     // 3. Landing gear contact.
     let deploy = m.gear_deploy_ratio;
     for g in &mut m.gears[..m.gear_count] {
-        let mut trial = *g;
-        let target = if commit { g } else { &mut trial };
+        let mut trial;
+        let target = if commit {
+            g
+        } else {
+            trial = *g;
+            &mut trial
+        };
         propulsion::gear(target, b, deploy, yaw, brake, dt, ground);
     }
+    ground_y
 }
 
 fn derivative(m: &mut Model, state: &Body, step: Step, air: &Air) -> Derivative {
@@ -158,7 +161,7 @@ fn advance(start: &Body, k: &Derivative, h: f32) -> Body {
 
 /// Share the initial atmosphere with controls and the final one with the HUD.
 /// Only the middle stages need independent samples at the trial altitudes.
-pub(crate) fn integrate(m: &mut Model, step: Step, initial: &Air) -> Air {
+pub(crate) fn integrate(m: &mut Model, step: Step, initial: &Air) -> (Air, f32) {
     let start = m.body;
     let mut body = start;
     let dt = step.dt;
@@ -166,7 +169,10 @@ pub(crate) fn integrate(m: &mut Model, step: Step, initial: &Air) -> Air {
         forces(m, &mut body, step, initial, true);
         body.integrate_euler(dt, true);
         m.body = body;
-        return atmosphere::local(m, body.position_world.y);
+        // Euler evaluates forces before advancing, so the HUD needs a fresh sample.
+        let p = body.position_world;
+        let y = step.ground.height_at(p.x, p.z);
+        return (atmosphere::local(m, p.y), y);
     }
     let half = 0.5 * dt;
     let k1 = derivative(m, &start, step, initial);
@@ -194,9 +200,9 @@ pub(crate) fn integrate(m: &mut Model, step: Step, initial: &Air) -> Air {
     // now sees the updated body height, as does the final instrument pass.
     let ground = step.ground.at(body.position_world.y);
     let air = atmosphere::local(m, body.position_world.y);
-    forces(m, &mut body, Step { ground, ..step }, &air, true);
+    let ground_y = forces(m, &mut body, Step { ground, ..step }, &air, true);
     m.body = body;
-    air
+    (air, ground_y)
 }
 
 #[cfg(test)]
@@ -217,6 +223,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn intermediate_forces_preserve_committed_readings() {
+        let mut m = crate::airframe::new(550., 0.75);
+        m.sky_profile = 1;
+        let air = atmosphere::local(&m, 550.);
+        let mut body = m.body;
+        let step = Step {
+            yaw: 0.,
+            brake: 0.,
+            dt: crate::DT as f32,
+            ground: Ground::default(),
+        };
+        for velocity in [Vec3::ZERO, Vec3::new(10., -11., -185.)] {
+            body.velocity_world = velocity;
+            let prev = (
+                m.surfaces[0].last_total_force_body,
+                m.thrusters[0].fuel_flow_kg_s,
+                m.thrusters[0].last_thrust_force_body,
+            );
+            forces(&mut m, &mut body, step, &air, false);
+            assert_eq!(
+                prev,
+                (
+                    m.surfaces[0].last_total_force_body,
+                    m.thrusters[0].fuel_flow_kg_s,
+                    m.thrusters[0].last_thrust_force_body
+                )
+            );
+            let trial = (body.accumulated_force_world, body.accumulated_torque_body);
+            forces(&mut m, &mut body, step, &air, true);
+            assert_eq!(
+                trial,
+                (body.accumulated_force_world, body.accumulated_torque_body)
+            );
+            assert_ne!(prev.0, m.surfaces[0].last_total_force_body);
+        }
+    }
     #[test]
     fn ground_effect_fades_with_height() {
         assert_eq!(ground_effect(100.0), (1.0, 1.0));

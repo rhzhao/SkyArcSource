@@ -24,12 +24,15 @@ impl Flow {
 pub(crate) struct Heat {
     half_gamma_minus_one: f32,
     pub pressure_power: f32,
+    /// Relative to the dry-air mass-flow calibration.
+    pub mass_factor: f32,
 }
 impl Default for Heat {
     fn default() -> Self {
         Self {
             half_gamma_minus_one: 0.2,
             pressure_power: 3.5,
+            mass_factor: 1.,
         }
     }
 }
@@ -43,13 +46,14 @@ impl Heat {
         const RECOVERY: f32 = 0.89;
         1. + 0.72 * RECOVERY * self.half_gamma_minus_one * mach * mach
     }
-    fn from_gamma(gamma: f64) -> Self {
-        if gamma == 1.4 {
+    fn from_mixture(gamma: f64, gas: f64) -> Self {
+        if gamma == 1.4 && gas == R_DRY {
             return Self::default();
         }
         Self {
             half_gamma_minus_one: ((gamma - 1.) * 0.5) as f32,
             pressure_power: (gamma / (gamma - 1.)) as f32,
+            mass_factor: ((gamma / 1.4) * (R_DRY / gas)).sqrt() as f32,
         }
     }
 }
@@ -59,13 +63,13 @@ const R_VAPOUR: f64 = 461.5;
 
 // Specific humidity by mass, not relative humidity. Use fixed species heat
 // capacities over the narrow temperature range of the game's marine layer.
-fn gas_gamma(q: f64) -> f64 {
+fn mixture(q: f64) -> (f64, f64) {
     if q <= 0. {
-        return 1.4;
+        return (1.4, R_DRY);
     }
     let cp = (1. - q) * (3.5 * R_DRY) + q * 1850.;
     let gas = (1. - q) * R_DRY + q * R_VAPOUR;
-    cp / (cp - gas)
+    (cp / (cp - gas), gas)
 }
 
 pub(crate) fn isa(alt: f32, offset: f32, wind: Vec3) -> Air {
@@ -158,10 +162,10 @@ pub(crate) fn local(m: &Model, alt: f32) -> Air {
         crate::Aerodynamics::Reference160 => Flow::Reference,
         crate::Aerodynamics::LocalFlow => Flow::Local,
     };
-    let gamma = if flow == Flow::Local {
-        gas_gamma(vapour / (R_VAPOUR * t * rho))
+    let (gamma, gas) = if flow == Flow::Local {
+        mixture(vapour / (R_VAPOUR * t * rho))
     } else {
-        1.4
+        (1.4, R_DRY)
     };
     Air {
         temperature_k: t as f32,
@@ -174,7 +178,7 @@ pub(crate) fn local(m: &Model, alt: f32) -> Air {
         dynamic_viscosity_pa_s: (1.458e-6 * t * t.sqrt() / (t + 110.4)) as f32,
         wind_velocity_world: m.ambient_wind_world,
         flow,
-        heat: Heat::from_gamma(gamma),
+        heat: Heat::from_mixture(gamma, gas),
     }
 }
 
@@ -256,6 +260,8 @@ mod tests {
             (f64::from(wet.speed_of_sound_mps / dry.speed_of_sound_mps) - expected).abs() < 0.0003
         );
         assert!(wet.heat.total_ratio(1.) < dry.heat.total_ratio(1.));
+        assert_eq!(dry.heat.mass_factor, 1.);
+        assert!((0.98..1.).contains(&wet.heat.mass_factor));
         m.aerodynamics = crate::Aerodynamics::Reference160;
         let reference = local(&m, 0.);
         assert_eq!(wet.density_kg_m3, reference.density_kg_m3);

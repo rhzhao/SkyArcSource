@@ -412,9 +412,9 @@ pub(crate) fn reset(m: &mut Model, pos: Vec3, heading_deg: f32, mach: f32, runwa
         ground: Ground::default(),
     };
     let local = atmosphere::local(m, body_copy.position_world.y);
-    dynamics::forces(m, &mut body_copy, step, &local, true);
+    let ground_y = dynamics::forces(m, &mut body_copy, step, &local, true);
     m.body = body_copy;
-    telemetry::refresh(m, init_pla, step.ground, &local);
+    telemetry::refresh(m, init_pla, ground_y, &local);
 
     m.sas.target_ias_design_knots = 145.0f32.max(m.telemetry.calibrated_airspeed_knots);
     m.sas.target_mach_number = 0.35f32.max(m.telemetry.mach_number);

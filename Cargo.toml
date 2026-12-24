@@ -9,6 +9,11 @@ version = "0.8.0"
 rust-version = "1.80"
 publish = false
 
+# Match the release floating-point codegen of the replay fixtures on Apple
+# Silicon. Keep debug assertions and the rest of the workspace unoptimized.
+[profile.dev.package.sky-aero]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 8

@@ -14,8 +14,18 @@ impl Aircraft {
         Ok(())
     }
 
-    /// Reference wind tunnel. Returns lift and drag (N) and pitch moment (N m).
-    /// Uses the dry, no-wind convention of the archived desktop diagnostic.
+    fn still_air(&self, alt: f32) -> crate::types::Air {
+        let m = &self.model;
+        if m.aerodynamics == crate::Aerodynamics::Reference160 {
+            return atmosphere::isa(alt, m.isa_temp_offset_k, Vec3::ZERO);
+        }
+        let mut air = atmosphere::local(m, alt);
+        air.wind_velocity_world = Vec3::ZERO;
+        air
+    }
+
+    /// Lift and drag (N) and pitch moment (N m) in still air.
+    /// Reference160 retains the dry convention of the archived diagnostic.
     pub fn wind_tunnel(
         &self,
         alt: f32,
@@ -31,7 +41,7 @@ impl Aircraft {
             return Err("invalid tunnel input");
         }
         let m = &self.model;
-        let air = atmosphere::isa(alt, m.isa_temp_offset_k, Vec3::ZERO);
+        let air = self.still_air(alt);
         let speed = mach * air.speed_of_sound_mps;
         let (sin, cos) = (incidence_rad.sin(), incidence_rad.cos());
         let mut b = m.body;
@@ -51,7 +61,7 @@ impl Aircraft {
         let mut moment = Vec3::ZERO;
         for mut part in m.surfaces[..m.surface_count].iter().copied() {
             part.current_deflection_rad = part.pitch_mix_rad * pitch.clamp(-1., 1.);
-            let force = surface::evaluate(&mut part, &state, 1., 1.);
+            let force = surface::evaluate(&mut part, &state, 1., 1., false);
             total += force;
             moment += (part.local_position - b.center_of_mass_body).cross(force);
         }
@@ -71,7 +81,7 @@ impl Aircraft {
             return Err("invalid bench input");
         }
         let m = &self.model;
-        let air = atmosphere::isa(alt, m.isa_temp_offset_k, Vec3::ZERO);
+        let air = self.still_air(alt);
         let mut out = [0.; 4];
         for mut engine in m.thrusters[..m.thruster_count].iter().copied() {
             propulsion::update(
@@ -92,6 +102,7 @@ impl Aircraft {
                 mach,
                 0.,
                 0.,
+                true,
             );
             out[0] += engine.gross_thrust_n;
             out[1] += engine.ram_drag_n;

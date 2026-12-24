@@ -246,7 +246,7 @@ pub(crate) fn step(m: &mut Model, input: &Inputs, dt: f32, ground: Ground) {
         dt: step_dt,
         ground,
     };
-    let final_air = dynamics::integrate(m, step, &atmo_now);
+    let (final_air, ground_y) = dynamics::integrate(m, step, &atmo_now);
 
     // 5. Fuel burn, mass/CG/inertia update
     let mut total_burn_rate_kg_s = 0.0f32;
@@ -257,7 +257,7 @@ pub(crate) fn step(m: &mut Model, input: &Inputs, dt: f32, ground: Ground) {
     airframe::consume(m, total_burn_rate_kg_s * step_dt, post_step_g, step_dt);
 
     // 6. Telemetry and visual rig
-    telemetry::refresh(m, commanded_pla, ground, &final_air);
+    telemetry::refresh(m, commanded_pla, ground_y, &final_air);
 }
 
 #[cfg(test)]

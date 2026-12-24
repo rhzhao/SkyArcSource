@@ -59,15 +59,19 @@ fn skin(s: &Surface, air: &Air, v: f32) -> f32 {
             .clamp(0.98, 1.22);
     }
     let mut viscosity = air.dynamic_viscosity_pa_s;
+    let mut density_ratio = 1.;
     if air.flow == Flow::Local && air.speed_of_sound_mps > 1. {
         // Sutherland viscosity at the film temperature, evaluated as a ratio.
         // Tangential friction still sees the whole local airspeed.
         let ratio = air.heat.film_ratio(v / air.speed_of_sound_mps);
         let temp = air.temperature_k;
+        // At equal pressure the warmer film also has lower density. Use
+        // this density in both Re* and the conversion back to freestream q.
+        density_ratio = ratio.recip();
         viscosity *= ratio * ratio.sqrt() * ((temp + 110.4) / (temp * ratio + 110.4));
     }
-    let re = air.density_kg_m3 * v * s.geometry.mean_chord / viscosity.max(1e-6);
-    let friction = (s.geometry.log_ref_re / re.max(1e5).log10()).powf(2.58);
+    let re = air.density_kg_m3 * density_ratio * v * s.geometry.mean_chord / viscosity.max(1e-6);
+    let friction = density_ratio * (s.geometry.log_ref_re / re.max(1e5).log10()).powf(2.58);
     (0.65 + 0.35 * friction).clamp(0.92, 1.18)
 }
 
@@ -80,7 +84,13 @@ pub(crate) struct FlowState<'a> {
     pub mach: f32,
     pub airbrake: f32,
 }
-pub(crate) fn evaluate(s: &mut Surface, state: &FlowState<'_>, ge_drag: f32, ge_lift: f32) -> Vec3 {
+pub(crate) fn evaluate(
+    s: &mut Surface,
+    state: &FlowState<'_>,
+    ge_drag: f32,
+    ge_lift: f32,
+    commit: bool,
+) -> Vec3 {
     let FlowState {
         angular_velocity,
         center,
@@ -92,16 +102,17 @@ pub(crate) fn evaluate(s: &mut Surface, state: &FlowState<'_>, ge_drag: f32, ge_
     let flow = Body::air_velocity(s.local_position - center, velocity_body, angular_velocity);
     let v = flow.length();
     if !v.is_finite() || v < 0.2 {
-        s.last_local_alpha_rad = 0.;
-        s.last_dynamic_pressure_pa = 0.;
-        s.last_stall_fraction = 0.;
-        s.last_lift_force_body = Vec3::ZERO;
-        s.last_drag_force_body = Vec3::ZERO;
-        s.last_total_force_body = Vec3::ZERO;
+        if commit {
+            s.last_local_alpha_rad = 0.;
+            s.last_dynamic_pressure_pa = 0.;
+            s.last_stall_fraction = 0.;
+            s.last_lift_force_body = Vec3::ZERO;
+            s.last_drag_force_body = Vec3::ZERO;
+            s.last_total_force_body = Vec3::ZERO;
+        }
         return Vec3::ZERO;
     }
     let q = 0.5 * air.density_kg_m3 * v * v;
-    s.last_dynamic_pressure_pa = q;
     let axis = s.geometry.span;
     let planar = flow - axis * flow.dot(axis);
     let speed = planar.length();
@@ -110,7 +121,6 @@ pub(crate) fn evaluate(s: &mut Surface, state: &FlowState<'_>, ge_drag: f32, ge_
     } else {
         0.
     };
-    s.last_local_alpha_rad = alpha;
 
     // The same section velocity now controls the polar and its dynamic pressure.
     let m = if air.flow == Flow::Local && air.speed_of_sound_mps > 1. {
@@ -140,15 +150,32 @@ pub(crate) fn evaluate(s: &mut Surface, state: &FlowState<'_>, ge_drag: f32, ge_
     let angle = foil.stall_alpha_rad.max(0.10);
     let stalled =
         blend(((incidence.abs() - angle * 0.90) / (angle * 0.45).max(0.08)).clamp(0., 1.));
-    s.last_stall_fraction = stalled;
-    let post = 0.78 * max_cl * (2. * incidence).sin();
-    let cl = (1. - stalled) * pre + stalled * post;
+    // Attached flow is by far the common case. Avoid both post-stall sines
+    // then, but retain the original arithmetic (including signed zeros) for
+    // archived recordings.
+    let (cl, separated) = if air.flow == Flow::Local && stalled == 0. {
+        (pre, 0.)
+    } else {
+        let post = 0.78 * max_cl * (2. * incidence).sin();
+        let sin = alpha.sin();
+        (
+            (1. - stalled) * pre + stalled * post,
+            1.15 * sin * sin * stalled,
+        )
+    };
 
-    let dm = (m - 1.04) / 0.14;
+    // The game apportions a whole-shape wave-drag curve to the panels.
+    // A second span projection here would discount it twice in a sideslip.
+    let wave_mach = if air.flow == Flow::Local && air.speed_of_sound_mps > 1. {
+        v / air.speed_of_sound_mps
+    } else {
+        m
+    };
+    let dm = (wave_mach - 1.04) / 0.14;
     let peak = foil.transonic_wave_drag * (-dm * dm).exp();
-    let increment = if m > 0.96 {
-        let t = blend(((m - 0.96) / 0.26).clamp(0., 1.));
-        foil.transonic_wave_drag * t * (0.68 + 0.40 * (m - 1.20).max(0.))
+    let increment = if wave_mach > 0.96 {
+        let t = blend(((wave_mach - 0.96) / 0.26).clamp(0., 1.));
+        foil.transonic_wave_drag * t * (0.68 + 0.40 * (wave_mach - 1.20).max(0.))
     } else {
         0.
     };
@@ -161,20 +188,17 @@ pub(crate) fn evaluate(s: &mut Surface, state: &FlowState<'_>, ge_drag: f32, ge_
     } else {
         1.
     };
-    let sin = alpha.sin();
-    let separated = 1.15 * sin * sin * stalled;
-    // A section pressure force lies in the chord-normal plane. Adding an
-    // along-span velocity must not rotate it or generate spurious wave drag.
+    // Only the induced and separated terms belong to the section polar.
     let drag = -flow / v;
     let force_scale = q * s.area_m2;
-    s.last_drag_force_body = match air.flow {
+    let drag_force = match air.flow {
         Flow::Local => {
-            let friction = drag * (force_scale * (base + brake));
+            let full = drag * (force_scale * (base + peak + increment + brake));
             if speed >= 0.05 {
-                let pressure = force_scale * section * (peak + increment + induced + separated);
-                friction - planar / speed * pressure
+                let pressure = force_scale * section * (induced + separated);
+                full - planar / speed * pressure
             } else {
-                friction
+                full
             }
         }
         Flow::Legacy => {
@@ -187,13 +211,21 @@ pub(crate) fn evaluate(s: &mut Surface, state: &FlowState<'_>, ge_drag: f32, ge_
     };
     let lift = axis.cross(planar);
     let length = lift.length();
-    s.last_lift_force_body = if speed >= 0.05 && length > 1e-6 {
+    let lift_force = if speed >= 0.05 && length > 1e-6 {
         lift / length * (q * s.area_m2 * cl * section)
     } else {
         Vec3::ZERO
     };
-    s.last_total_force_body = s.last_lift_force_body + s.last_drag_force_body;
-    s.last_total_force_body
+    let total = lift_force + drag_force;
+    if commit {
+        s.last_dynamic_pressure_pa = q;
+        s.last_local_alpha_rad = alpha;
+        s.last_stall_fraction = stalled;
+        s.last_drag_force_body = drag_force;
+        s.last_lift_force_body = lift_force;
+        s.last_total_force_body = total;
+    }
+    total
 }
 
 #[cfg(test)]
@@ -214,12 +246,13 @@ mod tests {
             mach: v.length() / a.speed_of_sound_mps,
             airbrake: 0.,
         };
-        evaluate(&mut s, &state, 1., 1.);
+        evaluate(&mut s, &state, 1., 1., true);
         s
     }
     #[test]
-    fn spanwise_flow_has_friction_but_no_wave_pressure() {
+    fn spanwise_flow_has_friction_but_no_section_pressure() {
         let (mut s, a) = sample();
+        s.profile.transonic_wave_drag = 0.;
         let v = s.geometry.span * (a.speed_of_sound_mps * 1.04);
         let only_skin = panel(s, &a, v);
         assert!(only_skin.last_drag_force_body.dot(v) < 0.);
@@ -235,6 +268,26 @@ mod tests {
                 / straight.last_total_force_body.length()
                 < 2e-6
         );
+    }
+    #[test]
+    fn yaw_does_not_discount_whole_shape_wave_drag() {
+        let (s, a) = sample();
+        let mut no_wave = s;
+        no_wave.profile.transonic_wave_drag = 0.;
+        for mach in [0.95, 1.04, 1.15] {
+            let contribution = |yaw: f32| {
+                let v = (s.chord_forward_body * yaw.cos() + s.geometry.span * yaw.sin())
+                    * (mach * a.speed_of_sound_mps);
+                let delta = panel(s, &a, v).last_drag_force_body
+                    - panel(no_wave, &a, v).last_drag_force_body;
+                assert!(delta.dot(v) < 0.);
+                delta.length()
+            };
+            let straight = contribution(0.);
+            for angle in [-30_f32, -15., 15., 30.] {
+                assert!((contribution(angle.to_radians()) / straight - 1.).abs() < 1e-5);
+            }
+        }
     }
     #[test]
     fn section_lift_does_no_work_and_drag_dissipates() {
@@ -259,7 +312,7 @@ mod tests {
             flow: Flow::Reference,
             ..a
         };
-        assert!(skin(&s, &a, 400.) > skin(&s, &baseline, 400.));
+        assert!(skin(&s, &a, 400.) < skin(&s, &baseline, 400.));
         for m in [0.95, 0.96, 1., 1.1, 1.15, 1.22] {
             let at = |x: f32| {
                 panel(s, &a, Vec3::NEG_Z * (x * a.speed_of_sound_mps)).last_total_force_body
