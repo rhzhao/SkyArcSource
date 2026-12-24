@@ -9,15 +9,19 @@ use std::{
 pub(super) const SLOTS: usize = 168;
 const LIMIT: u64 = 112 * 1024 * 1024;
 pub const DETAIL: f32 = 6400.;
+pub(super) mod trial;
 pub struct Stream {
     atlas: Option<u8>,
     bake: world::lighting::Bake,
     candidates: Vec<(usize, f32)>,
     request: SyncSender<usize>,
-    complete: Receiver<(usize, Mesh)>,
+    complete: Receiver<(usize, u64, Mesh)>,
     pending: HashSet<usize>,
     costs: [Option<u64>; TILE_COUNT],
     pub active: HashMap<usize, Geometry>,
+    // plan() and LIMIT count the survey's own size, so compaction never
+    // changes which tiles are resident. `bytes` is what they really occupy.
+    charged: u64,
     bytes: u64,
     peak: u64,
     loaded: usize,
@@ -26,6 +30,100 @@ pub struct Stream {
 }
 fn bytes(g: &Geometry) -> u64 {
     g.i.size() + g.v.size() + (g.stems.len() * 16) as u64
+}
+// Budget charge of a mesh. Same index width as Geometry::page.
+fn charge(m: &Mesh) -> u64 {
+    if m.indices.is_empty() {
+        return 0;
+    }
+    let width = if m.vertices.len() < 65536 { 2 } else { 4 };
+    (m.vertices.len().saturating_sub(m.glass_start as usize) * 16
+        + m.vertices.len() * std::mem::size_of::<world::Vertex>()
+        + (m.indices.len() * width).next_multiple_of(4)) as u64
+}
+// The 16 m corners every tile starts with, and its indices without shore or sea.
+const LATTICE: usize = 65 * 65;
+const PLAIN: usize = 64 * 64 * 6;
+// A tile and its charge as surveyed. Both depend only on these arguments, which
+// a Stream never changes, so neither a late result nor `costs` can be stale. A
+// new time of day drops the Renderer with its Stream, worker and channels.
+fn near_tile(
+    id: usize,
+    bake: world::lighting::Bake,
+    atlas: Option<u8>,
+    cells: &mut Vec<u32>,
+) -> (u64, Mesh) {
+    let mut m = world::detailed_map(id, bake, atlas);
+    let cost = charge(&m);
+    let corner = |k: usize| k as f32 * 1024. - world::SPAN;
+    trial::arrange(&mut m, [corner(id % world::SIDE), corner(id / world::SIDE)], cells, trial::pack());
+    (cost, m)
+}
+fn bits(v: &world::Vertex) -> [u32; 11] {
+    bytemuck::cast(*v)
+}
+// Drop ground vertices no triangle uses (sea bed, lattice nodes under a 2 m
+// shore patch, midpoints of transition fans) and merge the shared edges of
+// neighbouring patches. Only bit-identical vertices merge. Triangles keep their
+// order, and the tree instances after the ground keep theirs.
+//
+// `cells` finds the last kept vertex in a 2 m cell. It is reused between tiles
+// without clearing: an entry left by another tile is past the end of `order` or
+// fails the comparison of all bits, and either way counts as empty.
+fn compact(m: &mut Mesh, origin: [f32; 2], cells: &mut Vec<u32>) {
+    const NODES: usize = 513;
+    let ground = m.glass_start as usize;
+    // Most inland tiles: every corner is used and no two share a place.
+    if m.indices.is_empty() || (ground == LATTICE && m.indices.len() == PLAIN) {
+        return;
+    }
+    if ground > m.vertices.len() || m.indices.iter().any(|&i| i as usize >= ground) {
+        return;
+    }
+    // A bare lattice can have unused corners but no duplicates.
+    let shared = ground != LATTICE;
+    if shared && cells.is_empty() {
+        *cells = vec![0; NODES * NODES];
+    }
+    let node = |a: f32, from: f32| (((a - from) * 0.5) as usize).min(NODES - 1);
+    // New index plus one per old vertex, and the old index of each kept one.
+    let mut moved = vec![0u32; ground];
+    let mut order: Vec<u32> = Vec::new();
+    for &i in &m.indices {
+        let old = i as usize;
+        if moved[old] != 0 {
+            continue;
+        }
+        let v = &m.vertices[old];
+        let cell = shared.then(|| node(v.p[0], origin[0]) + NODES * node(v.p[2], origin[1]));
+        let twin = cell.map_or(0, |c| cells[c]);
+        let same = twin != 0
+            && order
+                .get(twin as usize - 1)
+                .is_some_and(|&k| bits(&m.vertices[k as usize]) == bits(v));
+        moved[old] = if same {
+            twin
+        } else {
+            order.push(i);
+            let new = order.len() as u32;
+            if let Some(c) = cell {
+                cells[c] = new;
+            }
+            new
+        };
+    }
+    let kept = order.len();
+    if kept == ground {
+        return;
+    }
+    for i in &mut m.indices {
+        *i = moved[*i as usize] - 1;
+    }
+    let mut packed: Vec<world::Vertex> = Vec::with_capacity(kept + m.vertices.len() - ground);
+    packed.extend(order.iter().map(|&k| m.vertices[k as usize]));
+    packed.extend_from_slice(&m.vertices[ground..]);
+    m.vertices = packed;
+    m.glass_start = kept as u32;
 }
 // Geometry cost is deterministic per survey tile. Upon discovering an
 // oversized tile, replan in distance order on the next frame. Do not
@@ -43,13 +141,16 @@ fn plan(wanted: &mut Vec<(usize, f32)>, costs: &[Option<u64>; TILE_COUNT], mut b
 }
 impl Stream {
     pub fn new(bake: world::lighting::Bake, atlas: Option<u8>) -> Self {
+        trial::announce();
         let (request, rx) = sync_channel(5);
         let (tx, complete) = sync_channel(2);
         std::thread::Builder::new()
             .name("skyarc-terrain".into())
             .spawn(move || {
+                let mut cells = Vec::new();
                 while let Ok(id) = rx.recv() {
-                    if tx.send((id, world::detailed_map(id, bake, atlas))).is_err() {
+                    let (cost, m) = near_tile(id, bake, atlas, &mut cells);
+                    if tx.send((id, cost, m)).is_err() {
                         break;
                     }
                 }
@@ -64,6 +165,7 @@ impl Stream {
             pending: HashSet::new(),
             costs: [None; TILE_COUNT],
             active: HashMap::new(),
+            charged: 0,
             bytes: 0,
             peak: 0,
             loaded: 0,
@@ -71,20 +173,18 @@ impl Stream {
             misses: 0,
         }
     }
-    fn upload(&mut self, d: &w::Device, id: usize, m: Mesh) {
-        let width = if m.vertices.len() <= 65536 { 2 } else { 4 };
-        let size = (m.vertices.len().saturating_sub(m.glass_start as usize) * 16
-            + m.vertices.len() * std::mem::size_of::<world::Vertex>()
-            + (m.indices.len() * width).next_multiple_of(4)) as u64;
-        self.costs[id] = Some(if m.indices.is_empty() { 0 } else { size });
+    fn upload(&mut self, d: &w::Device, id: usize, cost: u64, m: Mesh) {
+        self.costs[id] = Some(cost);
         if self.active.contains_key(&id)
             || self.active.len() >= SLOTS
-            || self.bytes + size > LIMIT
+            || self.charged + cost > LIMIT
             || m.indices.is_empty()
         {
             return;
         }
-        let g = Geometry::upload(d, m);
+        let mut g = trial::tile(|| Geometry::upload(d, m));
+        g.charge = cost;
+        self.charged += g.charge;
         self.bytes += bytes(&g);
         self.peak = self.peak.max(self.bytes);
         self.active.insert(id, g);
@@ -116,6 +216,7 @@ impl Stream {
         }
         self.active.retain(|id, g| {
             if !keep[*id] {
+                self.charged -= g.charge;
                 self.bytes -= bytes(g);
                 self.evicted += 1;
                 false
@@ -125,7 +226,7 @@ impl Stream {
         });
         let mut rejected = HashSet::new();
         for _ in 0..2 {
-            let (id, m) = match self.complete.try_recv() {
+            let (id, cost, m) = match self.complete.try_recv() {
                 Ok(tile) => tile,
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -134,18 +235,20 @@ impl Stream {
             };
             self.pending.remove(&id);
             if keep[id] {
-                self.upload(d, id, m);
+                self.upload(d, id, cost, m);
                 if !self.active.contains_key(&id) {
                     rejected.insert(id);
                 }
             }
         }
+        let mut cells = Vec::new();
         for &(id, _) in &wanted {
             if self.active.contains_key(&id) || rejected.contains(&id) {
                 continue;
             }
             if settle {
-                self.upload(d, id, world::detailed_map(id, self.bake, self.atlas));
+                let (cost, m) = near_tile(id, self.bake, self.atlas, &mut cells);
+                self.upload(d, id, cost, m);
             } else if !self.pending.contains(&id) {
                 match self.request.try_send(id) {
                     Ok(()) => {}
@@ -171,9 +274,12 @@ impl Stream {
         !self.pending.is_empty() || self.candidates.iter().any(|(id, _)| !self.active.contains_key(id))
     }
     pub fn stats(&self) -> String {
-        format!("near_tiles={},uploads={},evictions={},resident_bytes={},peak_bytes={},limit_bytes={},fallback_tile_frames={}",self.active.len(),self.loaded,self.evicted,self.bytes,self.peak,LIMIT,self.misses)
+        format!("near_tiles={},uploads={},evictions={},resident_bytes={},peak_bytes={},limit_bytes={},fallback_tile_frames={},charged_bytes={}",self.active.len(),self.loaded,self.evicted,self.bytes,self.peak,LIMIT,self.misses,self.charged)
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 #[test]
 fn known_costs_evict_far_tiles_and_stop_impossible_retries() {

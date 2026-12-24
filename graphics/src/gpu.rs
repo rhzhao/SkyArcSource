@@ -4,7 +4,6 @@ mod benchmark;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
 mod crowns;
-mod ceilings;
 mod flight_rays;
 mod stream;
 mod surf;
@@ -137,8 +136,10 @@ fn scene_source() -> std::borrow::Cow<'static, str> {
         }
         return shader.into();
     }
+    #[cfg(any())]
+    { stream::trial::shader(arc49::textured(SCENE, 11).into()) }
     #[cfg(not(any()))]
-    { SCENE.into() }
+    { stream::trial::shader(SCENE.into()) }
 }
 pub const OUTPUT: w::TextureFormat = w::TextureFormat::Rgba8UnormSrgb;
 const DEPTH: w::TextureFormat = w::TextureFormat::Depth32Float;
@@ -428,6 +429,8 @@ struct Geometry {
     len: u32,
     cut: u32,
     glass_start: u32,
+    /// What a streamed tile was charged on admission, returned on eviction.
+    charge: u64,
     casters: Range<u32>,
 
     tiles: Vec<Tile>,
@@ -452,7 +455,8 @@ impl Geometry {
             array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX)
         };
         let stems = crowns::stems(&m);
-        let small = m.vertices.len() <= 65536;
+        // Index 65535 is Metal's 16-bit restart marker.
+        let small = m.vertices.len() < 65536 && !stream::trial::wide();
         drop(m.vertices);
         let (i, index_format) = if small {
             (
@@ -475,6 +479,7 @@ impl Geometry {
             len: m.indices.len() as u32,
             cut: m.cut,
             glass_start: m.glass_start,
+            charge: 0,
             casters: m.casters,
 
             tiles: m.tiles,
@@ -904,7 +909,12 @@ impl Renderer {
         places.insert(0, base);
         let (indices, patches) = world::water::grid();
         let grid = array(d, "water rings", &indices, w::BufferUsages::INDEX);
-        let height = ceilings::height_map(gpu, heights);
+        let height = bytes_map(
+            gpu,
+            world::NODES as u32,
+            w::TextureFormat::R32Float,
+            bytemuck::cast_slice(heights),
+        );
         let seed = crate::vapour::seed();
         let letters = crate::hud::instrument_font(gpu);
         let grove = bytes_map(

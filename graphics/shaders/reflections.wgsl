@@ -88,9 +88,7 @@ fn relief_hit(p:vec3f,r:vec3f,best:Bounce,water:bool)->Bounce{
     let d=min(t,best.d);
     let q=p+d*r;
     if any(abs(q.xz)>vec2f(24574.)) || q.y>4200. {break;}
-    // Above every nearby post there is no crossing. Same steps either way.
-    var y=-1e9;
-    if q.y<relief_ceiling(q.xz) {y=bed(q.xz);}
+    let y=bed(q.xz);
     if q.y<max(y,0.) && (!water || y>p.y+.26) {
        var hi=d;
        for(var j=0;j<5;j++){
@@ -129,15 +127,6 @@ fn relief_hit(p:vec3f,r:vec3f,best:Bounce,water:bool)->Bounce{
     t=1.29*t+8.;
  }
  return best;
-}
-
-// Highest post around q, or sea level, plus 1 m. Mips of height_tex are
-// maxima written by gpu/ceilings.rs. Texel coordinates must match bed().
-const RELIEF_CEILING_LEVEL=3u;
-fn relief_ceiling(xz:vec2f)->f32{
- let edge=f32(textureDimensions(height_tex,0).x-1u);
- let uv=clamp(xz*(edge/49152.)+.5*edge,vec2f(0.),vec2f(edge-.001));
- return textureLoad(height_tex,vec2i(uv)>>vec2u(RELIEF_CEILING_LEVEL),i32(RELIEF_CEILING_LEVEL)).r;
 }
 
 fn scene_ray(p:vec3f,r:vec3f,fp:f32,dist:f32,water:bool)->Bounce{
