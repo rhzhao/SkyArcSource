@@ -22,6 +22,8 @@ use std::{ops::Range, time::Instant};
 #[path = "leaf_hold.rs"]
 pub(super) mod leaf_hold;
 use leaf_hold::LeafHold;
+#[path = "leaf_shared.rs"]
+pub(super) mod leaf_shared;
 
 type Encoder = RenderCommandEncoderRef;
 const TRI: MTLPrimitiveType = MTLPrimitiveType::Triangle;
@@ -148,15 +150,18 @@ struct Cars {
 }
 // leaf_vs uses immutable tree cards, the period and a snapped sun-space
 // origin. Tile IDs fully determine their geometry for the life of a Scene.
+type LeafTiles = [u64; world::TILE_COUNT.div_ceil(64)];
 #[derive(PartialEq)]
 struct LeafKey {
     center: [f32; 4],
     // Day flight thins low plants from here instead of the centre.
     hub: Option<Vec3>,
+    // Arm K: body and shadow both thin `< 4 m` plants from `hub` with MARGIN.
+    shared_low: bool,
     specialized: bool,
     clear: bool,
     time: TimeOfDay,
-    tiles: [u64; world::TILE_COUNT.div_ceil(64)],
+    tiles: LeafTiles,
 }
 impl LeafKey {
     fn mark(&mut self, id: usize) {
@@ -173,17 +178,30 @@ pub(super) struct Scene {
     pub(super) experiment218: super::lab218::Stats,
     pub(super) planar_encoded: bool,
     cover: super::mirror_crop::Cover,
+    /// 239, only if the switch was on at load.
+    banks: Option<super::mirror_crop::Cover>,
     rects: Vec<[f32; 4]>,
     leaves: Option<LeafKey>,
     // Outlives `leaves`: a forced redraw must reproduce the same map.
     // None after any frame that did not use it.
     leaf_hold: Option<LeafHold>,
+    leaf_tiles: Option<LeafTiles>,
+    // Saved before each measured frame so `cancel_uploads` keeps retry idempotence.
+    prev_leaf_hold: Option<LeafHold>,
+    prev_leaf_tiles: Option<LeafTiles>,
     low_avenues: Option<[Vec3; 2]>,
+    /// Arm K/KR only: low street plants and the two shared-hub pipelines.
+    low_street: Vec<[f32; 4]>,
+    shared_low: Option<[RenderPipelineState; 2]>,
     // Held only until the first draw. iOS uses its presentation queue.
     first_city: Option<CommandQueue>,
     raster: Programs,
     rt: Option<(Programs, Trace)>,
     daylight: Option<Programs>,
+    // What was compiled for day and clear dusk, not what was asked for.
+    picks: [super::pick240::Pick; 2],
+    // Second set of a trial beside the two A libraries, None otherwise.
+    rival: Option<super::phase242::Rival>,
     clear_dusk: Option<Programs>,
     #[cfg(any(target_os = "ios", test))]
     nocturnal: Option<Programs>,
@@ -512,6 +530,9 @@ impl Scene {
         let start = Instant::now();
         let bake = Bake::Survey;
         let can_trace = ray::supported(d);
+        // Always A. Another arm is built beside it, see phase242.rs.
+        let asked = super::pick240::Pick::A;
+        let mut picks = [super::pick240::Pick::A; 2];
         let mut builder = can_trace.then(|| TraceBuilder::new(d));
         let mut city = world::map_settlements(true, bake, Some(127));
         let mut pages = vec![];
@@ -528,6 +549,11 @@ impl Scene {
         let beacons = buffer(d, bytemuck::cast_slice(&city.lights));
         let avenues = buffer(d, bytemuck::cast_slice(&city.street_trees));
         let low_avenues = leaf_hold::low_bounds(&city.street_trees);
+        let low_street = if super::rt240::shared_low() {
+            leaf_shared::list(&city.street_trees)
+        } else {
+            Vec::new()
+        };
         let mut blocks = city.reflection_grid();
         let block_count = blocks.len();
         let vessels = std::mem::take(&mut city.vessels);
@@ -612,9 +638,10 @@ impl Scene {
         let daylight = rt.as_ref().and_then(|_| {
             let start = Instant::now();
             let before = d.current_allocated_size();
-            let result = objc::rc::autoreleasepool(|| Programs::daylight(d));
+            let result = objc::rc::autoreleasepool(|| super::pick240::load(d, asked, false));
             match result {
-                Ok(library) => {
+                Ok((library, got)) => {
+                    picks[0] = got;
                     eprintln!("SkyArc daylight D ready in {:?} (+{} bytes)", start.elapsed(),
                         d.current_allocated_size().saturating_sub(before));
                     Some(library)
@@ -628,14 +655,32 @@ impl Scene {
         let clear_dusk = daylight.as_ref().and_then(|_| {
             let start = Instant::now();
             let before = d.current_allocated_size();
-            match objc::rc::autoreleasepool(|| Programs::clear_dusk(d)) {
-                Ok(programs) => {
+            match objc::rc::autoreleasepool(|| super::pick240::load(d, asked, true)) {
+                Ok((programs, got)) => {
+                    picks[1] = got;
                     eprintln!("SkyArc clear dusk ready in {:?} (+{} bytes)", start.elapsed(),
                         d.current_allocated_size().saturating_sub(before));
                     Some(programs)
                 }
                 Err(e) => {
                     eprintln!("SkyArc clear dusk using daylight D: {e}");
+                    None
+                }
+            }
+        });
+        // Both sets live as long as the scene. Nothing compiles during the flight, and
+        // ordinary launches build no second set.
+        let rival = daylight.as_ref().and(clear_dusk.as_ref()).and_then(|_| super::rt240::second())
+            .and_then(|asked| super::phase242::Rival::build(d, asked));
+        // Arm K/KR only. On compile failure, force fallback to A (never S) and flag refused242.
+        let shared_low = daylight.as_ref().filter(|_| super::rt240::shared_low()).and_then(|_| {
+            match objc::rc::autoreleasepool(|| Programs::shared_low(d)) {
+                Ok(pipes) => {
+                    eprintln!("Duo240 shared low hub ready");
+                    Some(pipes)
+                }
+                Err(e) => {
+                    eprintln!("Duo240 shared low hub REJECTED, falling back to A: {e}");
                     None
                 }
             }
@@ -657,10 +702,13 @@ impl Scene {
             experiment218: Default::default(),
             planar_encoded: false,
             cover: super::mirror_crop::Cover::new(heights),
+            banks: super::rt240::mirror().then(|| super::mirror_crop::Cover::banks(heights)),
             rects: Vec::new(),
             raster,
             rt,
             daylight,
+            picks,
+            rival,
             clear_dusk,
             #[cfg(any(target_os = "ios", test))]
             nocturnal,
@@ -701,13 +749,20 @@ impl Scene {
             cell: None,
             leaves: None,
             leaf_hold: None,
+            leaf_tiles: None,
+            prev_leaf_hold: None,
+            prev_leaf_tiles: None,
             low_avenues,
+            low_street,
+            shared_low,
             first_city: Some(q.to_owned()),
         })
     }
     pub fn cancel_uploads(&mut self, cmd: &CommandBufferRef) {
         self.car_upload.cancel(cmd);
         self.effects.cancel_uploads(cmd);
+        self.leaf_hold = self.prev_leaf_hold;
+        self.leaf_tiles = self.prev_leaf_tiles;
     }
     pub fn invalidate_shadows(&mut self) {
         self.cell = None;
@@ -948,29 +1003,92 @@ impl Scene {
         let pipes = self.daylight.as_ref().filter(|_| specialized).unwrap_or(pipes);
         let clear = self.clear_dusk.is_some() && use_clear_dusk(specialized, time, &u);
         let pipes = self.clear_dusk.as_ref().filter(|_| clear).unwrap_or(pipes);
+        // `specialized` and `clear` do not depend on the library. The uniforms, LeafHold and the
+        // foliage key below are therefore the same for both, and a swap redraws nothing.
+        let wanted242 = super::rt240::candidate();
+        let pipes = self.rival.as_ref().filter(|_| specialized && wanted242)
+            .map_or(pipes, |r| r.pipes(clear));
+        let asked242 = matches!(time, TimeOfDay::Day | TimeOfDay::Dusk).then(||
+            super::phase242::number(super::rt240::asked(), use_clear_dusk(true, time, &u)));
         if clear {
             // Still 1 m per texel. Even on the snap boundary all receivers
             // plus a filter margin fit in the light plane (60+1240+2 < 1536).
             u.leaf_center = frame::leaf_center(time.sun(), absolute, 120.);
         }
-        let hold = (super::rt240::shadow()
-            && time == TimeOfDay::Day
+        if measured {
+            self.prev_leaf_hold = self.leaf_hold;
+            self.prev_leaf_tiles = self.leaf_tiles;
+        }
+        let day_eligible = time == TimeOfDay::Day
             && direct
             && quality >= 0
             && !map
             && !v.map
-            && Vec3::from_slice(&u.sun) == time.sun())
-            .then(|| {
-                LeafHold::follow(self.leaf_hold, time.sun(), absolute, |hub| {
+            && Vec3::from_slice(&u.sun) == time.sun();
+        // Arm K/KR pipelines are compiled strictly from the daylight library.
+        // Any failure forces fallback to OriginalA (never ShadowS) and marks refused_shared.
+        let (foliage_mode, refused_shared) = leaf_shared::select_mode(
+            super::rt240::shared_low(),
+            self.shared_low.is_some() && specialized && !clear,
+            super::rt240::shadow(),
+            day_eligible,
+        );
+        let use_shared = foliage_mode == leaf_shared::FoliageMode::SharedK;
+        let mut next_leaf_tiles: Option<LeafTiles> = None;
+        let hold = match foliage_mode {
+            leaf_shared::FoliageMode::SharedK => {
+                let sides = planes(v.vp);
+                Some(LeafHold::shared(
+                    self.leaf_hold,
+                    time.sun(),
+                    absolute,
+                    |h| {
+                        let mut tiles = [0; world::TILE_COUNT.div_ceil(64)];
+                        for tile in &self.land.tiles {
+                            if h.reaches(tile.center, tile.radius)
+                                && self.stream.active.get(&tile.id).is_some_and(Geometry::has_trees)
+                            {
+                                tiles[tile.id / 64] |= 1 << (tile.id % 64);
+                            }
+                        }
+                        let changed = self.leaf_tiles.is_some_and(|prev| prev != tiles);
+                        next_leaf_tiles = Some(tiles);
+                        changed
+                    },
+                    |hub| {
+                        self.low_avenues
+                            .iter()
+                            .chain(self.stream.active.values().filter_map(|g| g.low.as_ref()))
+                            .all(|b| leaf_hold::same(b, absolute, hub, leaf_shared::MARGIN))
+                    },
+                    |old, new| {
+                        let street = self.low_avenues.iter().map(|b| (b, self.low_street.as_slice()));
+                        let tiles = self.stream.active.values().filter_map(|g| {
+                            g.low.as_ref().map(|b| (b, g.low_plants.as_slice()))
+                        });
+                        leaf_shared::crowd(street.chain(tiles), old, new, |p| {
+                            leaf_shared::sees(&sides, time.sun(), s.p, p)
+                        })
+                    },
+                ))
+            }
+            leaf_shared::FoliageMode::ShadowS => Some(LeafHold::follow(
+                self.leaf_hold,
+                time.sun(),
+                absolute,
+                |hub| {
                     self.low_avenues
                         .iter()
                         .chain(self.stream.active.values().filter_map(|g| g.low.as_ref()))
                         .all(|b| leaf_hold::unaffected(b, absolute, hub))
-                })
-            });
-        // Also with None: the switch, map, preview or another period end the
-        // history, so a later run at this place starts like the first one.
+                },
+            )),
+            leaf_shared::FoliageMode::OriginalA => None,
+        };
+        // Also with None: the switch, map, preview, fallback to A or another period end
+        // the history, so a later run at this place starts like the first one.
         self.leaf_hold = hold;
+        self.leaf_tiles = next_leaf_tiles;
         if let Some(h) = &hold {
             u.leaf_center = h.uniform();
         }
@@ -1105,20 +1223,23 @@ impl Scene {
             let mut key = LeafKey {
                 center: u.leaf_center,
                 hub: hold.as_ref().map(|h| h.hub),
+                shared_low: hold.is_some() && use_shared,
                 specialized,
                 clear,
                 time,
-                tiles: [0; world::TILE_COUNT.div_ceil(64)],
+                tiles: next_leaf_tiles.unwrap_or([0; world::TILE_COUNT.div_ceil(64)]),
             };
-            for tile in &self.land.tiles {
-                if hold.as_ref().map_or_else(
-                    || tile.center.distance_squared(absolute) <= (tile.radius + 2060.).powi(2),
-                    |h| h.reaches(tile.center, tile.radius),
-                )
-                    && self.stream.active.get(&tile.id)
-                        .is_some_and(|g| (!clear && hold.is_none()) || g.has_trees())
-                {
-                    key.mark(tile.id);
+            if next_leaf_tiles.is_none() {
+                for tile in &self.land.tiles {
+                    if hold.as_ref().map_or_else(
+                        || tile.center.distance_squared(absolute) <= (tile.radius + 2060.).powi(2),
+                        |h| h.reaches(tile.center, tile.radius),
+                    )
+                        && self.stream.active.get(&tile.id)
+                            .is_some_and(|g| (!clear && hold.is_none()) || g.has_trees())
+                    {
+                        key.mark(tile.id);
+                    }
                 }
             }
             if super::rt240::force() && hold.is_some() {self.leaves = None;}
@@ -1131,7 +1252,7 @@ impl Scene {
                 if let Some(h) = &hold {
                     // leaf_vs alone reads this copy. Receivers keep `u`.
                     let mut cast = u;
-                    cast.leaf_center[3] = 1.;
+                    cast.leaf_center[3] = if use_shared { leaf_shared::MARGIN } else { 1. };
                     cast.eye = h.hub.extend(u.eye[3]).to_array();
                     send(e, &cast);
                     // No receiver looks beyond this square, see leaf_hold.rs.
@@ -1142,7 +1263,10 @@ impl Scene {
                     send(e, &u);
                 }
                 self.inputs.bind(e);
-                e.set_render_pipeline_state(&pipes.foliage);
+                e.set_render_pipeline_state(match self.shared_low.as_ref().filter(|_| use_shared) {
+                    Some([_, leaves]) if hold.is_some() => leaves,
+                    _ => &pipes.foliage,
+                });
                 if let Some(a) = &self.avenues {
                     e.set_vertex_buffer(0, Some(a), 0);
                     e.draw_primitives_instanced(TRI, 0, 12, a.length() / 44);
@@ -1162,10 +1286,17 @@ impl Scene {
         // Match the tested 217 SEA guard. Never infer lake visibility from the planar pass.
         self.experiment218 = super::lab218::Stats::default();
         self.experiment218.library = if self.rt.as_ref().is_some_and(|(p,_)|std::ptr::eq(p,pipes)) {1}
-            else if self.daylight.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) {2}
-            else if self.clear_dusk.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) {3} else {0};
+            else if self.daylight.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) {2+self.picks[0].code()}
+            else if self.clear_dusk.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) {3+self.picks[1].code()} else {0};
         #[cfg(any(target_os = "ios", test))]
         if self.nocturnal.as_ref().is_some_and(|p|std::ptr::eq(p,pipes)) { self.experiment218.library=4; }
+        let rival242 = self.rival.as_ref().and_then(|r| r.number(pipes));
+        if let Some(n) = rival242 { self.experiment218.library = n; }
+        self.experiment218.use242 = super::phase242::Use::new(
+            asked242, self.experiment218.library, wanted242, rival242.is_some());
+        if refused_shared {
+            self.experiment218.use242.refused = true;
+        }
         self.experiment218.hidden_sea = self.proof218.is_some()
             && !self.full_mirror
             && !map && !v.map && !v.preview && !quad && !cabin && v.camera == 0
@@ -1184,8 +1315,13 @@ impl Scene {
             );
             self.bind(e, &rev, t);
             e.set_depth_stencil_state(&self.opaque);
+            // 239: None keeps build 236's survey, mask and draws.
+            let banks = self
+                .banks
+                .as_ref()
+                .filter(|_| super::rt240::mirror() && !map && !v.map && !v.preview);
             if !self.full_mirror && !map && absolute.y >= 64. {
-                self.cover.mask(
+                banks.unwrap_or(&self.cover).mask(
                     v.vp,
                     eye,
                     absolute,
@@ -1204,8 +1340,8 @@ impl Scene {
             }
             // 239: skip static city tiles that no visible sea pixel can read in
             // this frame. The mask above, all states and the order stay.
-            let mut taps = if super::rt240::mirror() && !self.full_mirror && !map {
-                self.cover.taps(
+            let mut taps = banks.filter(|_| !self.full_mirror).and_then(|c| {
+                c.taps(
                     v.vp,
                     eye,
                     absolute,
@@ -1216,9 +1352,7 @@ impl Scene {
                     mirror_size(t.size),
                     cutoff,
                 )
-            } else {
-                None
-            };
+            });
             // In daylight the ray hit already supplies the articulated reflection.
             // Night still needs the planar pass for the navigation lights.
             if !map && (hardware.is_none() || night) && sides.iter().all(|p| p.w >= -15.) {
@@ -1404,13 +1538,28 @@ impl Scene {
             e.draw_primitives_instanced(TRI, 0, 30, n);
             e.set_depth_stencil_state(&self.opaque);
         }
-        e.set_render_pipeline_state(&pipes.grove);
+        // Arm K/KR: vertex stage uses the exact hub + margin of this frame's foliage map.
+        // Fragment stage keeps `u` so tree_fs samples leafDepth with the map centre.
+        let shared = self.shared_low.as_ref().filter(|_| use_shared).zip(hold.as_ref());
+        if let Some(([plants, _], h)) = shared {
+            let mut body = u;
+            body.leaf_center = h.hub.extend(leaf_shared::MARGIN).to_array();
+            let data = bytemuck::bytes_of(&body);
+            e.set_vertex_bytes(1, data.len() as u64, data.as_ptr().cast());
+            e.set_render_pipeline_state(plants);
+        } else {
+            e.set_render_pipeline_state(&pipes.grove);
+        }
         if let Some(a) = &self.avenues {
             e.set_vertex_buffer(0, Some(a), 0);
             e.draw_primitives_instanced(TRI, 0, 24, a.length() / 44);
         }
         for (tile, m) in fine {
-            m.grove(e, tile, absolute);
+            m.grove(e, tile, absolute, if shared.is_some() { leaf_shared::FARTHER } else { 0. });
+        }
+        if shared.is_some() {
+            let data = bytemuck::bytes_of(&u);
+            e.set_vertex_bytes(1, data.len() as u64, data.as_ptr().cast());
         }
         e.set_depth_stencil_state(&self.alpha);
         triangle(e, &pipes.sky, 3);

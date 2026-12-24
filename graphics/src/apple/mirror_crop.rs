@@ -23,6 +23,13 @@ pub(super) struct Cover {
 }
 impl Cover {
     pub fn new(heights: &[f32]) -> Self {
+        Self::survey(heights, false)
+    }
+    /// 239. `new`, plus the refined cells that `bank` proves to be land.
+    pub fn banks(heights: &[f32]) -> Self {
+        Self::survey(heights, true)
+    }
+    fn survey(heights: &[f32], banks: bool) -> Self {
         const P: usize = SIZE + 1;
         let mut wet = vec![0; P * P];
         let mut peak = vec![0.; SIZE * SIZE];
@@ -44,16 +51,20 @@ impl Cover {
                     && (0..2).all(|z| {
                         (0..2).all(|x| {
                             let k = start + z * NODES + x;
-                            !sky_world::relief::refine(
+                            let (a, b) = (
                                 (i * 32 + x * 16) as f32 - HALF,
                                 (j * 32 + z * 16) as f32 - HALF,
+                            );
+                            !sky_world::relief::refine(
+                                a,
+                                b,
                                 [
                                     heights[k],
                                     heights[k + 1],
                                     heights[k + NODES],
                                     heights[k + NODES + 1],
                                 ],
-                            )
+                            ) || (banks && bank(a, b))
                         })
                     });
                 if !dry {
@@ -358,13 +369,37 @@ fn rectangles(rows: &[u64; H], out: &mut Vec<[f32; 4]>) {
 // tile's mirrored bounds by the ripple, unproject to the sea and ask `covered`.
 // If no possible water pixel is left, no texel of the tile can be read. Only
 // submission changes. Projection, viewport, resolution and order stay.
+//
+// Reads split into three sets, and a tile goes only if all three miss it.
+// 1. No axis clamped: the lookup is pixel + warp exactly, so the warp's x and
+//    y parts may cancel in a rolled view.
+// 2. An axis clamped: that coordinate is .002 or .998, so the texel lies in
+//    that edge strip. The other axis moves on alone and nothing may cancel.
+// 3. Past v = 0 or 1 the sampler repeats: the strip of the opposite edge.
 
 const BIN: f32 = 64.;
 const BINS: usize = 256;
 /// Swell ends 1008 m from the eye, plus the longest grid edge there (78 m).
 const SWELL_END: f32 = 1100.;
+/// Pending halves of one query. One more keeps the draw.
+const STACK: usize = 48;
 /// Queries per frame. Beyond this every remaining tile is submitted.
 const BUDGET: u32 = 24_000;
+
+/// Is a refined 16 m cell land after all? The near mesh fills it with convex
+/// combinations of these 81 vertices and the far mesh with its corner posts,
+/// so nothing it draws there is lower. City lakes and rivers lie 20 m up and
+/// `sea_fs` never draws them. Only the cheap lattices are asked: elsewhere the
+/// shoreline is resculpted, stays wet and costs nothing at load.
+fn bank(x: f32, z: f32) -> bool {
+    use sky_world::{eastern, kovik, relief};
+    let graded =
+        |x: f32, z: f32| kovik::zone(x.into(), z.into()) || eastern::contains(x.into(), z.into());
+    graded(x, z)
+        && graded(x + 16., z + 16.)
+        && (0..81)
+            .all(|i| relief::coast_post(x + (i % 9) as f32 * 2., z + (i / 9) as f32 * 2.) > 5.)
+}
 
 /// Bounds of |chop.x|, |chop.y| times `steady` in sea_fs, for lo <= dist <= hi.
 /// noise() is in 0..=1, so gradient() is in -1..=1 and fbm() below 1.03.
@@ -400,15 +435,16 @@ pub(super) struct Taps<'a> {
     root: Vec2,
     /// Largest ripple at any distance from bin * BIN outwards.
     ripple: [Vec2; BINS],
+    /// The same where one axis is clamped: x and y parts never cancel.
+    loose: [Vec2; BINS],
     pad: Vec2,
     swell: Vec2,
     clamp: Vec2,
-    /// NDC height at both edges where clamped or wrapped taps can land.
-    strip: f32,
+    /// NDC depth of the edges where clamped or wrapped taps can land.
+    strip: Vec2,
     /// NDC reach of one bilinear footprint.
     texel: Vec2,
     visits: u32,
-    stack: Vec<(Vec2, Vec2)>,
 }
 
 impl Cover {
@@ -432,6 +468,8 @@ impl Cover {
             || !local.is_finite()
             || !reflected.is_finite()
             || !origin.is_finite()
+            || cutoff.is_nan()
+            || cutoff <= 0.
             || !self.above(eye)
             || dim[0] < 384
             || dim[1] < 256
@@ -439,7 +477,34 @@ impl Cover {
         {
             return None;
         }
+        // Infinite reverse Z, and this very camera mirrored in the sea plane.
+        // A matrix of another frame would invert the wrong lookup.
+        let depth = reflected.row(2);
+        let want = vp
+            * Mat4::from_translation(Vec3::Y * (-2. * origin.y))
+            * Mat4::from_scale(Vec3::new(1., -1., 1.));
+        let same = want
+            .to_cols_array()
+            .iter()
+            .zip(reflected.to_cols_array())
+            .all(|(a, b)| (a - b).abs() <= 1e-4 * (1. + a.abs()));
+        if depth.truncate() != Vec3::ZERO || depth.w.is_nan() || depth.w <= 0. || !same {
+            return None;
+        }
         let inv = vp.inverse();
+        // w is affine over the screen: four corners prove every ray forward.
+        let forward = |x: f32, y: f32| {
+            let h = inv * Vec4::new(x, y, 0.5, 1.);
+            h.is_finite() && h.w > 0.
+        };
+        if !inv.is_finite()
+            || !forward(-1., -1.)
+            || !forward(1., -1.)
+            || !forward(-1., 1.)
+            || !forward(1., 1.)
+        {
+            return None;
+        }
         let dir = |x, y| {
             let h = inv * Vec4::new(x, y, 0.5, 1.);
             h.truncate() - local * h.w
@@ -476,33 +541,41 @@ impl Cover {
         let spread = |x: f32, y: f32| turn[0].abs() * x + turn[1].abs() * y;
         // NDC is twice the texture coordinate, and v grows downwards.
         let (wx, wz) = if night {
-            (at(0.13, 0.), at(0., -0.13))
+            (Vec2::new(0.13, 0.), Vec2::new(0., -0.13))
         } else {
+            let scale = Vec2::new(0.158, -0.268);
             (
-                at(vp.x_axis.x * 0.158, vp.x_axis.y * -0.268),
-                at(vp.z_axis.x * 0.158, vp.z_axis.y * -0.268),
+                Vec2::new(vp.x_axis.x, vp.x_axis.y) * scale,
+                Vec2::new(vp.z_axis.x, vp.z_axis.y) * scale,
             )
         };
-        let mut ripple = [Vec2::ZERO; BINS];
-        let mut most = Vec2::ZERO;
-        for (k, r) in ripple.iter_mut().enumerate().rev() {
-            let hi = if k + 1 == BINS {
-                1e6
-            } else {
-                (k + 1) as f32 * BIN
-            };
-            let bound = chop(k as f32 * BIN, hi, strong);
-            most = most.max(wx.abs() * bound.x + wz.abs() * bound.y);
-            *r = most;
-        }
+        let table = |wx: Vec2, wz: Vec2| {
+            let mut ripple = [Vec2::ZERO; BINS];
+            let mut most = Vec2::ZERO;
+            for (k, r) in ripple.iter_mut().enumerate().rev() {
+                let hi = if k + 1 == BINS {
+                    1e6
+                } else {
+                    (k + 1) as f32 * BIN
+                };
+                let bound = chop(k as f32 * BIN, hi, strong);
+                most = most.max(wx * bound.x + wz * bound.y);
+                *r = most;
+            }
+            ripple
+        };
+        let ripple = table(at(wx.x, wx.y).abs(), at(wz.x, wz.y).abs());
+        let loose = table(
+            spread(wx.x.abs(), wx.y.abs()),
+            spread(wz.x.abs(), wz.y.abs()),
+        );
         let texel = Vec2::new(2.5 / dim[0] as f32, 2.5 / dim[1] as f32);
         let (smudge, crest) = if night {
             (Vec2::ZERO, 0.)
         } else {
             (Vec2::new(0.001, 0.0072), WAVE * 0.018)
         };
-        // The clamp moves a tap by 0.002 at most. In y it only matters to
-        // tiles at the edges, which `unread` handles.
+        // The clamp moves a tap by 0.002 at most, and only in the strips.
         let pad = spread(smudge.x + texel.x + 0.0042, smudge.y + texel.y + 0.0002);
         Some(Taps {
             cover: self,
@@ -516,13 +589,13 @@ impl Cover {
             turn,
             root: spread(1., 1.),
             ripple,
+            loose,
             pad,
             swell: spread(0., crest),
             clamp: spread(0., 0.004),
-            strip: smudge.y + texel.y + 0.0042,
+            strip: smudge + texel + 0.0042,
             texel,
             visits: 0,
-            stack: Vec::with_capacity(32),
         })
     }
 }
@@ -554,7 +627,7 @@ impl Taps<'_> {
                     1.,
                 );
             // Keep anything that reaches the near plane.
-            if !h.is_finite() || h.w <= h.z + 1. {
+            if !h.is_finite() || h.w <= 0. || h.w <= h.z + 1. {
                 return false;
             }
             let n = Vec2::new(h.x, h.y) / h.w;
@@ -571,24 +644,33 @@ impl Taps<'_> {
         let ll = ll.max(-edge);
         let ur = ur.min(edge);
         let (a, b) = self.level(ll, ur);
-        let top = ur.y > 1. - self.strip;
-        let bottom = ll.y < self.strip - 1.;
-        let extra = if top || bottom {
-            self.clamp
-        } else {
-            Vec2::ZERO
-        };
-        if self.readable(p.max(a), q.min(b), extra) {
+        if self.readable(p.max(a), q.min(b), false) {
             return false;
         }
-        // The sampler repeats: a tap past one edge reads the other one.
+        // Clamped reads. An empty side costs nothing.
+        let inner = Vec2::ONE - self.strip;
+        for (touches, lo, hi) in [
+            (ur.y > inner.y, Vec2::new(ll.x, ll.y.max(inner.y)), ur),
+            (ll.y < -inner.y, ll, Vec2::new(ur.x, ur.y.min(-inner.y))),
+            (ur.x > inner.x, Vec2::new(ll.x.max(inner.x), ll.y), ur),
+            (ll.x < -inner.x, ll, Vec2::new(ur.x.min(-inner.x), ur.y)),
+        ] {
+            if touches {
+                let (a, b) = self.level(lo, hi);
+                if self.readable(p.max(a), q.min(b), true) {
+                    return false;
+                }
+            }
+        }
+        // The sampler repeats: a tap past one edge reads the other one. Its
+        // origin may be clamped or not, the loose table covers both.
         for (touches, y) in [
-            (top, [-1. - self.strip, -1.]),
-            (bottom, [1., 1. + self.strip]),
+            (ur.y > inner.y, [-1. - self.strip.y, -1.]),
+            (ll.y < -inner.y, [1., 1. + self.strip.y]),
         ] {
             if touches {
                 let (a, b) = self.level(Vec2::new(ll.x, y[0]), Vec2::new(ur.x, y[1]));
-                if self.readable(a, b, extra) {
+                if self.readable(a, b, true) {
                     return false;
                 }
             }
@@ -625,7 +707,7 @@ impl Taps<'_> {
     }
 
     /// Can any possible water pixel look up a point in this plane rectangle?
-    fn readable(&mut self, lo: Vec2, hi: Vec2, extra: Vec2) -> bool {
+    fn readable(&mut self, lo: Vec2, hi: Vec2, clamped: bool) -> bool {
         if !lo.is_finite() || !hi.is_finite() {
             return true;
         }
@@ -636,9 +718,12 @@ impl Taps<'_> {
             )
         };
         let xz = Vec2::new(self.eye.x, self.eye.z);
-        self.stack.clear();
-        self.stack.push((-self.root, self.root));
-        while let Some((a, b)) = self.stack.pop() {
+        let mut stack = [(Vec2::ZERO, Vec2::ZERO); STACK];
+        stack[0] = (-self.root, self.root);
+        let mut len = 1;
+        while len > 0 {
+            len -= 1;
+            let (a, b) = stack[len];
             self.visits += 1;
             if self.visits > BUDGET {
                 return true;
@@ -653,7 +738,13 @@ impl Taps<'_> {
                 let (near, far) = bounds(&g);
                 near.max(-far).max(Vec2::ZERO).length()
             });
-            let mut reach = self.ripple[((dist / BIN) as usize).min(BINS - 1)] + self.pad + extra;
+            let bin = ((dist / BIN) as usize).min(BINS - 1);
+            let mut reach = self.pad
+                + if clamped {
+                    self.loose[bin] + self.clamp
+                } else {
+                    self.ripple[bin]
+                };
             if shore < SWELL_END {
                 reach += self.swell;
             }
@@ -661,6 +752,10 @@ impl Taps<'_> {
             let b = b.min(hi + reach);
             if a.cmpgt(b).any() {
                 continue;
+            }
+            // Every split below adds two.
+            if len + 2 > STACK {
+                return true;
             }
             let rise = self.descent(b.y);
             let Some(g) = self.ground(a, b) else {
@@ -670,8 +765,9 @@ impl Taps<'_> {
                     return true;
                 }
                 let y = (a.y + b.y) * 0.5;
-                self.stack.push((a, Vec2::new(b.x, y)));
-                self.stack.push((Vec2::new(a.x, y), b));
+                stack[len] = (a, Vec2::new(b.x, y));
+                stack[len + 1] = (Vec2::new(a.x, y), b);
+                len += 2;
                 continue;
             };
             let (near, far) = bounds(&g);
@@ -690,8 +786,8 @@ impl Taps<'_> {
                 if x <= a.x || x >= b.x {
                     return true;
                 }
-                self.stack.push((a, Vec2::new(x, b.y)));
-                self.stack.push((Vec2::new(x, a.y), b));
+                stack[len] = (a, Vec2::new(x, b.y));
+                stack[len + 1] = (Vec2::new(x, a.y), b);
             } else {
                 // Halve the distance on the ground, not the angle.
                 let low = self.descent(a.y);
@@ -699,9 +795,10 @@ impl Taps<'_> {
                 if y.is_nan() || y <= a.y || y >= b.y {
                     return true;
                 }
-                self.stack.push((a, Vec2::new(b.x, y)));
-                self.stack.push((Vec2::new(a.x, y), b));
+                stack[len] = (a, Vec2::new(b.x, y));
+                stack[len + 1] = (Vec2::new(a.x, y), b);
             }
+            len += 2;
         }
         false
     }
@@ -798,7 +895,13 @@ mod taps_tests {
             let mut read = vec![false; (DIM[0] * DIM[1]) as usize];
             let inv = s.vp.inverse();
             for _ in 0..20_000 {
-                let uv = Vec2::new(d.unit(), d.unit());
+                // Four in ten pixels per axis sit where the lookup clamps.
+                let mut near_edge = || match (d.unit() * 10.) as u32 {
+                    0 | 1 => d.unit() * d.unit() * 0.06,
+                    2 | 3 => 1. - d.unit() * d.unit() * 0.06,
+                    _ => d.unit(),
+                };
+                let uv = Vec2::new(near_edge(), near_edge());
                 let h = inv * Vec4::new(uv.x * 2. - 1., 1. - uv.y * 2., 0.5, 1.);
                 let ray = (h.truncate() - s.local * h.w).normalize();
                 if ray.y > -0.0005 {
@@ -897,11 +1000,98 @@ mod taps_tests {
         assert!(taps.unread(&[-50., -60., -1050., 50., -10., -950.]));
         taps.visits = BUDGET;
         assert!(!taps.unread(&ahead));
+        // The camera must be sound and the mirror must be this camera's.
+        let eye = s.origin + s.local;
+        let with = |vp: Mat4, mirror: Mat4, cutoff: f32| {
+            dry.taps(
+                vp, s.local, eye, mirror, s.origin, false, false, DIM, cutoff,
+            )
+            .is_some()
+        };
+        assert!(with(s.vp, s.mirror, 7000.));
+        assert!(!with(s.vp * -1., s.mirror * -1., 7000.));
+        assert!(!with(s.vp, s.mirror * -1., 7000.));
+        assert!(!with(s.vp, s.vp, 7000.));
+        assert!(!with(Mat4::ZERO, Mat4::ZERO, 7000.));
+        let older = s.mirror * Mat4::from_translation(Vec3::Z * 3.);
+        assert!(!with(s.vp, older, 7000.));
+        let mut finite = s.mirror;
+        finite.z_axis.z = 1e-3;
+        assert!(!with(s.vp, finite, 7000.));
+        assert!(!with(s.vp, s.mirror, f32::NAN) && !with(s.vp, s.mirror, 0.));
         // Same lower height limit as `mask`.
         let low = shot(Vec3::new(0., 63., 0.), Vec3::new(0., -0.2, -1.), 0.);
         assert!(ask(&dry, &low, false, false).is_none());
         let down = shot(Vec3::new(0., 200., 0.), Vec3::new(0.001, -1., 0.), 0.);
         assert!(ask(&dry, &down, false, false).is_none());
+    }
+
+    /// Review B1. One axis clamps, so the other half of a rolled warp loses
+    /// the part that cancelled it. Round one dropped both boxes.
+    #[test]
+    fn a_clamped_axis_does_not_cancel_the_other() {
+        let sea = cover(|x, z| x >= 288. && z >= -1184.);
+        let eye = Vec3::new(14.97, 500., -4.01);
+        let look = Vec3::new(0., -(5f32.to_radians().sin()), -(5f32.to_radians().cos()));
+        let up = glam::Quat::from_axis_angle(look, -35f32.to_radians()) * Vec3::Y;
+        let vp = Mat4::perspective_infinite_reverse_rh(43f32.to_radians(), 768. / 541., 0.55)
+            * Mat4::look_at_rh(Vec3::ZERO, look, up);
+        let mirror = vp
+            * Mat4::from_translation(Vec3::Y * -1000.)
+            * Mat4::from_scale(Vec3::new(1., -1., 1.));
+        for (strong, at, u) in [
+            (true, Vec3::new(415.1, 349.5, -1937.3), 0.4727),
+            (false, Vec3::new(424.5, 342.9, -1937.9), 0.4779),
+        ] {
+            let h = mirror * (at - eye).extend(1.);
+            let uv = Vec2::new(0.5 + 0.5 * h.x / h.w, 0.5 - 0.5 * h.y / h.w);
+            assert!(uv.abs_diff_eq(Vec2::new(u, 0.998), 5e-4), "{uv}");
+            let mut taps = sea
+                .taps(
+                    vp,
+                    Vec3::ZERO,
+                    eye,
+                    mirror,
+                    eye,
+                    false,
+                    strong,
+                    DIM,
+                    f32::INFINITY,
+                )
+                .unwrap();
+            let (lo, hi) = (at - 1., at + 1.);
+            assert!(!taps.unread(&[lo.x, lo.y, lo.z, hi.x, hi.y, hi.z]));
+        }
+    }
+
+    /// Banks may only turn wet cells dry, and only where the drawn and the
+    /// contact surface both stay above the ray test at 4 m.
+    #[test]
+    fn raised_banks_are_land_on_the_real_survey() {
+        let heights = sky_world::relief::grid();
+        let (old, new) = (Cover::new(heights), Cover::banks(heights));
+        let mut raised = 0;
+        for j in 0..SIZE {
+            for i in 0..SIZE {
+                let lo = Vec2::new(i as f32, j as f32) * 32. - HALF;
+                let dry = |c: &Cover| {
+                    let at = |x: usize, z: usize| c.wet[z * (SIZE + 1) + x];
+                    at(i, j) + at(i + 1, j + 1) == at(i, j + 1) + at(i + 1, j)
+                };
+                assert!(!dry(&old) || dry(&new), "{lo} became wet");
+                if dry(&old) || !dry(&new) {
+                    continue;
+                }
+                raised += 1;
+                for k in 0..289 {
+                    let p = lo + Vec2::new((k % 17) as f32, (k / 17) as f32) * 1.99;
+                    let y = sky_world::relief::surface(p.x.into(), p.y.into());
+                    assert!(y > 4.5, "{p}: {y}");
+                }
+            }
+        }
+        assert!(raised > 500, "{raised}");
+        assert_eq!(old.peak, new.peak);
     }
 
     #[test]
@@ -929,13 +1119,43 @@ mod taps_tests {
         let scene = include_str!("../../shaders/scene.wgsl");
         for line in [
             "let steady=1.-.55*smoothstep(1200.,5200.,dist);",
+            "fn swell_fade(dist:f32)->f32{return 1.-smoothstep(690.,1008.,dist);}",
+            "if dist>=1008.{return vec3f(0.);}",
+            "return surface_swell(p)*swell_fade(dist);",
+            "fn grid_axis(v:f32)->f32{return v*(65.+v*v*(850.+v*v*v*v*35000.));}",
+            "let uv=vec2f(f32(i%385u),f32(i/385u))/192.-1.;",
+            "let p=vec3f(xz.x,water.x*swell_depth(depth)-g.origin.y,xz.y);",
+            "if dist<760.{rough=gradient(w/410.)*.19+gradient(u/173.)*.14;}",
+            "if dist<154.{shortwave=gradient(w/62.)*.091+gradient((u+drift*.71)/23.)*.054;}",
+            "let slope=rough*(1.-smoothstep(145.,760.,dist))+shortwave*(1.-smoothstep(16.,154.,dist));",
+            "let delta=mix(s.n.xz,-distant.yz,smoothstep(90.,190.,dist))*(1.-smoothstep(370.,2300.,dist))*(1.-.85*aerial)+",
+            "gradient(xz/3300.+drift*.00023)*smoothstep(150.,1200.,dist)*.055;",
+            "if dist>160.&&dist<8400.{catspaw=gradient(wind/2360.)*.044+gradient(wind/7400.)*.029;}",
+            "let glint=smoothstep(160.,563.,dist)*(1.-smoothstep(2100.,8400.,dist));",
+            "let slopes=(delta+slope*(.61+.23*broad))*(1.-.83*smoothstep(55.,690.,dist));",
             "let chop=(slopes+glint*catspaw*(.37+1.47*fetch+.45*broad))*select(1.,1.22,period_has(PERIOD_STRONG_WAVES));",
             "let uv=clamp(s.clip.xy/g.size.xy+chop*.065*steady,vec2f(.002),vec2f(.998));",
+            "let warp=vec2f(dot(chop,vec2f(g.vp[0].x,g.vp[2].x)),dot(chop,vec2f(g.vp[0].y,g.vp[2].y)));",
             "let lookup=clamp(uv+warp*vec2f(.079,.134)*steady+vec2f(0.,s.local.z*.009*(1.-aerial)),vec2f(.002),vec2f(.998));",
             "let smudge=vec2f(.0005,.0018+.0017*broad);",
+            "if s.p.y+g.origin.y<0. || (g.optics.x>.5 && s.part>=91.) {discard;}",
+            "@fragment fn mirror_ridge_fs(s:Surface)->@location(0) vec4f{if s.local.y<0.{discard;}return hills(s);}",
         ] {
             assert_eq!(scene.matches(line).count(), 1, "{line}");
         }
+        let waves = include_str!("../../shaders/waves.wgsl");
+        for line in [
+            "vec4f(.382,.222,.153,.091),vec4f(.070,.098,.137,.178),vec4f(.032,.027,-.024,.115)",
+            "vec4f(.041,.037,.026,.018),vec4f(-.066,.240,.169,.045),vec4f(.132,.042,-.133,.203)",
+            "return vec3f(h.x,h.y+.009*a+.029*b,h.z-.018*a+.013*b)*(2.49/1.11);",
+        ] {
+            assert_eq!(waves.matches(line).count(), 1, "{line}");
+        }
+        let native = include_str!("../../native_shaders.rs");
+        assert_eq!(
+            native.matches("if s.p.y+g.origin.y<0. {discard;}").count(),
+            1
+        );
         assert_eq!(scene.matches("(reflected,").count(), 4);
     }
 }

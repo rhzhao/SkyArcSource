@@ -172,12 +172,16 @@ impl Programs {
         Self::compile(d, true, src)
     }
 
-    pub(super) fn clear_dusk(d: &DeviceRef) -> Result<Self, String> {
-        Self::compile(d, true, include_str!(concat!(env!("OUT_DIR"), "/clear_dusk.metal")))
-    }
+    // The daylight and clear dusk libraries are chosen in pick240.rs.
 
-    pub(super) fn daylight(d: &DeviceRef) -> Result<Self, String> {
-        Self::compile(d, true, include_str!(concat!(env!("OUT_DIR"), "/daylight.metal")))
+    /// Plants and foliage sunlight of arm K/KR, see leaf_shared.rs. All other passes keep A.
+    pub(super) fn shared_low(d: &DeviceRef) -> Result<[Pipe; 2], String> {
+        let source = include_str!(concat!(env!("OUT_DIR"), "/daylight_shared.metal"));
+        let shader = d.new_library_with_source(source, &CompileOptions::new())?;
+        Ok([
+            make(d, &shader, "grove_vs", "tree_fs", false)?,
+            make(d, &shader, "leaf_vs", "leaf_fs", false)?,
+        ])
     }
 
     #[cfg(any(target_os = "ios", test))]
@@ -193,7 +197,7 @@ impl Programs {
         make(d, &shader, "settlement_vs", "land_fs", false)
     }
 
-    fn compile(d: &DeviceRef, rt: bool, src: &str) -> Result<Self, String> {
+    pub(super) fn compile(d: &DeviceRef, rt: bool, src: &str) -> Result<Self, String> {
         let opt = CompileOptions::new();
         let shader = d.new_library_with_source(src, &opt)?;
         let post =
@@ -249,8 +253,12 @@ fn apple_pipelines() {
             Programs::new(&d, true).unwrap();
             Programs::night_town(&d).unwrap();
             Programs::nocturnal(&d).unwrap();
-            Programs::daylight(&d).unwrap();
-            Programs::clear_dusk(&d).unwrap();
+            use super::pick240::{load, Pick};
+            for pick in [Pick::A, Pick::F, Pick::D, Pick::Fd] {
+                for dusk in [false, true] {
+                    assert_eq!(load(&d, pick, dusk).unwrap().1, pick);
+                }
+            }
         }
     });
 }

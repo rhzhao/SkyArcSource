@@ -822,12 +822,14 @@ fn lab240(){
     let step=read("L_STEP").parse::<usize>().unwrap();
     let burst=read("L_BURST").parse::<usize>().unwrap();
     let folder=std::path::PathBuf::from(read("L_PATH"));
-    let args=vec!["--duo".to_string(),"nora-fixed".into(),"--arm240".into(),arm.clone(),"--route240".into(),id.to_string()];
+    let mut args=vec!["--duo".to_string(),"nora-fixed".into(),"--arm240".into(),arm.clone(),"--route240".into(),id.to_string()];
+    let phase=env::var("L_PHASE").ok().map(|s|s.parse::<u8>().unwrap());
+    if let Some(j)=phase{args.extend(["--phase242".to_string(),j.to_string()]);}
     assert!(rt240::init(&args,true));
     assert_eq!(rt240::route(),id);
     assert_eq!(stress240::selected(),id);
     let mut file=std::io::BufWriter::new(std::fs::File::create(folder.join("rows.csv")).unwrap());
-    writeln!(file,"frame,marker,t,period,arm,route,x,y,z,cx,cy,cz,cpu_ms,gpu_ms,bytes,redraw,before,skipped,main,uploaded,traffic").unwrap();
+    writeln!(file,"frame,marker,t,period,arm,route,x,y,z,cx,cy,cz,cpu_ms,gpu_ms,bytes,redraw,before,skipped,main,uploaded,traffic,library,swapped,expected").unwrap();
     objc::rc::autoreleasepool(||{
         let d=Device::system_default().unwrap();
         let q=d.new_command_queue();
@@ -848,7 +850,7 @@ fn lab240(){
                 let k=nora::marker(time);
                 let [x,y,z]=v.pose.p.to_array();
                 let [cx,cy,cz]=(v.pose.p+v.eye).to_array();
-                rt240::clear();
+                rt240::frame(n);rt240::clear();
                 let start=Instant::now();
                 let cmd=q.new_command_buffer();
                 scene.encode(&d,cmd,&t,&v,Some(&s),burst>0 || n==0);
@@ -862,8 +864,16 @@ fn lab240(){
                 assert!(b>a&&a>0.);
                 if let Some(im)=picture{im.save();}
                 let (count,bytes)=scene.uploaded();
-                writeln!(file,"{n},{k},{time:.6},{period},{arm},{id},{x},{y},{z},{cx},{cy},{cz},{cpu:.5},{:.5},{},{},{},{},{},{count},{bytes}",
-                    (b-a)*1000.,d.current_allocated_size(),data.redraw,data.reflected,data.skipped,data.main).unwrap();
+                let rec=scene.experiment218;
+                let u=rec.use242;
+                assert!(!u.refused, "wrong library frame {n} {u:?}");
+                assert_eq!(u.asked,rec.library);
+                let cand=phase.map_or(matches!(arm.as_str(),"F"|"SF"|"D"|"SD"|"FD"|"SFD"),|j|((n/8)%2)^usize::from(j)==1);
+                assert_eq!(cand,u.candidate);
+                let extra=if cand{match arm.as_str(){"F"|"SF"=>10,"D"|"SD"=>20,"FD"|"SFD"=>30,_=>0}}else{0};
+                assert_eq!(rec.library,2+period+extra);
+                writeln!(file,"{n},{k},{time:.6},{period},{arm},{id},{x},{y},{z},{cx},{cy},{cz},{cpu:.5},{:.5},{},{},{},{},{},{count},{bytes},{},{},{}",
+                    (b-a)*1000.,d.current_allocated_size(),data.redraw,data.reflected,data.skipped,data.main,rec.library,u.candidate as u8,u.asked).unwrap();
             });
         }
     });
