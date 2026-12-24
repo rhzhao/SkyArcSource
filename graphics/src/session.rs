@@ -850,4 +850,5 @@ mod tests {
     }
 }
 
+#[cfg(all(test, feature = "apple-native", target_os = "macos"))]
 include!("../../bench/render024/roll.rs");
