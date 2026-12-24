@@ -72,7 +72,7 @@ pub(super) fn populate(m: &mut Mesh, instance: bool) {
     let mut region = Pack::open(asset!("surrounds.z"));
     append_region(m, instance, &mut region);
     assert!(region.done());
-    append_city(m, instance, asset!("city.z"), None);
+    append_city(m, instance, asset!("city.z"), None, None);
 }
 
 fn append_region(m: &mut Mesh, instance: bool, region: &mut Pack) {
@@ -96,33 +96,53 @@ fn append_region(m: &mut Mesh, instance: bool, region: &mut Pack) {
 
 // Decode in bounded batches. All faces of one primitive stay together and
 // the original world-space culling grid is rebuilt for each upload.
-fn flush(batch: &mut Mesh, emit: &mut dyn FnMut(Mesh)) {
+// `tags` names the building of every vertex. No two faces share a vertex and
+// cluster() only reorders the indices, so the tags survive it.
+fn flush(batch: &mut Mesh, tags: &mut Vec<u32>, emit: &mut dyn FnMut(Mesh, Vec<u32>)) {
     if batch.indices.is_empty() {
         return;
     }
     let mut page = std::mem::take(batch);
+    let tags = std::mem::take(tags);
     page.cluster(0);
     page.casters = 0..page.indices.len() as u32;
-    emit(page);
+    let ids = if tags.is_empty() {
+        vec![]
+    } else {
+        assert_eq!(tags.len(), page.vertices.len());
+        page.indices
+            .chunks_exact(3)
+            .map(|t| tags[t[0] as usize])
+            .collect()
+    };
+    emit(page, ids);
 }
 
 fn append_city(
     scene: &mut Mesh,
     instance: bool,
     bytes: &[u8],
-    mut emit: Option<&mut dyn FnMut(Mesh)>,
+    owners: Option<&PackOwners>,
+    mut emit: Option<&mut dyn FnMut(Mesh, Vec<u32>)>,
 ) {
     let mut city = Pack::open(bytes);
     assert_eq!(&city.next::<[u8; 8]>(), b"KOVIK005");
     let [faces, nv, ni] = city.next::<[u32; 3]>();
+    let mut face_owner = owners.map(|o| {
+        assert_eq!(o.faces, faces, "owners.bin was built from other packs");
+        o.runs
+            .iter()
+            .flat_map(|&[n, id]| std::iter::repeat(id).take(n as usize))
+    });
     let mut batch = Mesh::default();
+    let mut tags = vec![];
     let mut counts = (0, 0);
     #[cfg(test)]
     let clay = std::env::var_os("ATLAS_CLAY").is_some();
     for _ in 0..faces {
         let m = if let Some(push) = emit.as_deref_mut() {
             if batch.vertices.len() >= 1_000_000 {
-                flush(&mut batch, push);
+                flush(&mut batch, &mut tags, push);
             }
             &mut batch
         } else {
@@ -133,6 +153,9 @@ fn append_city(
         let points = &mut q[..n as usize];
         city.0.read_exact(bytemuck::cast_slice_mut(points)).unwrap();
         assert!((3..=4).contains(&n) && detail <= 3);
+        if let Some(ids) = &mut face_owner {
+            tags.extend(std::iter::repeat(ids.next().unwrap()).take(n as usize));
+        }
         counts.0 += u32::from(n);
         counts.1 += (u32::from(n) - 2) * 3;
         let ribbon = (24..=27).contains(&k);
@@ -181,7 +204,7 @@ fn append_city(
     }
     assert_eq!(counts, (nv, ni));
     if let Some(push) = emit {
-        flush(&mut batch, push);
+        flush(&mut batch, &mut tags, push);
     }
     let m = scene;
     m.shells
@@ -484,9 +507,10 @@ pub(super) fn components(m: &mut Mesh, instance: bool) {
 // Keep metadata on the base mesh so that all districts share one reflection
 // grid, beacon list and tree canopy. Only the draw buffers are segmented.
 pub(crate) fn districts(m: &mut Mesh, mut emit: impl FnMut(Mesh)) {
+    let mut emit = |page: Mesh, _: Vec<u32>| emit(page);
     #[cfg(test)]
     if let Some(path) = std::env::var_os("ATLAS_REFERENCE") {
-        append_city(m, true, &std::fs::read(path).unwrap(), Some(&mut emit));
+        append_city(m, true, &std::fs::read(path).unwrap(), None, Some(&mut emit));
         return;
     }
     // A test build can read staged packets without linking another copy
@@ -496,7 +520,7 @@ pub(crate) fn districts(m: &mut Mesh, mut emit: impl FnMut(Mesh)) {
         let path = std::path::PathBuf::from(path);
         for i in 1..=7 {
             let bytes = std::fs::read(path.join(format!("{i:02}.z"))).unwrap();
-            append_city(m, true, &bytes, Some(&mut emit));
+            append_city(m, true, &bytes, None, Some(&mut emit));
             let lights = std::fs::read(path.join(format!("{i:02}.lights"))).unwrap();
             assert_eq!(lights.len() % 16, 0);
             m.lights.extend(
@@ -507,6 +531,16 @@ pub(crate) fn districts(m: &mut Mesh, mut emit: impl FnMut(Mesh)) {
         }
         return;
     }
+    for (bytes, lights) in layers() {
+        append_city(m, true, bytes, None, Some(&mut emit));
+        for light in lights.chunks_exact(16) {
+            m.lights.push(bytemuck::pod_read_unaligned(light));
+        }
+    }
+}
+
+// Registry owners follow this order, see PACKS in registry237.py.
+fn layers() -> [(&'static [u8], &'static [u8]); 8] {
     macro_rules! district {
         ($dir:literal, $n:literal) => {
             (
@@ -515,7 +549,7 @@ pub(crate) fn districts(m: &mut Mesh, mut emit: impl FnMut(Mesh)) {
             )
         };
     }
-    let layers: [(&[u8], &[u8]); 8] = [
+    [
         district!("atlas150", "01"),
         district!("atlas150", "02"),
         district!("atlas152", "03"),
@@ -524,12 +558,132 @@ pub(crate) fn districts(m: &mut Mesh, mut emit: impl FnMut(Mesh)) {
         district!("atlas152", "06"),
         district!("atlas150", "07"),
         district!("atlas154", "08"),
-    ];
-    for (bytes, lights) in layers {
-        append_city(m, true, bytes, Some(&mut emit));
+    ]
+}
+
+/// The building of every reflection box, lamp and beacon in Mesh::shells, lamps and
+/// lights, in the same order and of the same length. 0 belongs to no building.
+#[derive(Default)]
+#[allow(dead_code)] // read by gpu/demolition.rs
+pub(crate) struct CityOwners {
+    pub shells: Vec<u32>,
+    pub lamps: Vec<u32>,
+    pub lights: Vec<u32>,
+}
+
+/// One section of owners.bin. Faces are runs of (count, id) in drawing order.
+struct PackOwners {
+    faces: u32,
+    runs: Vec<[u32; 2]>,
+    shells: Vec<u32>,
+    lamps: Vec<u32>,
+    lights: Vec<u32>,
+}
+#[allow(dead_code)]
+fn owners() -> [PackOwners; 8] {
+    let mut pack = Pack::open(sky_world::battle::registry::OWNERS);
+    assert_eq!(&pack.next::<[u8; 8]>(), b"OWNER237");
+    let all = std::array::from_fn(|_| {
+        let [faces, runs, shells, lamps, lights] = pack.next::<[u32; 5]>();
+        let runs: Vec<[u32; 2]> = (0..runs).map(|_| pack.next::<[u32; 2]>()).collect();
+        assert_eq!(runs.iter().map(|r| r[0]).sum::<u32>(), faces);
+        let mut ids = |n: u32| -> Vec<u32> { (0..n).map(|_| pack.next::<u32>()).collect() };
+        PackOwners {
+            faces,
+            runs,
+            shells: ids(shells),
+            lamps: ids(lamps),
+            lights: ids(lights),
+        }
+    });
+    assert!(pack.done());
+    all
+}
+
+/// districts() for a city that can be demolished. Emits the same pages, each with one
+/// building ID per triangle of its final index order, 0 for streets and gardens.
+/// Landmarks that never fall are named too. Hide only what has Ward.collapse > 0.
+#[allow(dead_code)] // called by the Dev renderer only
+pub(crate) fn battle_districts(
+    m: &mut Mesh,
+    mut emit: impl FnMut(Mesh, Vec<u32>),
+) -> CityOwners {
+    // The base map and airfield come first and belong to nobody.
+    let mut city = CityOwners {
+        shells: vec![0; m.shells.len()],
+        lamps: vec![0; m.lamps.len()],
+        lights: vec![0; m.lights.len()],
+    };
+    for ((bytes, lights), pack) in layers().into_iter().zip(owners()) {
+        append_city(m, true, bytes, Some(&pack), Some(&mut emit));
         for light in lights.chunks_exact(16) {
             m.lights.push(bytemuck::pod_read_unaligned(light));
         }
+        city.shells.extend(pack.shells);
+        city.lamps.extend(pack.lamps);
+        city.lights.extend(pack.lights);
+        assert_eq!(city.shells.len(), m.shells.len());
+        assert_eq!(city.lamps.len(), m.lamps.len());
+        assert_eq!(city.lights.len(), m.lights.len());
+    }
+    city
+}
+
+#[cfg(all(test, not(feature = "survey143")))]
+#[test]
+fn battle_pages_name_the_building_of_every_triangle() {
+    use std::collections::HashMap;
+    // Not the environment overrides of districts(), owners.bin fits the shipped packs.
+    let night = || Mesh {
+        bake: super::lighting::Bake::Night,
+        ..Mesh::default()
+    };
+    let mut m = night();
+    m.shells.push(reflection::import([1.; 12]));
+    m.lamps.push(glam::Vec4::ONE);
+    m.lights.push([1.; 4]);
+    let mut found = HashMap::<u32, (usize, Vec3, Vec3)>::new();
+    let mut pages = vec![];
+    let city = battle_districts(&mut m, |page, ids| {
+        assert_eq!(ids.len(), page.indices.len() / 3);
+        for (t, &id) in page.indices.chunks_exact(3).zip(&ids) {
+            let e = found
+                .entry(id)
+                .or_insert((0, Vec3::INFINITY, Vec3::NEG_INFINITY));
+            e.0 += 1;
+            for &i in t {
+                let p = Vec3::from(page.vertices[i as usize].p);
+                (e.1, e.2) = (e.1.min(p), e.2.max(p));
+            }
+        }
+        pages.push((page.vertices.len(), page.indices.len()));
+    });
+    assert_eq!([city.shells[0], city.lamps[0], city.lights[0]], [0; 3]);
+    for b in sky_world::battle::buildings() {
+        let (n, lo, hi) = found[&b.id];
+        let reach = b.half.x.hypot(b.half.z) + 10.;
+        assert!(n > 0 && lo.x > b.center.x - reach && hi.x < b.center.x + reach, "{}", b.id);
+        assert!(lo.z > b.center.z - reach && hi.z < b.center.z + reach, "{}", b.id);
+    }
+    // The two samples of the demonstration, counted offline from the packs.
+    assert_eq!([found[&29].0, found[&74].0], [5270, 45800]);
+    for (id, n) in [(29, 1), (74, 2)] {
+        let own = |v: &[u32]| v.iter().filter(|&&k| k == id).count();
+        assert_eq!(own(&city.shells), n);
+        let b = sky_world::battle::buildings().iter().find(|b| b.id == id).unwrap();
+        for (s, _) in m.shells.iter().zip(&city.shells).filter(|(_, &k)| k == id) {
+            assert!((s.center - b.center).length() < b.half.length());
+        }
+    }
+    let beacon = city.lights.iter().position(|&k| k == 74).unwrap();
+    assert!((m.lights[beacon][0] - 2226.99).abs() < 0.1);
+    // The plain path must still draw exactly the same city.
+    if std::env::var_os("ATLAS_REFERENCE").is_none() && std::env::var_os("ATLAS_DISTRICTS").is_none() {
+        let mut plain = night();
+        let mut sizes = vec![];
+        districts(&mut plain, |p| sizes.push((p.vertices.len(), p.indices.len())));
+        assert_eq!(sizes, pages);
+        assert_eq!(plain.shells.len() + 1, m.shells.len());
     }
 }
 

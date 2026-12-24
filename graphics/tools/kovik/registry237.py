@@ -10,7 +10,7 @@ loads (see world/kovik.rs::districts). Writes crates/sky-world/src/battle/regist
                 height is the main mass (95th percentile of its roof), roofs.bin has the spires.
   roofs.bin     u16 centimetres above base per grid cell, 0 = open air.
   owners.bin    which face, reflection box, lamp and beacon of a pack belongs to
-                which ID, for demolition. Not linked into the game yet.
+                which ID, for demolition. Read by world/kovik.rs::battle_districts.
 """
 import csv
 import json

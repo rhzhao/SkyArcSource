@@ -18,6 +18,9 @@ use std::sync::LazyLock;
 
 const TABLE: &str = include_str!("registry/registry.csv");
 const ROOFS: &[u8] = include_bytes!("registry/roofs.bin");
+/// Which building every face, box, lamp and beacon of the district packs belongs to,
+/// zlib packed. Written by registry237.py and read by battle_districts in kovik.rs.
+pub const OWNERS: &[u8] = include_bytes!("registry/owners.bin");
 /// Ground contact on a slope lies below the base, so walls continue downwards.
 const FOOTING: f32 = 3.;
 
@@ -166,8 +169,18 @@ pub fn buildings() -> &'static [Building] {
 }
 
 /// First registered building on the segment from a to b. Terrain, trees and
-/// unregistered structures do not block it. Damage state is not considered.
+/// unregistered structures do not block it. This is the intact city, weapons and wrecks
+/// use hit_live().
 pub fn hit(a: Vec3, b: Vec3) -> Option<BuildingHit> {
+    hit_where(a, b, |_| true)
+}
+
+/// hit() among the buildings which `stands` accepts. See damage.rs for ruins.
+pub(super) fn hit_where(
+    a: Vec3,
+    b: Vec3,
+    stands: impl Fn(BuildingId) -> bool,
+) -> Option<BuildingHit> {
     let city = &*CITY;
     if !a.is_finite() || !b.is_finite() {
         return None;
@@ -186,7 +199,7 @@ pub fn hit(a: Vec3, b: Vec3) -> Option<BuildingHit> {
         let Some((t, n)) = plan.trace(local(a - foot), local(b - a)) else {
             continue;
         };
-        if best.is_some_and(|h| h.t <= t) {
+        if best.is_some_and(|h| h.t <= t) || !stands(building.id) {
             continue;
         }
         best = Some(BuildingHit {
