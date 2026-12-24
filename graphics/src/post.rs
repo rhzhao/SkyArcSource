@@ -76,7 +76,7 @@ impl Post {
         };
         let disabled = cfg!(all(target_os = "ios", target_abi = "sim"))
             && std::env::args().any(|a| a == "--no-edge-aa");
-        let pipe = make(if disabled { "color_only" } else { "fs" });
+        let pipe = make(if disabled || std::env::var("SKYARC_AA").is_ok_and(|v| v == "0") { "color_only" } else { "fs" });
         Self {
             target,
             group,

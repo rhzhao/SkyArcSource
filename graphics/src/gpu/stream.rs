@@ -9,6 +9,7 @@ use std::{
 pub(super) const SLOTS: usize = 168;
 const LIMIT: u64 = 112 * 1024 * 1024;
 pub const DETAIL: f32 = 6400.;
+pub(super) mod trial;
 pub struct Stream {
     atlas: Option<u8>,
     bake: world::lighting::Bake,
@@ -55,7 +56,7 @@ fn near_tile(
     let mut m = world::detailed_map(id, bake, atlas);
     let cost = charge(&m);
     let corner = |k: usize| k as f32 * 1024. - world::SPAN;
-    compact(&mut m, [corner(id % world::SIDE), corner(id / world::SIDE)], cells);
+    trial::arrange(&mut m, [corner(id % world::SIDE), corner(id / world::SIDE)], cells, trial::pack());
     (cost, m)
 }
 fn bits(v: &world::Vertex) -> [u32; 11] {
@@ -140,6 +141,7 @@ fn plan(wanted: &mut Vec<(usize, f32)>, costs: &[Option<u64>; TILE_COUNT], mut b
 }
 impl Stream {
     pub fn new(bake: world::lighting::Bake, atlas: Option<u8>) -> Self {
+        trial::announce();
         let (request, rx) = sync_channel(5);
         let (tx, complete) = sync_channel(2);
         std::thread::Builder::new()
@@ -180,7 +182,7 @@ impl Stream {
         {
             return;
         }
-        let mut g = Geometry::upload(d, m);
+        let mut g = trial::tile(|| Geometry::upload(d, m));
         g.charge = cost;
         self.charged += g.charge;
         self.bytes += bytes(&g);
