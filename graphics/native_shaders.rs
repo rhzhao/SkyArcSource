@@ -474,7 +474,7 @@ fn helper243(msl: &str, mode: &str) -> String {
         float sum = 0.0f;
         for (int k = 1; k < 5; ++k) {{
             extra.origin = {origin} + {vector} * (0.001f * float(k));
-            sum += again.intersect(extra, {scene}).distance;
+            auto ehit = again.intersect(extra, {scene}); if (ehit.type != metal::raytracing::intersection_type::none) sum += ehit.distance;
         }}
         if (sum < 0.0f) {miss}
     }}\n"
@@ -554,8 +554,8 @@ pub(super) fn generate() {
                 let mut day = period_library(compile(&source240(&source, split, bound), true), false);
                 let mut label = format!("// pick240 {}\n", tag.to_uppercase());
                 if tag == "d" {
-                    day = helper243(&day, "N");
-                    label = "// pick240 D helper243=N\n".into();
+                    day = helper243(&day, "W");
+                    label = "// pick240 D helper243=W\n".into();
                 }
                 fs::write(dir.join(format!("daylight_{tag}.metal")), format!("{label}{day}")).unwrap();
                 let clear = clear_dusk240(&day);

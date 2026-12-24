@@ -146,7 +146,7 @@ mod tests {
                 assert_eq!(text.contains("detail_clear("), p == Pick::Fd);
                 let five = if p == Pick::D { 5 } else { 0 };
                 assert_eq!(text.matches("simd_is_helper_thread()").count(), five);
-                assert_eq!(text.lines().next() == Some("// pick240 D helper243=N"), p == Pick::D);
+                assert_eq!(text.lines().next() == Some("// pick240 D helper243=W"), p == Pick::D);
                 for word in [
                     "tracer.intersect(",
                     "opaque.intersect(",
