@@ -71,16 +71,25 @@ fn skin(s: &Surface, air: &Air, v: f32) -> f32 {
     (0.65 + 0.35 * friction).clamp(0.92, 1.18)
 }
 
-pub(crate) fn evaluate(
-    s: &mut Surface,
-    body: &Body,
-    air: &Air,
-    mach: f32,
-    airbrake: f32,
-    ge_drag: f32,
-    ge_lift: f32,
-) -> Vec3 {
-    let flow = body.air_velocity(s.local_position, air.wind_velocity_world);
+/// One shared state per force evaluation. Each RK stage constructs a new one.
+pub(crate) struct FlowState<'a> {
+    pub angular_velocity: Vec3,
+    pub center: Vec3,
+    pub air: &'a Air,
+    pub velocity_body: Vec3,
+    pub mach: f32,
+    pub airbrake: f32,
+}
+pub(crate) fn evaluate(s: &mut Surface, state: &FlowState<'_>, ge_drag: f32, ge_lift: f32) -> Vec3 {
+    let FlowState {
+        angular_velocity,
+        center,
+        air,
+        velocity_body,
+        mach,
+        airbrake,
+    } = *state;
+    let flow = Body::air_velocity(s.local_position - center, velocity_body, angular_velocity);
     let v = flow.length();
     if !v.is_finite() || v < 0.2 {
         s.last_local_alpha_rad = 0.;
@@ -154,10 +163,27 @@ pub(crate) fn evaluate(
     };
     let sin = alpha.sin();
     let separated = 1.15 * sin * sin * stalled;
-    let cd = match air.flow {
-        Flow::Legacy => base + peak + increment + brake + induced + separated,
-        Flow::Reference => base + peak + increment + brake + section * (induced + separated),
-        Flow::Local => base + brake + section * (peak + increment + induced + separated),
+    // A section pressure force lies in the chord-normal plane. Adding an
+    // along-span velocity must not rotate it or generate spurious wave drag.
+    let drag = -flow / v;
+    let force_scale = q * s.area_m2;
+    s.last_drag_force_body = match air.flow {
+        Flow::Local => {
+            let friction = drag * (force_scale * (base + brake));
+            if speed >= 0.05 {
+                let pressure = force_scale * section * (peak + increment + induced + separated);
+                friction - planar / speed * pressure
+            } else {
+                friction
+            }
+        }
+        Flow::Legacy => {
+            drag * (force_scale * (base + peak + increment + brake + induced + separated))
+        }
+        Flow::Reference => {
+            drag * (force_scale
+                * (base + peak + increment + brake + section * (induced + separated)))
+        }
     };
     let lift = axis.cross(planar);
     let length = lift.length();
@@ -166,7 +192,79 @@ pub(crate) fn evaluate(
     } else {
         Vec3::ZERO
     };
-    s.last_drag_force_body = -flow / v * (q * s.area_m2 * cd);
     s.last_total_force_body = s.last_lift_force_body + s.last_drag_force_body;
     s.last_total_force_body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{airframe, atmosphere};
+    fn sample() -> (Surface, Air) {
+        let mut model = airframe::new(1000., 0.7);
+        model.sky_profile = 1;
+        (model.surfaces[0], atmosphere::local(&model, 1000.))
+    }
+    fn panel(mut s: Surface, a: &Air, v: Vec3) -> Surface {
+        let state = FlowState {
+            angular_velocity: Vec3::ZERO,
+            center: Vec3::ZERO,
+            air: a,
+            velocity_body: v,
+            mach: v.length() / a.speed_of_sound_mps,
+            airbrake: 0.,
+        };
+        evaluate(&mut s, &state, 1., 1.);
+        s
+    }
+    #[test]
+    fn spanwise_flow_has_friction_but_no_wave_pressure() {
+        let (mut s, a) = sample();
+        let v = s.geometry.span * (a.speed_of_sound_mps * 1.04);
+        let only_skin = panel(s, &a, v);
+        assert!(only_skin.last_drag_force_body.dot(v) < 0.);
+        assert!(only_skin.last_lift_force_body.length() < 0.001);
+        s.profile.cd0_subsonic = 0.;
+        let none = panel(s, &a, v);
+        assert_eq!(none.last_total_force_body, Vec3::ZERO);
+        let normal = Vec3::new(0., -12., -320.);
+        let straight = panel(s, &a, normal);
+        let slip = panel(s, &a, normal + v);
+        assert!(
+            (straight.last_total_force_body - slip.last_total_force_body).length()
+                / straight.last_total_force_body.length()
+                < 2e-6
+        );
+    }
+    #[test]
+    fn section_lift_does_no_work_and_drag_dissipates() {
+        let (s, a) = sample();
+        for speed in [0., 0.01, 0.2, 3., 280., 320., 350., 500., 1500.] {
+            for degree in (-180..=180).step_by(5) {
+                let angle = (degree as f32).to_radians();
+                let v = Vec3::new(0.18 * speed, -angle.sin() * speed, -angle.cos() * speed);
+                let part = panel(s, &a, v);
+                let lift = part.last_lift_force_body;
+                assert!(part.last_total_force_body.length().is_finite());
+                assert!(lift.dot(v).abs() <= 2e-6 * lift.length() * v.length());
+                assert!(part.last_drag_force_body.dot(v) <= 0.);
+                assert!((0.0..=1.0).contains(&part.last_stall_fraction));
+            }
+        }
+    }
+    #[test]
+    fn film_viscosity_and_transonic_join() {
+        let (s, a) = sample();
+        let baseline = Air {
+            flow: Flow::Reference,
+            ..a
+        };
+        assert!(skin(&s, &a, 400.) > skin(&s, &baseline, 400.));
+        for m in [0.95, 0.96, 1., 1.1, 1.15, 1.22] {
+            let at = |x: f32| {
+                panel(s, &a, Vec3::NEG_Z * (x * a.speed_of_sound_mps)).last_total_force_body
+            };
+            assert!((at(m + 1e-5) - at(m - 1e-5)).length() / at(m).length() < 0.001);
+        }
+    }
 }

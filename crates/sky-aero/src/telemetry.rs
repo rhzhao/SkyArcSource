@@ -20,8 +20,7 @@ pub(crate) fn g_limit(m: &Model) -> f32 {
 }
 
 /// `aero_aircraft_refresh_telemetry_and_rig`.
-pub(crate) fn refresh(m: &mut Model, throttle: f32, ground: Ground) {
-    let atmo = atmosphere::local(m, m.body.position_world.y);
+pub(crate) fn refresh(m: &mut Model, throttle: f32, ground: Ground, atmo: &crate::types::Air) {
     let v_air_world = m.body.velocity_world - m.ambient_wind_world;
     let v_air_body = m.body.orientation.conjugate().act(v_air_world);
     let tas = v_air_body.length();
@@ -302,7 +301,8 @@ mod tests {
     fn zeroed_model_refresh_is_finite() {
         let mut m = Model::default();
         m.body.orientation = Quat::IDENTITY;
-        refresh(&mut m, 0.3, Ground::default());
+        let air = atmosphere::local(&m, m.body.position_world.y);
+        refresh(&mut m, 0.3, Ground::default(), &air);
         let t = m.telemetry;
         assert_eq!(t.effective_throttle, 0.3);
         assert_eq!(t.endurance_minutes, 999.0);
@@ -330,7 +330,8 @@ mod tests {
         m.surfaces[3].current_deflection_rad = 0.7;
         m.mass_fuel.fuel_starved = true;
         m.mass_fuel.tanks[3].current_fuel_kg = 42.0;
-        refresh(&mut m, 1.0, Ground::default());
+        let air = atmosphere::local(&m, m.body.position_world.y);
+        refresh(&mut m, 1.0, Ground::default(), &air);
         let t = m.telemetry;
         assert!((t.heading_deg - 270.0).abs() < 1e-3);
         assert!(t.alpha_rad.abs() < 1e-5 && t.beta_rad.abs() < 1e-5);

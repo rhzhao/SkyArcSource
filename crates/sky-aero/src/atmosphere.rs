@@ -232,3 +232,58 @@ pub(crate) fn calibrated(mach: f32, pressure: f32, section: bool) -> f32 {
     }
     (340.293988 * ((lo + hi) * 0.5)) as f32
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn moist_air_changes_acoustics_without_changing_pressure() {
+        let mut m = Model {
+            sky_profile: 1,
+            isa_temp_offset_k: 15.,
+            ..Model::default()
+        };
+        let dry = local(&m, 0.);
+        m.sky_humidity = 0.90;
+        let wet = local(&m, 0.);
+        assert_eq!(wet.pressure_pa, dry.pressure_pa);
+        assert!(wet.speed_of_sound_mps > dry.speed_of_sound_mps);
+        // Independent low-order acoustic approximation, c² ∝ T(1+0.51q).
+        let q = (1.0 / f64::from(wet.density_kg_m3) - 1. / f64::from(dry.density_kg_m3))
+            / (R_VAPOUR / 101325. * 303.15 - 1. / f64::from(dry.density_kg_m3));
+        let expected = (1. + 0.51 * q).sqrt();
+        assert!(
+            (f64::from(wet.speed_of_sound_mps / dry.speed_of_sound_mps) - expected).abs() < 0.0003
+        );
+        assert!(wet.heat.total_ratio(1.) < dry.heat.total_ratio(1.));
+        m.aerodynamics = crate::Aerodynamics::Reference160;
+        let reference = local(&m, 0.);
+        assert_eq!(wet.density_kg_m3, reference.density_kg_m3);
+        assert!(wet.speed_of_sound_mps < reference.speed_of_sound_mps);
+    }
+    #[test]
+    fn pressure_monotone_and_layer_boundaries_continuous() {
+        for delta in [-15., 0., 20.] {
+            let m = Model {
+                sky_profile: 1,
+                isa_temp_offset_k: delta,
+                sky_humidity: 1.,
+                ..Default::default()
+            };
+            let mut previous = f32::INFINITY;
+            for z in (-500..=47000).step_by(25) {
+                let a = local(&m, z as f32);
+                assert!(a.pressure_pa > 0. && a.pressure_pa < previous);
+                assert!(a.density_kg_m3 > 0. && a.speed_of_sound_mps.is_finite());
+                previous = a.pressure_pa;
+            }
+            for h in [11000., 20000., 32000.] {
+                let z = (6356766.0f64 * h / (6356766. - h)) as f32;
+                let lo = local(&m, z - 0.05);
+                let hi = local(&m, z + 0.05);
+                assert!((lo.temperature_k - hi.temperature_k).abs() < 0.002);
+                assert!((lo.pressure_pa / hi.pressure_pa - 1.).abs() < 0.00003);
+            }
+        }
+    }
+}

@@ -1,7 +1,7 @@
 //! Ground effect, force accumulation and rigid-body integration.
 //! Expression order follows the C17 reference so results stay bit-comparable.
 use crate::math::{clamp, Quat, Vec3};
-use crate::types::{Body, Integrator, Model};
+use crate::types::{Air, Body, Integrator, Model};
 use crate::{atmosphere, propulsion, surface, Ground, G};
 
 const REFERENCE_WINGSPAN_M: f32 = 13.56;
@@ -28,21 +28,25 @@ pub(crate) fn ground_effect(agl: f32) -> (f32, f32) {
     (drag, lift)
 }
 
-/// Accumulate every force and moment on `b`. Only a committing pass stores the
-/// per-component results in `m`; trial passes work on copies of the components.
-pub(crate) fn forces(
-    m: &mut Model,
-    b: &mut Body,
-    yaw: f32,
-    brake: f32,
-    dt: f32,
-    ground: Ground,
-    commit: bool,
-) {
-    b.clear_forces();
+/// The pilot inputs are fixed across all trial evaluations of one tick.
+#[derive(Clone, Copy)]
+pub(crate) struct Step {
+    pub yaw: f32,
+    pub brake: f32,
+    pub dt: f32,
+    pub ground: Ground,
+}
 
-    let air = atmosphere::local(m, b.position_world.y);
-    let v_world = b.velocity_world - m.ambient_wind_world;
+/// Only the committed pass stores panel and contact results in the model.
+pub(crate) fn forces(m: &mut Model, b: &mut Body, step: Step, air: &Air, commit: bool) {
+    let Step {
+        yaw,
+        brake,
+        dt,
+        ground,
+    } = step;
+    b.clear_forces();
+    let v_world = b.velocity_world - air.wind_velocity_world;
     let v_body = b.orientation.conjugate().act(v_world);
     let tas = v_body.length();
     let mach = if air.speed_of_sound_mps > 1.0 {
@@ -65,6 +69,14 @@ pub(crate) fn forces(
 
     // 1. Aerodynamic surfaces. Ground effect acts on horizontal lifting panels.
     let airbrake = m.actuated_airbrake;
+    let state = surface::FlowState {
+        angular_velocity: b.angular_velocity_body,
+        center: b.center_of_mass_body,
+        air,
+        velocity_body: v_body,
+        mach,
+        airbrake,
+    };
     for s in &mut m.surfaces[..m.surface_count] {
         let (drag, lift) = if s.lift_normal_body.y > 0.75 {
             (ge_drag, ge_lift)
@@ -73,7 +85,7 @@ pub(crate) fn forces(
         };
         let mut trial = *s;
         let target = if commit { s } else { &mut trial };
-        let force = surface::evaluate(target, b, &air, mach, airbrake, drag, lift);
+        let force = surface::evaluate(target, &state, drag, lift);
         b.add_force_at(force, target.local_position);
     }
 
@@ -89,7 +101,7 @@ pub(crate) fn forces(
     for t in &mut m.thrusters[..m.thruster_count] {
         let mut trial = *t;
         let target = if commit { t } else { &mut trial };
-        let force = propulsion::force(target, &air, tas, mach, alpha, beta);
+        let force = propulsion::force(target, air, tas, mach, alpha, beta);
         b.add_force_at(force, target.local_nozzle_pos);
     }
 
@@ -116,16 +128,9 @@ pub(crate) fn forces(
     }
 }
 
-fn derivative(
-    m: &mut Model,
-    state: &Body,
-    yaw: f32,
-    brake: f32,
-    dt: f32,
-    ground: Ground,
-) -> Derivative {
+fn derivative(m: &mut Model, state: &Body, step: Step, air: &Air) -> Derivative {
     let mut b = *state;
-    forces(m, &mut b, yaw, brake, dt, ground, false);
+    forces(m, &mut b, step, air, false);
 
     let mut accel = b.accumulated_force_world / b.mass_kg;
     accel.y -= G;
@@ -151,22 +156,28 @@ fn advance(start: &Body, k: &Derivative, h: f32) -> Body {
     b
 }
 
-/// Advance the body by one step, leaving component telemetry in the model.
-pub(crate) fn integrate(m: &mut Model, yaw: f32, brake: f32, dt: f32, ground: Ground) {
+/// Share the initial atmosphere with controls and the final one with the HUD.
+/// Only the middle stages need independent samples at the trial altitudes.
+pub(crate) fn integrate(m: &mut Model, step: Step, initial: &Air) -> Air {
     let start = m.body;
     let mut body = start;
+    let dt = step.dt;
     if m.integrator == Integrator::Euler {
-        forces(m, &mut body, yaw, brake, dt, ground, true);
+        forces(m, &mut body, step, initial, true);
         body.integrate_euler(dt, true);
         m.body = body;
-        return;
+        return atmosphere::local(m, body.position_world.y);
     }
-
     let half = 0.5 * dt;
-    let k1 = derivative(m, &start, yaw, brake, dt, ground);
-    let k2 = derivative(m, &advance(&start, &k1, half), yaw, brake, dt, ground);
-    let k3 = derivative(m, &advance(&start, &k2, half), yaw, brake, dt, ground);
-    let k4 = derivative(m, &advance(&start, &k3, dt), yaw, brake, dt, ground);
+    let k1 = derivative(m, &start, step, initial);
+    let mut trial = |k: &Derivative, h: f32| {
+        let b = advance(&start, k, h);
+        let air = atmosphere::local(m, b.position_world.y);
+        derivative(m, &b, step, &air)
+    };
+    let k2 = trial(&k1, half);
+    let k3 = trial(&k2, half);
+    let k4 = trial(&k3, dt);
 
     let w = dt / 6.0;
     body.position_world = start.position_world
@@ -181,9 +192,11 @@ pub(crate) fn integrate(m: &mut Model, yaw: f32, brake: f32, dt: f32, ground: Gr
 
     // Trial states used the original ground sampler. The committed sampler
     // now sees the updated body height, as does the final instrument pass.
-    let ground = ground.at(body.position_world.y);
-    forces(m, &mut body, yaw, brake, dt, ground, true);
+    let ground = step.ground.at(body.position_world.y);
+    let air = atmosphere::local(m, body.position_world.y);
+    forces(m, &mut body, Step { ground, ..step }, &air, true);
     m.body = body;
+    air
 }
 
 #[cfg(test)]
@@ -220,7 +233,17 @@ mod tests {
         let dt = 1.0 / 120.0;
         for integrator in [Integrator::Euler, Integrator::Rk4] {
             let mut m = coasting(integrator);
-            integrate(&mut m, 0.0, 0.0, dt, Ground::default());
+            let air = atmosphere::local(&m, m.body.position_world.y);
+            integrate(
+                &mut m,
+                Step {
+                    yaw: 0.,
+                    brake: 0.,
+                    dt,
+                    ground: Ground::default(),
+                },
+                &air,
+            );
             assert!((m.body.velocity_world.y + G * dt).abs() < 1e-6);
             assert!((m.body.position_world.x - 10.0 * dt).abs() < 1e-6);
             assert_eq!(m.body.orientation.to_array(), [0.0, 0.0, 0.0, 1.0]);
@@ -236,7 +259,19 @@ mod tests {
             m.telemetry.weight_on_wheels = grounded;
             let mut b = m.body;
             b.position_world.y = height;
-            forces(&mut m, &mut b, 0.0, 0.0, 0.01, Ground::default(), false);
+            let air = atmosphere::local(&m, height);
+            forces(
+                &mut m,
+                &mut b,
+                Step {
+                    yaw: 0.,
+                    brake: 0.,
+                    dt: 0.01,
+                    ground: Ground::default(),
+                },
+                &air,
+                false,
+            );
             b.accumulated_torque_body.x
         };
         assert_eq!(torque(2, 500.0, false), 1.8 * 100.0);

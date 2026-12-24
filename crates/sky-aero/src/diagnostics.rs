@@ -39,11 +39,19 @@ impl Aircraft {
         b.orientation = Quat::IDENTITY;
         b.angular_velocity_body = Vec3::ZERO;
         b.velocity_world = Vec3::new(0., -speed * sin, -speed * cos);
+        let state = surface::FlowState {
+            angular_velocity: b.angular_velocity_body,
+            center: b.center_of_mass_body,
+            air: &air,
+            velocity_body: b.velocity_world,
+            mach,
+            airbrake: 0.,
+        };
         let mut total = Vec3::ZERO;
         let mut moment = Vec3::ZERO;
         for mut part in m.surfaces[..m.surface_count].iter().copied() {
             part.current_deflection_rad = part.pitch_mix_rad * pitch.clamp(-1., 1.);
-            let force = surface::evaluate(&mut part, &b, &air, mach, 0., 1., 1.);
+            let force = surface::evaluate(&mut part, &state, 1., 1.);
             total += force;
             moment += (part.local_position - b.center_of_mass_body).cross(force);
         }

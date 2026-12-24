@@ -8,8 +8,8 @@ mod weather;
 use assist::{length, smooth, unit, Quat, Turn, Vec3};
 pub use input::{Event, PilotInput};
 use input::{Keyboard, Throttle};
-use sky_aero::{Aircraft, Command, Result};
 pub use sky_aero::{Aerodynamics, Launch, Profile, Snapshot, DT, HZ};
+use sky_aero::{Aircraft, Command, Result};
 
 pub const FUEL: [f32; 3] = [0.25, 4500. / 8200., 1.];
 pub const WIDTH: usize = 96;
