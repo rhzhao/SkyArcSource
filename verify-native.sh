@@ -45,11 +45,12 @@ python3 tools/handling.py "$solver" "$out/legacy-handling.csv"
 if [ "$bundle" -ne 1 ]; then cargo run --example flight_audit --locked --release -- "$out/flight.csv"; fi
 if [ "$blender" -eq 1 ]; then
     mkdir -p "$out/graphics/tools"
-    cp graphics/tools/airframe.py graphics/tools/levels.py graphics/tools/cabin.py "$out/graphics/tools/"
+    cp graphics/tools/airframe.py graphics/tools/levels.py graphics/tools/cabin.py graphics/tools/exterior.py "$out/graphics/tools/"
     blender --background graphics/Arc07.blend --python-exit-code 1 --python "$out/graphics/tools/airframe.py" -- --export
     blender --background graphics/Arc07.blend --python-exit-code 1 --python "$out/graphics/tools/levels.py"
     blender --background graphics/Arc07-Cockpit.blend --python-exit-code 1 --python "$out/graphics/tools/cabin.py" -- --export
-    for asset in arc09.mesh arc09.json arc09-lod1.mesh arc09-lod1.json arc09-lod2.mesh arc09-lod2.json cabin.mesh; do
+    blender --background graphics/Arc07.blend --python-exit-code 1 --python "$out/graphics/tools/exterior.py" -- --export
+    for asset in outfit.mesh arc09.mesh arc09.json arc09-lod1.mesh arc09-lod1.json arc09-lod2.mesh arc09-lod2.json cabin.mesh; do
         cmp "graphics/assets/$asset" "$out/graphics/assets/$asset"
     done
     echo 'Blender 再导出与内置模型逐字节相同。'

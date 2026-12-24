@@ -6,7 +6,7 @@ private let dark = Color(red: 0.012, green: 0.057, blue: 0.095)
 private let routes: [(UInt32, String, String)] = [
   (1, "掠海", "water.waves"), (2, "跑道起飞", "airplane.departure"), (3, "进近着陆", "airplane.arrival"),
   (12, "跨音速", "wind"), (13, "翼尖涡流", "tornado"), (5, "海岸线", "map"), (11, "穿云", "cloud"),
-  (4, "爬升", "arrow.up.right"),
+  (14, "滨海城区", "building.2"), (4, "爬升", "arrow.up.right"),
 ]
 extension View {
   fileprivate func instrument(_ radius: CGFloat = 22) -> some View {
@@ -51,11 +51,11 @@ struct FlightScreen: View {
     }.accessibilityLabel(label)
   }
   func item(_ symbol: String, _ text: String) -> some View {
-    Label(text, systemImage: symbol).font(.system(size: size * 0.32, weight: .semibold)).fixedSize()
+    Label(text, systemImage: symbol).font(.system(size: size * 0.32, weight: .semibold))
+      .fixedSize()
       .padding(.horizontal, 14).frame(height: size).contentShape(Rectangle())
   }
-  // The window ornament gives gaze/pinch users large targets without
-  // covering any part of the rendered instruments.
+  // Instrument shortcuts remain accessible on small screens.
   @ViewBuilder private var panelActions: some View {
     Button {
       deck.action(4096)
@@ -95,7 +95,7 @@ struct FlightScreen: View {
               Image(systemName: "chevron.down").font(.caption2)
             }.font(.system(size: size * 0.34, weight: .bold)).padding(.horizontal, 14).frame(
               height: size)
-          }.accessibilityLabel("飞行场景")
+          }.accessibilityLabel("飞行场景").accessibilityValue(scene)
           Divider().frame(height: 18)
           Button {
             if on(1) { deck.action(64) } else { deck.action(8) }
@@ -128,25 +128,43 @@ struct FlightScreen: View {
             }
             Button(on(4) ? "切换至黄昏" : "切换至白天") { deck.action(16) }
             Button(on(8) ? "仪表增亮" : "仪表调暗") { deck.action(128) }
+            Menu {
+              ForEach(DetailLevel.allCases, id: \.self) { level in
+                Button {
+                  deck.quality = level
+                } label: {
+                  Label(
+                    level.rawValue,
+                    systemImage: deck.quality == level ? "checkmark.circle.fill" : "circle")
+                }.accessibilityIdentifier("Quality-\(Int(level.pixels))")
+              }
+            } label: {
+              Label("画质 · \(deck.quality.rawValue)", systemImage: "display")
+            }.accessibilityIdentifier("DetailMenu")
             Button("切换跟随镜头") { deck.action(256) }
             Button("重播当前场景") { deck.choose(max(1, data.preset)) }
           } label: {
-            Image(systemName: "ellipsis").frame(width: size, height: size).contentShape(Rectangle())
+            Image(systemName: "ellipsis").frame(width: size, height: size).contentShape(
+              Rectangle())
           }
-          .accessibilityLabel("显示与回放")
+          .accessibilityLabel("显示与回放").accessibilityIdentifier("DisplayMenu").accessibilityValue(
+            deck.quality.rawValue)
         }.instrument(size / 2)
       } else {
         Spacer()
       }
-      icon(clear ? "eye.slash" : "eye", "隐藏或显示控件") { clear.toggle() }.instrument(size / 2).opacity(
-        clear ? 0.55 : 1)
+      icon(clear ? "eye.slash" : "eye", "隐藏或显示控件") { clear.toggle() }.instrument(size / 2)
+        .opacity(
+          clear ? 0.55 : 1)
     }.fixedSize(horizontal: false, vertical: true)
   }
   func stick(_ d: CGFloat) -> some View {
     ZStack {
-      Circle().fill(dark.opacity(0.40)).overlay(Circle().stroke(.white.opacity(0.45), lineWidth: 1))
-      Circle().stroke(.white.opacity(0.33), style: StrokeStyle(lineWidth: 1, dash: [2, 5])).padding(
-        10)
+      Circle().fill(dark.opacity(0.40)).overlay(
+        Circle().stroke(.white.opacity(0.45), lineWidth: 1))
+      Circle().stroke(.white.opacity(0.33), style: StrokeStyle(lineWidth: 1, dash: [2, 5]))
+        .padding(
+          10)
       ForEach(0..<4) { i in
         Rectangle().fill(.white.opacity(0.67)).frame(width: 1.5, height: 10).offset(y: 8 - d / 2)
           .rotationEffect(.degrees(Double(i) * 90))
@@ -172,8 +190,10 @@ struct FlightScreen: View {
   func power(_ h: CGFloat) -> some View {
     let level = throttle ?? CGFloat(data.throttle) / 1.2
     return VStack(spacing: 4) {
-      Text("\(Int(round(level*120)))%").font(.system(size: 14, weight: .bold, design: .monospaced))
-        .foregroundStyle(level > 0.835 ? .orange : sea)
+      Text("\(Int(round(level*120)))%").font(
+        .system(size: 14, weight: .bold, design: .monospaced)
+      )
+      .foregroundStyle(level > 0.835 ? .orange : sea)
       ZStack(alignment: .bottom) {
         Capsule().fill(.white.opacity(0.2)).frame(width: 4)
         Capsule().fill(level > 0.835 ? .orange : sea).frame(width: 4, height: h * level)

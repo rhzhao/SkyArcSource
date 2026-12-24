@@ -136,7 +136,9 @@ pub fn run(a: &[String]) {
     let w: u32 = a.get(2).map_or(1280, |v| v.parse().unwrap());
     let dim = [
         w,
-        if a.iter().any(|q| q == "--web") {
+        if a.iter().any(|q| q == "--phone") {
+            w * 706 / 1536
+        } else if a.iter().any(|q| q == "--web") {
             w * 3 / 5
         } else {
             w * 9 / 16
@@ -254,6 +256,31 @@ pub fn run(a: &[String]) {
         }
         return;
     }
+    if a.iter().any(|v| v == "--places") {
+        for (name, demo, tick, camera, orbit) in [
+            ("288-terminal", 1, 1613, 0, 0.49),
+            ("289-waterfront", 13, 821, 3, 0.65),
+        ] {
+            let mut sim = Session::new(demo, false);
+            sim.seek(tick);
+            eprintln!("{name} {:?}", sim.sample().p);
+            cap.shot(
+                &sim,
+                Settings {
+                    camera,
+                    orbit,
+                    day: true,
+                    ..Default::default()
+                },
+                &root.join(format!("{name}.png")),
+            );
+        }
+        return;
+    }
+    if a.iter().any(|v| v == "--review") {
+        cap.review(root, a.iter().any(|v| v == "--measure"));
+        return;
+    }
     if a.iter().any(|q| q == "--check") {
         crate::probes::waves(&cap.gpu, root);
         crate::probes::spray(&cap, root, w);
@@ -343,6 +370,57 @@ pub fn run(a: &[String]) {
     }
 }
 impl Capture {
+    // One harness for both revisions. Capture and disk writes are outside
+    // the timed interval. One fence per frame measures completed work.
+    fn review(&self, root: &Path, measure: bool) {
+        let view = self.target.create_view(&Default::default());
+        let mut rows = String::from("scene,tick,submit_us,completed_us\n");
+        for (name, demo, tick, camera, day, orbit, look) in [
+            ("280-flightdeck", 0, 488, 7, true, 0., 0.),
+            ("281-controls", 4, 175, 7, false, 0.07, -0.42),
+            ("282-airframe", 12, 265, 1, true, -0.14, 0.),
+            ("283-airfield", 1, 908, 0, true, 0.12, 0.),
+            ("284-harbour", 4, 440, 2, true, 0., 0.),
+        ] {
+            let mut sim = Session::new(demo, false);
+            sim.seek(tick);
+            let opt = Settings {
+                camera,
+                day,
+                orbit,
+                look,
+                ..Default::default()
+            };
+            self.shot(&sim, opt, &root.join(format!("{name}.png")));
+            if !measure {
+                continue;
+            }
+            let mut samples = Vec::new();
+            for n in 0..108 {
+                sim.seek(tick + n * 2);
+                let t = std::time::Instant::now();
+                let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+                self.renderer
+                    .draw(&self.gpu, &mut encoder, &view, &sim, opt, None);
+                self.gpu.queue.submit(Some(encoder.finish()));
+                let cpu = t.elapsed().as_micros();
+                let _ = self.gpu.device.poll(w::Maintain::Wait);
+                let elapsed = t.elapsed().as_micros();
+                if n >= 12 {
+                    samples.push(elapsed);
+                    rows.push_str(&format!("{name},{},{cpu},{elapsed}\n", sim.cur().tick));
+                }
+            }
+            samples.sort_unstable();
+            eprintln!(
+                "{name} {:?} P50 {} us P95 {} us",
+                self.dim, samples[47], samples[91]
+            );
+        }
+        if measure {
+            std::fs::write(root.join("review.csv"), rows).unwrap();
+        }
+    }
     fn bench(&self, root: &Path) {
         let mut samples = Vec::new();
         let mut s = Session::new(0, false);

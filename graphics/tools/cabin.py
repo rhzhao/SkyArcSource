@@ -10,20 +10,45 @@ def export():
     deps=bpy.context.evaluated_depsgraph_get()
     out=bytearray()
     idx=[]
+    unique={}
     for ob in sorted(bpy.context.scene.objects,key=lambda o:o.name):
         if ob.type!='MESH' or 'part' not in ob:continue
         ev=ob.evaluated_get(deps);me=ev.to_mesh()
         me.calc_loop_triangles()
-        base=len(out)//44
+        table=[]
         M=ev.matrix_world
         R=M.to_3x3().inverted().transposed()
         for i,loop in enumerate(me.loops):
             v=M@me.vertices[loop.vertex_index].co
             n=(R@me.corner_normals[i].vector).normalized()
             color=tuple(ob.active_material.diffuse_color[:3])+(ob.active_material.roughness,)
-            out.extend(struct.pack('<11f',v.x,v.z,-v.y,n.x,n.z,-n.y,*color,ob['part']))
-        for t in me.loop_triangles: idx.extend(base+j for j in t.loops)
+            key=struct.pack('<11f',v.x,v.z,-v.y,n.x,n.z,-n.y,*color,ob['part'])
+            table.append(unique.setdefault(key,len(unique)))
+        for t in me.loop_triangles: idx.extend(table[j] for j in t.loops)
         ev.to_mesh_clear()
+    # Bake short contact shadows into solid albedo. Share identically lit
+    # corners but keep normal seams and independent control pivots.
+    from mathutils.bvhtree import BVHTree
+    verts=[struct.unpack('<11f',v) for v in unique]
+    points=[v[:3] for v in verts]
+    faces=[f for f in zip(idx[::3],idx[1::3],idx[2::3]) if verts[f[0]][10] not in (16,17,23)]
+    tree=BVHTree.FromPolygons(points,faces,all_triangles=True)
+    directions=[(math.cos(i*2.39996)*math.sqrt((i+.5)/10),math.sin(i*2.39996)*math.sqrt((i+.5)/10),
+                 math.sqrt(1-(i+.5)/10)) for i in range(10)]
+    for v in verts:
+        a,b,c=v[6:9]
+        if v[10] in (10,16,17,23):
+            n=Vector(v[3:6])
+            tangent=n.orthogonal().normalized()
+            across=n.cross(tangent)
+            p=Vector(v[:3])+n*.00016
+            shade=0
+            for u,w,z in directions:
+                distance=tree.ray_cast(p,tangent*u+across*w+n*z,.103)[3]
+                if distance is not None:shade+=1-distance/.103
+            k=1-.076*shade
+            a*=k;b*=k;c*=k
+        out.extend(struct.pack('<11f',*v[:6],a,b,c,*v[9:]))
     print("Cabin",len(out)//44,"vertices",len(idx)//3,"triangles")
     (folder/'assets/cabin.mesh').write_bytes(struct.pack('<8sIIII',b'ARC09M01',1,0,len(out)//44,len(idx))+out+struct.pack('<%dI'%len(idx),*idx))
 if '--export' in sys.argv:
@@ -312,7 +337,61 @@ else:
         for j in range(5):
             z=-.115+.086*j
             box('Harness clip',(s*.485,-.431-(z-.086)*.046,z),(.075,.006,.009),alloy,b=.002)
-    group('10   Seat and rear bulkhead')
+    group('10   Standby gauges and dimmer bezels')
+    for side in (-1,1):
+        x=side*.224
+        y=-.548
+        box('Recessed dial housing',(x,y,-.618),(.146,.151,.128),blue,b=.009)
+        for z,r,m in [(-.574,.067,black),(-.559,.063,alloy),(-.554,.060,carbon),(-.551,.056,black)]:
+            rod('Gauge collar',(x,y,z),(x,y,z+.008),r,m,n=48)
+        rod('Live dial',(x,y,-.545),(x,y,-.542),.052,black,25 if side<0 else 26,64)
+        for i in range(8):
+            a=(i+.5)*math.tau/8
+            bolt(x+math.cos(a)*.063,y+math.sin(a)*.063,-.547)
+        for i in range(12):
+            a=i*math.tau/12
+            u,v=.058*math.sin(a),.058*math.cos(a)
+            rod('Dial tab',(x+u,y+v,-.545),(x+u,y+v,-.542),.00135,amber if i==0 else alloy,n=8)
+        for k in range(3):
+            x0=side*(.313+k*.029)
+            box('Guard surround',(x0,-.511,-.574),(.027,.074,.047),carbon,b=.004)
+            rod('Breaker ring',(x0,-.51,-.552),(x0,-.51,-.541),.011,alloy,n=20)
+            rod('Breaker boot',(x0,-.51,-.54),(x0,-.51,-.534),.008,black,n=16)
+            rod('Switch tip',(x0,-.51,-.539),(x0,-.498,-.517),.004,pearl,n=12)
+            box('Indicator',(x0,-.487,-.55),(.014,.004,.003),amber if k==0 else ice,15)
+        # Folded guard with inlaid enamel and machined trim on the armrests.
+        rail=side*.412
+        for j in range(7):
+            box('Fluted rest',(rail,-.439-j*.018,-.223),(.095,.007,.008),carbon,b=.003)
+        box('Inlay',(rail,-.58,-.222),(.092,.039,.005),black,b=.002)
+        label('POWER' if side<0 else 'PILOT',rail,-.58,-.218,.016,pearl)
+        for i in range(10):
+            x0=.312+i*.021
+            box('Safety dash',(side*x0,-.555,-.553),(.011,.006,.003),amber)
+    for j in range(36):
+        a=j*math.tau/36
+        x,z=.039*math.sin(a),-.34+.039*math.cos(a)
+        rod('Knurl',(x,-.479,z),(x,-.428,z),.0018,alloy if j%6==0 else blue,n=6)
+    for j in range(6):
+        x=(j-2.5)*.052
+        box('Metal latch',(x,-.094,-.599),(.013,.005,.004),alloy,b=.001)
+    group('11   Grip, rocker and quadrant')
+    for side in (-1,1):
+        x=.401+side*.039
+        box('Grip shell',(x,-.145,-.395),(.013,.109,.075),blue,16,.006)
+        for j in range(5):
+            box('Palm pad',(x,-.17+j*.012,-.355),(.012,.006,.008),black,16,.002)
+    rod('Thumb collar',(.401,-.094,-.382),(.401,-.077,-.382),.023,black,16,32)
+    rod('Hat cap',(.401,-.077,-.382),(.401,-.071,-.382),.019,blue,16,24)
+    for j in range(4):
+        a=j*math.tau/4
+        x,z=.401+.012*math.sin(a),-.382+.012*math.cos(a)
+        box('Hat notch',(x,-.071,z),(.003,.002,.003),pearl,16)
+    for j in range(2):
+        z=-.399+j*.028
+        rod('Side switch',(-.349,-.129,z),(-.344,-.129,z),.009,black,17,16)
+        rod('Side marker',(-.344,-.129,z),(-.342,-.129,z),.006,amber if j else ice,17,16)
+    group('12   Seat and rear bulkhead')
     box('Aft bulkhead',(0,-.25,.61),(1.23,1.1,.084),carbon,b=.02)
     box('Headrest',(0,-.065,.278),(.33,.41,.181),black,b=.045)
     box('Shell',(0,-.51,.317),(.505,.8,.206),blue,b=.025)

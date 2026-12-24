@@ -1,3 +1,6 @@
+mod airfield;
+mod district;
+pub mod lighting;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use std::ops::Range;
@@ -21,7 +24,10 @@ pub struct Mesh {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub tiles: Vec<Tile>,
-    pub gear: u32,
+    pub scenery: Vec<Tile>,
+    /// First optional range (gear on aircraft, trees on near tiles, landmarks on base land).
+    pub cut: u32,
+    pub glass_start: u32,
     pub casters: Range<u32>,
 }
 pub fn aircraft() -> Mesh {
@@ -34,8 +40,11 @@ pub fn decode(data: &[u8]) -> Mesh {
     let mut cursor = 12;
     for part in 0..u(8) {
         assert_eq!(u(cursor), part);
+        if part == 2 {
+            m.glass_start = m.indices.len() as u32;
+        }
         if part == 3 {
-            m.gear = m.indices.len() as u32;
+            m.cut = m.indices.len() as u32;
         }
         let nv = u(cursor + 4) as usize;
         let ni = u(cursor + 8) as usize;
@@ -57,17 +66,7 @@ pub fn decode(data: &[u8]) -> Mesh {
     m
 }
 
-pub fn grid(n: u32) -> Vec<u32> {
-    let mut v = Vec::with_capacity((n * n * 6) as usize);
-    for j in 0..n {
-        for i in 0..n {
-            let a = j * (n + 1) + i;
-            let b = a + n + 1;
-            v.extend([a, b, a + 1, a + 1, b, b + 1]);
-        }
-    }
-    v
-}
+pub mod water;
 
 fn bed(x: f32, z: f32) -> f32 {
     sky_world::ground(x.into(), z.into()) as f32
@@ -84,7 +83,7 @@ fn terrain_vertex(x: f32, z: f32) -> Vertex {
     Vertex {
         p: [x, y, z],
         n: n.to_array(),
-        paint: [0.; 4],
+        paint: lighting::mask(Vec3::new(x, y, z)),
         part: 0.,
     }
 }
@@ -153,7 +152,8 @@ impl Mesh {
             let h = 7. + 13. * r.next();
             let p = Vec3::new(a, y - 1., b);
             let tint = r.next();
-            for dx in [Vec3::X, Vec3::Z] {
+            let (s, c) = (tint * 11.43).sin_cos();
+            for dx in [Vec3::new(c, 0., s), Vec3::new(-s, 0., c)] {
                 let side = dx * h * 0.29;
                 let top = p + Vec3::Y * h;
                 let i = self.vertices.len() as u32;
@@ -174,132 +174,55 @@ impl Mesh {
             }
         }
     }
+    // Sort static landmarks by neighbourhood while keeping the caster
+    // interval contiguous. Bounds enclose *all* corners, not just centroids.
+    fn cluster(&mut self, first: usize) {
+        let mut bins = std::collections::BTreeMap::new();
+        for tri in self.indices.split_off(first).chunks_exact(3) {
+            let v = &self.vertices[tri[0] as usize];
+            let key = (
+                (v.p[0] / 448.).floor() as i32,
+                (v.p[2] / 448.).floor() as i32,
+            );
+            bins.entry(key)
+                .or_insert_with(Vec::new)
+                .extend_from_slice(tri);
+        }
+        for (_, indices) in bins {
+            let start = self.indices.len();
+            self.indices.extend(indices);
+            self.sector(start, None, 0.);
+        }
+    }
+    pub fn sector(&mut self, start: usize, pivot: Option<Vec3>, padding: f32) {
+        if self.indices.len() == start {
+            return;
+        }
+        let mut lo = Vec3::splat(f32::MAX);
+        let mut hi = Vec3::splat(f32::MIN);
+        let mut extent = 0f32;
+        for i in &self.indices[start..] {
+            let p = Vec3::from(self.vertices[*i as usize].p);
+            lo = lo.min(p);
+            hi = hi.max(p);
+            extent = extent.max(p.length_squared());
+        }
+        let (center, radius) = if let Some(hub) = pivot {
+            (hub, extent.sqrt())
+        } else {
+            ((lo + hi) * 0.5, (hi - lo).length() * 0.5)
+        };
+        self.scenery.push(Tile {
+            center,
+            radius: radius + padding + 0.05,
+            id: self.scenery.len(),
+            far: start as u32..self.indices.len() as u32,
+        });
+    }
     fn landmarks(&mut self) {
         let mut rand = Dice(7);
-        let chalk = [0.77, 0.78, 0.72, 0.];
-        let slate = [0.22, 0.31, 0.37, 0.];
-        for side in [-1., 1.] {
-            for j in 0..17 {
-                if (j * 3 + side as i32).rem_euclid(7) == 2 || side < 0. && j == 9 {
-                    continue;
-                }
-                let x = 1160. + side * (220. + 40. * rand.next());
-                let z = 4700. + j as f32 * 181.;
-                let p = Vec3::new(x, 23.4, z);
-                self.block(p, Vec3::new(84., 14., 91.), chalk, 3.);
-                self.block(p + Vec3::Y * 14., Vec3::new(87., 1.7, 94.), slate, 3.);
-                self.block(
-                    p - Vec3::X * side * 42.,
-                    Vec3::new(1.5, 11., 72.),
-                    slate,
-                    3.,
-                );
-                for n in -3..=3 {
-                    self.block(
-                        p + Vec3::new(-side * 43., 0., n as f32 * 11.),
-                        Vec3::new(1., 12., 0.44),
-                        chalk,
-                        3.,
-                    );
-                }
-                for k in [-1., 1.] {
-                    self.block(
-                        p + Vec3::new(-side * 9., 15., k * 21.),
-                        Vec3::new(24., 1.55, 8.),
-                        chalk,
-                        3.,
-                    );
-                    self.block(
-                        p + Vec3::new(-side * 23., 9., k * 45.66),
-                        Vec3::new(29., 2., 1.),
-                        slate,
-                        3.,
-                    );
-                }
-                self.block(
-                    p + Vec3::new(-side * 70., 0., 54.),
-                    Vec3::new(10., 4.8, 3.),
-                    [0.82, 0.25, 0.04, 1.],
-                    3.,
-                );
-            }
-            for j in 0..111 {
-                self.block(
-                    Vec3::new(1160. + side * 45., 24.04, 4590. + 30. * j as f32),
-                    Vec3::new(0.64, 0.8, 0.64),
-                    [1., 0.91, 0.48, 1.],
-                    4.,
-                );
-            }
-        }
-        for (cx, cz) in [
-            (-1150., 2440.),
-            (-1100., 3150.),
-            (808., 4144.),
-            (1580., 119.),
-        ] {
-            for _ in 0..318 {
-                let x = cx + (rand.next() - 0.5) * 760.;
-                let z = cz + (rand.next() - 0.5) * 432.;
-                let y = bed(x, z);
-                if !(6.0..107.).contains(&y) || (bed(x - 8., z) - bed(x + 8., z)).abs() > 8. {
-                    continue;
-                }
-                let h = 9. + rand.next() * 16.;
-                let w = 10. + rand.next() * 10.;
-                let palette = [
-                    [0.6, 0.13, 0.065, 1.],
-                    [0.08, 0.235, 0.28, 1.],
-                    [0.68, 0.387, 0.125, 1.],
-                    [0.2, 0.235, 0.31, 1.],
-                ];
-                let top = palette[(rand.next() * 3.999) as usize];
-                self.block(Vec3::new(x, y - 4., z), Vec3::new(w, h, 14.), chalk, 1.);
-                for a in [-1., 1.] {
-                    let v = Vec3::new(x, y - 4. + h + 3., z);
-                    let dx = Vec3::X * (w * 0.55);
-                    let roof = Vec3::new(0., -3., 8. * a);
-                    self.face([v - dx, v + dx, v + dx + roof, v - dx + roof], top, 3.);
-                }
-            }
-        }
-        let tower = Vec3::new(984., 23.7, 6330.);
-        self.block(tower, Vec3::new(12., 40., 12.), chalk, 3.);
-        self.block(tower + Vec3::Y * 40., Vec3::new(22., 9., 22.), slate, 1.);
-        self.block(tower + Vec3::Y * 49., Vec3::new(24., 2., 24.), chalk, 3.);
-        self.block(tower + Vec3::Y * 50., Vec3::new(1., 13., 1.), slate, 3.);
-        for i in -10..32 {
-            for j in 0..38 {
-                let z = 320. - j as f32 * 67. + rand.next() * 11.;
-                let x = 1610. + i as f32 * 60. + (z * 0.0027).sin() * 106. + rand.next() * 9.;
-                let y = bed(x, z);
-                if !(7.0..60.).contains(&y) || rand.next() < 0.21 {
-                    continue;
-                }
-                let w = 25. + rand.next() * 20.;
-                let d = 19. + rand.next() * 27.;
-                if bed(x - w * 0.5, z + d * 0.5) < 4. || bed(x + w * 0.5, z - d * 0.5) < 4. {
-                    continue;
-                }
-                let u = (x - 1830.).hypot(z + 750.);
-                let h = 13. + rand.next().powi(2) * (29. + 189. * (-u / 460.).exp());
-                let p = Vec3::new(x, y - 4., z);
-                let tint = rand.next();
-                let wall = [
-                    0.41 + 0.37 * tint,
-                    0.5 + 0.21 * tint,
-                    0.54 + 0.12 * tint,
-                    rand.next(),
-                ];
-                self.block(p, Vec3::new(w, h, d), wall, 1.);
-                self.block(
-                    p + Vec3::Y * h,
-                    Vec3::new(w * 0.61, h * 0.129, d * 0.53),
-                    wall,
-                    1.,
-                );
-            }
-        }
+        self.airfield(&mut rand);
+        self.district();
     }
 }
 
@@ -397,21 +320,15 @@ pub fn detailed(id: usize) -> Mesh {
         }
     }
 
+    m.cut = m.indices.len() as u32;
     m.decorate(x, z, &mut Dice(132 ^ (id as u32).wrapping_mul(2654435761)));
     m
 }
 // Keep only a simplified fallback per tile and the small height field. The
 // near mesh is built on demand. Deduplicate shared edges after indexing.
-pub fn terrain() -> (Mesh, Vec<f32>) {
+pub fn terrain() -> (Mesh, &'static [f32]) {
     let mut m = Mesh::default();
-    let height: Vec<_> = (0..1025 * 1025)
-        .map(|q| {
-            bed(
-                (q % 1025) as f32 * 32. - 16384.,
-                (q / 1025) as f32 * 32. - 16384.,
-            )
-        })
-        .collect();
+    let height = lighting::heights();
     for j in 0..32 {
         for i in 0..32 {
             let x = (i as f32 - 16.) * 1024.;
@@ -477,7 +394,7 @@ pub fn terrain() -> (Mesh, Vec<f32>) {
         }
         *index = compact[q];
     }
-    m.gear = m.indices.len() as u32;
+    m.cut = m.indices.len() as u32;
     for (cx, cz, y, rx, rz, angle) in [
         (-6800., 4340., 738., 2870., 1690., 0.27),
         (
@@ -499,8 +416,10 @@ pub fn terrain() -> (Mesh, Vec<f32>) {
             m.face([center, edge(k), edge(k + 1), center], [0.; 4], 7.);
         }
     }
+    m.sector(m.cut as usize, None, 0.);
     let start = m.indices.len() as u32;
     m.landmarks();
+    m.cluster(start as usize);
     m.casters = start..m.indices.len() as u32;
     crate::harbour::populate(&mut m);
     (m, height)
@@ -545,13 +464,54 @@ mod tests {
         }
     }
     #[test]
+    fn scenery_batches_cover_all_static_geometry_without_gaps() {
+        let (m, _) = terrain();
+        let mut cursor = m.cut;
+        for batch in &m.scenery {
+            assert_eq!(cursor, batch.far.start);
+            assert!(batch.radius > 0. && batch.radius.is_finite());
+            for &i in &m.indices[batch.far.start as usize..batch.far.end as usize] {
+                let v = m.vertices[i as usize];
+                if v.part < 9.5 {
+                    assert!(batch.center.distance(Vec3::from(v.p)) <= batch.radius);
+                }
+            }
+            cursor = batch.far.end;
+        }
+        assert_eq!(cursor as usize, m.indices.len());
+        assert!(m.scenery.len() > 40);
+    }
+    #[test]
+    fn solid_and_cutout_indices_remain_separate() {
+        let mut card_count = 0;
+        for j in 16..24 {
+            let m = detailed(j * 32 + 16);
+            assert_eq!(m.cut % 3, 0);
+            for (slot, index) in m.indices.iter().enumerate() {
+                let tree = m.vertices[*index as usize].part == 2.;
+                assert_eq!(tree, slot >= m.cut as usize);
+                card_count += usize::from(tree);
+            }
+        }
+        assert!(card_count > 0);
+        let mut scenery = Mesh::default();
+        scenery.landmarks();
+        assert!(scenery
+            .vertices
+            .iter()
+            .all(|v| v.part != 2. && Vec3::from(v.n).is_normalized()));
+    }
+    #[test]
     fn mesh_integrity() {
         let m = aircraft();
-        assert!(m.gear > 0 && (m.gear as usize) < m.indices.len());
+        assert!(m.cut > 0 && (m.cut as usize) < m.indices.len());
         assert!(m
             .vertices
             .iter()
             .all(|v| v.p.iter().chain(v.n.iter()).all(|a| a.is_finite())));
         assert_eq!(m.indices.len() / 3, 595564);
+        assert!(m.glass_start < m.cut && m.glass_start > 0);
+        let detail = decode(include_bytes!("../assets/outfit.mesh"));
+        assert!(detail.indices.len() > 30000);
     }
 }

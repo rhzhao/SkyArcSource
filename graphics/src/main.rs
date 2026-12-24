@@ -24,6 +24,7 @@ struct Ready {
 struct Display {
     acquire: std::sync::mpsc::SyncSender<()>,
     pending: bool,
+    dirty: bool,
     hidden: bool,
     wanted: [u32; 2],
     window: Arc<Window>,
@@ -158,6 +159,12 @@ impl Game {
                         self.opt.orbit = 0.;
                         self.opt.look = 0.;
                     }
+                    KeyY => {
+                        self.s = Session::new(13, false);
+                        self.keys.clear();
+                        self.opt.center();
+                        self.opt.camera = 3;
+                    }
                     Digit9 | KeyO => {
                         let demo = if k == Digit9 { 11 } else { 12 };
                         self.s = Session::new(demo, false);
@@ -224,6 +231,7 @@ impl Game {
                 return;
             }
         };
+        d.dirty = false;
         let now = Instant::now();
         if self.smoke && self.frames >= 15 {
             self.intervals.push((now - d.last).as_micros());
@@ -315,7 +323,7 @@ impl ApplicationHandler<Ready> for Game {
         let start = Instant::now();
         let attrs = Window::default_attributes()
             .with_visible(false)
-            .with_title("SkyArc   /   Flight Lab   0.9.3")
+            .with_title("SkyArc   /   Flight Lab   0.9.4")
             .with_inner_size(LogicalSize::new(1120, 660))
             .with_min_inner_size(LogicalSize::new(720, 420));
         let window = Arc::new(el.create_window(attrs).unwrap());
@@ -371,6 +379,7 @@ impl ApplicationHandler<Ready> for Game {
         self.d = Some(Display {
             acquire,
             pending: false,
+            dirty: true,
             hidden: false,
             wanted: dim,
             window,
@@ -392,6 +401,9 @@ impl ApplicationHandler<Ready> for Game {
         if el.exiting() || d.pending || d.hidden || d.wanted.contains(&0) {
             return;
         }
+        if self.s.paused && !self.smoke && self.soak.is_none() && !d.dirty {
+            return;
+        }
         if d.dim != d.wanted {
             d.dim = d.wanted;
             d.gpu.resize(d.dim);
@@ -406,6 +418,21 @@ impl ApplicationHandler<Ready> for Game {
     }
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, e: WindowEvent) {
         let Some(d) = self.d.as_mut() else { return };
+        if matches!(
+            &e,
+            WindowEvent::KeyboardInput { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::Resized(_)
+                | WindowEvent::RedrawRequested
+                | WindowEvent::Occluded(_)
+                | WindowEvent::Focused(_)
+        ) || self.drag
+        {
+            d.dirty = true;
+            if self.s.paused {
+                d.last = Instant::now();
+            }
+        }
         match e {
             WindowEvent::Occluded(hidden) if self.soak.is_none() && !self.smoke => {
                 d.hidden = hidden;
@@ -534,6 +561,20 @@ mod tests {
         app.key(Key::Digit0);
         assert_eq!(app.opt.camera, 7);
     }
+    #[test]
+    fn waterfront_flyover_can_be_replayed_and_taken_over() {
+        let mut app = Game::new(&[]);
+        app.key(Key::KeyY);
+        assert_eq!((app.s.demo, app.opt.camera), (13, 3));
+        app.s.seek(821);
+        assert_eq!(app.s.cur().end, sky_sim::End::Flying);
+        app.key(Key::Enter);
+        assert!(app.s.live);
+        app.key(Key::KeyY);
+        assert!(!app.s.live);
+        assert_eq!(app.s.demo, 13);
+    }
+
     #[test]
     fn console_shortcut_keeps_existing_controls() {
         let mut app = Game::new(&[]);

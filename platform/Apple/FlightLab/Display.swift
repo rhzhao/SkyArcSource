@@ -3,9 +3,35 @@ import Metal
 import QuartzCore
 import SwiftUI
 
+enum DetailLevel: String, CaseIterable {
+  case economy = "省电"
+  case balanced = "均衡"
+  case fine = "精细"
+  var pixels: CGFloat {
+    switch self {
+    case .economy: return 1248
+    case .balanced: return 1536
+    case .fine: return 2112
+    }
+  }
+}
+
 @MainActor final class Deck: ObservableObject {
   @Published var info = ArcInfo()
   @Published var error = ""
+  @Published var quality =
+    DetailLevel(rawValue: UserDefaults.standard.string(forKey: "skyarc.detail") ?? "")
+    ?? .balanced
+  {
+    didSet {
+      if !idleTest && !verify && !args.contains("--capture") && !args.contains("--ui-test") {
+        UserDefaults.standard.set(quality.rawValue, forKey: "skyarc.detail")
+      }
+    }
+  }
+  let idleTest = ProcessInfo.processInfo.arguments.contains("--idle-test")
+  var pausedStill = false
+  var testFrame = 0
   var input = ArcInput()
   var brake = false
   var air = false
@@ -16,7 +42,8 @@ import SwiftUI
   var verify: Bool { args.contains("--verify") }
   var report: URL {
     let token =
-      args.firstIndex(of: "--id").flatMap { $0 + 1 < args.count ? UInt64(args[$0 + 1]) : nil } ?? 0
+      args.firstIndex(of: "--id").flatMap { $0 + 1 < args.count ? UInt64(args[$0 + 1]) : nil }
+      ?? 0
     return URL.documentsDirectory.appending(path: "flight-check-\(token).txt")
   }
 
@@ -29,6 +56,8 @@ import SwiftUI
       }
       return 0
     }
+    if verify || idleTest || args.contains("--ui-test") { quality = .balanced }
+    if args.contains("--fine") { quality = .fine }
     input.preset = param("--preset")
     input.seek = param("--seek")
     if args.contains("--outside") { action(1) }
@@ -118,7 +147,7 @@ import SwiftUI
     return result
   }
   func received(_ out: ArcInfo, _ time: Double, _ request: ArcInput) {
-    if frame == 8 && args.contains("--capture") {
+    if frame == 0 && args.contains("--capture") {
       try? "\(out.tick) \(out.camera) \(out.preset)".write(
         to: report, atomically: true, encoding: .utf8)
     }
@@ -142,8 +171,12 @@ final class RenderSurface: UIView {
   private var game: UnsafeMutableRawPointer?
   private var link: CADisplayLink?
   var deck: Deck?
+  private var lastSize: (UInt32, UInt32) = (0, 0)
+  private var refresh = true
+  private var waiting = false
   var active = true {
     didSet {
+      if active != oldValue { refresh = true }
       if !active {
         deck?.neutral()
         timestamp = 0
@@ -177,12 +210,29 @@ final class RenderSurface: UIView {
       self.game = nil
     }
     timestamp = 0
+    refresh = true
+    waiting = false
   }
   @objc func drawFrame(_ link: CADisplayLink) {
     guard active, window != nil, let deck, bounds.width > 8, bounds.height > 8,
       let metal = layer as? CAMetalLayer
     else { return }
-    let cap: CGFloat = 1536
+    // Test the production pause gate via the actual CADisplayLink.
+    if deck.idleTest {
+      deck.testFrame += 1
+      switch deck.testFrame {
+      case 29: deck.action(8192)
+      case 42: deck.quality = .fine
+      case 55: deck.quality = .economy
+      case 68: deck.action(2)
+      default: break
+      }
+    }
+    let cap = deck.quality.pixels
+    #if !targetEnvironment(simulator)
+      let rate = deck.quality == .economy ? 30 : 60
+      if link.preferredFramesPerSecond != rate { link.preferredFramesPerSecond = rate }
+    #endif
     let ratio = min(max(1, traitCollection.displayScale), cap / max(bounds.width, bounds.height))
     let w = 2 * UInt32(bounds.width * ratio / 2)
     let h = 2 * UInt32(bounds.height * ratio / 2)
@@ -196,8 +246,34 @@ final class RenderSurface: UIView {
     }
     let dt = timestamp > 0 ? Float(link.timestamp - timestamp) : 0
     timestamp = link.timestamp
-    let req = deck.snapshot(width: w, height: h, dt: dt)
+    var req = deck.snapshot(width: w, height: h, dt: dt)
+    let changed =
+      req.preset != 0 || req.seek != 0 || req.flags != 0 || req.tapX >= 0 || req.throttle >= 0
+      || req.pan != 0 || req.tilt != 0
+    // Keep touch and lifecycle callbacks responsive without re-rendering an
+    // unchanged paused scene. Never consume the time spent paused on resume.
+    let redraw = refresh || !deck.pausedStill || changed || lastSize != (w, h) || deck.verify
+    if deck.idleTest && deck.testFrame <= 80 {
+      deck.sequence +=
+        "\(deck.testFrame),\(redraw ? 1:0),\(w),\(h),\(deck.frame),\(deck.info.tick),\(deck.info.pages)\n"
+      if deck.testFrame == 80 {
+        try? deck.sequence.write(to: deck.report, atomically: true, encoding: .utf8)
+      }
+    }
+    if !redraw { return }
+    if deck.pausedStill || waiting { req.dt = 0 }
     let out = arcgame_draw(game, req)
+    if out.status == 2 {
+      deck.input = req
+      deck.input.flags &= ~UInt32(3072)
+      waiting = true
+      refresh = true
+      return
+    }
+    lastSize = (w, h)
+    waiting = false
+    refresh = false
+    deck.pausedStill = out.pressed & 2 != 0
     if out.status == 0 {
       fail("渲染已停止")
       return

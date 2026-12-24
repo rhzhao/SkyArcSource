@@ -26,7 +26,7 @@ import plistlib,sys
 app,platform=sys.argv[1:]
 xr=platform.startswith('XR')
 p=dict(CFBundleExecutable='SkyArc',CFBundleIdentifier='org.skyarc.flightlab',CFBundlePackageType='APPL',
-    CFBundleName='SkyArc',CFBundleDisplayName='SkyArc',CFBundleShortVersionString='0.9.3',CFBundleVersion='93',
+    CFBundleName='SkyArc',CFBundleDisplayName='SkyArc',CFBundleShortVersionString='0.9.4',CFBundleVersion='94',
     CFBundleInfoDictionaryVersion='6.0',CFBundleSupportedPlatforms=[platform],UIDeviceFamily=[7 if xr else 1],
     MinimumOSVersion='2.0' if xr else '17.0',LSRequiresIPhoneOS=True,UILaunchScreen={},
     UIApplicationSceneManifest=dict(UIApplicationSupportsMultipleScenes=xr))

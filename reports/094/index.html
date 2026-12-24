@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-Hans"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>SkyArc 0.9.4 · 双端试飞</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--sky:#73eed0;--paper:#ebf2f7;--muted:#9eafbe;--border:#293a45;--panel:#101d26;--pos:31%;font:16px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:var(--paper);background:#091118}
+body,h1,h2,h3,p,figure{margin:0}body{background:radial-gradient(ellipse at 70% -5%,#143440 0,transparent 30%)}main{max-width:1260px;width:92%;margin:auto;padding:24px 0 52px}nav,.row,.links{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}nav{padding-bottom:17px;border-bottom:1px solid #ffffff24}nav b{font-size:17px;letter-spacing:.21em}nav b span{color:var(--sky)}nav span,small{color:var(--muted);font:12px/1.45 ui-monospace,monospace;letter-spacing:.09em}header{padding:30px 0 19px}h1{font-size:clamp(27px,3.3vw,45px);letter-spacing:-.02em;line-height:1.25}header p,p,figcaption{color:var(--muted);font-size:15px}header p{margin-top:10px}a{color:var(--sky);text-decoration:none}a:hover{text-decoration:underline}h2{margin:38px 0 8px;font-size:25px}h3{font-size:17px}strong{color:var(--paper)}button{border:1px solid var(--border);border-radius:9px;background:#10202a;color:var(--paper);cursor:pointer;font-size:14px;font-weight:500;padding:8px 13px;min-height:42px}button[aria-pressed=true]{color:#08191a;background:var(--sky);border-color:transparent}button:hover{border-color:var(--sky)}button:focus-visible,a:focus-visible,#stage:focus-within{outline:3px solid #fdba67;outline-offset:3px}#stage{position:relative;overflow:hidden;border-radius:15px;background:var(--panel);aspect-ratio:16/9;isolation:isolate;user-select:none}img{width:100%;height:auto;display:block}#stage img{position:absolute;inset:0}#old{clip-path:inset(0 calc(100% - var(--pos)) 0 0)}
+#stage sup{position:absolute;top:14px;padding:3px 9px;font:12px/1.6 ui-monospace,monospace;background:#02101bc9;border-radius:5px}#stage .prev{left:12px;color:white}#stage .next{right:12px;color:var(--sky)}#rail{position:absolute;inset:0 auto 0 var(--pos);width:2px;background:white;box-shadow:0 0 0 1px #0002}#rail:after{content:"↔";position:absolute;top:50%;left:1px;transform:translate(-50%,-50%);background:#06171ce8;color:white;border:1.5px solid white;padding:6px;border-radius:100%;line-height:24px;text-align:center;width:24px;height:24px;font-size:22px}input{opacity:0;position:absolute;inset:0;width:100%;height:100%;margin:0;cursor:ew-resize;touch-action:pan-y}
+#routes{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin:12px 0}.navitem{text-align:left;overflow:hidden;padding:4px}.navitem img{border-radius:5px;aspect-ratio:16/9;object-fit:cover}.navitem span{display:block;margin:6px 5px}.navitem b,.tile b{font:12px ui-monospace,monospace;margin-right:7px}#scene{margin:0 0 9px;align-items:center}#scene span{font-size:13px;color:var(--muted)}#scene a,.links a{font-size:14px}#note{padding:8px 0}#grid{display:grid;grid-template-columns:1fr 1fr;gap:17px;margin-top:15px;align-items:start}.tile{border-radius:12px;overflow:hidden;background:var(--panel);border:1px solid var(--border)}.tile b{color:var(--sky)}.tile .row{padding:12px 14px;gap:6px}.tile figcaption{padding:10px 14px 13px;font-size:14px}.tile small{font-size:11px}
+#metrics{margin:17px 0;border:1px solid var(--border);border-radius:12px;overflow:hidden;background:var(--panel)}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}td,th{font-weight:400;white-space:nowrap;text-align:right;padding:12px;border-bottom:1px solid var(--border)}th:first-child,td:first-child{text-align:left}th{color:var(--muted);font-size:13px}tr:last-child td{border-bottom:0}td.up{color:var(--sky)}td.down{color:#ffba84}tbody tr:first-child td{background:#193541;font-weight:600}.segments{display:flex;gap:7px;margin-top:12px}.links{border-top:1px solid var(--border);padding-top:18px;justify-content:flex-start;margin-top:20px}.caption{margin:11px 0 0;line-height:1.9}
+@media(max-width:685px){main{padding-top:13px;width:94%}nav{gap:7px}nav span{font-size:10px}header{padding:22px 0 14px}h2{margin-top:25px;font-size:21px}p,header p{font-size:14px}#grid{display:block}.tile{margin:13px 0}#routes{display:flex;overflow-x:auto;gap:6px;padding:2px 0 6px}.navitem{flex:0 0 105px;font-size:12px}.navitem b{display:none}.navitem span{margin:4px 2px}#scene{gap:4px}#stage{border-radius:9px}#stage sup{font-size:10px;top:8px}td,th{padding:9px 5px;font-size:12px}#metrics{border-radius:8px}.name b{display:none}.links{gap:14px}#scene a{font-size:13px}#scene span{display:none}.segments button{font-size:13px}#note{font-size:13px}}
+</style>
+<main>
+<nav><b><span>◢</span> SKYARC</b><span>ARC 07　/　FLIGHT LAB　·　0.9.4</span></nav>
+<header><h1>从驾驶舱飞到滨海城区</h1><p>拖动分界线，对比 Mac 上同一航线、同一时刻的新旧画面。下方还有 iPhone 模拟器实拍和逐帧数据。</p></header>
+<section>
+<div id="scene" class="row"><h3 id="sceneTitle"></h3><span>Mac　·　1920 × 1080</span><div><a id="was">旧版原图</a>　<a id="now">本版原图 ↗</a></div></div>
+<div id="stage"><img id="current" alt=""><img id="old" alt=""><div id="rail"></div><sup class="prev">0.9.3</sup><sup class="next">0.9.4</sup><input type="range" min="0" max="100" id="split" value="31" aria-label="左侧旧版画面占比"></div>
+<p id="note" aria-live="polite"></p><div id="routes" aria-label="选择对比机位"></div>
+</section>
+<section><h2>手机实拍与低空巡览</h2><p>285–287 和 290 来自 iPhone 18 Pro 模拟器的精细档。288、289 为 Mac 使用 4× MSAA 的游戏画面。点击可查看原图。</p><div id="grid"></div></section>
+<section><h2>每帧耗时</h2><p>单位为毫秒，越低越快。两种分辨率均由同一台 M5 Pro Mac 离屏渲染。第二档模拟手机均衡模式的像素数，未测量 iPhone 真机帧率。</p>
+<div class="segments"><button id="full" aria-pressed="true">1920 × 1080</button><button id="phone" aria-pressed="false">1536 × 706</button></div>
+<div id="metrics"><table><thead><tr><th>场景</th><th>旧 P50</th><th>新 P50</th><th>旧 P95</th><th>新 P95</th></tr></thead><tbody></tbody></table></div>
+<p>每个场景交替运行两版各三轮，每轮预热 12 帧，再测 96 帧。每帧从编码到 GPU 完成，排除图像回读、写盘、回放求解和窗口呈现。合并项以全部帧计算分位数。P50 是中位数，P95 表示 95% 的帧在这个时间内完成。</p>
+<p class="caption"><strong>Mac 实窗</strong>　2240 × 1320 掠海回放共 3,602 次呈现，平均 120.01 FPS，帧间隔 P95 为 8.47 毫秒。3,600 个物理步与离线轨迹逐字节相同。</p>
+<p class="caption"><strong>iPhone 暂停</strong>　67 次显示回调中只提交了 4 帧，分别对应初始画面、仪表切页和两次画质切换。恢复飞行后物理时钟继续推进。</p>
+<div class="links"><a href="frames.csv">逐帧计时 CSV</a><a href="timings.json">分位数 JSON</a><a href="present.csv">实窗记录</a><a href="idle.csv">手机暂停记录</a><a href="../../Architecture/Iteration094.md">制作和验证说明</a></div>
+</section></main>
+<script>
+const ids=["280-flightdeck","281-controls","282-airframe","283-airfield","284-harbour","285-iphone-flightdeck","286-iphone-chase","287-iphone-controls","288-terminal","289-waterfront","290-iphone-waterfront"],titles=["掠海座舱","中央操纵台","机身与涡流","跑道起飞","海湾侧视","掠海座舱","翼尖涡流","仪表特写","航站楼与塔台","滨海城区","滨海城区"],notes=["看窗框铆钉、遮光带、玻璃边缘和旋钮上的阴影。","低头看两侧备用指针表、侧杆和分层防尘套。","比较座舱盖透光、飞行员轮廓、通风格栅和翼面标识。","观察拱顶机库、轮迹、混凝土接缝和跑道侧灯。","观察座舱罩下的座椅、翼根细节与远处的风机。","右上角的省略号菜单中可以切换画质。","选择「翼尖涡流」，自动切到外景。","点右上方的仪表图标，低头查看机械表和中控台。","从起飞航线侧后方观察玻璃廊桥、机库与塔台。","按 Y 看空中巡览。按 K 可以回到驾驶舱。","左上角选择「滨海城区」，自动进入外景。"]
+const data={"1920":{"combined":{"before":[7694,20365],"after":[5297,7808]},"280-flightdeck":{"before":[9018,12754],"after":[6485,7791]},"281-controls":{"before":[6474,8973],"after":[5253,6540]},"282-airframe":{"before":[17797,22831],"after":[6713,9066]},"283-airfield":{"before":[6489,8988],"after":[5242,5572]},"284-harbour":{"before":[3894,3974],"after":[2693,3040]}},"1536":{"combined":{"before":[6525,15140],"after":[5197,6939]},"280-flightdeck":{"before":[7746,10269],"after":[5229,6521]},"281-controls":{"before":[6487,8977],"after":[5229,6479]},"282-airframe":{"before":[11572,17775],"after":[6634,8121]},"283-airfield":{"before":[6467,8973],"after":[4068,5378]},"284-harbour":{"before":[2635,3907],"after":[2766,3089]}}}
+const $=id=>document.getElementById(id)
+function select(i){
+ const src=ids[i]+'.png',number=280+i,label=number+'　'+titles[i]
+ $('sceneTitle').textContent=label
+ $('current').src=$('now').href=src
+ $('old').src=$('was').href='before/'+src
+ $('current').alt=label+' 0.9.4'
+ $('old').alt=label+' 0.9.3'
+ $('note').textContent=notes[i]
+ Array.from($('routes').children,(b,j)=>b.setAttribute('aria-pressed',i===j))
+}
+ids.forEach((id,i)=>{
+ const number=280+i,src=id+'.png'
+ if(i<5){
+  const b=document.createElement('button')
+  b.className='navitem'
+  b.innerHTML='<span><b>'+number+'</b>'+titles[i]+'</span><img alt="'+number+'" src="'+src+'">'
+  b.onclick=()=>select(i)
+  $('routes').append(b)
+ }else{
+  const fig=document.createElement('figure')
+  fig.className='tile'
+  const mac=number===288||number===289
+  fig.innerHTML='<div class="row"><h3><b>'+number+'</b>'+titles[i]+'</h3><small>'+(mac?'Mac　·　4× MSAA':'iPhone　·　模拟器')+'</small></div><a href="'+src+'"><img src="'+src+'" alt="'+number+' '+titles[i]+'"></a><figcaption>'+notes[i]+'</figcaption>'
+  $('grid').append(fig)
+ }
+})
+$('split').oninput=()=>$('stage').style.setProperty('--pos',$('split').value+'%')
+function table(size){
+ $('full').setAttribute('aria-pressed',size===1920)
+ $('phone').setAttribute('aria-pressed',size===1536)
+ document.querySelector('tbody').innerHTML=['combined',...ids.slice(0,5)].map((s,i)=>{
+  const v=data[size][s],title=i?titles[i-1]:'全部机位'
+  const fmt=x=>(x/1000).toFixed(2)
+  const pair=d=>'<td>'+fmt(v.before[d])+'</td><td class="'+(v.after[d]<v.before[d]?'up':'down')+'">'+fmt(v.after[d])+'</td>'
+  return '<tr><td class="name">'+title+'</td>'+pair(0)+pair(1)+'</tr>'
+ }).join('')
+}
+$('phone').onclick=()=>table(1536)
+$('full').onclick=()=>table(1920)
+select(0)
+table(1920)
+</script></html>

@@ -23,27 +23,78 @@
  }else if v.part==6.{
    world.y+=swell(round(v.p.xz/10.)*10.,g.eye.w).x*.5;
  }
- // Compass-aligned samples of the height field cast broad, soft terrain
- // shadows without rasterising the mountain range a second time.
+ // The survey heights and two possible lights are immutable. Do not
+ // repeat nine four-texel height tests for every eye and reflection.
  var payload=v.c;
- if v.part==0.{
-   var occ=0.;
-   var t=46.;
-   for(var i=0; i<9;i++){
-      let q=world+g.sun.xyz*t;
-      occ=max(occ,smoothstep(-.025,.055,(bed(q.xz)-q.y-1.2)/t));
-      t*=1.745;
-   }
-   payload.w=occ;
- }
+ if v.part==0.{payload.w=select(v.c.y,v.c.x,g.sun.w>.5);}
  let p=world-g.origin.xyz;
  return Surface(g.vp*vec4f(p,1.),p,normal,payload,world,v.part);
 }
-fn runway(c:vec3f,q:vec2f,grit:f32,dist:f32)->vec3f{
+// The road centre curves follow district.rs. The surface is shaded on the
+// terrain itself, so decals cannot interfere with the depth of the hillside.
+fn neighbourhood(c:vec3f,p:vec3f,fp:f32,n:vec3f)->vec3f{
+ if p.x<971.||p.x>3640.||p.z>372.||p.z< -2240.||p.y<4.||p.y>95. { return c; }
+ let q=vec2f(p.x-1613.5-106.*sin(p.z*.0027),p.z-324.5);
+ let period=vec2f(60.,67.);
+ let uv=q/period;
+ let centre=abs(fract(uv)-.5)*period;
+ // Break side streets at collector roads; vary the width of local lanes.
+ let cell=floor(uv);
+ let route=vec2f(noise(vec2f(cell.x,floor((uv.y+.5)/3.)*22.)),noise(vec2f(floor((uv.x+.5)/3.)*19.,cell.y+8.)));
+ let service=step(vec2f(.15),route);
+ let major=1.-step(vec2f(.5),abs(cell-round(cell/3.)*3.));
+ let width=mix(vec2f(4.3),vec2f(6.8),major);
+ let edge=centre-width+vec2f(7.)+vec2f(16.)*(1.-max(service,major));
+ let curb=min(edge.x,edge.y);
+ let shape=abs(uv-vec2f(10.5,-18.5));
+ let fringe=(1.-smoothstep(20.,21.,shape.x))*(1.-smoothstep(18.,19.,shape.y));
+ let develop=smoothstep(4.,10.,p.y)*smoothstep(.874,.976,n.y)*fringe;
+ let block=noise(floor(uv+.5)+vec2f(104.,65.));
+ let grass=mix(c,vec3f(.047,.111,.044),.46)*(.79+.39*noise(p.xz*.21));
+ let yard=mix(grass,vec3f(.168,.157,.139)*(.76+.37*noise(p.xz*.45)),smoothstep(.55,.76,block));
+ let offset=abs(fract(uv+.5)-.5)*period-vec2f(13.,14.);
+ let occlusion=.67+.33*smoothstep(1.,9.,max(offset.x,offset.y));
+ let aa=clamp(fp*.39,.04,2.8);
+ let pavement=1.-smoothstep(7.-aa,7.+aa,curb);
+ let sidewalk=1.-smoothstep(9.02-aa,9.02+aa,curb);
+ let along=select(q.x,q.y,centre.x<centre.y);
+ let dash=1.-smoothstep(1.-aa,1.+aa,abs(fract(along/7.)-.5)*7.);
+ let thin=1.-smoothstep(.35,1.88,fp);
+ let divider=(1.-smoothstep(.054,.16+aa,curb))*dash;
+ let line=(1.-smoothstep(.04,.128+aa,abs(curb-5.52)));
+ let marking=thin*smoothstep(7.,8.,max(centre.x,centre.y))*(line+divider);
+ let surface=vec3f(.045,.052,.063)*(.84+noise(p.xz*.72)*.37)+vec3f(.35,.31,.23)*marking;
+ let verge=mix(yard*occlusion,vec3f(.245,.23,.207),sidewalk);
+ return mix(c,mix(verge,surface,pavement),develop);
+}
+fn runway(c:vec3f,q:vec2f,grit:f32,dist:f32,fp:f32)->vec3f{
  let p=abs(q);
  let field=g.pavement[0];let taxi=g.pavement[1];let crossway=g.pavement[2];
- if p.x>taxi.z||p.y>taxi.w{return c;}
- let asphalt=vec3f(.082,.098,.115)*(grit*.37+.81);
+ if p.x>taxi.z||p.y>taxi.w{
+   if p.x>=taxi.z&&p.x<315.&&p.y<1550. {
+     let seam=abs(fract(q/6.+.5)-.5);
+     let line=(1.-smoothstep(.004,.021+fp*.045,min(seam.x,seam.y)))*(1.-smoothstep(.32,1.5,fp));
+     let mark=abs(fract((q.y+1500.)/181.+.5)-.5)*181.;
+     let service=(1.-smoothstep(.1,.28+fp*.35,min(abs(mark-63.),abs(p.x-190.))))*(1.-smoothstep(1.,3.,fp));
+     let pad=vec3f(.165,.175,.184)*(.71+.36*grit-.14*line);
+     return mix(c,mix(pad,vec3f(.76,.53,.082),service),1.-smoothstep(299.,314.,p.x));
+   }
+   return c;
+ }
+ // Joint cuts, aggregate and rubber are band limited to one pixel.
+ let near=1.-smoothstep(.18,1.35,fp);
+ let slabs=vec2f(q.x/5.4,(q.y+7.)/9.);
+ let stitch=abs(fract(slabs+.5)-.5)*vec2f(5.4,9.);
+ let aa=max(.012,fp*.48);
+ let gap=1.-smoothstep(.015,.027+aa,min(stitch.x,stitch.y));
+ let wear=noise(floor(slabs)+vec2f(42.,136.));
+ let grit2=noise(q*21.);
+ let grain=mix(.5,grit2,1.-smoothstep(.024,.092,fp));
+ let aggregate=.926+.085*wear+.036*noise(q*.177);
+ var asphalt=vec3f(.077,.086,.095)*aggregate*(1.-gap*.317*near);
+ asphalt*=.76+.29*grit+.19*grain;
+ let crack=noise(vec2f(q.x*.54+noise(q*.455),q.y*.014));
+ asphalt*=1.-.17*near*smoothstep(.696,.82,crack);
  var color=c;
  if p.x<field.z&&p.y<field.w {
    color=asphalt;
@@ -53,28 +104,35 @@ fn runway(c:vec3f,q:vec2f,grit:f32,dist:f32)->vec3f{
    let mark=p.y>1230.&&p.y<1283.&&abs(p.x-18.)<4.;
    let shortmark=abs(p.x-22.)<4.&&abs(p.y-1410.)<9.;
    let wheels=exp(-.17*sq(p.x-3.7))*(1.-smoothstep(0.,600.,abs(p.y-970.)));
-   color*=1.-.43*wheels;
+   let track=abs(p.x-3.61+noise(q*.02)*.59);
+   let rubber=1.-smoothstep(.18,.5+aa,track);
+   let line=1.-smoothstep(.018,.034+aa,abs(track-.43));
+   let strip=noise(vec2f(p.x*14.,q.y*.15));
+   color*=1.-.3*wheels-(.095+.22*wheels)*(rubber+.74*line)*(.42+strip)*near;
+   let centerlight=length(vec2f(p.x-.98,abs(fract(q.y/15.)-.5)*15.));
+   color=mix(color,vec3f(.88,.805,.533),near*(1.-smoothstep(.062,.13+aa,centerlight)));
+   let yellow=abs(length(vec2f(p.x-65.,min(abs(p.y-crossway.x),abs(p.y-crossway.y))-39.))-39.);
+   if p.x>25.&&p.x<65. && min(abs(p.y-crossway.x),abs(p.y-crossway.y))<39.{
+     color=mix(color,vec3f(.636,.388,.034),near*(1.-smoothstep(.15,.20+aa,yellow)));
+   }
    if abs(p.x-38.)<.49||(lane&&p.x<.65)||bars||mark||shortmark{
       color=mix(color,vec3f(.82,.80,.683),.89*(1.-smoothstep(1400.,3800.,dist)));
    }
  }else if abs(p.x-taxi.x)<taxi.y||abs(p.y-crossway.x)<taxi.y||abs(p.y-crossway.y)<taxi.y{
     color=asphalt*1.35;
-    if abs(p.x-taxi.x)<.4{color=vec3f(.82,.56,.09);}
+    let route=min(abs(p.y-crossway.x),abs(p.y-crossway.y));
+    let center=min(abs(p.x-taxi.x),select(10.,route,p.x<taxi.x));
+    let stop=abs(p.x-78.)<2.6 && route<14. && fract(p.x*.61)>.51;
+    if center<.34||stop{color=vec3f(.84,.48,.039);}
+    let edge=abs(abs(p.x-taxi.x)-15.);
+    if edge<.17&&route>17.{color=vec3f(.73,.637,.453);}
  }
  return color;
 }
-@fragment fn land_fs(s:Surface)->@location(0) vec4f{
- let p=s.local;if g.origin.w>.5&&p.y<0.{discard;}let n=normalize(s.n);let dist=length(s.p-g.eye.xyz);
- let sun=g.sun.xyz;var vis=shadow(s.p,.0004)*district_shadow(s.p);
- let footprint=max(.01,length(fwidth(p)));
- var c=s.paint.rgb;
- let shade=fbm(p.xz*.00073);
- let light=(.9+.1*shade)*sun_visibility(p);
- if s.part==7.{
-    let a=packet(p.xz,g.eye.w,vec4f(.106,.069,.043,.026),vec4f(.198,.276,.236,.406),vec4f(-.144,-.118,-.279,.082),vec4f(3.24,1.36,4.91,.77));
-    let mirror_ray=reflect(normalize(s.p-g.eye.xyz),normalize(vec3f(-a.y,1.,-a.z)));
-    return tonemap(fog(mix(vec3f(.007,.185,.168),skyBase(mirror_ray),.36),s.p));
- }else if s.part==2.{
+// Solid ground and structures never use discard. Only the reflection
+// pass clips underwater surfaces. Only tree cards need alpha testing.
+@fragment fn tree_fs(s:Surface)->@location(0) vec4f{
+    var c:vec3f;
     let u=abs(s.paint.x);let t=s.paint.y;let k=s.paint.z;
     let branch=vec2f(s.paint.x*5.7+k*67.,(t+u*.18)*15.+k*27.);
     let frond=noise(branch)+.57*noise(branch*2.01);
@@ -86,6 +144,28 @@ fn runway(c:vec3f,q:vec2f,grit:f32,dist:f32)->vec3f{
     let grade=(.34+.81*t+.11*k)*(.35+.71*frond)*(.83+.17*s.paint.x);
     c=mix(vec3f(.008,.033,.021),vec3f(.052,.104,.026),k*k)*grade;
     if root&&t<.22{c=vec3f(.034,.023,.015);}
+    let p=s.local;
+    let light=(.9+.1*fbm(p.xz*.00073))*sun_visibility(p);
+    let vis=shadow(s.p,.0004)*district_shadow(s.p);
+    let lit=c*(sunColor()*.51*light*vis*1.34+vec3f(.189,.249,.30));
+    return tonemap(fog(lit,s.p));
+}
+@fragment fn mirror_land_fs(s:Surface)->@location(0) vec4f{
+    if s.local.y<0.{discard;}
+    return landscape(s);
+}
+@fragment fn land_fs(s:Surface)->@location(0) vec4f{return landscape(s);}
+fn landscape(s:Surface)->vec4f{
+ let p=s.local;let n=normalize(s.n);let dist=length(s.p-g.eye.xyz);
+ let sun=g.sun.xyz;var vis=shadow(s.p,.0004)*district_shadow(s.p);
+ let footprint=max(.01,length(fwidth(p)));
+ var c=s.paint.rgb;
+ let shade=fbm(p.xz*.00073);
+ let light=(.9+.1*shade)*sun_visibility(p);
+ if s.part==7.{
+    let a=packet(p.xz,g.eye.w,vec4f(.106,.069,.043,.026),vec4f(.198,.276,.236,.406),vec4f(-.144,-.118,-.279,.082),vec4f(3.24,1.36,4.91,.77));
+    let mirror_ray=reflect(normalize(s.p-g.eye.xyz),normalize(vec3f(-a.y,1.,-a.z)));
+    return tonemap(fog(mix(vec3f(.007,.185,.168),skyBase(mirror_ray),.36),s.p));
  }else if s.part<.5 {
    let v=fbm((p.xz+vec2f(p.y*.21,p.y*.14))*.026);let rock=smoothstep(.196,.517,1.-n.y+.16*v);
    let coarse=fbm(p.xz*.0031);
@@ -108,7 +188,8 @@ fn runway(c:vec3f,q:vec2f,grit:f32,dist:f32)->vec3f{
    c*=1.-.38*smoothstep(.42,.76,rock_detail)*rock;
    vis*=1.-.84*s.paint.w;
    c*=1.-.2*s.paint.w;
-   c=runway(c,p.xz-g.pavement[0].xy,noise(p.xz*.84),dist);
+   c=neighbourhood(c,p,footprint,n);
+   c=runway(c,p.xz-g.pavement[0].xy,noise(p.xz*.84),dist,footprint);
    if dist<380.{c*=.92+noise(p.xz*3.31)*.16;}
 
  }else if s.part<1.5&&n.y<.7{
@@ -128,8 +209,23 @@ fn runway(c:vec3f,q:vec2f,grit:f32,dist:f32)->vec3f{
    let stripe=1.-smoothstep(.19,.22,abs(fract(p.y*.028+k)-.5));
    c=mix(c,paneColor,window)*(.8+.2*smoothstep(8.,62.,p.y))*(1.-.153*stripe);
    if k<.21{ c*=vec3f(1.38,.88,.71); }
- }else if s.part==4.{return tonemap(vec3f(2.,1.23,.31));}
- let diffuse=select(sat(dot(n,sun)),.51,s.part==2.);
+ }else if s.part==1.{
+   let slab=abs(fract(p.xz*.25)-.5);
+   let joint=1.-smoothstep(.003,.014+footprint*.095,min(slab.x,slab.y));
+   c*=.728+.15*noise(p.xz*1.32)-.17*joint*(1.-smoothstep(.4,2.,footprint));
+ }else if s.part==8.{
+   let plane=vec2f(p.x+p.z,p.y);
+   let pane=fract(plane*vec2f(.374,.323));
+   let edge=min(abs(pane.x-.5),abs(pane.y-.5));
+   let trim=(1.-smoothstep(.012,.043,edge))*(1.-smoothstep(.43,1.7,footprint));
+   let reflectedSky=skyBase(reflect(normalize(s.p-g.eye.xyz),n));
+   c=mix(c*.5+.31*reflectedSky,vec3f(.174,.219,.241),trim);
+ }else if s.part==9.{
+   let corrugation=cos((p.x+p.z)*15.6)*(1.-smoothstep(.125,.46,footprint));
+   let reveal=abs(fract(p.y*.338)-.5);
+   c*=(.95+.076*corrugation)*(1.-.205*(1.-smoothstep(.012,.037,reveal))*(1.-smoothstep(.32,2.,footprint)));
+ }else if s.part==4.{return tonemap(1.93*s.paint.rgb);}
+ let diffuse=sat(dot(n,sun));
  let lit=c*(sunColor()*diffuse*light*vis*1.34+vec3f(.189,.249,.30)*(.68+.32*sat(n.y)));
  return tonemap(fog(lit,s.p));
 }

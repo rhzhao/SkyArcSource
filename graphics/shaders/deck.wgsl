@@ -177,6 +177,36 @@ fn deck_light(p:vec3f)->f32{
  let mask=select(1.,smoothstep(-.012,.009,max(hood.x,hood.y)),k>0. && sun.y>.001);
  return .19+.81*vis*rim*mask;
 }
+// Independent analogue instruments. Radial coordinates keep the needle
+// anchored to the model during free look and on non-square phone displays.
+fn standby(p:vec2f,right:bool)->vec3f{
+ let r=length(p);
+ let a=atan2(p.x,p.y+.00001);
+ let u=(a+2.45)/4.9;
+ let value=select(g.panel.x,g.flight.y,right);
+ let scale=select(500.,10000.,right);
+ let power=g.page.w;
+ let aa=clamp(length(fwidth(p)),.012,.14);
+ let light=vec3f(.62,.83,.84)*power;
+ var dial=mix(vec3f(.01,.026,.039),vec3f(.001,.005,.009),smoothstep(.21,.98,r));
+ let arc=1.-smoothstep(.009,.009+aa,abs(r-.912));
+ let major=abs(fract(u*10.+.5)-.5);
+ let minor=abs(fract(u*50.+.5)-.5);
+ if u>=0. && u<=1.{
+    let marking=max((1.-smoothstep(.018,.019+aa,major))*smoothstep(.65,.72,r),
+        (1.-smoothstep(.06,.06+aa*3.,minor))*smoothstep(.77,.81,r));
+    dial+=light*marking*(1.-smoothstep(.88,.935,r));
+    dial+=select(cyan,amber,u>.88)*arc*power;
+ }
+ let digits=readout((p-vec2f(0.,-.423))/.161,value,select(3,4,right));
+ let name=select(vec4u(32u,77u,47u,83u),vec4u(65u,71u,76u,32u),right);
+ dial+=light*(digits+label4((p-vec2f(0.,.39))/1.12,name));
+ let v=rotate(p,(sat(value/scale)-.5)*4.9);
+ dial=mix(dial,amber*1.5*power,line2(v,vec2f(0.,-.2),vec2f(0.,.76),.029+aa*.45));
+ dial=mix(dial,vec3f(.26,.31,.34),1.-smoothstep(.078,.10,r));
+ dial=mix(dial,vec3f(.017,.027,.03),1.-smoothstep(.047,.064,r));
+ return dial;
+}
 @fragment fn deck_fs(s:Surface)->@location(0) vec4f{
  let id=s.part;
  let p=s.local;
@@ -191,6 +221,11 @@ fn deck_light(p:vec3f)->f32{
     let sky=min(skyBase(reflect(-eye,n)),vec3f(1.));
     let screen=display(u,id);
     return tonemap(screen*1.25*g.page.w+coat*sky*.62);
+ }
+ if id==25.||id==26.{
+    let uv=(p.xy-vec2f(select(-.224,.224,id==26.),-.548))/.052;
+    let coat=skyBase(reflect(-eye,n))*.053*(1.+.42*uv.y);
+    return tonemap(standby(uv,id==26.)+coat);
  }
  if id==15.{return tonemap(s.paint.rgb*1.53*g.page.w);}
  if id>=19.&&id<=21.{
@@ -215,10 +250,10 @@ fn deck_light(p:vec3f)->f32{
  let environment=reflect(-eye,n);
  let light=skyBase(environment);
  let lacquer=metal*(.26+.74*rim);
- var c=s.paint.rgb*fibre*linear*(vec3f(.185,.242,.303)*(.74+.76*top)+sunColor()*(.4+.54*top)*sun);
- c+=vec3f(.027,.043,.054)*rim+sunColor()*reach*pow(glint,mix(36.,192.,metal))*(.038+.29*metal);
+ var c=s.paint.rgb*fibre*linear*(vec3f(.168,.212,.25)*(.74+.76*top)+sunColor()*(.4+.54*top)*sun);
+ c+=vec3f(.016,.026,.033)*rim+sunColor()*reach*pow(glint,mix(36.,192.,metal))*(.038+.29*metal);
  c+=min(light,vec3f(1.4))*(lacquer*.37+.009*weave)*(1.-.76*rough);
- c+=vec3f(.012,.031,.027)*g.page.w*sat(1.-abs(p.z+.56)*5.)*sat(-p.y*4.);
+ c+=vec3f(.009,.021,.019)*g.page.w*sat(1.-abs(p.z+.56)*5.)*sat(-p.y*4.);
  return tonemap(c);
 }
 @vertex fn glass_vs(@builtin(vertex_index) id:u32)->Surface{

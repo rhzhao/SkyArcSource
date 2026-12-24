@@ -3,7 +3,7 @@ use sky_replay::Scenario;
 use sky_sim::{clock::StepClock, End, Event, Flight, Frame, PilotInput, Profile};
 use std::{collections::VecDeque, time::Duration};
 
-pub const DEMOS: [(&str, &str); 13] = [
+pub const DEMOS: [(&str, &str); 14] = [
     (
         "SEA RUN",
         include_str!("../../fixtures/inputs/00-skimming.csv"),
@@ -38,6 +38,7 @@ pub const DEMOS: [(&str, &str); 13] = [
     ),
     ("TRANSONIC", "skyarc-1,1,1440,137,850,9380,0,317,1.2,0,1,0,1\n0,0,0,0,-,-"),
     ("VORTEX", "skyarc-1,1,1080,137,1250,9380,0,276,0.72,0,1,0,1\n0,0,0,0,-,-\n96,0.6,0.35,0,-,-\n175,0.65,0,0,-,-\n504,0,0,0,-,-"),
+    ("WATERFRONT", "skyarc-1,1,2160,1700,325,1090,0,178,0.292,0,1,0,1\n0,0,0,0,-,-"),
 ];
 pub fn point(f: &Frame) -> Vec3 {
     Vec3::from_slice(&f.state[..3])

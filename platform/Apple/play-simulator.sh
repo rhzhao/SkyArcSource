@@ -6,7 +6,7 @@ case "${1:-}" in
     iphone-sim|vision-sim) kind="$1" ;;
     *) echo "Usage: ./play-simulator.sh iphone-sim|vision-sim [UDID]" >&2; exit 2 ;;
 esac
-archive="SkyArc-Simulators-0.9.3.zip"
+archive="SkyArc-Simulators-0.9.4.zip"
 if [ -d "$kind/SkyArc.app" ]; then
     app="$PWD/$kind/SkyArc.app"
 elif [ -f "$archive" ]; then

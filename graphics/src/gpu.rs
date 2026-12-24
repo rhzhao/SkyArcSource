@@ -97,7 +97,7 @@ impl Gpu {
             .expect("No compatible native GPU found");
         let info = adapter.get_info();
         let name = format!("{} / {:?}", info.name, info.backend);
-        eprintln!("SkyArc 0.9.3    {name}");
+        eprintln!("SkyArc {}    {name}", env!("CARGO_PKG_VERSION"));
         let (device, queue) = adapter
             .request_device(&w::DeviceDescriptor::default(), None)
             .await
@@ -171,9 +171,11 @@ struct Geometry {
     i: w::Buffer,
     len: u32,
     cut: u32,
+    glass_start: u32,
     casters: Range<u32>,
 
     tiles: Vec<Tile>,
+    scenery: Vec<Tile>,
 }
 impl Geometry {
     fn upload(d: &w::Device, m: Mesh) -> Self {
@@ -181,16 +183,23 @@ impl Geometry {
             v: array(d, "vertices", &m.vertices, w::BufferUsages::VERTEX),
             i: array(d, "indices", &m.indices, w::BufferUsages::INDEX),
             len: m.indices.len() as u32,
-            cut: m.gear,
+            cut: m.cut,
+            glass_start: m.glass_start,
             casters: m.casters,
 
             tiles: m.tiles,
+            scenery: m.scenery,
         }
     }
-    fn draw(&self, p: &mut w::RenderPass, ix: Range<u32>) {
+    fn bind(&self, p: &mut w::RenderPass) {
         p.set_vertex_buffer(0, self.v.slice(..));
         p.set_index_buffer(self.i.slice(..), w::IndexFormat::Uint32);
-        p.draw_indexed(ix, 0, 0..1);
+    }
+    fn draw(&self, p: &mut w::RenderPass, ix: Range<u32>) {
+        self.bind(p);
+        if !ix.is_empty() {
+            p.draw_indexed(ix, 0, 0..1);
+        }
     }
 }
 pub struct Renderer {
@@ -215,6 +224,8 @@ pub struct Renderer {
     land: Geometry,
     terrain: std::cell::RefCell<stream::Stream>,
     plane: Geometry,
+    outfit: Geometry,
+    canopy: w::RenderPipeline,
     medium: Geometry,
     proxy: Geometry,
     deck: Geometry,
@@ -222,6 +233,7 @@ pub struct Renderer {
     glass_pipe: w::RenderPipeline,
     windscreen: w::RenderPipeline,
     grid: w::Buffer,
+    water: Vec<world::water::Patch>,
     mirror: w::TextureView,
     mirror_depth: w::TextureView,
     mirror_buf: w::Buffer,
@@ -234,6 +246,7 @@ pub struct Renderer {
     sky_pipe: w::RenderPipeline,
     air_pipe: w::RenderPipeline,
     land_pipe: w::RenderPipeline,
+    trees: w::RenderPipeline,
     sea_pipe: w::RenderPipeline,
     shade_pipe: w::RenderPipeline,
     plume_pipe: w::RenderPipeline,
@@ -424,12 +437,13 @@ impl Renderer {
         let plane = Geometry::upload(d, world::aircraft());
         let (terrain, heights) = world::terrain();
         let land = Geometry::upload(d, terrain);
-        let grid = array(d, "water rings", &world::grid(384), w::BufferUsages::INDEX);
+        let (indices, patches) = world::water::grid();
+        let grid = array(d, "water rings", &indices, w::BufferUsages::INDEX);
         let height = bytes_map(
             gpu,
             1025,
             w::TextureFormat::R32Float,
-            bytemuck::cast_slice(&heights),
+            bytemuck::cast_slice(heights),
         );
         let seed = crate::vapour::seed();
         let letters = crate::hud::instrument_font(gpu);
@@ -622,12 +636,13 @@ impl Renderer {
         let clouds = make("sky_vs", "cloud_fs", &[], false, 1);
         let reflected = [
             make("air_vs", "air_fs", &packed, false, 1),
-            make("land_vs", "land_fs", &packed, false, 1),
+            make("land_vs", "mirror_land_fs", &packed, false, 1),
             make("sky_vs", "sky_fs", &[], false, 1),
         ];
         let pipe = |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool| {
             make(vs, fs, buffers, alpha, samples)
         };
+        let canopy = pipe("air_vs", "canopy_fs", &packed, true);
         let deck_pipe = pipe("deck_vs", "deck_fs", &packed, false);
         let glass_pipe = pipe("glass_vs", "glass_fs", &[], true);
         let windscreen = pipe("windscreen_vs", "windscreen_fs", &[], true);
@@ -670,6 +685,8 @@ impl Renderer {
             land,
             terrain: std::cell::RefCell::new(stream::Stream::new()),
             plane,
+            outfit: Geometry::upload(d, world::decode(include_bytes!("../assets/outfit.mesh"))),
+            canopy,
             medium: Geometry::upload(
                 d,
                 world::decode(include_bytes!("../assets/arc09-lod1.mesh")),
@@ -683,11 +700,13 @@ impl Renderer {
             glass_pipe,
             windscreen,
             grid,
+            water: patches,
             group,
             shadow_group,
             sky_pipe,
             air_pipe,
             land_pipe,
+            trees: pipe("land_vs", "tree_fs", &packed, false),
             sea_pipe,
             shade_pipe,
             district,
@@ -793,12 +812,7 @@ impl Renderer {
         };
         let main_planes = planes(vp);
         let f = session.cur();
-        let sun = if settings.day {
-            Vec3::new(0.63, 0.92, 0.42)
-        } else {
-            Vec3::new(-0.46, 0.162, -1.)
-        }
-        .normalize();
+        let sun = world::lighting::light(settings.day);
         let light = Mat4::orthographic_rh(-18., 18., -18., 18., 0.01, 175.)
             * Mat4::look_at_rh(sun * 32., Vec3::ZERO, Vec3::Y);
         // Quantise the light-space centre to one texel (2 m). Motion
@@ -1017,8 +1031,13 @@ impl Renderer {
             r.set_pipeline(&self.reflected[0]);
             self.proxy.draw(&mut r, 0..proxy_end);
             r.set_pipeline(&self.reflected[1]);
-            self.land.draw(&mut r, self.land.cut..self.land.len);
+            self.land.bind(&mut r);
             let reflection_planes = planes(vp * reflect);
+            for t in &self.land.scenery {
+                if in_view(&reflection_planes, t) {
+                    r.draw_indexed(t.far.clone(), 0, 0..1);
+                }
+            }
             for t in &self.land.tiles {
                 if in_view(&reflection_planes, t) {
                     r.draw_indexed(t.far.clone(), 0, 0..1);
@@ -1061,14 +1080,23 @@ impl Renderer {
         p.set_pipeline(&self.air_pipe);
         if cabin {
             // The internal camera sees the outside airframe beyond the tub.
-            self.medium.draw(&mut p, 0..self.medium.cut);
+            self.medium.draw(&mut p, 0..self.medium.glass_start);
             p.set_pipeline(&self.deck_pipe);
             self.deck.draw(&mut p, 0..self.deck.len)
         } else {
-            plane.draw(&mut p, 0..end);
+            plane.draw(&mut p, 0..plane.glass_start);
+            if end > plane.cut {
+                p.draw_indexed(plane.cut..end, 0, 0..1);
+            }
+            self.outfit.draw(&mut p, 0..self.outfit.len);
         }
         p.set_pipeline(&self.land_pipe);
-        self.land.draw(&mut p, self.land.cut..self.land.len);
+        self.land.bind(&mut p);
+        for t in &self.land.scenery {
+            if in_view(&main_planes, t) {
+                p.draw_indexed(t.far.clone(), 0, 0..1);
+            }
+        }
 
         let visible = |tile: &Tile| in_view(&main_planes, tile);
         let fine = |tile: &Tile| {
@@ -1082,13 +1110,29 @@ impl Renderer {
         for tile in &self.land.tiles {
             if visible(tile) && fine(tile) {
                 let m = &terrain.active[&tile.id];
-                m.draw(&mut p, 0..m.len);
+                m.draw(&mut p, 0..m.cut);
             }
         }
         p.set_pipeline(&self.sea_pipe);
         p.set_bind_group(2, &self.mirror_group, &[]);
         p.set_index_buffer(self.grid.slice(..), w::IndexFormat::Uint32);
-        p.draw_indexed(0..384 * 384 * 6, 0, 0..1);
+        world::water::visible(
+            &self.water,
+            Vec3::new(eye.x, -s.p.y, eye.z),
+            &main_planes,
+            |range| p.draw_indexed(range, 0, 0..1),
+        );
+        // Keep cutout foliage separate from opaque terrain so the GPU can
+        // reject covered fragments before they sample shadows or clouds.
+        p.set_pipeline(&self.trees);
+        for tile in &self.land.tiles {
+            if visible(tile) && fine(tile) {
+                let m = &terrain.active[&tile.id];
+                if m.len > m.cut {
+                    m.draw(&mut p, m.cut..m.len);
+                }
+            }
+        }
         p.set_pipeline(&self.sky_pipe);
         p.draw(0..3, 0..1);
         if settings.fx && count > 0 {
@@ -1098,6 +1142,10 @@ impl Renderer {
             p.draw(0..144, 0..count as u32 - 1);
             p.set_pipeline(&self.spray_pipe);
             p.draw(0..6 * 2 * 37, 0..count as u32);
+        }
+        if !cabin {
+            p.set_pipeline(&self.canopy);
+            plane.draw(&mut p, plane.glass_start..plane.cut);
         }
         p.set_pipeline(&self.plume_pipe);
         p.draw(0..6 * 80, 0..1);

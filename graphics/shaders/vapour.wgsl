@@ -50,18 +50,24 @@ fn mist_volume(rd:vec3f,stop:f32,px:vec2f)->MistPixel{
  let eye=(basis*vec4f(g.eye.xyz,0.)).xyz;
  let v=(basis*vec4f(rd,0.)).xyz;
  let inv=1./select(vec3f(.00001),v,abs(v)>vec3f(.00001));
- let a=(vec3f(-10.,-8.5,-6.3)-eye)*inv;
- let b=(vec3f(10.,8.5,15.)-eye)*inv;
+ // Wing condensation is confined to a thin volume above the lifting
+ // surfaces. Only the expanding shock and shed cloud need the large box.
+ let wing_only=g.pulse.x+g.pulse.y<=.005;
+ let lower=select(vec3f(-10.,-8.5,-6.3),vec3f(-8.51,-2.79,-5.65),wing_only);
+ let upper=select(vec3f(10.,8.5,15.),vec3f(8.51,3.17,5.86),wing_only);
+ let a=(lower-eye)*inv;
+ let b=(upper-eye)*inv;
  let lo=min(a,b);let hi=max(a,b);
  let start=max(max(lo.x,lo.y),max(lo.z,0.));
  let end=min(min(hi.x,hi.y),min(hi.z,stop));
  if start>=end {return MistPixel(vec4f(0.),0.);}
- let dt=(end-start)/42.;
+ let steps=select(42,i32(clamp(ceil((end-start)*2.6),9.,38.)),wing_only);
+ let dt=(end-start)/f32(steps);
  let offset=.18+.64*textureSampleLevel(noise_tex,repeat_samp,(floor(px)+.5)/256.,0.).r;
  var p=eye+v*(start+dt*offset);
  var remain=1.;var col=vec3f(0.);
  let glare=pow(sat(dot(rd,g.sun.xyz)),5.);
- for (var i=0;i<42;i++){
+ for (var i=0;i<steps;i++){
     let d=condensate(p);
     if d>.003{
        let extinction=1.-exp(-d*dt*1.19);

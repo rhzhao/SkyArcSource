@@ -25,11 +25,12 @@ pub fn populate(m: &mut Mesh) {
         kit.push((v, i));
     }
     let mut add = |id: usize, offset: Vec3, angle: f32, kind: f32| {
+        let start = m.indices.len();
         let q = Quat::from_rotation_y(angle);
         let base = m.vertices.len() as u32;
         let (v, i) = &kit[id];
         m.vertices.extend(v.iter().map(|a| {
-            let p = q * Vec3::from_array(a.p) + offset;
+            let p = q * Vec3::from_array(a.p) + if id == 1 { Vec3::ZERO } else { offset };
             let n = q * Vec3::from_array(a.n);
             let mut paint = a.paint;
             for channel in &mut paint[..3] {
@@ -43,6 +44,11 @@ pub fn populate(m: &mut Mesh) {
             }
         }));
         m.indices.extend(i.iter().map(|j| base + j));
+        m.sector(
+            start,
+            (id == 1).then_some(offset + Vec3::Y * 128.),
+            if id == 1 { 9. } else { 4. },
+        );
     };
     for (park, (x, z, n, k, dx, dz)) in [
         (-855, 8490, 3, 4, -448, -475),
@@ -62,7 +68,7 @@ pub fn populate(m: &mut Mesh) {
                 add(0, Vec3::new(u as f32, 0., v as f32), 0.486, 5.);
                 add(
                     1,
-                    Vec3::ZERO,
+                    Vec3::new(u as f32, 0., v as f32),
                     0.,
                     10. + (park * 16 + i as usize * 4 + j as usize) as f32,
                 );

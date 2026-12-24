@@ -99,3 +99,23 @@ fn brdf(n:vec3f,v:vec3f,l:vec3f,rough:f32,f0:vec3f)->vec3f{
  if g.seat.w>.5 && g.origin.w<.5 && (glass || (x<1.12 && z> -5.73 && z< -1.43)) {discard;}
  return tonemap(color);
 }
+
+// Draw the outside canopy after the opaque seat and painted skin. Mirror and
+// shadow passes keep their lightweight closed proxy to avoid reflection holes.
+@fragment fn canopy_fs(s:Surface)->@location(0) vec4f{
+ let v=normalize(g.eye.xyz-s.p);
+ let n=normalize(s.n);
+ let nv=dot(n,v);
+ if nv<=0. {discard;}
+ let grazing=pow(1.-nv,3.);
+ let r=reflect(-v,n);
+ let land=vec3f(.042,.086,.101);
+ let sky=mix(land,skyBase(r),smoothstep(-.12,.09,r.y));
+ let light=sat(dot(r,g.sun.xyz));
+ let haze=pow(light,37.)*.076+pow(light,470.)*1.83;
+ let coat=mix(vec3f(.011,.041,.065),vec3f(.21,.108,.045),grazing);
+ let cloud=fbm(r.xz*2.8+r.y*4.+g.eye.w*.003);
+ let polish=sky*(.14+.43*grazing)+sunColor()*(haze+.089*smoothstep(.42,.78,cloud)*sat(r.y*4.));
+ let sheen=.265+.57*grazing+.212*smoothstep(.82,.999,light);
+ return vec4f(tonemap(coat+polish).rgb,sat(sheen));
+}

@@ -106,8 +106,13 @@ impl Game {
             };
             self.renderer.prime(&self.gpu, s);
             o.center();
-            if matches!(n, 11 | 12) && !key(1) {
-                o.camera = if n == 11 { 2 } else { 1 };
+            if !key(1) {
+                o.camera = match n {
+                    11 => 2,
+                    12 => 1,
+                    13 => 3,
+                    _ => o.camera,
+                };
             }
         }
         if i.seek > 0 {
