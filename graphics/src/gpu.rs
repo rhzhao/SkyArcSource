@@ -4,6 +4,7 @@ mod benchmark;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
 mod crowns;
+mod ceilings;
 mod flight_rays;
 mod stream;
 mod surf;
@@ -19,7 +20,6 @@ use std::{ops::Range, sync::Arc};
 use wgpu::{self as w, util::DeviceExt};
 #[cfg(not(any(target_os = "ios", target_os = "visionos")))]
 use winit::window::Window;
-mod terrain_bank;
 const SCENE: &str = concat!(
     include_str!("../shaders/waves.wgsl"),
     include_str!("../shaders/common.wgsl"),
@@ -646,10 +646,10 @@ pub struct Renderer {
     shadow_group: w::BindGroup,
     sky_pipe: w::RenderPipeline,
     air_pipe: w::RenderPipeline,
-    land_pipe: terrain_bank::Slot<w::RenderPipeline>,
-    city: terrain_bank::Slot<[CityPipelines; 2]>,
-    ridge_pipe: terrain_bank::Slot<w::RenderPipeline>,
-    mirror_ridge: terrain_bank::Slot<MirrorPipelines>,
+    land_pipe: w::RenderPipeline,
+    city: [CityPipelines; 2],
+    ridge_pipe: w::RenderPipeline,
+    mirror_ridge: MirrorPipelines,
     trees: w::RenderPipeline,
     sea_pipe: w::RenderPipeline,
     shade_pipe: w::RenderPipeline,
@@ -904,12 +904,7 @@ impl Renderer {
         places.insert(0, base);
         let (indices, patches) = world::water::grid();
         let grid = array(d, "water rings", &indices, w::BufferUsages::INDEX);
-        let height = bytes_map(
-            gpu,
-            world::NODES as u32,
-            w::TextureFormat::R32Float,
-            bytemuck::cast_slice(heights),
-        );
+        let height = ceilings::height_map(gpu, heights);
         let seed = crate::vapour::seed();
         let letters = crate::hud::instrument_font(gpu);
         let grove = bytes_map(
@@ -1112,8 +1107,8 @@ impl Renderer {
                 attributes: &w::vertex_attr_array![3=>Float32x4,4=>Float32x4,5=>Float32x4],
             },
         ];
-        let make_with =
-            |shader: &w::ShaderModule, vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool, samples: u32| {
+        let make =
+            |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool, samples: u32| {
                 let shade = fs.is_empty() || fs == "solar_depth";
                 let sky_volume = fs == "cloud_fs";
                 let targets = [Some(w::ColorTargetState {
@@ -1150,13 +1145,13 @@ impl Renderer {
                         &general
                     }),
                     vertex: w::VertexState {
-                        module: shader,
+                        module: &shader,
                         entry_point: Some(vs),
                         buffers,
                         compilation_options: Default::default(),
                     },
                     fragment: (!fs.is_empty()).then_some(w::FragmentState {
-                        module: shader,
+                        module: &shader,
                         entry_point: Some(fs),
                         targets: if shade { &[] } else { &targets },
                         compilation_options: Default::default(),
@@ -1189,9 +1184,6 @@ impl Renderer {
                     cache: None,
                 })
             };
-        let make = |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool, samples: u32| {
-            make_with(&shader, vs, fs, buffers, alpha, samples)
-        };
         let pipe = |vs: &str, fs: &str, buffers: &[w::VertexBufferLayout], alpha: bool| {
             make(vs, fs, buffers, alpha, samples)
         };
@@ -1254,10 +1246,6 @@ impl Renderer {
         };
         let ridge_pipe = pipe("ridge_vs", "ridge_fs", &survey, false);
         let mirror_ridge = mirrors("ridge_vs", "ridge_fs", "mirror_ridge_fs", &survey, &ridge_pipe);
-        let (land_pipe, city_pipelines, ridge_pipe, mirror_ridge) = terrain_bank::extend(
-            d, samples, &make_with, [&packed, &survey, &facade],
-            (land_pipe, city_pipelines, ridge_pipe, mirror_ridge),
-        );
         let shade_pipe = pipe("shadow_vs", "", &packed, false);
         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
@@ -1578,7 +1566,7 @@ impl Renderer {
         let main_planes = planes(vp);
         // The normal non-RT fallback draws a second scene out to 1.9 km.
         // Economy uses the analytic water shading without a mirror pass.
-        let mirror_mix = quality.mirror(settings.time_of_day, s.p.y + eye.y);
+        let mirror_mix = if real239::CHOICE.get() & 4 !=0 {0.}else{quality.mirror(settings.time_of_day, s.p.y + eye.y)};
         #[cfg(all(target_os = "ios", target_abi = "sim"))]
         let mirror_mix = if std::env::args().any(|a| a == "--profile-simulator")
             && std::env::args().any(|a| a == "--skip-mirror")
@@ -1685,7 +1673,7 @@ impl Renderer {
             district: district.to_cols_array(),
             eye: eye.extend(s.time).to_array(),
             origin: s.p.extend(0.).to_array(),
-            canopy_origin: [crown_origin.x, crown_origin.y, u8::from(map) as f32, look.bits() as f32],
+            canopy_origin: [crown_origin.x, crown_origin.y, u8::from(map) as f32, look.bits() as f32+(real239::CHOICE.get()*1024) as f32],
             sun: sun.extend(look.intensity).to_array(),
             controls: s.act,
             flap: [s.flap[0], s.flap[1], s.wheel[0], u8::from(quad) as f32],
@@ -1897,6 +1885,7 @@ impl Renderer {
                 if proxy_end > 0 { proxy.draw(&mut r, 0..proxy_end); }
             }
             for page in &self.places {
+                if real239::CHOICE.get() & 1 !=0{continue}
                 page.bind(&mut r);
                 self.city[page.facade as usize].mirror.draw(
                     &mut r, &page.scenery, &page.above_water.scenery,
@@ -1972,6 +1961,7 @@ impl Renderer {
         // distant glazing and trim on the first settled frame (also for picking).
         let detail_range = if preview { (0.42 * (1.0472 / settings.map_fov)).clamp(0.42, 1.) } else { 1. };
         for page in &self.places {
+            if real239::CHOICE.get() & 2 !=0{continue}
             p.set_pipeline(&self.city[page.facade as usize].main);
             page.bind(&mut p);
             runs(
