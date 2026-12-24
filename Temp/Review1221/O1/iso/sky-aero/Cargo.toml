@@ -1,0 +1,17 @@
+[package]
+name = "sky-aero"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# Arc 49: +12 % installed net thrust over Arc 07 in live LocalFlow only.
+arc49 = []
+
+[workspace]
+[workspace.package]
+edition = "2021"
+version = "0.8.0"
+rust-version = "1.80"
+publish = false

@@ -1,0 +1,8 @@
+[package]
+name="battle-visuals-check"
+version="0.1.0"
+edition="2021"
+[dependencies]
+sky-world={path="/Volumes/SkyArcStorage/Workspace/SkyArcBattle/battle/crates/sky-world"}
+sky-battle={path="/Volumes/SkyArcStorage/Workspace/SkyArcBattle/battle/crates/sky-battle"}
+glam="0.29"

@@ -1,0 +1,21 @@
+[package]
+name="sky-view"
+version="0.9.1"
+edition.workspace=true
+publish=false
+
+[features]
+arc49=[]
+
+[dependencies]
+glam="0.29"
+
+[lib]
+crate-type=["rlib","staticlib"]
+
+[workspace]
+[workspace.package]
+edition = "2021"
+version = "0.8.0"
+rust-version = "1.80"
+publish = false

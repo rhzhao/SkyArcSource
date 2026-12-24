@@ -1,0 +1,32 @@
+{
+    // Replaces only the last `for m in &self.city` of the final main pass.
+    // Local copy for the isolated Metal lab. scope231 is false by default.
+    let mut plan231 = Vec::new();
+    let ready231 = self.city.len() == 23 && !self.city[0].facade && plan(
+        scope231,
+        Sides::new(&u.vp, &u.origin),
+        self.city.len() - 1,
+        self.city[1..].iter().zip(&self.w0_bounds).map(|(m, b)| (&m.scenery[..], Some(b), m.w0_upload())),
+        |t| visible(&clip, t) && range(t, detail),
+        &mut plan231,
+    ).is_some();
+    if ready231 {
+        let base = &self.city[0];
+        e.set_render_pipeline_state(town);
+        subset(base, e, &base.scenery, |t| visible(&clip, t) && range(t, detail));
+        let mut next = plan231.iter().peekable();
+        for (i, m) in self.city[1..].iter().enumerate() {
+            e.set_render_pipeline_state(&pipes.facade);
+            while let Some(d) = next.next_if(|d| d.page == i + 1) {
+                if !d.skip { m.draw(e, d.ix.clone()); }
+            }
+        }
+        assert!(next.next().is_none());
+    } else {
+        for m in &self.city {
+            e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
+            subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
+        }
+    }
+    ready231
+}

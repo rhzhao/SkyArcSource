@@ -1,0 +1,35 @@
+            // D3 R2. Only the isolated macOS test process may opt in.
+            #[cfg(all(test, target_os = "macos"))]
+            let split231 = {
+                static REQUEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let requested = *REQUEST.get_or_init(|| {
+                    std::env::var_os("SKYARC_D3_TILE").as_deref() == Some(std::ffi::OsStr::new("1"))
+                        && std::env::var_os("SKYARC_TEST_ID").is_some()
+                        && std::env::var_os("SKYARC_MOBILE_BUDGET").is_some()
+                        && ["ATLAS_REFERENCE", "ATLAS_DISTRICTS", "ATLAS_CLAY"]
+                            .iter().all(|k| std::env::var_os(k).is_none())
+                });
+                requested && measured && !map && !v.map && !v.preview && !quad && !arc49
+                    && v.camera == 0 && v.period == 0 && v.quality == 1 && v.rays
+                    && t.size == [1536, 1081] && u.origin[3] == 0. && hardware.is_some()
+                    && session.is_some_and(|s| s.weather == 0 && s.visibility == 0)
+                    && super::lab218::arm() == Arm::F && self.experiment218.library == 2
+                    && super::lab218::actual_for(2) == "F"
+                    && super::lab218::lib_sha(2)
+                        == "d9148967f64ce605b3cbac2dcfeda91934b2ad2a6ac4b8209141c321d0a47378"
+                    && mode219.is_none() && !v3_tap && t.gp219.is_none()
+            };
+            #[cfg(not(all(test, target_os = "macos")))]
+            let split231 = false;
+            for m in &self.city {
+                e.set_render_pipeline_state(if m.facade { &pipes.facade } else { town });
+                if split231 && m.facade {
+                    for tile in &m.scenery {
+                        if visible(&clip, tile) && range(tile, detail) && !tile.far.is_empty() {
+                            m.draw(e, tile.far.clone());
+                        }
+                    }
+                } else {
+                    subset(m, e, &m.scenery, |t| visible(&clip, t) && range(t, detail));
+                }
+            }

@@ -1,0 +1,8 @@
+#plates{background:#171926;border:1px solid #39394b;border-radius:10px;overflow:hidden}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:4px 0 14px}
+.grid figure{margin:0;background:#10121c;border-radius:7px;overflow:hidden}
+.grid figcaption{font-size:12px;padding:6px 6px}
+.grid img{width:100%;display:block;object-fit:contain;height:260px}
+.grid.game img{height:auto}
+.ins b{color:#f8decd}
+@media(max-width:600px){.grid{gap:4px}.grid figcaption{font-size:10px;padding:5px 1px}.grid img{height:151px}}

@@ -1,0 +1,13 @@
+[package]
+name="probe"
+version="0.1.0"
+edition="2021"
+[dependencies]
+metal="0.31"
+objc="0.2.7"
+foreign-types="0.5"
+core-graphics-types="0.1"
+block2="0.5.1"
+glam="0.29"
+[patch.crates-io]
+objc={path="vendor/objc-0.2.7"}

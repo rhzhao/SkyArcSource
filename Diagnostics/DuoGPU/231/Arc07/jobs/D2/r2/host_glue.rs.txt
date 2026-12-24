@@ -1,0 +1,23 @@
+// NOT COMPILED. For the isolated work/labmac copy only, never the package.
+// In geometry.rs, inside impl Geometry. Buffers are CPU-shared and immutable
+// after upload. FacadeVertex is 24 bytes and starts with the exact f32 xyz.
+pub(super) fn w0_upload(&self, generation: u64) -> Upload {
+    Upload { generation, vertex: (self.v.contents() as usize, self.v.length()),
+        index: (self.i.contents() as usize, self.i.length()),
+        width: self.main_index_bytes219(), len: self.len, facade: self.facade }
+}
+pub(super) fn w0_build(&self, generation: u64) -> Option<Bounds> {
+    let up = self.w0_upload(generation);
+    if !self.facade || self.v.length() % 24 != 0 || self.i.length() != u64::from(self.len) * u64::from(up.width) { return None; }
+    let (v, i) = (self.v.contents().cast::<u8>(), self.i.contents().cast::<u8>());
+    if v.is_null() || i.is_null() { return None; }
+    let n = self.v.length() / 24;
+    // SAFETY: index and vertex offsets are checked against the live lengths.
+    let index = |k: u32| unsafe { if up.width == 2 { u32::from(i.cast::<u16>().add(k as usize).read_unaligned()) } else { i.cast::<u32>().add(k as usize).read_unaligned() } };
+    let xyz = |k: u32| if u64::from(k) < n { unsafe { v.add(k as usize * 24).cast::<[f32; 3]>().read_unaligned() } } else { [f32::NAN; 3] };
+    Bounds::build(up, &self.scenery, index, xyz)
+}
+// Scene owns, for each city page 1..=22, a unique nonzero generation and its
+// Bounds, both made right after Scene::build. Lab scenes are never edited.
+// F leaves generation219 at 0, so it must not be reused here.
+// host_loop.rs.txt calls m.w0_upload(): pass the stored generation there.
