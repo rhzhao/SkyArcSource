@@ -424,6 +424,18 @@ fn chop(lo: f32, hi: f32, strong: bool) -> Vec2 {
         * (1. - 0.55 * smooth(1200., 5200., lo))
 }
 
+type Grounded = ([Vec2; 4], Vec2, Vec2);
+
+const _: () = assert!(STACK >= 2);
+
+#[inline]
+fn ground_bounds(g: &[Vec2; 4]) -> (Vec2, Vec2) {
+    (
+        g[0].min(g[1]).min(g[2]).min(g[3]),
+        g[0].max(g[1]).max(g[2]).max(g[3]),
+    )
+}
+
 /// Plane coordinates are level: x runs along the horizon and y is the only
 /// one that changes the ray's descent. Roll then costs little precision.
 pub(super) struct Taps<'a> {
@@ -439,17 +451,23 @@ pub(super) struct Taps<'a> {
     /// Columns take NDC x and y to plane coordinates.
     turn: [Vec2; 2],
     root: Vec2,
-    /// Largest ripple at any distance from bin * BIN outwards.
+    /// Largest ripple plus `pad` at any distance from bin * BIN outwards.
     ripple: [Vec2; BINS],
-    /// The same where one axis is clamped: x and y parts never cancel.
+    /// The same where one axis is clamped (`pad + (loose + clamp)`).
     loose: [Vec2; BINS],
-    pad: Vec2,
     swell: Vec2,
-    clamp: Vec2,
     /// NDC depth of the edges where clamped or wrapped taps can land.
     strip: Vec2,
     /// NDC reach of one bilinear footprint.
     texel: Vec2,
+    /// Frame-constant parameters for the fixed root `(-root, root)`.
+    root_down: f32,
+    root_rise: f32,
+    root_reach: [Vec2; 2],
+    root_ground: Option<Grounded>,
+    root_skip: bool,
+    /// Per-frame reusable scratch stack for `readable`.
+    stack: [(Vec2, Vec2); STACK],
     visits: u32,
 }
 
@@ -587,26 +605,6 @@ impl Cover {
                 Vec2::new(vp.z_axis.x, vp.z_axis.y) * scale,
             )
         };
-        let table = |wx: Vec2, wz: Vec2| {
-            let mut ripple = [Vec2::ZERO; BINS];
-            let mut most = Vec2::ZERO;
-            for (k, r) in ripple.iter_mut().enumerate().rev() {
-                let hi = if k + 1 == BINS {
-                    1e6
-                } else {
-                    (k + 1) as f32 * BIN
-                };
-                let bound = chop(k as f32 * BIN, hi, strong);
-                most = most.max(wx * bound.x + wz * bound.y);
-                *r = most;
-            }
-            ripple
-        };
-        let ripple = table(at(wx.x, wx.y).abs(), at(wz.x, wz.y).abs());
-        let loose = table(
-            spread(wx.x.abs(), wx.y.abs()),
-            spread(wz.x.abs(), wz.y.abs()),
-        );
         let texel = Vec2::new(2.5 / dim[0] as f32, 2.5 / dim[1] as f32);
         let (smudge, crest) = if night {
             (Vec2::ZERO, 0.)
@@ -615,7 +613,28 @@ impl Cover {
         };
         // The clamp moves a tap by 0.002 at most, and only in the strips.
         let pad = spread(smudge.x + texel.x + 0.0042, smudge.y + texel.y + 0.0002);
-        Some(Taps {
+        let clamp = spread(0., 0.004);
+        let (rwx, rwz) = (at(wx.x, wx.y).abs(), at(wz.x, wz.y).abs());
+        let (lwx, lwz) = (
+            spread(wx.x.abs(), wx.y.abs()),
+            spread(wz.x.abs(), wz.y.abs()),
+        );
+        let mut ripple = [Vec2::ZERO; BINS];
+        let mut loose = [Vec2::ZERO; BINS];
+        let (mut most_r, mut most_l) = (Vec2::ZERO, Vec2::ZERO);
+        for k in (0..BINS).rev() {
+            let hi = if k + 1 == BINS {
+                1e6
+            } else {
+                (k + 1) as f32 * BIN
+            };
+            let bound = chop(k as f32 * BIN, hi, strong);
+            most_r = most_r.max(rwx * bound.x + rwz * bound.y);
+            most_l = most_l.max(lwx * bound.x + lwz * bound.y);
+            ripple[k] = pad + most_r;
+            loose[k] = pad + (most_l + clamp);
+        }
+        let mut taps = Taps {
             cover: self,
             eye,
             cutoff,
@@ -628,13 +647,43 @@ impl Cover {
             root: spread(1., 1.),
             ripple,
             loose,
-            pad,
             swell: spread(0., crest),
-            clamp: spread(0., 0.004),
             strip: smudge + texel + 0.0042,
             texel,
+            root_down: 0.,
+            root_rise: 0.,
+            root_reach: [Vec2::ZERO; 2],
+            root_ground: None,
+            root_skip: false,
+            stack: [(Vec2::ZERO, Vec2::ZERO); STACK],
             visits: 0,
-        })
+        };
+        let root_a = -taps.root;
+        let root_b = taps.root;
+        taps.root_down = taps.descent(root_a.y);
+        taps.root_rise = taps.descent(root_b.y);
+        taps.root_skip = taps.root_down < -0.0002;
+        if !taps.root_skip {
+            let dist = (taps.eye.y - WAVE) * 0.98 / (taps.root_down + 0.0002);
+            taps.root_ground = taps
+                .ground_with(root_a, root_b, taps.root_down, taps.root_rise)
+                .map(|g| {
+                    let (near, far) = ground_bounds(&g);
+                    (g, near, far)
+                });
+            let shore = taps.root_ground.map_or(0., |(_, near, far)| {
+                near.max(-far).max(Vec2::ZERO).length()
+            });
+            let bin = ((dist / BIN) as usize).min(BINS - 1);
+            let mut r0 = taps.ripple[bin];
+            let mut r1 = taps.loose[bin];
+            if shore < SWELL_END {
+                r0 += taps.swell;
+                r1 += taps.swell;
+            }
+            taps.root_reach = [r0, r1];
+        }
+        Some(taps)
     }
 }
 
@@ -655,25 +704,27 @@ impl Taps<'_> {
         let hi = hi - self.origin + Vec3::splat(0.05);
         let (mut ll, mut ur) = (Vec2::INFINITY, Vec2::NEG_INFINITY);
         let (mut p, mut q) = (Vec2::INFINITY, Vec2::NEG_INFINITY);
-        for i in 0..8u32 {
-            let pick = |bit: u32, a: f32, b: f32| if i & bit == 0 { a } else { b };
-            let h = self.vp
-                * Vec4::new(
-                    pick(1, lo.x, hi.x),
-                    pick(2, lo.y, hi.y),
-                    pick(4, lo.z, hi.z),
-                    1.,
-                );
-            // Keep anything that reaches the near plane.
-            if !h.is_finite() || h.w <= 0. || h.w <= h.z + 1. {
-                return false;
+        let x0 = self.vp.x_axis * lo.x;
+        let x1 = self.vp.x_axis * hi.x;
+        let y0 = self.vp.y_axis * lo.y;
+        let y1 = self.vp.y_axis * hi.y;
+        let z0 = self.vp.z_axis * lo.z;
+        let z1 = self.vp.z_axis * hi.z;
+        let xy = [x0 + y0, x1 + y0, x0 + y1, x1 + y1];
+        for z in [z0, z1] {
+            for base in xy {
+                let h = (base + z) + self.vp.w_axis;
+                // Keep anything that reaches the near plane.
+                if !h.is_finite() || h.w <= 0. || h.w <= h.z + 1. {
+                    return false;
+                }
+                let n = Vec2::new(h.x, h.y) / h.w;
+                let t = self.turn[0] * n.x + self.turn[1] * n.y;
+                ll = ll.min(n);
+                ur = ur.max(n);
+                p = p.min(t);
+                q = q.max(t);
             }
-            let n = Vec2::new(h.x, h.y) / h.w;
-            let t = self.turn[0] * n.x + self.turn[1] * n.y;
-            ll = ll.min(n);
-            ur = ur.max(n);
-            p = p.min(t);
-            q = q.max(t);
         }
         let edge = Vec2::ONE + self.texel;
         if ll.cmpgt(edge).any() || ur.cmplt(-edge).any() {
@@ -729,19 +780,89 @@ impl Taps<'_> {
         -(self.ahead.y + self.rise.y * y)
     }
 
-    /// Where the corner rays cross y = 4, relative to the eye. As in `mask`,
-    /// dry ground there hides crests and troughs behind it too. None if the
-    /// rectangle reaches the horizon.
-    fn ground(&self, lo: Vec2, hi: Vec2) -> Option<[Vec2; 4]> {
-        if self.descent(hi.y) <= 0.002 {
+    /// Where the corner rays cross y = 4, relative to the eye, using
+    /// precomputed `low = descent(lo.y)` and `rise = descent(hi.y)`.
+    #[inline]
+    fn ground_with(&self, lo: Vec2, hi: Vec2, low: f32, rise: f32) -> Option<[Vec2; 4]> {
+        if rise <= 0.002 {
             return None;
         }
-        Some(
-            [(lo.x, lo.y), (lo.x, hi.y), (hi.x, lo.y), (hi.x, hi.y)].map(|(x, y)| {
-                let v = self.ahead + self.side * x + self.rise * y;
-                Vec2::new(v.x, v.z) * ((self.eye.y - 4.) / self.descent(y))
+        let h = self.eye.y - 4.;
+        let s_lo = h / low;
+        let s_hi = h / rise;
+        let ahead = Vec2::new(self.ahead.x, self.ahead.z);
+        let side = Vec2::new(self.side.x, self.side.z);
+        let up = Vec2::new(self.rise.x, self.rise.z);
+        let left = ahead + side * lo.x;
+        let right = ahead + side * hi.x;
+        let y_lo = up * lo.y;
+        let y_hi = up * hi.y;
+        Some([
+            (left + y_lo) * s_lo,
+            (left + y_hi) * s_hi,
+            (right + y_lo) * s_lo,
+            (right + y_hi) * s_hi,
+        ])
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_or_split(
+        &mut self,
+        a: Vec2,
+        b: Vec2,
+        low: f32,
+        rise: f32,
+        pre_g: Option<Option<Grounded>>,
+        xz: Vec2,
+        len: &mut usize,
+    ) -> Option<bool> {
+        let Some((g, near, far)) = (match pre_g {
+            Some(gb) => gb,
+            None => self.ground_with(a, b, low, rise).map(|g| {
+                let (near, far) = ground_bounds(&g);
+                (g, near, far)
             }),
-        )
+        }) else {
+            // Beyond the survey the sea is open. Only halve away the
+            // part that can still be proved, down to a sliver.
+            if b.y - a.y < 0.002 {
+                return Some(true);
+            }
+            let y = (a.y + b.y) * 0.5;
+            self.stack[*len] = (a, Vec2::new(b.x, y));
+            self.stack[*len + 1] = (Vec2::new(a.x, y), b);
+            *len += 2;
+            return None;
+        };
+        let end = near.abs().max(far.abs()).extend(self.eye.y).length();
+        if end + 1800. < self.cutoff && self.cover.covered(xz + near - 3., xz + far + 3.) {
+            return Some(false);
+        }
+        // One and a half survey cells.
+        if (far - near).max_element() <= 48. {
+            return Some(true);
+        }
+        let across = g[0].distance(g[2]).max(g[1].distance(g[3]));
+        let along = g[0].distance(g[1]).max(g[2].distance(g[3]));
+        if across > along {
+            let x = (a.x + b.x) * 0.5;
+            if x <= a.x || x >= b.x {
+                return Some(true);
+            }
+            self.stack[*len] = (a, Vec2::new(x, b.y));
+            self.stack[*len + 1] = (Vec2::new(x, a.y), b);
+        } else {
+            // Halve the distance on the ground, not the angle.
+            let y = -(self.ahead.y + 2. * low * rise / (low + rise)) / self.rise.y;
+            if y.is_nan() || y <= a.y || y >= b.y {
+                return Some(true);
+            }
+            self.stack[*len] = (a, Vec2::new(b.x, y));
+            self.stack[*len + 1] = (Vec2::new(a.x, y), b);
+        }
+        *len += 2;
+        None
     }
 
     /// Can any possible water pixel look up a point in this plane rectangle?
@@ -749,94 +870,123 @@ impl Taps<'_> {
         if !lo.is_finite() || !hi.is_finite() {
             return true;
         }
-        let bounds = |g: &[Vec2; 4]| {
-            (
-                g[0].min(g[1]).min(g[2]).min(g[3]),
-                g[0].max(g[1]).max(g[2]).max(g[3]),
-            )
-        };
+        // Peeled root iteration: (-root, root) has frame-constant down, shore, reach.
+        self.visits += 1;
+        if self.visits > BUDGET {
+            return true;
+        }
+        if self.root_skip {
+            return false;
+        }
+        let root_a = -self.root;
+        let root_b = self.root;
+        let reach = self.root_reach[usize::from(clamped)];
+        let a = root_a.max(lo - reach);
+        let b = root_b.min(hi + reach);
+        if a.cmpgt(b).any() {
+            return false;
+        }
+        let mut len = 0usize;
         let xz = Vec2::new(self.eye.x, self.eye.z);
-        let mut stack = [(Vec2::ZERO, Vec2::ZERO); STACK];
-        stack[0] = (-self.root, self.root);
-        let mut len = 1;
+        let (low, rise, pre_g) = if a == root_a && b == root_b {
+            (self.root_down, self.root_rise, Some(self.root_ground))
+        } else {
+            let low = if a.y == root_a.y {
+                self.root_down
+            } else {
+                self.descent(a.y)
+            };
+            let rise = if b.y == root_b.y {
+                self.root_rise
+            } else {
+                self.descent(b.y)
+            };
+            (low, rise, None)
+        };
+        if let Some(hit) = self.eval_or_split(a, b, low, rise, pre_g, xz, &mut len) {
+            return hit;
+        }
+
+        let dist_num = (self.eye.y - WAVE) * 0.98;
         while len > 0 {
             len -= 1;
-            let (a, b) = stack[len];
+            let (a0, b0) = self.stack[len];
             self.visits += 1;
             if self.visits > BUDGET {
                 return true;
             }
-            let down = self.descent(a.y);
+            let down = self.descent(a0.y);
             if down < -0.0002 {
                 continue;
             }
             // Nearest sea in this part of the view bounds its ripple.
-            let dist = (self.eye.y - WAVE) * 0.98 / (down + 0.0002);
-            let shore = self.ground(a, b).map_or(0., |g| {
-                let (near, far) = bounds(&g);
-                near.max(-far).max(Vec2::ZERO).length()
-            });
+            let dist = dist_num / (down + 0.0002);
             let bin = ((dist / BIN) as usize).min(BINS - 1);
-            let mut reach = self.pad
-                + if clamped {
-                    self.loose[bin] + self.clamp
-                } else {
-                    self.ripple[bin]
-                };
-            if shore < SWELL_END {
-                reach += self.swell;
-            }
-            let a = a.max(lo - reach);
-            let b = b.min(hi + reach);
-            if a.cmpgt(b).any() {
-                continue;
-            }
-            // Every split below adds two.
-            if len + 2 > STACK {
-                return true;
-            }
-            let rise = self.descent(b.y);
-            let Some(g) = self.ground(a, b) else {
-                // Beyond the survey the sea is open. Only halve away the
-                // part that can still be proved, down to a sliver.
-                if b.y - a.y < 0.002 {
-                    return true;
-                }
-                let y = (a.y + b.y) * 0.5;
-                stack[len] = (a, Vec2::new(b.x, y));
-                stack[len + 1] = (Vec2::new(a.x, y), b);
-                len += 2;
-                continue;
-            };
-            let (near, far) = bounds(&g);
-            let end = near.abs().max(far.abs()).extend(self.eye.y).length();
-            if end + 1800. < self.cutoff && self.cover.covered(xz + near - 3., xz + far + 3.) {
-                continue;
-            }
-            // One and a half survey cells.
-            if (far - near).max_element() <= 48. {
-                return true;
-            }
-            let across = g[0].distance(g[2]).max(g[1].distance(g[3]));
-            let along = g[0].distance(g[1]).max(g[2].distance(g[3]));
-            if across > along {
-                let x = (a.x + b.x) * 0.5;
-                if x <= a.x || x >= b.x {
-                    return true;
-                }
-                stack[len] = (a, Vec2::new(x, b.y));
-                stack[len + 1] = (Vec2::new(x, a.y), b);
+            let base_reach = if clamped {
+                self.loose[bin]
             } else {
-                // Halve the distance on the ground, not the angle.
-                let low = self.descent(a.y);
-                let y = -(self.ahead.y + 2. * low * rise / (low + rise)) / self.rise.y;
-                if y.is_nan() || y <= a.y || y >= b.y {
+                self.ripple[bin]
+            };
+            let max_reach = base_reach + self.swell;
+            let a_max = a0.max(lo - max_reach);
+            let b_max = b0.min(hi + max_reach);
+            if a_max.cmpgt(b_max).any() {
+                continue;
+            }
+            let a_min = a0.max(lo - base_reach);
+            let b_min = b0.min(hi + base_reach);
+            let (a, b, low, rise, pre_g) = if a_max == a_min && b_max == b_min {
+                // `swell` cannot alter the clamped bounds; skip the first `ground`.
+                if len + 2 > STACK {
                     return true;
                 }
-                stack[len] = (a, Vec2::new(b.x, y));
-                stack[len + 1] = (Vec2::new(a.x, y), b);
+                let low = if a_min.y == a0.y {
+                    down
+                } else {
+                    self.descent(a_min.y)
+                };
+                let rise = self.descent(b_min.y);
+                (a_min, b_min, low, rise, None)
+            } else {
+                let rise0 = self.descent(b0.y);
+                let g0 = self.ground_with(a0, b0, down, rise0);
+                let (shore, gb0) = match g0 {
+                    Some(g) => {
+                        let (near, far) = ground_bounds(&g);
+                        (
+                            near.max(-far).max(Vec2::ZERO).length(),
+                            Some((g, near, far)),
+                        )
+                    }
+                    None => (0., None),
+                };
+                let (a, b) = if shore < SWELL_END {
+                    (a_max, b_max)
+                } else {
+                    (a_min, b_min)
+                };
+                if a.cmpgt(b).any() {
+                    continue;
+                }
+                // Every split below adds two.
+                if len + 2 > STACK {
+                    return true;
+                }
+                if a == a0 && b == b0 {
+                    (a, b, down, rise0, Some(gb0))
+                } else {
+                    let low = if a.y == a0.y { down } else { self.descent(a.y) };
+                    let rise = if b.y == b0.y {
+                        rise0
+                    } else {
+                        self.descent(b.y)
+                    };
+                    (a, b, low, rise, None)
+                }
+            };
+            if self.eval_or_split(a, b, low, rise, pre_g, xz, &mut len) == Some(true) {
+                return true;
             }
-            len += 2;
         }
         false
     }
@@ -1576,6 +1726,523 @@ mod taps_tests {
                 "{name}"
             );
         }
+    }
+
+    /// Differential verification against a verbatim copy of the pre-patch
+    /// `lab248z` `Taps` (`taps`, `unread`, `ground`, `readable`): asserts
+    /// identical return values AND identical `visits` on every single call.
+    #[test]
+    fn tapscpu248_differential_matches_original_verbatim() {
+        struct RefTaps<'a> {
+            cover: &'a Cover,
+            eye: Vec3,
+            cutoff: f32,
+            vp: Mat4,
+            origin: Vec3,
+            ahead: Vec3,
+            side: Vec3,
+            rise: Vec3,
+            turn: [Vec2; 2],
+            root: Vec2,
+            ripple: [Vec2; BINS],
+            loose: [Vec2; BINS],
+            pad: Vec2,
+            swell: Vec2,
+            clamp: Vec2,
+            strip: Vec2,
+            texel: Vec2,
+            visits: u32,
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn ref_taps(
+            cover: &Cover,
+            vp: Mat4,
+            local: Vec3,
+            eye: Vec3,
+            reflected: Mat4,
+            origin: Vec3,
+            night: bool,
+            strong: bool,
+            dim: [u32; 2],
+            cutoff: f32,
+        ) -> Option<RefTaps<'_>> {
+            if !eye.is_finite()
+                || !vp.is_finite()
+                || !local.is_finite()
+                || !reflected.is_finite()
+                || !origin.is_finite()
+                || cutoff.is_nan()
+                || cutoff <= 0.
+                || !cover.above(eye)
+                || dim[0] < 384
+                || dim[1] < 256
+                || local.length_squared() > 256. * 256.
+            {
+                return None;
+            }
+            let eye_gap = (eye - (origin + local)).abs().max_element();
+            if !eye_gap.is_finite() || eye_gap > 1e-2 {
+                return None;
+            }
+            let vp_depth = vp.row(2);
+            let depth = reflected.row(2);
+            let near = vp_depth.w;
+            let want = vp
+                * Mat4::from_translation(Vec3::Y * (-2. * origin.y))
+                * Mat4::from_scale(Vec3::new(1., -1., 1.));
+            let same = want
+                .to_cols_array()
+                .iter()
+                .zip(reflected.to_cols_array())
+                .all(|(a, b)| (a - b).abs() <= 1e-4 * (1. + a.abs()));
+            if vp_depth.truncate() != Vec3::ZERO
+                || !near.is_finite()
+                || near <= 0.
+                || depth.truncate() != Vec3::ZERO
+                || !depth.w.is_finite()
+                || !((depth.w - near).abs() <= 1e-5 * (1. + near))
+                || !same
+            {
+                return None;
+            }
+            let reach = 128. * (near / 0.55).min(1.);
+            if !reach.is_finite() || local.length_squared() > reach * reach {
+                return None;
+            }
+            let inv = vp.inverse();
+            let forward = |x: f32, y: f32| {
+                let h = inv * Vec4::new(x, y, 0.5, 1.);
+                h.is_finite() && h.w > 0.
+            };
+            if !inv.is_finite()
+                || !forward(-1., -1.)
+                || !forward(1., -1.)
+                || !forward(-1., 1.)
+                || !forward(1., 1.)
+            {
+                return None;
+            }
+            let dir = |x, y| {
+                let h = inv * Vec4::new(x, y, 0.5, 1.);
+                h.truncate() - local * h.w
+            };
+            let ahead = dir(0., 0.);
+            let dx = dir(1., 0.) - ahead;
+            let dy = dir(0., 1.) - ahead;
+            let (ax, ay) = (dx.length(), dy.length());
+            if !(0.99..1.01).contains(&ahead.length())
+                || !(0.01..100.).contains(&ax)
+                || !(0.01..100.).contains(&ay)
+            {
+                return None;
+            }
+            let (right, up) = (dx / ax, dy / ay);
+            let center = vp * local.extend(1.);
+            let center_offset = Vec3::new(center.x * ax, center.y * ay, center.w);
+            let w_axis = vp.row(3).truncate();
+            if !(right
+                .dot(up)
+                .abs()
+                .max(right.dot(ahead).abs())
+                .max(up.dot(ahead).abs())
+                <= 0.005)
+                || !(right.cross(up).dot(ahead) < -0.99)
+                || !center.is_finite()
+                || !center_offset.is_finite()
+                || !(center_offset.length() <= 2e-4 * near)
+                || !((center.z - near).abs() <= 1e-5 * (1. + near))
+                || !((w_axis - ahead).length() <= 0.01)
+            {
+                return None;
+            }
+            let level = right.y.hypot(up.y);
+            if level.is_nan() || level < 0.01 {
+                return None;
+            }
+            let (c, s) = (up.y / level, -right.y / level);
+            let turn = [Vec2::new(c * ax, -s * ax), Vec2::new(s * ay, c * ay)];
+            let at = |x: f32, y: f32| turn[0] * x + turn[1] * y;
+            let spread = |x: f32, y: f32| turn[0].abs() * x + turn[1].abs() * y;
+            let (wx, wz) = if night {
+                (Vec2::new(0.13, 0.), Vec2::new(0., -0.13))
+            } else {
+                let scale = Vec2::new(0.158, -0.268);
+                (
+                    Vec2::new(vp.x_axis.x, vp.x_axis.y) * scale,
+                    Vec2::new(vp.z_axis.x, vp.z_axis.y) * scale,
+                )
+            };
+            let table = |wx: Vec2, wz: Vec2| {
+                let mut ripple = [Vec2::ZERO; BINS];
+                let mut most = Vec2::ZERO;
+                for (k, r) in ripple.iter_mut().enumerate().rev() {
+                    let hi = if k + 1 == BINS {
+                        1e6
+                    } else {
+                        (k + 1) as f32 * BIN
+                    };
+                    let bound = chop(k as f32 * BIN, hi, strong);
+                    most = most.max(wx * bound.x + wz * bound.y);
+                    *r = most;
+                }
+                ripple
+            };
+            let ripple = table(at(wx.x, wx.y).abs(), at(wz.x, wz.y).abs());
+            let loose = table(
+                spread(wx.x.abs(), wx.y.abs()),
+                spread(wz.x.abs(), wz.y.abs()),
+            );
+            let texel = Vec2::new(2.5 / dim[0] as f32, 2.5 / dim[1] as f32);
+            let (smudge, crest) = if night {
+                (Vec2::ZERO, 0.)
+            } else {
+                (Vec2::new(0.001, 0.0072), WAVE * 0.018)
+            };
+            let pad = spread(smudge.x + texel.x + 0.0042, smudge.y + texel.y + 0.0002);
+            Some(RefTaps {
+                cover,
+                eye,
+                cutoff,
+                vp: reflected,
+                origin,
+                ahead,
+                side: right * c + up * s,
+                rise: up * c - right * s,
+                turn,
+                root: spread(1., 1.),
+                ripple,
+                loose,
+                pad,
+                swell: spread(0., crest),
+                clamp: spread(0., 0.004),
+                strip: smudge + texel + 0.0042,
+                texel,
+                visits: 0,
+            })
+        }
+
+        impl RefTaps<'_> {
+            fn unread(&mut self, b: &[f32; 6]) -> bool {
+                let lo = Vec3::new(b[0], b[1], b[2]);
+                let hi = Vec3::new(b[3], b[4], b[5]);
+                if !lo.is_finite() || !hi.is_finite() || lo.cmpgt(hi).any() {
+                    return false;
+                }
+                if hi.y < -0.05 {
+                    return true;
+                }
+                let lo = Vec3::new(lo.x, lo.y.max(-0.05), lo.z) - self.origin - Vec3::splat(0.05);
+                let hi = hi - self.origin + Vec3::splat(0.05);
+                let (mut ll, mut ur) = (Vec2::INFINITY, Vec2::NEG_INFINITY);
+                let (mut p, mut q) = (Vec2::INFINITY, Vec2::NEG_INFINITY);
+                for i in 0..8u32 {
+                    let pick = |bit: u32, a: f32, b: f32| if i & bit == 0 { a } else { b };
+                    let h = self.vp
+                        * Vec4::new(
+                            pick(1, lo.x, hi.x),
+                            pick(2, lo.y, hi.y),
+                            pick(4, lo.z, hi.z),
+                            1.,
+                        );
+                    if !h.is_finite() || h.w <= 0. || h.w <= h.z + 1. {
+                        return false;
+                    }
+                    let n = Vec2::new(h.x, h.y) / h.w;
+                    let t = self.turn[0] * n.x + self.turn[1] * n.y;
+                    ll = ll.min(n);
+                    ur = ur.max(n);
+                    p = p.min(t);
+                    q = q.max(t);
+                }
+                let edge = Vec2::ONE + self.texel;
+                if ll.cmpgt(edge).any() || ur.cmplt(-edge).any() {
+                    return true;
+                }
+                let ll = ll.max(-edge);
+                let ur = ur.min(edge);
+                let (a, b) = self.level(ll, ur);
+                if self.readable(p.max(a), q.min(b), false) {
+                    return false;
+                }
+                let inner = Vec2::ONE - self.strip;
+                for (touches, lo, hi) in [
+                    (ur.y > inner.y, Vec2::new(ll.x, ll.y.max(inner.y)), ur),
+                    (ll.y < -inner.y, ll, Vec2::new(ur.x, ur.y.min(-inner.y))),
+                    (ur.x > inner.x, Vec2::new(ll.x.max(inner.x), ll.y), ur),
+                    (ll.x < -inner.x, ll, Vec2::new(ur.x.min(-inner.x), ur.y)),
+                ] {
+                    if touches {
+                        let (a, b) = self.level(lo, hi);
+                        if self.readable(p.max(a), q.min(b), true) {
+                            return false;
+                        }
+                    }
+                }
+                for (touches, y) in [
+                    (ur.y > inner.y, [-1. - self.strip.y, -1.]),
+                    (ll.y < -inner.y, [1., 1. + self.strip.y]),
+                ] {
+                    if touches {
+                        let (a, b) = self.level(Vec2::new(ll.x, y[0]), Vec2::new(ur.x, y[1]));
+                        if self.readable(a, b, true) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            fn level(&self, lo: Vec2, hi: Vec2) -> (Vec2, Vec2) {
+                let mid = (lo + hi) * 0.5;
+                let half = (hi - lo) * 0.5;
+                let c = self.turn[0] * mid.x + self.turn[1] * mid.y;
+                let r = self.turn[0].abs() * half.x + self.turn[1].abs() * half.y;
+                (c - r, c + r)
+            }
+            fn descent(&self, y: f32) -> f32 {
+                -(self.ahead.y + self.rise.y * y)
+            }
+            fn ground(&self, lo: Vec2, hi: Vec2) -> Option<[Vec2; 4]> {
+                if self.descent(hi.y) <= 0.002 {
+                    return None;
+                }
+                Some(
+                    [(lo.x, lo.y), (lo.x, hi.y), (hi.x, lo.y), (hi.x, hi.y)].map(|(x, y)| {
+                        let v = self.ahead + self.side * x + self.rise * y;
+                        Vec2::new(v.x, v.z) * ((self.eye.y - 4.) / self.descent(y))
+                    }),
+                )
+            }
+            fn readable(&mut self, lo: Vec2, hi: Vec2, clamped: bool) -> bool {
+                if !lo.is_finite() || !hi.is_finite() {
+                    return true;
+                }
+                let bounds = |g: &[Vec2; 4]| {
+                    (
+                        g[0].min(g[1]).min(g[2]).min(g[3]),
+                        g[0].max(g[1]).max(g[2]).max(g[3]),
+                    )
+                };
+                let xz = Vec2::new(self.eye.x, self.eye.z);
+                let mut stack = [(Vec2::ZERO, Vec2::ZERO); STACK];
+                stack[0] = (-self.root, self.root);
+                let mut len = 1;
+                while len > 0 {
+                    len -= 1;
+                    let (a, b) = stack[len];
+                    self.visits += 1;
+                    if self.visits > BUDGET {
+                        return true;
+                    }
+                    let down = self.descent(a.y);
+                    if down < -0.0002 {
+                        continue;
+                    }
+                    let dist = (self.eye.y - WAVE) * 0.98 / (down + 0.0002);
+                    let shore = self.ground(a, b).map_or(0., |g| {
+                        let (near, far) = bounds(&g);
+                        near.max(-far).max(Vec2::ZERO).length()
+                    });
+                    let bin = ((dist / BIN) as usize).min(BINS - 1);
+                    let mut reach = self.pad
+                        + if clamped {
+                            self.loose[bin] + self.clamp
+                        } else {
+                            self.ripple[bin]
+                        };
+                    if shore < SWELL_END {
+                        reach += self.swell;
+                    }
+                    let a = a.max(lo - reach);
+                    let b = b.min(hi + reach);
+                    if a.cmpgt(b).any() {
+                        continue;
+                    }
+                    if len + 2 > STACK {
+                        return true;
+                    }
+                    let rise = self.descent(b.y);
+                    let Some(g) = self.ground(a, b) else {
+                        if b.y - a.y < 0.002 {
+                            return true;
+                        }
+                        let y = (a.y + b.y) * 0.5;
+                        stack[len] = (a, Vec2::new(b.x, y));
+                        stack[len + 1] = (Vec2::new(a.x, y), b);
+                        len += 2;
+                        continue;
+                    };
+                    let (near, far) = bounds(&g);
+                    let end = near.abs().max(far.abs()).extend(self.eye.y).length();
+                    if end + 1800. < self.cutoff
+                        && self.cover.covered(xz + near - 3., xz + far + 3.)
+                    {
+                        continue;
+                    }
+                    if (far - near).max_element() <= 48. {
+                        return true;
+                    }
+                    let across = g[0].distance(g[2]).max(g[1].distance(g[3]));
+                    let along = g[0].distance(g[1]).max(g[2].distance(g[3]));
+                    if across > along {
+                        let x = (a.x + b.x) * 0.5;
+                        if x <= a.x || x >= b.x {
+                            return true;
+                        }
+                        stack[len] = (a, Vec2::new(x, b.y));
+                        stack[len + 1] = (Vec2::new(x, a.y), b);
+                    } else {
+                        let low = self.descent(a.y);
+                        let y = -(self.ahead.y + 2. * low * rise / (low + rise)) / self.rise.y;
+                        if y.is_nan() || y <= a.y || y >= b.y {
+                            return true;
+                        }
+                        stack[len] = (a, Vec2::new(b.x, y));
+                        stack[len + 1] = (Vec2::new(a.x, y), b);
+                    }
+                    len += 2;
+                }
+                false
+            }
+        }
+
+        let covers = [
+            cover(water),
+            cover(|_, _| false),
+            cover(|_, _| true),
+            cover(|x, z| (((x / 128.).floor() as i32 + (z / 128.).floor() as i32) & 1) == 0),
+        ];
+        let cutoffs = [f32::INFINITY, 7000., 14000., 25000.];
+        let dims = [DIM, [384, 256], [1536, 1082]];
+        let rolls = [0., 0.6, -1.2, 0.35, -0.85, 1.45];
+        let mut d = Dice(248);
+        let mut total_visits = 0u64;
+        let mut saw_root_skip = false;
+        let mut saw_full_root = false;
+
+        // 1. Randomized end-to-end `unread` differential across diverse cameras & covers.
+        for k in 0..24 {
+            let c = &covers[k % covers.len()];
+            let night = k % 4 == 3;
+            let strong = k % 3 == 1;
+            let dim = dims[k % dims.len()];
+            let cutoff = cutoffs[k % cutoffs.len()];
+            let eye = Vec3::new(
+                d.span(-4000., 3000.),
+                d.span(68., 1100.),
+                d.span(-3000., 3000.),
+            );
+            let look = if k == 23 {
+                Vec3::new(0., 0.92, -0.39)
+            } else {
+                Vec3::new(d.span(-1., 1.), d.span(-0.65, 0.25), d.span(-1., 1.))
+            };
+            let look = if look.length_squared() < 1e-3 {
+                Vec3::new(0., -0.2, -1.)
+            } else {
+                look
+            };
+            let s = shot(eye, look, rolls[k % rolls.len()]);
+            let eye_s = s.origin + s.local;
+            let opt = c.taps(
+                s.vp, s.local, eye_s, s.mirror, s.origin, night, strong, dim, cutoff,
+            );
+            let orig = ref_taps(
+                c, s.vp, s.local, eye_s, s.mirror, s.origin, night, strong, dim, cutoff,
+            );
+            assert_eq!(opt.is_some(), orig.is_some(), "shot {k}");
+            let (Some(mut opt), Some(mut orig)) = (opt, orig) else {
+                continue;
+            };
+            saw_root_skip |= opt.root_skip;
+            let edge_boxes: [[f32; 6]; 7] = [
+                [f32::NAN; 6],
+                [0., 10., 0., -1., 20., 10.],
+                [-50., -10., -500., 50., -0.06, -400.],
+                [-50., -20., -500., 50., 20., -400.],
+                [eye_s.x - 10., eye_s.y - 10., eye_s.z - 10., eye_s.x + 10., eye_s.y + 10., eye_s.z + 10.],
+                [-1e20, 0., -1e20, 1e20, 100., 1e20],
+                [-0.0, 0.0, -1000.0, 0.0, 50.0, -900.0],
+            ];
+            for (idx, b) in edge_boxes.iter().enumerate() {
+                let got = opt.unread(b);
+                let want = orig.unread(b);
+                assert_eq!(got, want, "shot {k} edge {idx}");
+                assert_eq!(opt.visits, orig.visits, "shot {k} edge {idx} visits");
+            }
+            for idx in 0..80 {
+                let lo = Vec3::new(
+                    eye_s.x + d.span(-6000., 6000.),
+                    d.span(-20., 180.),
+                    eye_s.z + d.span(-6000., 6000.),
+                );
+                let sz = Vec3::new(d.span(0., 600.), d.span(0., 260.), d.span(0., 600.));
+                let b = [lo.x, lo.y, lo.z, lo.x + sz.x, lo.y + sz.y, lo.z + sz.z];
+                let got = opt.unread(&b);
+                let want = orig.unread(&b);
+                assert_eq!(got, want, "shot {k} box {idx}");
+                assert_eq!(opt.visits, orig.visits, "shot {k} box {idx} visits");
+            }
+            // 2. Direct `readable` differential: full root, swell boundaries, NaN/-0.0, budget.
+            let direct_cases = [
+                (-opt.root, opt.root),
+                (-opt.root * 2., opt.root * 2.),
+                (Vec2::new(f32::NAN, 0.), Vec2::ONE),
+                (Vec2::ZERO, Vec2::new(f32::INFINITY, 1.)),
+                (Vec2::new(0.2, 0.2), Vec2::new(-0.2, -0.2)),
+                (Vec2::new(-0.0, -0.0), Vec2::new(0.0, 0.0)),
+            ];
+            for (idx, (lo, hi)) in direct_cases.into_iter().enumerate() {
+                for clamped in [false, true] {
+                    if idx == 0 && !opt.root_skip {
+                        saw_full_root = true;
+                    }
+                    let got = opt.readable(lo, hi, clamped);
+                    let want = orig.readable(lo, hi, clamped);
+                    assert_eq!(got, want, "shot {k} direct {idx} clamped={clamped}");
+                    assert_eq!(
+                        opt.visits, orig.visits,
+                        "shot {k} direct {idx} clamped={clamped} visits"
+                    );
+                }
+            }
+            for idx in 0..24 {
+                let x0 = d.span(-opt.root.x * 1.3, opt.root.x * 1.3);
+                let y0 = d.span(-opt.root.y * 1.3, opt.root.y * 1.3);
+                let lo = Vec2::new(x0, y0);
+                let hi = lo + Vec2::new(d.span(0., 0.8), d.span(0., 0.8));
+                let clamped = idx & 1 == 1;
+                let got = opt.readable(lo, hi, clamped);
+                let want = orig.readable(lo, hi, clamped);
+                assert_eq!(got, want, "shot {k} rand_readable {idx}");
+                assert_eq!(opt.visits, orig.visits, "shot {k} rand_readable {idx} visits");
+            }
+            total_visits += opt.visits as u64;
+        }
+        assert!(saw_root_skip, "expected upward-camera root_skip branch coverage");
+        assert!(saw_full_root, "expected full-root reuse branch coverage");
+        assert!(total_visits > 1000, "too few visits exercised: {total_visits}");
+
+        // 3. Budget exhaustion boundary crossing (`BUDGET - 15` across `BUDGET`).
+        let s = shot(Vec3::new(-400., 260., 200.), Vec3::new(1., -0.22, -0.15), 0.45);
+        let eye_s = s.origin + s.local;
+        let mut opt = covers[0]
+            .taps(s.vp, s.local, eye_s, s.mirror, s.origin, false, true, DIM, 14000.)
+            .unwrap();
+        let mut orig = ref_taps(
+            &covers[0], s.vp, s.local, eye_s, s.mirror, s.origin, false, true, DIM, 14000.,
+        )
+        .unwrap();
+        opt.visits = BUDGET - 15;
+        orig.visits = BUDGET - 15;
+        for idx in 0..40 {
+            let lo = Vec3::new(d.span(0., 6000.), d.span(0., 40.), d.span(-2000., 2000.));
+            let sz = Vec3::new(d.span(20., 300.), d.span(20., 120.), d.span(20., 300.));
+            let b = [lo.x, lo.y, lo.z, lo.x + sz.x, lo.y + sz.y, lo.z + sz.z];
+            assert_eq!(opt.unread(&b), orig.unread(&b), "budget box {idx}");
+            assert_eq!(opt.visits, orig.visits, "budget box {idx} visits");
+        }
+        assert!(opt.visits > BUDGET);
     }
 }
 

@@ -142,8 +142,13 @@ pub(super) fn burst()->usize{cfg().burst as usize}
 pub(super) fn label(i:usize)->&'static str{
     match route() { r @ 1..=3 => super::route::stress240::LABELS[r as usize-1][i], _=>super::route::nora::LABELS[i] }
 }
+/// Per-frame execution receipt for Z / ZR / ZFM conservative foliage scissor (248).
+/// Always `Off` (0) on A and all non-Z arms.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+#[repr(u8)]
+pub(super) enum ZMode { #[default] Off = 0, NoUpdate = 1, CacheHit = 2, Clipped = 3, FullFallback = 4 }
 #[derive(Clone,Copy,Default)]
-pub(super) struct Sample {pub arm:&'static str,pub route:u8,pub redraw:u32,pub reflected:u64,pub skipped:u64,pub main:u64,pub shared_k:bool,pub mirror_m:bool}
+pub(super) struct Sample {pub arm:&'static str,pub route:u8,pub redraw:u32,pub reflected:u64,pub skipped:u64,pub main:u64,pub shared_k:bool,pub mirror_m:bool,pub z_used:bool,pub z_mode:ZMode,pub z_area:u32,pub z_bad:bool}
 thread_local!{static FRAME:Cell<Sample>=Cell::new(Sample::default());}
 pub(super) fn clear(){
  let c=cfg();
@@ -152,6 +157,7 @@ pub(super) fn clear(){
 pub(super) fn redrawn(){FRAME.set(Sample{redraw:FRAME.get().redraw.saturating_add(1),..FRAME.get()});}
 pub(super) fn shared_used(){FRAME.set(Sample{shared_k:true,..FRAME.get()});}
 pub(super) fn mirror_used(){FRAME.set(Sample{mirror_m:true,..FRAME.get()});}
+pub(super) fn scissor_receipt(used:bool,mode:ZMode,area:u32,bad:bool){let f=FRAME.get();FRAME.set(Sample{z_used:used,z_mode:mode,z_area:area,z_bad:bad,..f});}
 pub(super) fn reflect(total:u64,cut:u64){let f=FRAME.get();FRAME.set(Sample{reflected:f.reflected.saturating_add(total),skipped:f.skipped.saturating_add(cut),..f});}
 pub(super) fn main_pass(n:u64){let f=FRAME.get();FRAME.set(Sample{main:f.main.saturating_add(n),..f});}
 pub(super) fn sample()->Sample{FRAME.get()}
@@ -389,5 +395,21 @@ mod tests {
         assert!(get("--duo nora-fixed --phase242 0",true).is_none());
         assert!(!init(&["--phase242".to_string(),"0".into()],false));
     }
-    #[test]fn frame_isolated(){clear();redrawn();shared_used();mirror_used();reflect(123,34);reflect(20,12);main_pass(1);let f=sample();assert_eq!((f.redraw,f.reflected,f.skipped,f.main,f.shared_k,f.mirror_m),(1,143,46,1,true,true));clear();let z=sample();assert_eq!((z.reflected,z.shared_k,z.mirror_m),(0,false,false));}
+    #[test]fn frame_isolated(){clear();redrawn();shared_used();mirror_used();reflect(123,34);reflect(20,12);main_pass(1);let f=sample();assert_eq!((f.redraw,f.reflected,f.skipped,f.main,f.shared_k,f.mirror_m,f.z_used,f.z_mode,f.z_area,f.z_bad),(1,143,46,1,true,true,false,ZMode::Off,0,false));scissor_receipt(true,ZMode::Clipped,1_867_776,false);let s=sample();assert_eq!((s.z_used,s.z_mode as u8,s.z_area,s.z_bad),(true,3,1_867_776,false));clear();let z=sample();assert_eq!((z.reflected,z.shared_k,z.mirror_m,z.z_used,z.z_mode,z.z_area,z.z_bad),(0,false,false,false,ZMode::Off,0,false));}
+    #[test]fn zreceipt_modes_and_three_arms_never_collide(){
+        assert_eq!([ZMode::Off as u8,ZMode::NoUpdate as u8,ZMode::CacheHit as u8,ZMode::Clipped as u8,ZMode::FullFallback as u8],[0,1,2,3,4]);
+        let sig=|name:&str|{
+            let c=get(&format!("--duo nora-fixed --arm240 {name} --route240 0"),true).unwrap();
+            (c.arm,c.library,matches!(c.arm,Arm::Z|Arm::ZR|Arm::ZM),matches!(c.arm,Arm::ZR),c.nora && matches!(c.arm,Arm::M|Arm::SM|Arm::KM|Arm::KRM|Arm::ZM))
+        };
+        let (sz,szr,szfm)=(sig("Z"),sig("ZR"),sig("ZFM"));
+        assert_eq!(sz,(Arm::Z,Pick::A,true,false,false));
+        assert_eq!(szr,(Arm::ZR,Pick::A,true,true,false));
+        assert_eq!(szfm,(Arm::ZM,Pick::F,true,false,true));
+        assert!(sz!=szr && sz!=szfm && szr!=szfm);
+        for &(name,_,_) in ARMS.iter().chain(HELPER_ARMS.iter()).chain(TERRAIN_ARMS.iter()) {
+            let (_,_,is_z,is_zr,_)=sig(name);
+            assert!(!is_z && !is_zr,"non-Z arm {name} leaked into scissor");
+        }
+    }
 }

@@ -576,19 +576,27 @@ impl Trial {
             let redraw:u32=self.frames.iter().map(|r|r.stat240.redraw).sum();
             let arm_name=self.frames.first().map_or("A",|r|r.stat240.arm);
             eprintln!("Duo246 arm={arm_name} shared_k={shared_k} mirror_m={mirror_m} cut={cut} redraw={redraw} refused={refused}");
+            let z_used=self.frames.iter().filter(|r|r.stat240.z_used).count();
+            let z_count=|m:super::rt240::ZMode|self.frames.iter().filter(|r|r.stat240.z_mode==m).count();
+            let (z_noop,z_hit,z_clip,z_full)=(z_count(super::rt240::ZMode::NoUpdate),z_count(super::rt240::ZMode::CacheHit),z_count(super::rt240::ZMode::Clipped),z_count(super::rt240::ZMode::FullFallback));
+            let z_area_sum:u64=self.frames.iter().map(|r|u64::from(r.stat240.z_area)).sum();
+            let z_area_max:u32=self.frames.iter().map(|r|r.stat240.z_area).max().unwrap_or(0);
+            let z_bad=self.frames.iter().filter(|r|r.stat240.z_bad).count();
+            let z_status=if z_bad==0 && refused==0 {"OK"} else {"REJECTED"};
+            eprintln!("Duo248Z arm={arm_name} rows={} used={z_used} noop={z_noop} hit={z_hit} clip={z_clip} full={z_full} area_sum={z_area_sum} area_max={z_area_max} bad={z_bad} refused={refused} status={z_status}",self.frames.len());
         }
         ext.flush()?;
         self.write_rows(self.path.join("flight.csv"), &self.frames)
     }
     fn write_rows(&self, file: PathBuf, rows: &[Row]) -> io::Result<()> {
         let mut out = io::BufWriter::new(fs::File::create(file)?);
-        writeln!(out,"id,period,scene,city,t,x,y,z,speed,mach,bank,yaw,pitch,cpu_ms,hud_ms,encode_ms,drawable_ms,thermal,low_power,allocated_bytes,streaming,skips,quality,rt,fx,w,h,out_w,out_h,present_s,gpu_start_s,gpu_end_s,status,interrupted,mist_test,full_mirror,weather,arm240,route240,redraw240,mirror240,cut240,main240,shared246,mirror246")?;
+        writeln!(out,"id,period,scene,city,t,x,y,z,speed,mach,bank,yaw,pitch,cpu_ms,hud_ms,encode_ms,drawable_ms,thermal,low_power,allocated_bytes,streaming,skips,quality,rt,fx,w,h,out_w,out_h,present_s,gpu_start_s,gpu_end_s,status,interrupted,mist_test,full_mirror,weather,arm240,route240,redraw240,mirror240,cut240,main240,shared246,mirror246,z_used248,z_mode248,z_area248,z_bad248")?;
         for r in rows {
             let s = *r.stamp.lock().unwrap();
             let (a, b, code) = s.gpu.unwrap_or_default();
             writeln!(
                 out,
-                "{},{:.8},{a:.8},{b:.8},{code},{},{},{},{},{},{},{},{},{},{},{},{}",
+                "{},{:.8},{a:.8},{b:.8},{code},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 r.prefix,
                 s.present.unwrap_or(-1.),
                 self.interrupted as u8,
@@ -596,7 +604,8 @@ impl Trial {
                 self.full_mirror as u8,
                 self.photo_weather,r.stat240.arm,r.stat240.route,r.stat240.redraw,
                 r.stat240.reflected,r.stat240.skipped,r.stat240.main,
-                r.stat240.shared_k as u8,r.stat240.mirror_m as u8
+                r.stat240.shared_k as u8,r.stat240.mirror_m as u8,
+                r.stat240.z_used as u8,r.stat240.z_mode as u8,r.stat240.z_area,r.stat240.z_bad as u8
             )?;
         }
         out.flush()

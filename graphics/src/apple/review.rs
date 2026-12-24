@@ -829,7 +829,9 @@ fn lab240(){
     assert_eq!(rt240::route(),id);
     assert_eq!(stress240::selected(),id);
     let mut file=std::io::BufWriter::new(std::fs::File::create(folder.join("rows.csv")).unwrap());
-    writeln!(file,"frame,marker,t,period,arm,route,x,y,z,cx,cy,cz,cpu_ms,gpu_ms,bytes,redraw,before,skipped,main,uploaded,traffic,library,swapped,expected,shared246,mirror246").unwrap();
+    writeln!(file,"frame,marker,t,period,arm,route,x,y,z,cx,cy,cz,cpu_ms,gpu_ms,bytes,redraw,before,skipped,main,uploaded,traffic,library,swapped,expected,shared246,mirror246,z_used248,z_mode248,z_area248,z_bad248").unwrap();
+    let (mut z_rows,mut z_used,mut z_noop,mut z_hit,mut z_clip,mut z_full,mut z_bad)=(0usize,0usize,0usize,0usize,0usize,0usize,0usize);
+    let (mut z_area_sum,mut z_area_max)=(0u64,0u32);
     objc::rc::autoreleasepool(||{
         let d=Device::system_default().unwrap();
         let q=d.new_command_queue();
@@ -874,17 +876,48 @@ fn lab240(){
                 let want_k=period==0 && matches!(arm.as_str(),"K"|"KR"|"KM"|"KFM"|"KFRM");
                 assert_eq!(data.shared_k,want_k,"shared K mismatch frame {n}");
                 if want_k && matches!(arm.as_str(),"KR"|"KFRM") {assert_eq!(data.redraw,1,"forced redraw missed frame {n}");}
-                if period<=1 && arm=="ZR" {assert_eq!(data.redraw,1,"forced scissor redraw missed frame {n}");}
+                let want_z=matches!(arm.as_str(),"Z"|"ZR"|"ZFM");
+                let full_area=super::scene::leaf_scissor::SIDE*super::scene::leaf_scissor::SIDE;
+                assert!(!data.z_bad,"scissor receipt anomaly frame {n}");
+                if want_z {
+                    if period<=1 {
+                        assert!(data.z_used,"scissor inactive frame {n}");
+                    }
+                    match data.z_mode {
+                        rt240::ZMode::Off => panic!("unexpected scissor off frame {n}"),
+                        rt240::ZMode::NoUpdate => assert!(data.redraw==0 && data.z_area==0,"scissor noop mismatch frame {n}"),
+                        rt240::ZMode::CacheHit => assert!(arm!="ZR" && data.redraw==0 && data.z_area==0,"scissor hit mismatch frame {n}"),
+                        rt240::ZMode::Clipped => assert!(data.redraw==1 && data.z_area>0 && data.z_area<full_area,"scissor clip mismatch frame {n}"),
+                        rt240::ZMode::FullFallback => assert!(data.redraw==1 && data.z_area==full_area,"scissor full mismatch frame {n}"),
+                    }
+                    if period<=1 && arm=="ZR" && data.z_mode!=rt240::ZMode::NoUpdate {assert_eq!(data.redraw,1,"forced scissor redraw missed frame {n}");}
+                } else {
+                    assert!(!data.z_used && data.z_mode==rt240::ZMode::Off && data.z_area==0,"non-Z receipt non-zero frame {n}");
+                }
+                z_rows+=1;
+                z_used+=usize::from(data.z_used);
+                match data.z_mode {
+                    rt240::ZMode::Off => {}
+                    rt240::ZMode::NoUpdate => z_noop+=1,
+                    rt240::ZMode::CacheHit => z_hit+=1,
+                    rt240::ZMode::Clipped => z_clip+=1,
+                    rt240::ZMode::FullFallback => z_full+=1,
+                }
+                z_area_sum+=u64::from(data.z_area);
+                z_area_max=z_area_max.max(data.z_area);
+                z_bad+=usize::from(data.z_bad);
                 let want_m=matches!(arm.as_str(),"M"|"SM"|"FM"|"KM"|"KFM"|"KFRM"|"HFM"|"GFM"|"ZFM");
                 assert!(data.skipped<=data.reflected && (!data.mirror_m || want_m) && (data.mirror_m || data.skipped==0),"mirror mismatch frame {n}");
                 if let Some(im)=picture{im.save();}
-                writeln!(file,"{n},{k},{time:.6},{period},{arm},{id},{x},{y},{z},{cx},{cy},{cz},{cpu:.5},{:.5},{},{},{},{},{},{count},{bytes},{},{},{},{},{}",
-                    (b-a)*1000.,d.current_allocated_size(),data.redraw,data.reflected,data.skipped,data.main,rec.library,u.candidate as u8,u.asked,data.shared_k as u8,data.mirror_m as u8).unwrap();
+                writeln!(file,"{n},{k},{time:.6},{period},{arm},{id},{x},{y},{z},{cx},{cy},{cz},{cpu:.5},{:.5},{},{},{},{},{},{count},{bytes},{},{},{},{},{},{},{},{},{}",
+                    (b-a)*1000.,d.current_allocated_size(),data.redraw,data.reflected,data.skipped,data.main,rec.library,u.candidate as u8,u.asked,data.shared_k as u8,data.mirror_m as u8,data.z_used as u8,data.z_mode as u8,data.z_area,data.z_bad as u8).unwrap();
             });
         }
     });
     file.flush().unwrap();
     rt240::stop();
     assert!(!rt240::mirror()&&!rt240::shadow()&&!rt240::shared_low()&&!rt240::force()&&!rt240::scissor()&&!rt240::scissor_force()&&rt240::route()==0);
+    let z_status=if z_bad==0 {"OK"} else {"REJECTED"};
+    eprintln!("Duo248Z arm={arm} rows={z_rows} used={z_used} noop={z_noop} hit={z_hit} clip={z_clip} full={z_full} area_sum={z_area_sum} area_max={z_area_max} bad={z_bad} refused=0 status={z_status}");
     eprintln!("Lab240 done Arc07 {arm} {id} {period}");
 }

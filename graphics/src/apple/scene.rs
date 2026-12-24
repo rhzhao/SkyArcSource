@@ -1369,6 +1369,7 @@ impl Scene {
             e.end_encoding();
             self.cell = Some(cell);
         }
+        let z_want = super::rt240::scissor();
         if direct && quality >= 0 {
             let mut key = LeafKey {
                 center: u.leaf_center,
@@ -1392,7 +1393,7 @@ impl Scene {
                     }
                 }
             }
-            let scissor_active = super::rt240::scissor() && hold.is_none();
+            let scissor_active = z_want && hold.is_none();
             if !scissor_active && self.leaf_scissor.valid.is_some() {
                 if self.leaf_scissor.valid != Some(leaf_scissor::Rect::FULL) {
                     self.leaves = None;
@@ -1400,15 +1401,19 @@ impl Scene {
                 self.leaf_scissor = leaf_scissor::State::default();
             }
             if super::rt240::force() && hold.is_some() {self.leaves = None;}
+            let mut z_need = leaf_scissor::Rect::EMPTY;
+            let mut z_key_hit = false;
             let scissor_draw = if scissor_active {
-                let need = leaf_scissor::required_rect(v.vp, eye, absolute, time.sun(), u.leaf_center);
-                let key_hit = self.leaves.as_ref() == Some(&key);
-                self.leaf_scissor.plan(need, key_hit, clear, super::rt240::scissor_force())
+                z_need = leaf_scissor::required_rect(v.vp, eye, absolute, time.sun(), u.leaf_center);
+                z_key_hit = self.leaves.as_ref() == Some(&key);
+                self.leaf_scissor.plan(z_need, z_key_hit, clear, super::rt240::scissor_force())
             } else if self.leaves.as_ref() != Some(&key) {
                 Some(leaf_scissor::Rect::FULL)
             } else {
                 None
             };
+            let mut z_submitted_area = 0u32;
+            let mut z_mtl_bad = false;
             if let Some(draw_rect) = scissor_draw {
                 let e = pass("Foliage sunlight", None, Some(&self.foliage));
                 if measured && super::rt240::enabled() {
@@ -1428,7 +1433,14 @@ impl Scene {
                 } else {
                     send(e, &u);
                     if scissor_active {
-                        e.set_scissor_rect(draw_rect.to_mtl());
+                        let mtl = draw_rect.to_mtl();
+                        let side = u64::from(leaf_scissor::SIDE);
+                        z_mtl_bad = mtl.width == 0
+                            || mtl.height == 0
+                            || mtl.x.saturating_add(mtl.width) > side
+                            || mtl.y.saturating_add(mtl.height) > side;
+                        z_submitted_area = mtl.width.saturating_mul(mtl.height).min(u64::from(u32::MAX)) as u32;
+                        e.set_scissor_rect(mtl);
                     }
                 }
                 self.inputs.bind(e);
@@ -1440,13 +1452,9 @@ impl Scene {
                     e.set_vertex_buffer(0, Some(a), 0);
                     e.draw_primitives_instanced(TRI, 0, 12, a.length() / 44);
                 }
-                let sun = time.sun();
                 for tile in &self.land.tiles {
-                    if key.contains(tile.id)
-                        && (!scissor_active
-                            || draw_rect == leaf_scissor::Rect::FULL
-                            || leaf_scissor::tile_hits_rect(tile.center, tile.radius, sun, u.leaf_center, draw_rect))
-                    {
+                    // Keep every original caster, including refined shoreline and off-screen trees.
+                    if key.contains(tile.id) {
                         self.stream.active[&tile.id].shadow_grove(e);
                     }
                 }
@@ -1456,6 +1464,34 @@ impl Scene {
                     self.leaf_scissor.valid = Some(draw_rect);
                 }
             }
+            if measured && z_want && super::rt240::enabled() {
+                use super::rt240::ZMode;
+                let full_area = leaf_scissor::SIDE * leaf_scissor::SIDE;
+                let (used, mode, area, bad) = if !scissor_active {
+                    (false, ZMode::Off, 0, true)
+                } else if let Some(draw_rect) = scissor_draw {
+                    let is_full = draw_rect == leaf_scissor::Rect::FULL;
+                    let rect_bad = z_mtl_bad
+                        || draw_rect.is_empty()
+                        || draw_rect.x1 > leaf_scissor::SIDE
+                        || draw_rect.y1 > leaf_scissor::SIDE
+                        || !draw_rect.contains(z_need)
+                        || (is_full && z_submitted_area != full_area)
+                        || (!is_full && (z_submitted_area == 0 || z_submitted_area >= full_area));
+                    let mode = if is_full { ZMode::FullFallback } else { ZMode::Clipped };
+                    (true, mode, z_submitted_area, rect_bad)
+                } else if z_need.is_empty() {
+                    (true, ZMode::NoUpdate, 0, false)
+                } else {
+                    let hit_bad = super::rt240::scissor_force()
+                        || !z_key_hit
+                        || !self.leaf_scissor.valid.is_some_and(|valid| valid.contains(z_need));
+                    (true, ZMode::CacheHit, 0, hit_bad)
+                };
+                super::rt240::scissor_receipt(used, mode, area, bad);
+            }
+        } else if measured && z_want && super::rt240::enabled() {
+            super::rt240::scissor_receipt(false, super::rt240::ZMode::NoUpdate, 0, false);
         }
         let mut sea =
             world::water::visible(&self.water, Vec3::new(eye.x, -s.p.y, eye.z), &clip, cutoff)
