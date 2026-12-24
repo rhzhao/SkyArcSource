@@ -26,6 +26,10 @@ def output(*args):
     return subprocess.check_output(list(args)).decode().strip()
 
 
+class WaitingForDuo(RuntimeError):
+    """A paired Duo may take a moment to become reachable over Wi-Fi."""
+
+
 def select_device(devices):
     candidates = []
     for item in devices:
@@ -36,12 +40,17 @@ def select_device(devices):
             continue
         if hw.get("productType") != "iPhone19,4" or hw.get("marketingName") not in (None, "iPhone Duo"):
             continue
-        if state.get("visibilityClass", item.get("visibilityClass")) in ("unavailable","hidden"):
+        link = props.get("connection") or item.get("connectionProperties", {})
+        if link.get("pairingState") not in (None, "paired"):
+            continue
+        if state.get("visibilityClass", item.get("visibilityClass")) in ("unavailable","hidden","simulators"):
             continue
         if hw.get("udid") and item.get("identifier"):
             candidates.append((item["identifier"], hw["udid"]))
     if not candidates:
-        raise RuntimeError("尚未检测到已配对的 iPhone Duo。请用数据线连接、解锁并信任此 Mac，再确认开发者模式已开启。")
+        raise WaitingForDuo(
+            "未发现已配对的 iPhone Duo。请解锁手机并连接同一 Wi-Fi。iOS 27 及以上可在 "
+            "Device Hub → ＋ → Pair Nearby Device 无线配对。按提示开启开发者模式并信任此 Mac。")
     if len(candidates) != 1:
         raise RuntimeError("检测到多台 Duo，请只连接要测试的那一台。")
     return candidates[0]
@@ -50,6 +59,21 @@ def select_device(devices):
 def duo():
     info = output("xcrun","devicectl","list","devices","--timeout","10","--quiet","--json-output","-")
     return select_device(json.loads(info)["result"]["devices"])
+
+
+def wait_for_duo(seconds):
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            return duo()
+        except WaitingForDuo as error:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            if seconds:
+                print(str(error), flush=True)
+                seconds = 0
+            time.sleep(min(3, remaining))
 
 
 def signing_team():
@@ -162,12 +186,16 @@ def main():
     opts=parser.add_mutually_exclusive_group()
     opts.add_argument("--prepare",action="store_true")
     opts.add_argument("--check",action="store_true")
+    opts.add_argument("--wait", type=int, default=0, metavar="SECONDS",
+                      help="等待无线配对完成后，向唯一一台 Duo 安装并测试")
     args=parser.parse_args()
+    if args.wait < 0:
+        parser.error("等待秒数不能为负数。")
     OUTPUT.mkdir(parents=True,exist_ok=True)
     if args.prepare:
         build()
         return
-    device,udid=duo()
+    device,udid=wait_for_duo(args.wait)
     print("已识别 iPhone Duo 真机。",flush=True)
     if args.check:
         return

@@ -25,6 +25,38 @@ for devices in ([],[air],[sim],[sim,air],[duo,duo],[sample("iPhone19,4","iPhone 
         pass
 assert select([air,duo,sim])==("connection","sample-id")
 print("PASS • Duo only, refuse simulators, Air, multiple matches and name lookalikes")
+
+
+def exercise_wifi():
+    module = runpy.run_path(str(here / "install-duo.py"))
+    wait = module["wait_for_duo"]
+    network = sample("iPhone19,4", "iPhone Duo")
+    network["properties"]["connection"] = dict(transportType="localNetwork", pairingState="paired")
+    pending = sample("iPhone19,4", "iPhone Duo")
+    pending["properties"]["connection"] = dict(transportType="localNetwork", pairingState="unpaired")
+    disabled = sample("iPhone19,4", "iPhone Duo")
+    disabled["properties"]["state"]["visibilityClass"] = "unavailable"
+    targets = iter([[air,sim], [air, pending, disabled], [air,sim,network]])
+    wait.__globals__["duo"] = lambda: module["select_device"](next(targets))
+    with contextlib.redirect_stdout(io.StringIO()), patch("time.sleep") as sleep:
+        assert wait(30) == ("connection", "sample-id")
+        assert sleep.call_count == 2
+    for devices, timeout, retryable in (
+        ([air, sim], 0, True), ([pending, disabled], 0, True), ([network, duo], 30, False)
+    ):
+        wait.__globals__["duo"] = lambda devices=devices: module["select_device"](devices)
+        with patch("time.sleep") as sleep:
+            try:
+                wait(timeout)
+            except RuntimeError as error:
+                assert isinstance(error, module["WaitingForDuo"]) == retryable
+            else:
+                raise AssertionError("A pending or ambiguous device was accepted")
+            sleep.assert_not_called()
+
+
+exercise_wifi()
+print("PASS • simulated discovery, pairing, timeout, ambiguity and Wi-Fi selection")
 with tempfile.TemporaryDirectory() as temp:
     exe=Path(temp)/"checks"
     subprocess.run(["xcrun","swiftc",here/"FlightLab/TouchControls.swift",
