@@ -1,3 +1,4 @@
+import {Controls,connectTouch,preferences} from './controls.js'
 import * as T from 'three'
 import {Lighting,skies} from './lighting.js'
 import {mapView} from './map.js'
@@ -17,12 +18,28 @@ const shadow=new AircraftShadow(plane,light)
 const scenery=new Scenery(scene,light),audio=new EngineSound()
 const cityShadow=new CityShadow(scenery,light)
 const orbit={angle:0,elevation:0,distance:1}
-const keys=new Set(),touch={pitch:0,roll:0},input={},mouse=new Map()
+const prefs=preferences(),controls=new Controls(prefs),keys=controls.keys,mouse=new Map()
+connectTouch(controls,f)
+const isAgy=()=>!prefs.profile
+const touchDevice=coarse||navigator.maxTouchPoints>0
+const touchUI=()=>prefs.show===1||prefs.show===0&&(touchDevice||innerWidth<=760)
+function layout(){
+  const body=document.body
+  body.classList.toggle('virtual',touchUI())
+  body.classList.toggle('lefty',!!prefs.hand)
+  body.classList.toggle('floating',!prefs.stick)
+  el('map').setAttribute('aria-label','区域地图 '+(isAgy()?'Tab':'G'))
+}
+function stickHint(){
+  return (prefs.hand?'左侧摇杆 · 右侧油门':'左侧油门 · 右侧摇杆')+(prefs.reverse?' · 上推抬头':' · 下拉抬头')
+}
 const vec=new T.Vector3(),focus=new T.Vector3()
 const coarse=matchMedia('(pointer:coarse)').matches
+let gamepads=navigator.getGamepads?.bind(navigator)
+try{gamepads?.()}catch{gamepads=null}
 const track=[]
 let intro=0,previewAngle=0,previewEl=0
-let cockpit,menu=true,dialog='',route=0,cam=0,drag=false,quality=0,weather=1,skyTime=0
+let cockpit,menu=true,dialog='',route=0,cam=0,drag=false,quality=prefs.quality,weather=1,skyTime=0
 let last=0,carry=0,frames=0,windowTime=0,uiTime=0,scale=1,adapt=1,toastID
 let didGear=-1,headingID=-1,lastFocus=null
 const cloudOptions=['晴朗','疏云','多云']
@@ -33,11 +50,14 @@ function toast(message){
   toastID=setTimeout(()=>el('toast').classList.remove('show'),1850)
 }
 function resize(){
+  layout()
   camera.aspect=innerWidth/innerHeight
   const ratio=quality===1?.86:quality===2?Math.min(devicePixelRatio*1.3,2):Math.max(1,Math.min(1.67,devicePixelRatio*1.24))
-  const pixels=quality===2?5000000:quality===1?1220000:coarse?1710000:2960000
+  const pixels=quality===2?5000000:quality===1?1220000:touchDevice?1710000:2960000
   scale=Math.min(ratio,Math.sqrt(pixels/(innerWidth*innerHeight)))*(quality===0?adapt:1)
-  world.low=quality===1||quality===0&&(coarse||adapt<.9)
+  world.low=quality===1||quality===0&&(touchDevice||adapt<.9)
+  light.u.uTrace.value=+(prefs.trace===2||prefs.trace===0&&!world.low)
+  document.body.dataset.trace=String(light.u.uTrace.value)
   renderer.setPixelRatio(scale);renderer.setSize(innerWidth,innerHeight,false)
 }
 function changeSky(i=light.index,w=weather){
@@ -46,9 +66,7 @@ function changeSky(i=light.index,w=weather){
   text('lighting',skies[i].name);text('cloudiness',cloudOptions[w])
 }
 function clearInput(){
-  keys.clear()
-  touch.roll=touch.pitch=0
-  el('stick').firstElementChild.style.transform=''
+  controls.clear()
   mouse.clear();drag=false
 }
 function resetView(){
@@ -69,32 +87,50 @@ function close(){
   clearInput();carry=0;last=performance.now()
   if(lastFocus?.isConnected)lastFocus.focus({preventScroll:true})
 }
+function resetAircraft(){
+  f.reset(route)
+  if(isAgy()){
+    f.setGear(f.ground?'down':'up')
+    if(f.ground)f.throttle=f.power=0
+  }
+}
 function state(hangar){
   intro=!hangar&&menu&&!matchMedia('(prefers-reduced-motion: reduce)').matches?1:0
   previewAngle=routes[route].angle+orbit.angle;previewEl=orbit.elevation
   menu=hangar;cam=0
+  if(menu&&controls.tilt.enabled)controls.tilt.enable(false)
+  if(menu)plane.vectors.visible=false
   document.body.dataset.state=menu?'hangar':'flight'
   document.body.classList.remove('cockpit')
   headingID=didGear=-1
-  close();resetView();f.reset(route);track.length=0
+  close();resetView();resetAircraft();track.length=0
   document.activeElement?.blur()
   if(!menu){
     updateHud()
-    if(route===2)toast('保持油门即可辅助起飞')
+    if(route===2)toast(isAgy()?(touchUI()?'油门推至顶部 · '+(prefs.reverse?'上推抬头':'下拉抬头'):'按住 Shift 增加油门 · S 抬头'):'保持油门即可辅助起飞')
     else if(route===3)toast('依次飞过 8 个光环')
-    else toast(coarse?'左侧摇杆控制方向 · 右侧滑动调节油门':'方向键操控 · W / S 调油门 · C 切换视角')
+    else toast(touchUI()?stickHint():isAgy()?'W / S 俯仰 · A / D 滚转 · Shift / Ctrl 调油门':'方向键操控 · W / S 调油门 · C 切换视角')
   }else el('toast').classList.remove('show')
 }
 function toggleCam(){
   if(menu||dialog)return
-  intro=0;cam=(cam+1)%3;resetView()
+  intro=0;cam=(cam+(isAgy()?2:1))%3;resetView()
   document.body.classList.toggle('cockpit',cam===1)
-  if(cam===1)cockpit??=new Cockpit()
+  if(cam===1){cockpit??=new Cockpit();cockpit.last=-1}
   toast(['跟随视角','座舱视角','环绕视角'][cam])
 }
 function setGear(mode){
   if(!f.setGear(mode))toast('接地时无法收轮')
   else toast(({up:'正在收轮',down:'正在放轮',auto:'自动起落架'})[mode])
+}
+function toggleGear(){setGear(f.gearCmd?'up':'down')}
+function toggleAssist(){f.sas=!f.sas;toast(f.sas?'增稳已开启':'手动模式 · 松杆保留倾角')}
+function toggleVectors(){plane.vectors.visible=!plane.vectors.visible;toast(plane.vectors.visible?'显示气动力方向':'隐藏气动力方向')}
+function padAction(button){
+  if(button===0)toggleGear()
+  if(button===3)toggleCam()
+  if(button===4)toggleAssist()
+  if(button===5)toggleVectors()
 }
 function openDialog(type){
   if(!dialog)lastFocus=document.activeElement
@@ -107,7 +143,7 @@ function openDialog(type){
   const dialogContent=el('content')
   const btn=(id,label,primary=false)=>'<button id="'+id+'" class="'+(primary?'primary':'sub')+'">'+label+'</button>'
   const row=(label,...shortcuts)=>'<div class="helpRow"><b>'+label+'</b><span>'+shortcuts.map(t=>'<kbd>'+t+'</kbd>').join(' ')+'</span></div>'
-  const options=(label,key,values,index)=>'<label>'+label+'</label><div class="options">'+values.map((v,i)=>'<button class="'+(index===i?'active':'')+'" data-setting="'+key+'" data-value="'+i+'">'+v+'</button>').join('')+'</div>'
+  const options=(label,key,values,index)=>'<div><label>'+label+'</label><div class="options">'+values.map((v,i)=>'<button class="'+(index===i?'active':'')+'" data-setting="'+key+'" data-value="'+i+'">'+v+'</button>').join('')+'</div></div>'
   el('dialog').classList.toggle('mapView',type==='map')
   if(type==='map'){
     const dx=1160-f.p.x,dz=6200-f.p.z
@@ -118,24 +154,55 @@ function openDialog(type){
     el('ok').onclick=close
   }else if(type==='help'){
     text('dTitle','操作指南')
-    dialogContent.innerHTML='<p>轻推摇杆低头，下拉抬头。松开后自动回正，油门保持在设定位置。</p>'+
-      (coarse?'<p>左手拖动摇杆，右手上下滑动油门。轻点相机切换视角，双指缩放外部视角。</p>':
-      row('低头 / 抬头','↑','↓')+row('左倾 / 右倾','←','→')+row('增加 / 减少油门','W','S')+row('满推 / 怠速 / 制动','=','−','B')+
-      row('收轮 / 放轮 / 自动','U','J','A')+row('左转 / 右转','Q','E')+row('视角 / 地图 / 暂停','C','G','Esc'))+
-      '<p>外部视角下可拖动旋转、滚轮缩放。选择海岛机场可从跑道起飞。返航时在跑道上方放轮，平稳接地。</p>'+btn('ok','知道了',true)
+    dialogContent.innerHTML=(touchUI()?'<p>'+stickHint()+'。'+(prefs.stick?'在圆盘内拖动。':'触碰摇杆侧空白处，起点即为中心。')+'松开后摇杆回中，油门保持。暂停后可更换布局。</p>':'')+
+      (isAgy()?row('低头 / 抬头','W ↑','S ↓')+row('左倾 / 右倾','A ←','D →')+row('增加 / 减少油门','Shift 或 =','Ctrl 或 −')+
+      row('减速板 / 轮刹','X','B 或空格')+row('起落架 / 增稳 / 力向量','G','F','V')+row('视角 / 地图 / 暂停','C','Tab','Esc')+row('跑道 / 巡航 / 低空','1','2','3'):
+      row('俯仰 / 滚转','↑ ↓','← →')+row('增加 / 减少油门','W','S')+row('满推 / 怠速 / 制动','=','−','B')+row('收轮 / 放轮 / 自动','U','J','A')+row('视角 / 地图 / 暂停','C','G','Esc'))+
+      row('左转 / 右转','Q','E')+
+      '<p>外部视角可拖动旋转，滚轮或双指缩放。选择海岛机场从跑道起飞。标准手柄用左杆操纵、右杆转向，扳机调油门。</p>'+btn('ok','知道了',true)
     el('ok').onclick=close
   }else if(type==='settings'){
     text('dTitle','飞行设置')
-    dialogContent.innerHTML=options('时段','light',skies.map(s=>s.name),light.index)+options('云量','weather',cloudOptions,weather)+
-      options('渲染质量','quality',['自动','流畅','精细'],quality)+'<p>自动模式会根据帧耗时调整渲染分辨率和远景细节。</p>'+btn('ok','完成',true)
-    dialogContent.querySelectorAll('[data-setting]').forEach(b=>b.onclick=()=>{
-      const i=Number(b.dataset.value)
-      if(b.dataset.setting==='light')changeSky(i)
-      if(b.dataset.setting==='weather')changeSky(light.index,i)
-      if(b.dataset.setting==='quality'){quality=i;adapt=1;resize()}
-      for(const o of b.parentElement.children)o.classList.toggle('active',b===o)
-    })
-    el('ok').onclick=close
+    const pick=(title,name,items)=>options(title,name,items,prefs[name])
+    const tabs=['画面','操纵','触屏摇杆']
+    const pages=[
+      ()=>options('时段','light',skies.map(s=>s.name),light.index)+options('云量','weather',cloudOptions,weather)+
+        pick('渲染质量','quality',['自动','流畅','精细'])+pick('局部光追反射','trace',['自动','关闭','开启'])+'<p>在水面和舱盖追踪地形反射。自动模式会根据设备和帧耗时调节反射、分辨率和远景。</p>',
+      ()=>pick('操纵预设','profile',['agy · RaptorAero','SkyArc 经典'])+
+        (isAgy()?row('低头 / 抬头','W','S')+row('左倾 / 右倾','A','D')+row('加油 / 减油','Shift','Ctrl')+row('起落架 / 增稳','G','F')+row('减速板 / 轮刹','X','空格')+row('视角 / 地图','C','Tab'):
+        row('俯仰 / 滚转','↑ ↓','← →')+row('加油 / 减油','W','S')+row('视角 / 地图','C','G'))+
+        '<p>切换预设会重置摇杆布局与方向，可在「触屏摇杆」中单独调整。</p>',
+      ()=>pick('显示触控','show',['自动','常开','关闭'])+pick('飞行摇杆','stick',['浮动','固定'])+pick('摇杆位置','hand',['右手','左手'])+pick('灵敏度','gain',['柔和','标准','灵敏'])+pick('俯仰方向','reverse',['下拉抬头','上推抬头'])+
+        (coarse||navigator.maxTouchPoints?options('倾斜操纵','tilt',['关闭','启用'],+controls.tilt.enabled):'')
+    ]
+    dialogContent.innerHTML='<div class="tabs">'+tabs.map((label,i)=>'<button data-tab="'+i+'">'+label+'</button>').join('')+'</div><div id="panel"></div>'+btn('ok',menu?'完成':'继续飞行',true)
+    function tab(i){
+      el('panel').innerHTML=pages[i]()
+      for(const b of dialogContent.querySelectorAll('[data-tab]'))b.classList.toggle('active',+b.dataset.tab===i)
+      for(const b of dialogContent.querySelectorAll('[data-setting]'))b.onclick=async()=>{
+        const v=+b.dataset.value,name=b.dataset.setting
+        if(name==='tilt'){
+          let ok=false
+          try{ok=await controls.tilt.enable(!!v)}catch{}
+          const label=b.parentElement.previousElementSibling
+          label.textContent=ok?(v?'恢复飞行时校准水平姿势':'倾斜操纵'):window.isSecureContext?'无传感器权限，可用摇杆':'倾斜操纵需 HTTPS'
+          if(!ok)return
+        }else if(name==='light')changeSky(v)
+        else if(name==='weather')changeSky(light.index,v)
+        else {
+          if(name==='profile'&&prefs.profile!==v)Object.assign(prefs,{stick:v,hand:v,gain:1,reverse:0})
+          prefs[name]=v
+          if(name==='quality'){quality=v;adapt=1}
+          if(name==='quality'||name==='trace')resize()
+          else layout()
+          try{localStorage.setItem('skyarc.prefs.v2',JSON.stringify(prefs))}catch{}
+        }
+        if(name==='profile')tab(i)
+        else for(const o of b.parentElement.children)o.classList.toggle('active',b===o)
+      }
+    }
+    for(const b of dialogContent.querySelectorAll('[data-tab]'))b.onclick=()=>tab(+b.dataset.tab)
+    tab(0);el('ok').onclick=close
   }else{
     const finished=type==='finish'
     text('dTitle',finished?f.ended:'飞行暂停')
@@ -147,8 +214,12 @@ function openDialog(type){
       }catch{}
     }
     dialogContent.innerHTML='<p>'+routes[route].name+'　·　'+(route===3?f.gate+' / 8 环　·　'+f.time.toFixed(2)+' 秒'+score:clock(f.time))+'</p>'+
-       (finished?'':btn('resume','继续飞行',true))+btn('retry','重新开始',finished)+btn('pick','返回选景')
-    if(!finished)el('resume').onclick=close
+       (finished?'':btn('resume','继续飞行',true)+btn('options','画面与操纵设置')+btn('assist',f.sas?'关闭增稳':'开启增稳'))+btn('retry','重新开始',finished)+btn('pick','返回选景')
+    if(!finished){
+      el('resume').onclick=close
+      el('options').onclick=()=>openDialog('settings')
+      el('assist').onclick=()=>{close();toggleAssist()}
+    }
     el('retry').onclick=()=>state(false);el('pick').onclick=()=>state(true)
   }
   el('dialog').querySelector('.primary')?.focus({preventScroll:true})
@@ -171,40 +242,51 @@ el('power').oninput=e=>f.throttle=Number(e.target.value)/100
 const gears=[...document.querySelectorAll('[data-gear]')]
 gears.forEach(b=>b.onclick=()=>setGear(b.dataset.gear))
 window.addEventListener('keydown',e=>{
-  if(e.metaKey||e.altKey||e.ctrlKey)return
   const k=e.code
+  if(e.metaKey||e.altKey)return
+  if(e.ctrlKey&&(menu||dialog||!isAgy()))return
+  if(e.ctrlKey&&['KeyW','KeyS','KeyA','KeyD','KeyF','KeyG','KeyQ','KeyE','Equal','Minus'].includes(k))e.preventDefault()
   if(dialog){
+    if(k==='Tab'&&dialog==='map'&&isAgy()){e.preventDefault();if(!e.repeat)close();return}
     if(k==='Tab'){
       e.preventDefault()
       const a=[...el('dialog').querySelectorAll('button:not([hidden])')]
       a[(a.indexOf(document.activeElement)+(e.shiftKey?-1:1)+a.length)%a.length].focus()
     }
     if(e.repeat)return
-    if(k==='KeyG'&&dialog==='map'){close();return}
+    if(k==='KeyG'&&!isAgy()&&dialog==='map'){close();return}
     if(k==='Escape')dialog==='finish'?state(true):close()
     if(k==='Space'&&dialog==='pause'){e.preventDefault();close()}
     return
   }
-  if(k.startsWith('Arrow')||k==='Space')e.preventDefault()
+  if(k.startsWith('Arrow')||k==='Space'||!menu&&isAgy()&&k==='Tab')e.preventDefault()
   if(e.repeat)return
   keys.add(k)
   if(k==='KeyH')openDialog('help')
   if(k==='KeyM')el('sound').click()
-  if(k==='KeyF')full()
+  if(k==='KeyF'&&(menu||!isAgy()))full()
   if(k==='KeyT')el('sun').click()
   if(k==='KeyY')el('sky').click()
   if(menu){
     if(k==='ArrowLeft'||k==='ArrowRight')select(route+(k==='ArrowLeft'?-1:1))
     if(k==='Space'||k==='Enter'&&document.activeElement===document.body)state(false)
   }else{
-    if(k==='Escape'||k==='Space'||k==='KeyP')openDialog('pause')
-    if(k==='KeyG')openDialog('map')
+    if(k==='Escape'||(!isAgy()&&k==='Space')||k==='KeyP')openDialog('pause')
     if(k==='KeyC')toggleCam()
     if(k==='KeyU')setGear('up')
     if(k==='KeyJ')setGear('down')
-    if(k==='KeyA')setGear('auto')
-    if(k==='Minus')f.throttle=0
-    if(k==='Equal')f.throttle=1
+    if(isAgy()){
+      if(k==='Tab'){e.preventDefault();openDialog('map')}
+      if(k==='KeyG')toggleGear()
+      if(k==='KeyF')toggleAssist()
+      if(k==='KeyV')toggleVectors()
+      if(['Digit1','Digit2','Digit3'].includes(k)){select([2,0,4][Number(k.at(-1))-1]);state(false)}
+    }else{
+      if(k==='KeyG')openDialog('map')
+      if(k==='KeyA')setGear('auto')
+      if(k==='Minus')f.throttle=0
+      if(k==='Equal')f.throttle=1
+    }
     if(k==='KeyR')state(false)
   }
 })
@@ -216,24 +298,7 @@ function focusLost(){
 }
 window.addEventListener('blur',focusLost)
 document.addEventListener('visibilitychange',()=>{if(document.hidden)focusLost()})
-window.addEventListener('resize',resize)
-function pad(id,move,end=()=>{}){
-  const control=el(id)
-  let pid=null
-  control.onpointerdown=e=>{
-    if(pid!==null)return
-    control.setPointerCapture(pid=e.pointerId);move(e,control.getBoundingClientRect())
-  }
-  control.onpointermove=e=>{if(e.pointerId===pid)move(e,control.getBoundingClientRect())}
-  control.onlostpointercapture=()=>{pid=null;end()}
-}
-pad('stick',(e,r)=>{
-  let x=e.clientX-r.x-r.width/2,y=e.clientY-r.y-r.height/2
-  const radius=r.width*.32,k=radius/Math.max(radius,Math.hypot(x,y))
-  touch.roll=x*k/radius;touch.pitch=y*k/radius
-  el('stick').firstElementChild.style.transform='translate('+x*k+'px,'+y*k+'px)'
-},()=>{touch.pitch=touch.roll=0;el('stick').firstElementChild.style.transform=''})
-pad('touchPower',(e,r)=>f.throttle=clamp((r.bottom-e.clientY)/r.height))
+window.addEventListener('resize',()=>{clearInput();resize()})
 const pinch=()=>{const [a,b]=mouse.values();return Math.hypot(a.x-b.x,a.y-b.y)}
 canvas.onpointerdown=e=>{
   if(cam===1)return
@@ -248,8 +313,8 @@ canvas.onpointermove=e=>{
   if(len>0){
     orbit.distance=clamp(orbit.distance*len/Math.max(1,pinch()),.72,2.2)
   }else{
-    orbit.angle-=(e.clientX-old.x)*.007
-    orbit.elevation=clamp(orbit.elevation+(e.clientY-old.y)*.005,f.ground?-.06:-.51,1.06)
+    orbit.angle-=(e.clientX-old.x)*(isAgy()?.0065:.007)
+    orbit.elevation=clamp(orbit.elevation+(e.clientY-old.y)*(isAgy()?.0065:.005),f.ground?-.06:isAgy()?-.35:-.51,isAgy()?1.35:1.06)
   }
 }
 canvas.onlostpointercapture=e=>{mouse.delete(e.pointerId);drag=mouse.size>0}
@@ -290,6 +355,8 @@ function updateHud(){
     didGear=f.gearMode
   }
   text('timer',clock(f.time)+(route===3?' · '+f.gate+'/8':''));text('agl',Math.round(f.agl));text('vs',Math.round(f.v.y))
+  text('touchBrake',f.ground?'刹车':'减速')
+  text('flightMode',(!f.sas?'手动  ':'')+(f.airbrake&&!f.ground?'减速板':f.wheelBrake&&f.ground?'轮刹':''))
   text('alerts',Math.max(Math.abs(f.p.x),Math.abs(f.p.z))>13400?'接近航区边界，请转向':f.ground?'跑道滑行':f.agl<61&&f.v.y<0?'注意离地高度':f.speed<63?'速度过低':'')
 }
 function follow(delta){
@@ -348,13 +415,10 @@ function render(now){
   if(!dialog){
     skyTime+=delta;intro=Math.max(0,intro-delta/1.33)
     if(!menu){
-      input.pitch=touch.pitch+keys.has('ArrowDown')-keys.has('ArrowUp')
-      input.roll=touch.roll+keys.has('ArrowRight')-keys.has('ArrowLeft')
-      input.yaw=Number(keys.has('KeyE'))-keys.has('KeyQ')
-      input.power=Number(keys.has('KeyW'))-keys.has('KeyS')
-      input.brake=keys.has('KeyB')
+      const pads=gamepads?.()
+      controls.poll(pads?.[0]||pads?.[1],padAction)
       carry+=delta
-      while(carry>=dt){f.step(input);carry-=dt}
+      while(carry>=dt){f.step(controls.sample(dt,cam===2?orbit:null));carry-=dt}
     }
   }
   plane.root.visible=menu||cam!==1;plane.pose(f,menu||intro>0,menu?1:intro*intro*(3-2*intro))
@@ -373,7 +437,7 @@ function render(now){
   if(scenery.city.visible)cityShadow.update(renderer,scene)
   shadow.update(renderer,scene,plane.root.visible&&!world.low)
   renderer.render(scene,camera)
-  if(!menu&&cam===1)cockpit.paint(renderer,f,camera.aspect)
+  if(!menu&&cam===1)cockpit.paint(renderer,f,camera.aspect,light,touchUI())
   if(audio.ctx)audio.sync(f,!menu&&!dialog)
   if(!menu&&!dialog&&quality===0&&elapsed>0){
     windowTime+=elapsed;frames++

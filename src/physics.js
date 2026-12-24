@@ -47,7 +47,8 @@ export const routes=[
   {name:'雪岭海湾',type:'自由飞行',title:'ALPINE FJORD',at:[1420,1940,2260],speed:153,yaw:0,light:0,angle:.83},
   {name:'港湾新城',type:'城市巡航',title:'PORT AZURE',at:[525,560,-960],speed:128,yaw:-.52,light:1,angle:-.43},
   {name:'海岛机场',type:'跑道起飞',title:'ISLAND FIELD',at:[1160,26,7610],speed:0,yaw:0,light:2,angle:.96},
-  {name:'峡湾竞速',type:'穿环计时',title:'FJORD RUN',at:[180,510,4220],speed:135,yaw:0,light:1,angle:.62}
+  {name:'峡湾竞速',type:'穿环计时',title:'FJORD RUN',at:[180,510,4220],speed:135,yaw:0,light:1,angle:.62},
+  {name:'云杉溪谷',type:'林海低飞',title:'SPRUCE VALLEY',at:[4250,564,4750],speed:112,yaw:0,light:1,angle:.73}
 ]
 export const gates=[[180,510,3450],[180,510,2550],[65,545,1640],[-135,570,670],[-260,575,-280],[-190,540,-1210],[30,530,-2220],[200,560,-3250]]
 export const runway=(x,z)=>Math.abs(x-1160)<=59 && Math.abs(z-6200)<=1630
@@ -73,6 +74,8 @@ export class Flight extends Body {
     this.throttle=this.power=speed?this.trimPower():.86
     this.agl=this.p.y-this.floor(this.p.x,this.p.z)
     this.lastGateDistance=Infinity
+    this.leftLift=this.rightLift=this.dragForce=0
+    this.sas=true;this.airbrake=this.wheelBrake=false;this.stickPitch=this.stickRoll=0
     this.mach=0; this.bank=0; this.pitch=0; this.heading=-yaw;this.load=1
   }
   trimPower(){
@@ -90,6 +93,7 @@ export class Flight extends Body {
   aero(alphaTrim,brake){
     const {air,flow,per,local,element,w,atm,mach}=this
     const drag=.023+.019*Math.exp(-(((mach-1.04)/.14)**2))+.029*this.gear+.074*brake
+    this.leftLift=this.rightLift=this.dragForce=0
     for(const {r,n,area,span,vertical} of panels){
       local.crossVectors(w,r).add(air)
       const speed=local.length()
@@ -102,6 +106,9 @@ export class Flight extends Body {
       const scale=.5*atm.rho*speed*speed*area
       per.crossVectors(span,flow).normalize()
       element.copy(per).multiplyScalar(cl*scale).addScaledVector(local,-cd*scale/speed)
+      if(r.x<0)this.leftLift+=element.y
+      else this.rightLift+=element.y
+      this.dragForce+=element.z
       this.pushAt(element,r)
     }
   }
@@ -110,7 +117,10 @@ export class Flight extends Body {
     const {q,p,v,w,force,moment,air,turn,atm}=this
     const pitch=clamp(input.pitch||0,-1,1),roll=clamp(input.roll||0,-1,1),yaw=clamp(input.yaw||0,-1,1)
     this.time+=h
-    this.throttle=clamp(this.throttle+(input.power||0)*.41*h)
+    this.throttle=clamp(this.throttle+(input.throttleRate??(input.power||0)*.41)*h)
+    this.airbrake=!!(input.airbrake??input.brake)
+    this.wheelBrake=!!(input.wheelBrake??input.brake)
+    this.stickPitch=pitch;this.stickRoll=roll
     this.power+=(this.throttle-this.power)*(1-Math.exp(-h*2.55))
     if(this.gearMode==='auto'){
       if(this.agl>85)this.gearCmd=false
@@ -128,17 +138,17 @@ export class Flight extends Body {
     const bankCos=Math.max(.46,Math.cos(this.bank))
     const cl=mass*g/(52*Math.max(dynamic,1100)*bankCos)
     const trim=clamp(cl/4.68,0,.192)
-    this.aero(trim,+!!input.brake)
+    this.aero(trim,+this.airbrake)
     const liftCap=clamp((speed-47)/32)
     if(this.ground){
       turn.set(0,-clamp(speed/32)*(.22*roll+.12*yaw),0)
-      if(speed>77 && pitch>-.25 && (this.power>.32||pitch>.4)){
+      if(speed>77 && pitch>-.25 && ((this.sas&&this.power>.32)||pitch>.4)){
         this.ground=false;this.tookOff=true
         v.y=2.4
       }
     }
     if(!this.ground){
-      const launch=this.route===2&&this.tookOff&&this.agl<150&&this.time<35&&this.v.y>=0
+      const launch=this.sas&&this.route===2&&this.tookOff&&this.agl<150&&this.time<35&&this.v.y>=0
       const pitchTarget=launch?.15:0
       const pitchRate=clamp(.46*pitch+(.42+.83*(1-Math.abs(pitch)))*(pitchTarget-this.pitch),-.57,.57)
       const rollRate=clamp(-1.63*roll+.94*this.bank,-1.39,1.39)
@@ -146,6 +156,8 @@ export class Flight extends Body {
       turn.set(pitchRate*Math.cos(this.bank)-yawRate*Math.sin(this.bank),
         pitchRate*Math.sin(this.bank)+yawRate*Math.cos(this.bank),
         rollRate-yawRate*Math.sin(this.pitch))
+      // Manual mode commands body rates; releasing the stick leaves the bank in place.
+      if(!this.sas)turn.set(.46*pitch,-.15*yaw,-1.63*roll)
       turn.multiplyScalar(.45+.55*liftCap)
       if(speed<70)turn.x-=.17*(1-liftCap)
     }
@@ -163,7 +175,7 @@ export class Flight extends Body {
     this.agl=p.y-this.floor(p.x,p.z)
     if(this.ground){
       const direction=air.copy(forward).applyQuaternion(q)
-      const rate=Math.max(0,v.dot(direction)-h*((input.brake?9:0)+.31))
+      const rate=Math.max(0,v.dot(direction)-h*((this.wheelBrake?9:0)+.31))
       v.copy(direction).multiplyScalar(rate)
       if(!runway(p.x,p.z))this.ended='驶离跑道'
       p.y=26; this.agl=2

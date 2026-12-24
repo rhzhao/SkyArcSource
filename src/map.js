@@ -42,7 +42,7 @@ export function mapView(canvas,flight,history){
   ctx.save()
   ctx.shadowColor='#021323';ctx.shadowBlur=9
   ctx.font='600 27px system-ui'
-  for(const [name,x,y] of [['雪岭海湾',310,471],['港湾新城',640,432],['海岛机场',570,723],['峡湾航道',326,658]])ctx.fillText(name,x,y)
+  for(const [name,x,y] of [['雪岭海湾',310,471],['港湾新城',640,432],['海岛机场',570,723],['峡湾航道',326,658],['云杉溪谷',678,632]])ctx.fillText(name,x,y)
   ctx.restore()
   ctx.translate(512,512)
   if(flight.route===3){

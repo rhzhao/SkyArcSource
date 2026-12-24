@@ -15,7 +15,7 @@ export const skies=[
 ]
 export class Lighting{
   constructor(){
-    this.u={uCityDepth:{value:null},uCityMatrix:{value:new T.Matrix4()},uShadowOn:{value:0},uLightMatrix:{value:new T.Matrix4()},uOcclusion:{value:null},uTime:{value:0},uNoise:{value:tex(tile,512,T.RGBAFormat,true)},uShade:{value:tex(mask,1024,T.RedFormat)},
+    this.u={uMist:{value:0},uTrace:{value:0},uTerrain:{value:null},uCityDepth:{value:null},uCityMatrix:{value:new T.Matrix4()},uShadowOn:{value:0},uLightMatrix:{value:new T.Matrix4()},uOcclusion:{value:null},uTime:{value:0},uNoise:{value:tex(tile,512,T.RGBAFormat,true)},uShade:{value:tex(mask,1024,T.RedFormat)},
       uPlane:{value:new T.Vector3()},uClouds:{value:1}}
     this.set(0)
   }
@@ -34,7 +34,7 @@ export class Lighting{
   }
 }
 export const common=`
-uniform float uTime,uStrength,uAir,uClouds;
+uniform float uTime,uStrength,uAir,uClouds,uMist;
 uniform vec3 uDeep,uHorizon,uRadiance,uSun,uWarm,uPlane;
 uniform sampler2D uNoise,uShade;
 float sat(float x){return clamp(x,0.,1.);}
@@ -47,6 +47,10 @@ vec3 horizon(vec3 rd){
   c+=uRadiance*(.14*pow5(d)+.065*d*d)*uStrength;
   return c;
 }
+vec3 atmosphere(vec3 d);
+vec3 cloudLight(vec3 d){
+  return mix(vec3(.74,.807,.881),vec3(1.,.979,.934),.27+.56*pow5(max(0.,dot(d,uSun))));
+}
 vec3 air(vec3 col,vec3 p){
   vec3 ray=p-cameraPosition;
   float dist=length(ray);vec3 d=ray/max(dist,.0001);
@@ -54,14 +58,49 @@ vec3 air(vec3 col,vec3 p){
   float fog=1.-exp(-pow(max(0.,dist*.000096*dust),1.25));
   vec3 haze=mix(vec3(.346,.539,.727)*(.93+.08*uWarm.b),horizon(d),smoothstep(1200.,14400.,dist));
   haze+=uRadiance*(.42*pow5(max(0.,dot(d,uSun))))*uStrength*(1.-smoothstep(3000.,15500.,dist));
-  return mix(mix(col,haze,sat(fog)),horizon(d),smoothstep(11700.,16500.,dist));
+  col=mix(col,haze,sat(fog));
+  if(dist>11500.)col=mix(col,atmosphere(d),smoothstep(11500.,16100.,dist));
+  if(uMist>.001)col=mix(col,cloudLight(d),uMist*(1.-exp(-dist*.0025)));
+  return col;
 }
 vec3 atmosphere(vec3 d){
   float a=max(0.,dot(uSun,d));
   vec3 c=mix(horizon(d),uDeep,1.-exp(-max(0.,d.y)*5.1));
   c+=uRadiance*(.105*pow(a,14.)+.19*pow(a,72.)+.44*pow(a,650.))*uStrength;
   c+=vec3(1.,.98,.76)*smoothstep(.99981,.99991,a)*1.6;
-  return c;
+  return mix(c,cloudLight(d),uMist);
+}
+uniform sampler2D uTerrain;
+uniform float uTrace;
+float altitude(vec2 xz){
+  return dot(textureLod(uTerrain,(xz/32.+512.5)/1025.,0.).rg,vec2(4080.,15.9375))-256.;
+}
+// One bounded reflection ray against the packed world height field. Linear
+// interpolation of the two unorm bytes is linear in decoded elevation too.
+vec3 bounce(vec3 start,vec3 ray,vec3 sky){
+  if(uTrace<.5||ray.y>.68)return sky;
+  float t=20.,lo=0.;
+  vec3 p;
+  bool hit=false;
+  for(int i=0;i<26;i++){
+    p=start+ray*t;
+    if(p.y>4000.||max(abs(p.x),abs(p.z))>16360.||t>12500.)break;
+    float gap=p.y-max(0.,altitude(p.xz));
+    if(gap<0.){hit=true;break;}
+    lo=t;t+=max(24.+t*.181,min(695.,gap*.48));
+  }
+  if(!hit)return sky;
+  for(int i=0;i<4;i++){
+    float mid=(lo+t)*.5;
+    p=start+ray*mid;
+    if(p.y<max(0.,altitude(p.xz)))t=mid;else lo=mid;
+  }
+  p=start+ray*t;
+  vec3 ground=mix(vec3(.058,.15,.118),vec3(.335,.318,.28),smoothstep(240.,1120.,p.y));
+  ground=mix(ground,vec3(.845,.91,.98),smoothstep(1040.,1650.,p.y+noise(p.xz*.0008)*340.));
+  ground*=.93-.43*shade(p);
+  if(p.y<0.)ground=vec3(.044,.215,.279);
+  return mix(ground,sky,.085+.915*smoothstep(550.,12300.,t));
 }
 uniform sampler2D uCityDepth;
 uniform mat4 uCityMatrix;

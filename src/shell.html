@@ -20,7 +20,7 @@
 </header>
 <div id="menu" class="menu">
   <div class="select">
-    <div class="overline"><span id="mode">自由飞行</span><em></em><span><b id="num">01</b><span class="muted"> / 04</span></span></div>
+    <div class="overline"><span id="mode">自由飞行</span><em></em><span><b id="num">01</b><span class="muted"> / 05</span></span></div>
     <div class="chooser"><h1 id="title">雪岭海湾</h1><button id="prev" class="round" data-icon="prev" aria-label="上一个场景"></button><button id="next" class="round" data-icon="next" aria-label="下一个场景"></button></div>
     <div class="metadata">
       <div><i data-icon="mountain"></i><span id="elevation"></span></div><s></s>
@@ -43,7 +43,9 @@
     <small id="gearValue"></small>
   </div>
   <div id="readings"><label>离地 <b id="agl"></b> m</label><label>垂速 <b id="vs"></b> m/s</label></div>
-  <div id="stick"><div></div></div>
+  <div id="touchArea"><div id="stick"><div></div></div></div>
+  <button id="touchBrake" aria-label="按住减速或刹车">减速</button>
+  <div id="flightMode"></div>
   <div id="touchPower"><span></span><i></i></div>
 </section>
 <div id="toast" role="status"></div>

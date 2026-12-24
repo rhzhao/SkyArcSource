@@ -15,9 +15,9 @@ const script=`<script>
  await wait(2400)
  const checks=[document.body.dataset.state,el('timer').textContent,el('gearValue').textContent]
  await fetch('/flight?d='+encodeURIComponent(checks.join(' / ')))
- el('cam').click()
+ el('cam').click(); el('cam').click()
  await wait(2400)
- await fetch('/instruments?d='+encodeURIComponent(document.body.className))
+ await fetch('/instruments?d='+encodeURIComponent([document.body.className,el('scene').getContext('webgl2').getError(),document.body.dataset.trace].join(' / ')))
 })()
 </script>`
 const page=readFileSync('dist/index.html','utf8').replace('</body>',()=>script+'</body>')

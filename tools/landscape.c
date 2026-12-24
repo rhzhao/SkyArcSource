@@ -55,6 +55,13 @@ static float ground(float x,float z){
  float h=base+land*(.69+1.00*fract(x*.29,z*.23,6))+
          amp*(.89*ridges-.21+.41*fract(x*.9,z*.85,6)) + mass;
  h=h>.06?.06+(h-.06)*.74:h;
+ // Thin subsidiary ridges and couloirs cut across the larger glacial forms.
+ float crag=smooth(.55,1.18,h);
+ if(crag>0){
+   float ledge=x+.24*z+.11*fract(x*4,z*3,4);
+   float cut=fabsf(fract(ledge*6.1,z*1.54,5));
+   h+=crag*(.175*(.37-cut)+.112*fract(x*4.5,z*4.8,5));
+ }
  // Offshore rocks, a small archipelago, then two flat, smoothly joined peninsulas.
  float small=MIN(oval(u,v,-.74,-3.35,.60,1.48),oval(u,v,.28,-6.45,.61,.77));
  small=MIN(small,oval(u,v,1.9,-7.24,.82,.38));
@@ -75,11 +82,11 @@ static void landscape(void){
  }
  // Thermal erosion softens sharp single-vertex spires.
  static uint16_t alt[N*N];
- for(int k=0;k<4;k++){
+ for(int k=0;k<2;k++){
    for(int j=1;j<N-1;j++)for(int i=1;i<N-1;i++){
      int u=j*N+i;
      float mean=(height[u-1]+height[u+1]+height[u-N]+height[u+N])*.25f;
-     alt[u]=lerp(height[u],mean,.71f*smooth(70,260,height[u]/16.f-256));
+     alt[u]=lerp(height[u],mean,.54f*smooth(70,260,height[u]/16.f-256));
    }
    for(int j=1;j<N-1;j++)for(int i=1;i<N-1;i++)height[j*N+i]=alt[j*N+i];
  }
@@ -152,6 +159,23 @@ static void clouds(int m){
    sky[p]=255*sat(L/MAX(1-t,.0001));sky[p+1]=255*sat(1-t);
  }
 }
+// Packed 3D density and optical depth to the sky. Integrate extinction along
+// the live view ray in the fragment shader, in addition to this sky visibility.
+#define WX 128
+#define WY 64
+#define WZ 64
+static unsigned char field[WX*WY*WZ*2];
+static void volume(void){
+ for(int k=0;k<WZ;k++)for(int i=0;i<WX;i++){
+   float optical=0;
+   for(int j=WY-1;j>=0;j--){
+     int q=2*(i+WX*(j+k*WY));
+     float d=billows((i-63.5)/60.,(j-24.)/49.,(k-31.5)/49.,1);
+     field[q]=lroundf(255*sat(d));field[q+1]=lroundf(255*expf(-optical*.19));
+     optical+=d;
+   }
+ }
+}
 static void writefile(char *name,void *data,int len){
  FILE *fp=fopen(name,"wb");if(!fp){perror(name);exit(1);}
  fwrite(data,1,len,fp);fclose(fp);
@@ -159,7 +183,8 @@ static void writefile(char *name,void *data,int len){
 int main(void){
  uint32_t seed=1023;
  for(int i=0;i<65536;i++){seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;r[i]=(seed>>8)/16777216.f;}
- landscape();tiled();
+ landscape();tiled();volume();
+ writefile("assets/billows.bin",field,sizeof(field));
  writefile("assets/terrain.bin",height,sizeof(height));
  writefile("assets/shadow.bin",mask,sizeof(mask));
  writefile("assets/noise.bin",detail,sizeof(detail));

@@ -1,5 +1,6 @@
 import * as T from 'three'
 import {ground,random} from './world.js'
+import {conifers} from './conifers.js'
 import {gates} from './physics.js'
 const normalVertex=`
 varying vec3 vP,vN,vC;
@@ -139,33 +140,16 @@ export class Scenery{
       }
     }
     this.city=city.draw(scene,mat)
-    const treeMat=lightSource.material(`
-      attribute vec4 tree;
-      varying vec3 vP,vC;
-      void main(){
-         float h=tree.w;
-         vP=tree.xyz+position*h;
-         vC=mix(vec3(.021,.085,.069),vec3(.186,.326,.18),.38+normal.y*.16+normal.x*.12+.35*fract(h*.71));
-         vC*=.51+position.y*.79;
-         gl_Position=projectionMatrix*viewMatrix*vec4(vP,1.);
-      }`,`varying vec3 vP,vC;
-      void main(){gl_FragColor=vec4(air(vC*(.8+.15*uWarm.z),vP),1.);}`,{},{side:T.FrontSide})
-    const pine=new T.ConeGeometry(.23,1.2,6,3,true).translate(0,.40,0)
-    const needles=pine.getAttribute('position')
-    for(let i=0;i<needles.count;i++){
-      const factor=1.02+.26*Math.sin(i*70.33)
-      needles.setXYZ(i,needles.getX(i)*factor,needles.getY(i)+.064*Math.cos(i*8),needles.getZ(i)*factor)
-    }
-    pine.computeVertexNormals()
+    const {pine,treeMat}=conifers(lightSource,random(937))
     for(let ix=-4;ix<=3;ix++)for(let iz=-6;iz<=5;iz++){
       const list=ix===1&&iz===-2?urban:[],cx=ix*1600+800,cz=iz*1600+800
-      for(let i=0;i<78;i++){
+      for(let i=0;i<(ix===2&&iz>=0&&iz<4?230:112);i++){
         const u=cx+r()*1510-755,v=cz+r()*1510-755
         for(let j=0;j<54;j++){
           const x=u+(r()+r()-1)*159,z=v+(r()+r()-1)*159,y=ground(x,z)
-          if(y<11||y>741+r()*117||(x>790&&x<1540&&z>4180&&z<8200)||
+          if(y<11||y>791+r()*143||(x>790&&x<1540&&z>4180&&z<8200)||
              Math.hypot((x-2530)/1600,(z+3000)/2420)<.81||Math.abs(ground(x+6,z)-y)>4)continue
-          list.push(x,y,z,9+r()*16)
+          list.push(x,y,z,11+r()*18)
         }
       }
       if(!list.length)continue
