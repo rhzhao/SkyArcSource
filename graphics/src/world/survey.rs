@@ -79,15 +79,12 @@ impl FacadeVertex {
     }
 }
 
-/// Parts that place() and ridge_vs leave at their source position.
-pub(super) fn fixed_part(part: f32) -> bool {
-    matches!(
-        part,
-        0. | 1. | 3. | 3.5 | 7. | 8. | 9. | 85. | 86. | 89. | 90.
-    )
-}
 fn static_dry(v: &Vertex) -> bool {
-    v.p[1] > 1.0 && fixed_part(v.part)
+    v.p[1] > 1.0
+        && matches!(
+            v.part,
+            0. | 1. | 3. | 3.5 | 7. | 8. | 9. | 85. | 86. | 89. | 90.
+        )
 }
 
 /// Store a flag per source range. Terrain and scenery can have the same
@@ -119,26 +116,16 @@ impl MirrorFlags {
 
 /// Coalesce only adjacent ranges with the same clip state. Changing their
 /// order changes which fragment wins an equal depth test.
-#[cfg_attr(not(feature = "apple-native"), allow(dead_code))]
 pub(crate) fn mirror_runs(
     tiles: &[Tile],
     flags: &[bool],
     mut visible: impl FnMut(&Tile) -> bool,
-    draw: impl FnMut(bool, Range<u32>),
-) {
-    mirror_runs_at(tiles, flags, |_, t| visible(t), draw)
-}
-/// As above, with the position in `tiles` for parallel per-tile data.
-pub(crate) fn mirror_runs_at(
-    tiles: &[Tile],
-    flags: &[bool],
-    mut visible: impl FnMut(usize, &Tile) -> bool,
     mut draw: impl FnMut(bool, Range<u32>),
 ) {
     assert_eq!(tiles.len(), flags.len());
     let mut pending: Option<(bool, Range<u32>)> = None;
-    for (i, (tile, &dry)) in tiles.iter().zip(flags).enumerate() {
-        if tile.far.is_empty() || !visible(i, tile) {
+    for (tile, &dry) in tiles.iter().zip(flags) {
+        if tile.far.is_empty() || !visible(tile) {
             continue;
         }
         if let Some((mode, ix)) = &mut pending {

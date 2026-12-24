@@ -4,8 +4,6 @@ pub(crate) mod proxy;
 #[cfg(test)]
 mod proxy_replay;
 pub(crate) mod survey;
-#[cfg_attr(not(feature = "dev"), allow(dead_code))]
-pub(crate) mod mirror_gate;
 pub(crate) mod quad;
 mod airfield;
 mod canoes;
