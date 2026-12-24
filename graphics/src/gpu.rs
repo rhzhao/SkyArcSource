@@ -5,8 +5,6 @@ mod benchmark;
 mod cloud_bench;
 mod crowns;
 mod flight_rays;
-mod mirror_taps;
-mod pages;
 mod stream;
 mod surf;
 mod traffic;
@@ -422,7 +420,7 @@ fn mist_crop(clip: Mat4, dim: [u32; 2], wing_only: bool) -> Option<[u32; 4]> {
 struct Geometry {
     facade: bool,
     above_water: MirrorFlags,
-    stems: Vec<[f32; 4]>,
+    stems: crowns::Stems,
     v: w::Buffer,
     i: w::Buffer,
     index_format: w::IndexFormat,
@@ -431,26 +429,20 @@ struct Geometry {
     glass_start: u32,
     casters: Range<u32>,
 
-    occ: Vec<[f32; 6]>,
     tiles: Vec<Tile>,
     scenery: Vec<Tile>,
 }
 impl Geometry {
     fn upload(d: &w::Device, m: Mesh) -> Self {
-        Self::page(d, m, false, false)
+        Self::page(d, m, false)
     }
     #[cfg(not(feature = "survey143"))]
-    fn district(d: &w::Device, m: Mesh, build_occ: bool) -> Self {
+    fn district(d: &w::Device, m: Mesh) -> Self {
         let facade = FacadeVertex::supports(&m);
-        Self::page(d, m, facade, build_occ)
+        Self::page(d, m, facade)
     }
-    fn page(d: &w::Device, m: Mesh, facade: bool, build_occ: bool) -> Self {
+    fn page(d: &w::Device, m: Mesh, facade: bool) -> Self {
         let above_water = MirrorFlags::new(&m, facade);
-        let occ = if build_occ && m.tiles.is_empty() && !m.scenery.is_empty() {
-            mirror_taps::boxes_for(&m.vertices, &m.indices, &m.scenery, facade)
-        } else {
-            Vec::new()
-        };
         let v = if facade {
             packed_buffer(d, "Facade", w::BufferUsages::VERTEX, &m.vertices, FacadeVertex::encode)
         } else if !m.tiles.is_empty() || !m.scenery.is_empty() {
@@ -483,7 +475,6 @@ impl Geometry {
             cut: m.cut,
             glass_start: m.glass_start,
             casters: m.casters,
-            occ,
 
             tiles: m.tiles,
             scenery: m.scenery,
@@ -650,7 +641,6 @@ pub struct Renderer {
     mirror_buf: w::Buffer,
     mirror_layout: w::BindGroupLayout,
     mirror_group: w::BindGroup,
-    mirror_cover: Option<mirror_taps::Cover>,
     reflected: [w::RenderPipeline; 2],
     shadow_group: w::BindGroup,
     sky_pipe: w::RenderPipeline,
@@ -783,24 +773,21 @@ pub fn tex(sample_type: w::TextureSampleType) -> w::BindingType {
         multisampled: false,
     }
 }
-fn mirror_dim(size: [u32; 2]) -> [u32; 2] {
-    // Keep reflections under ~0.5 Mpx in the desktop view. The deck,
-    // HUD, main image and history remain at the drawable's native resolution.
-    size.map(|v| {
-        if size[0] > 2000 {
-            v.div_ceil(3)
-        } else {
-            v.div_ceil(2)
-        }
-    })
-}
 fn mirrored(
     gpu: &Gpu,
     size: [u32; 2],
     layout: &w::BindGroupLayout,
 ) -> (w::TextureView, w::TextureView, w::BindGroup) {
     let d = &gpu.device;
-    let dim = mirror_dim(size);
+    // Keep reflections under ~0.5 Mpx in the desktop view. The deck,
+    // HUD, main image and history remain at the drawable's native resolution.
+    let dim = size.map(|v| {
+        if size[0] > 2000 {
+            v.div_ceil(3)
+        } else {
+            v.div_ceil(2)
+        }
+    });
     let mirror = view(&attachment(
         d,
         dim,
@@ -870,13 +857,6 @@ impl Renderer {
             label: Some("Arc daylight"),
             source: w::ShaderSource::Wgsl(scene_source()),
         });
-        // The night renderer, shared with twilight, keeps the scene module.
-        let city_pages = (!night_only).then(|| {
-            d.create_shader_module(w::ShaderModuleDescriptor {
-                label: Some("City pages"),
-                source: w::ShaderSource::Wgsl(pages::source(&scene_source()).into()),
-            })
-        });
         let (msaa, depth) = targets(gpu, size, samples);
         let shadow = view(&attachment(
             d,
@@ -902,12 +882,11 @@ impl Renderer {
         let districts = atlas;
         #[cfg(not(feature = "survey143"))]
         let districts = Some(127);
-        let build_taps = !night_only && atlas.is_none() && samples == 1;
         let mut city = world::map_settlements(true,bake,districts);
         let mut places = Vec::new();
         #[cfg(not(feature = "survey143"))]
         if districts.is_some() {
-            world::kovik::districts(&mut city, |page| places.push(Geometry::district(d, page, build_taps)));
+            world::kovik::districts(&mut city, |page| places.push(Geometry::district(d, page)));
         }
         let lights = std::mem::take(&mut city.lights);
         let scene_trees = flight_rays::SceneTrees::new(&city);
@@ -920,7 +899,7 @@ impl Renderer {
         };
         let land = Geometry::upload(d, terrain);
         let vessels = city.vessels.clone();
-        let (blocks,street,avenues,base)=Self::upload_city(d,city,build_taps);
+        let (blocks,street,avenues,base)=Self::upload_city(d,city);
         places.insert(0, base);
         let (indices, patches) = world::water::grid();
         let grid = array(d, "water rings", &indices, w::BufferUsages::INDEX);
@@ -1176,10 +1155,7 @@ impl Renderer {
                         compilation_options: Default::default(),
                     },
                     fragment: (!fs.is_empty()).then_some(w::FragmentState {
-                        module: match &city_pages {
-                            Some(module) if pages::ENTRIES.contains(&fs) => module,
-                            _ => &shader,
-                        },
+                        module: &shader,
                         entry_point: Some(fs),
                         targets: if shade { &[] } else { &targets },
                         compilation_options: Default::default(),
@@ -1223,21 +1199,16 @@ impl Renderer {
             }
         };
         let city_pipes = |vs: &str, depth_vs: &str, layout: &[w::VertexBufferLayout]| {
-            let [plain, clipped] = if vs == "facade_vs" && !night_only {
-                pages::ENTRIES
-            } else {
-                ["land_fs", "mirror_land_fs"]
-            };
-            let main = pipe(vs, plain, layout, false);
+            let main = pipe(vs, "land_fs", layout, false);
             CityPipelines {
-                mirror: mirrors(vs, plain, clipped, layout, &main),
+                mirror: mirrors(vs, "land_fs", "mirror_land_fs", layout, &main),
                 depth: pipe(depth_vs, "", layout, false),
                 main,
             }
         };
         // Construct the independent, expensive terrain and water pipelines
         // concurrently on first open. Leave the frame loop single-threaded.
-        let (clouds, reflected, land_pipe, city_pipelines, deck_pipe, sea_pipe, mirror_cover) =
+        let (clouds, reflected, land_pipe, city_pipelines, deck_pipe, sea_pipe) =
             std::thread::scope(|scope| {
                 let land = scope.spawn(|| pipe("land_vs", "land_fs", &packed, false));
                 let town = scope.spawn(|| city_pipes("settlement_vs", "district_vs", &survey));
@@ -1247,9 +1218,6 @@ impl Renderer {
                         pipe("deck_vs", "deck_fs", &packed, false),
                         pipe("sea_vs", "sea_fs", &[], false),
                     )
-                });
-                let mirror_cover = build_taps.then(|| {
-                    scope.spawn(|| mirror_taps::Cover::banks(heights))
                 });
                 let clouds = make("sky_vs", "cloud_fs", &[], false, 1);
                 let reflected = [
@@ -1264,7 +1232,6 @@ impl Renderer {
                     [town.join().unwrap(), facades.join().unwrap()],
                     deck,
                     sea,
-                    mirror_cover.and_then(|j| j.join().ok().flatten()),
                 )
             });
         let canopy = pipe("air_vs", "canopy_fs", &packed, true);
@@ -1297,7 +1264,6 @@ impl Renderer {
             mirror_buf,
             mirror_layout,
             mirror_group,
-            mirror_cover,
             reflected,
             dim: size,
             samples,
@@ -1403,7 +1369,7 @@ impl Renderer {
             ),
         }
     }
-    fn upload_city(d:&w::Device,city:Mesh,build_occ:bool)->(w::Buffer,u32,Option<w::Buffer>,Geometry){
+    fn upload_city(d:&w::Device,city:Mesh)->(w::Buffer,u32,Option<w::Buffer>,Geometry){
         let blocks = array(
             d,
             "City reflection grid",
@@ -1419,7 +1385,7 @@ impl Renderer {
                 w::BufferUsages::VERTEX,
             )
         });
-        (blocks,street,avenues,Geometry::page(d, city, false, build_occ))
+        (blocks,street,avenues,Geometry::upload(d, city))
     }
     pub fn resize(&mut self, gpu: &Gpu, size: [u32; 2]) {
         self.post.resize(gpu, size);
@@ -1480,44 +1446,6 @@ impl Renderer {
 
     pub fn stats(&self) -> String {
         self.terrain.borrow().stats()
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn mirror_taps(
-        &self,
-        u: &Uniforms,
-        vp: Mat4,
-        reflected: Mat4,
-        eye: Vec3,
-        origin: Vec3,
-        cutoff: f32,
-        settings: Settings,
-        model: Model,
-        quality: SceneQuality,
-    ) -> Option<mirror_taps::Taps<'_>> {
-        if !use_mirror_taps(
-            settings.time_of_day,
-            quality,
-            model,
-            settings,
-            self.samples,
-            u,
-            studio_active(),
-        ) {
-            return None;
-        }
-        self.mirror_cover.as_ref()?.taps(
-            vp,
-            eye,
-            origin + eye,
-            reflected,
-            origin,
-            false,
-            false,
-            self.dim,
-            mirror_dim(self.dim),
-            self.samples,
-            cutoff,
-        )
     }
     pub fn draw(
         &self,
@@ -1960,30 +1888,11 @@ impl Renderer {
             if !rays && reflection_planes.iter().all(|a| a.w >= -15.) {
                 if proxy_end > 0 { proxy.draw(&mut r, 0..proxy_end); }
             }
-            let mut taps = self.mirror_taps(
-                &u,
-                vp,
-                Mat4::from_cols_array(&rev.vp),
-                eye,
-                s.p,
-                cutoff,
-                settings,
-                model,
-                quality,
-            );
             for page in &self.places {
                 page.bind(&mut r);
                 self.city[page.facade as usize].mirror.draw(
                     &mut r, &page.scenery, &page.above_water.scenery,
-                    |t| {
-                        in_view(&reflection_planes, t)
-                            && near_enough(t, 0.18)
-                            && !taps.as_mut().is_some_and(|c| {
-                                mirror_taps::slot(&page.scenery, t)
-                                    .and_then(|i| page.occ.get(i))
-                                    .is_some_and(|b| c.unread(b))
-                            })
-                    },
+                    |t| in_view(&reflection_planes, t) && near_enough(t, 0.18),
                 );
             }
             real239::IN_MIRROR.set(false);
@@ -2214,7 +2123,6 @@ impl Renderer {
 fn shaders_are_valid_even_without_a_gpu() {
     for src in [
         scene_source().as_ref(),
-        pages::source(&scene_source()).as_str(),
         include_str!("../shaders/post.wgsl"),
         include_str!("../shaders/hud.wgsl"),
     ] {
@@ -2326,115 +2234,6 @@ mod static_upload_tests {
 
 // Suppress the residual spool signal when leaving the boost detent.
 // A single value drives the material, reflection proxy and plume draw.
-fn studio_active() -> bool {
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    {
-        crate::studio::launch().is_some()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    {
-        false
-    }
-}
-
-/// Same-frame conservative gate for Dev planar mirror city-tile culling:
-/// 1x single-sample (`samples == 1`; MSAA > 1 falls back unconditionally
-/// because `common.wgsl::Surface` has no `centroid`), clear day/dusk (0/1),
-/// realtime scene rays, Arc07 exterior flight camera, non-tracked lens,
-/// finite wave clock, no fog/weather cutoff and no Studio terrain overlay.
-/// Every other entry point stays on the untouched full submission path.
-#[allow(clippy::too_many_arguments)]
-fn use_mirror_taps(
-    time: TimeOfDay,
-    quality: SceneQuality,
-    model: Model,
-    settings: Settings,
-    samples: u32,
-    u: &Uniforms,
-    studio: bool,
-) -> bool {
-    samples == 1
-        && matches!(time, TimeOfDay::Day | TimeOfDay::Dusk)
-        && !time.look().strong_waves
-        && quality == SceneQuality::Rays
-        && matches!(model, Model::Jet { arc49: false })
-        && settings.camera <= 6
-        && settings.tracked.is_none()
-        && u.eye[3].is_finite()
-        && u.climate[0] == 0.
-        && u.atmosphere[0] == 0.
-        && u.atmosphere[1] == 0.
-        && u.atmosphere[3] > 0.
-        && u.optics[0] > 0.5
-        && u.origin[3] == 0.
-        && u.canopy_origin[2] == 0.
-        && u.canopy_origin[3] == 0.
-        && u.sun[1] > 0.
-        && u.sun[3] > 0.
-        && !studio
-}
-
-#[test]
-fn mirror_taps_gate_only_allows_1x_clear_day_or_dusk_arc07_exterior_rt() {
-    let mut u = Uniforms::zeroed();
-    u.optics[0] = 1.;
-    u.atmosphere[3] = 1.;
-    let base_settings = Settings {
-        camera: 0,
-        time_of_day: TimeOfDay::Day,
-        ..Default::default()
-    };
-    for t in [TimeOfDay::Day, TimeOfDay::Dusk, TimeOfDay::Sunset, TimeOfDay::Night] {
-        let look = t.look();
-        u.sun = t.sun().extend(look.intensity).to_array();
-        u.atmosphere[1] = look.purple_sky;
-        u.canopy_origin[3] = look.bits() as f32;
-        let s = Settings { time_of_day: t, ..base_settings };
-        let ok = matches!(t, TimeOfDay::Day | TimeOfDay::Dusk);
-        let arc07 = Model::Jet { arc49: false };
-        assert_eq!(use_mirror_taps(t, SceneQuality::Rays, arc07, s, 1, &u, false), ok);
-        for ms in [0, 2, 4, 8] {
-            assert!(!use_mirror_taps(t, SceneQuality::Rays, arc07, s, ms, &u, false));
-        }
-        assert!(!use_mirror_taps(t, SceneQuality::Raster, arc07, s, 1, &u, false));
-        assert!(!use_mirror_taps(t, SceneQuality::Economy, arc07, s, 1, &u, false));
-        assert!(!use_mirror_taps(t, SceneQuality::Rays, Model::Map, s, 1, &u, false));
-        assert!(!use_mirror_taps(t, SceneQuality::Rays, Model::Quad, s, 1, &u, false));
-        assert!(!use_mirror_taps(t, SceneQuality::Rays, Model::Jet { arc49: true }, s, 1, &u, false));
-        assert!(!use_mirror_taps(t, SceneQuality::Rays, arc07, s, 1, &u, true));
-        for cam in [7u8, 8, 15, 77] {
-            let c = Settings { camera: cam, ..s };
-            assert!(!use_mirror_taps(t, SceneQuality::Rays, arc07, c, 1, &u, false));
-        }
-        let tracked = Settings {
-            tracked: Some((sky_view::Eye::desktop(1.6), Mat4::IDENTITY)),
-            ..s
-        };
-        assert!(!use_mirror_taps(t, SceneQuality::Rays, arc07, tracked, 1, &u, false));
-        for (weather, vis) in [(1., 0.), (2., 0.), (0., 16000.), (0., 3500.), (0., f32::NAN)] {
-            let mut wet = u;
-            wet.climate[0] = weather;
-            wet.atmosphere[0] = vis;
-            assert!(!use_mirror_taps(t, SceneQuality::Rays, arc07, s, 1, &wet, false));
-        }
-        let mut bad_time = u;
-        bad_time.eye[3] = f32::NAN;
-        assert!(!use_mirror_taps(t, SceneQuality::Rays, arc07, s, 1, &bad_time, false));
-        let mut low_sun = u;
-        low_sun.sun[1] = 0.;
-        assert!(!use_mirror_taps(t, SceneQuality::Rays, arc07, s, 1, &low_sun, false));
-        let mut mirrored = u;
-        mirrored.origin[3] = 1.;
-        assert!(!use_mirror_taps(t, SceneQuality::Rays, arc07, s, 1, &mirrored, false));
-        let mut map_u = u;
-        map_u.canopy_origin[2] = 1.;
-        assert!(!use_mirror_taps(t, SceneQuality::Rays, arc07, s, 1, &map_u, false));
-        let mut probe_u = u;
-        probe_u.canopy_origin[3] += 1024.;
-        assert!(!use_mirror_taps(t, SceneQuality::Rays, arc07, s, 1, &probe_u, false));
-    }
-}
-
 fn visual_power(mut power: [f32;4], lever: f32) -> [f32;4] {
     power[2] = if lever > 1. { power[2].clamp(0., 1.) } else { 0. };
     power
