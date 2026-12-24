@@ -1,0 +1,12 @@
+* text=auto eol=lf
+*.bin binary
+*.u16 binary
+*.rg8 binary
+*.blend binary
+*.mesh binary
+*.f32 binary
+*.a8 binary
+*.png binary
+*.mp4 binary
+vendor/** -text
+fixtures/** -text

@@ -1,0 +1,225 @@
+use crate::gpu::*;
+use crate::session::Session;
+use std::{
+    fs::File,
+    io::{BufWriter, Write},
+    path::Path,
+};
+use wgpu as w;
+pub struct Capture {
+    pub gpu: Gpu,
+    pub renderer: Renderer,
+    target: w::Texture,
+    buffer: w::Buffer,
+    stride: u32,
+    dim: [u32; 2],
+}
+impl Capture {
+    pub fn new(dim: [u32; 2], msaa: u32) -> Self {
+        let gpu = pollster::block_on(Gpu::open(None, dim));
+        let renderer = Renderer::new(&gpu, dim, msaa);
+        let stride = (dim[0] * 4).div_ceil(256) * 256;
+        let buffer = gpu.device.create_buffer(&w::BufferDescriptor {
+            label: Some("pixel transfer"),
+            size: (stride * dim[1]) as u64,
+            usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let target = attachment(&gpu.device, dim, OUTPUT, 1, w::TextureUsages::COPY_SRC);
+        Self {
+            gpu,
+            renderer,
+            target,
+            buffer,
+            stride,
+            dim,
+        }
+    }
+    pub fn render(&self, s: &Session, opt: Settings) -> Vec<u8> {
+        self.readback(s, opt, false)
+    }
+    fn readback(&self, s: &Session, opt: Settings, hud: bool) -> Vec<u8> {
+        let d = &self.gpu.device;
+        let mut enc = d.create_command_encoder(&Default::default());
+        let color = self.target.create_view(&Default::default());
+        self.renderer.draw(&self.gpu, &mut enc, &color, s, opt);
+        if hud {
+            crate::hud::Hud::new(&self.gpu).draw(
+                &self.gpu,
+                &mut enc,
+                &color,
+                s,
+                opt,
+                (self.dim, 0),
+            );
+        }
+        enc.copy_texture_to_buffer(
+            self.target.as_image_copy(),
+            w::TexelCopyBufferInfo {
+                buffer: &self.buffer,
+                layout: w::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.stride),
+                    rows_per_image: None,
+                },
+            },
+            self.target.size(),
+        );
+        self.gpu.queue.submit(Some(enc.finish()));
+        let slice = self.buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(w::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = d.poll(w::Maintain::Wait);
+        rx.recv().unwrap().unwrap();
+        let mut bytes = Vec::with_capacity((self.dim[0] * self.dim[1] * 4) as usize);
+        for row in slice.get_mapped_range().chunks_exact(self.stride as usize) {
+            bytes.extend_from_slice(&row[..self.dim[0] as usize * 4])
+        }
+        self.buffer.unmap();
+        bytes
+    }
+    pub fn shot(&self, s: &Session, opt: Settings, p: &Path) {
+        let bytes = self.readback(s, opt, p.ends_with("250-instruments.png"));
+        let mut enc = png::Encoder::new(
+            BufWriter::new(File::create(p).unwrap()),
+            self.dim[0],
+            self.dim[1],
+        );
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        enc.write_header()
+            .unwrap()
+            .write_image_data(&bytes)
+            .unwrap();
+        eprintln!(
+            "{} tick {} height {:.3}",
+            p.display(),
+            s.cur().tick,
+            s.cur().state[1]
+        );
+    }
+}
+pub fn run(a: &[String]) {
+    let w: u32 = a.get(2).map_or(1280, |v| v.parse().unwrap());
+    let dim = [
+        w,
+        if a.iter().any(|q| q == "--web") {
+            w * 3 / 5
+        } else {
+            w * 9 / 16
+        },
+    ];
+    let cap = Capture::new(
+        dim,
+        if a.iter().any(|q| q == "--quality") {
+            4
+        } else {
+            1
+        },
+    );
+    let base = a.get(1).expect("output directory or --video - width");
+    let root = Path::new(base);
+    if a[0] != "--video" {
+        std::fs::create_dir_all(root).unwrap();
+    }
+    if a[0] == "--video" {
+        let mut s = Session::new(0, false);
+        let mut out = BufWriter::new(std::io::stdout().lock());
+        for i in 0..900 {
+            s.seek((i + 1) * 4);
+            // Fixed camera cuts only. Each image comes from its real fourth physics tick.
+            let x = i as f32;
+            let (camera, orbit) = match i {
+                0..=208 => (0, -0.11 + x * 0.0014),
+                209..=341 => (1, -0.42 + (x - 209.) * 0.005),
+                342..=470 => (3, -0.29 + (x - 342.) * 0.0039),
+                471..=568 => (2, -0.25 + (x - 471.) * 0.0047),
+                569..=742 => (0, 0.12 - (x - 569.) * 0.0018),
+                _ => (1, -0.42 + (x - 743.) * 0.004),
+            };
+            let opt = Settings {
+                orbit,
+                camera,
+                ..Default::default()
+            };
+            out.write_all(&cap.render(&s, opt)).unwrap();
+        }
+        return;
+    }
+    if a.iter().any(|q| q == "--check") {
+        crate::probes::waves(&cap.gpu, root);
+        crate::probes::spray(&cap, root, w);
+    }
+    if a.iter().any(|q| q == "--bench") {
+        cap.bench(root);
+    }
+    let options = [
+        ("245-skimming", 0, 2546, 0, false),
+        ("246-bank", 0, 1620, 1, false),
+        ("247-coast", 4, 440, 2, true),
+        ("248-runway", 1, 908, 0, true),
+        ("249-match", 6, 510, 5, true),
+        ("250-instruments", 0, 602, 0, true),
+    ];
+    for (name, demo, tick, camera, day) in options {
+        if a.iter().any(|q| q == "--web") && name != "249-match" {
+            continue;
+        }
+        let mut s = Session::new(demo, false);
+        s.seek(tick);
+        let opt = Settings {
+            camera,
+            day,
+            ..Default::default()
+        };
+        cap.shot(&s, opt, &root.join(format!("{name}.png")));
+    }
+}
+impl Capture {
+    fn bench(&self, root: &Path) {
+        let mut samples = Vec::new();
+        let mut s = Session::new(0, false);
+        let hud = crate::hud::Hud::new(&self.gpu);
+        let view = self.target.create_view(&Default::default());
+        let mut csv = String::from("tick,submit_us,completed_us\n");
+        for i in 0..=240 {
+            s.seek((i * 15).max(1));
+            let t = std::time::Instant::now();
+            let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+            self.renderer
+                .draw(&self.gpu, &mut enc, &view, &s, Settings::default());
+            hud.draw(
+                &self.gpu,
+                &mut enc,
+                &view,
+                &s,
+                Settings::default(),
+                (self.dim, 0),
+            );
+            self.gpu.queue.submit(Some(enc.finish()));
+            let cpu = t.elapsed().as_micros();
+            let _ = self.gpu.device.poll(w::Maintain::Wait);
+            let lat = t.elapsed().as_micros();
+            if i > 0 {
+                samples.push(lat);
+                csv.push_str(&format!("{},{cpu},{lat}\n", s.cur().tick));
+            }
+        }
+        samples.sort_unstable();
+        let summary = format!(
+            "{} {:?} n={} P50={} P95={} max={} us",
+            self.gpu.name,
+            self.dim,
+            samples.len(),
+            samples[119],
+            samples[227],
+            samples[239]
+        );
+        eprintln!("{summary}");
+        std::fs::write(root.join("frames.csv"), csv).unwrap();
+        std::fs::write(root.join("frames.txt"), summary).unwrap();
+    }
+}

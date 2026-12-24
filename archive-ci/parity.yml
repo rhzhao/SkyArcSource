@@ -1,0 +1,50 @@
+name: Replay parity
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'apps/**'
+      - 'crates/**'
+      - 'graphics/**'
+      - 'vendor/**'
+      - 'fixtures/**'
+      - 'tools/**'
+      - 'tests/**'
+      - 'Cargo.*'
+      - '*.sh'
+      - '.github/workflows/parity.yml'
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    env:
+      CC: clang
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Use consistent Rust tooling
+        run: |
+          rustup toolchain install 1.91.1 --profile minimal --component rustfmt,clippy
+          rustup override set 1.91.1
+      - name: Run unit tests and compare two replays against Chrome
+        run: ./verify.sh
+      - name: Verify the native host and shaders without a window
+        run: |
+          cargo fmt --manifest-path graphics/Cargo.toml -- --check
+          cargo clippy --manifest-path graphics/Cargo.toml --locked --release --all-targets -- -D warnings
+          cargo test --manifest-path graphics/Cargo.toml --locked --release
+      - name: Keep diagnostic tables
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: parity-${{ matrix.os }}
+          path: |
+            reports/fields.csv
+            reports/summary.json
+            out/timing.csv

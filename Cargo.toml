@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["crates/sky-aero-sys", "crates/sky-aero", "crates/sky-world","crates/sky-sim", "apps/sky-replay"]
+
+[workspace.package]
+edition = "2021"
+version = "0.8.0"
+rust-version = "1.80"
+publish = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
