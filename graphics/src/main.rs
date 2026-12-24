@@ -744,17 +744,28 @@ impl ApplicationHandler<Notice> for Host {
                             game.run(&rx, &output);
                         }
                     }));
+                    // Keep the session alive if the final poll itself panics.
+                    // Metal draw commands can use unretained resource references.
+                    let game = std::mem::ManuallyDrop::new(game);
                     let clean = frame_scope(|| {
                         let d = game.d.as_ref().unwrap();
-                        let ok = !game.gpu_stalled
-                            && flight_limit::drain(&d.gpu, "shutdown", game.smoke)
-                            && d.limit.done();
+                        // Always drain, including after an earlier timeout. Late
+                        // retirement permits destruction but never counts as success.
+                        use flight_limit::Drain;
+                        let end = flight_limit::finish(&d.gpu, "shutdown", game.smoke);
+                        if end == Drain::Pending {
+                            // Fatal, not a recoverable scene switch. Keep the device
+                            // and its resources alive until this process exits.
+                            eprintln!("Flight shutdown: pending GPU work, retaining session");
+                            return false;
+                        }
+                        let ok = !game.gpu_stalled && end == Drain::Complete && d.limit.done();
                         if game.smoke && ok {
                             eprintln!("Flight queue drained cap_active={} pending=0", !game.fast);
                         }
                         // Drop without unwinding. A device failure in Queue::drop
                         // is propagated by the outer catch, never a double panic.
-                        drop(game);
+                        drop(std::mem::ManuallyDrop::into_inner(game));
                         ok
                     });
                     if let Err(payload) = flight {
@@ -783,7 +794,7 @@ impl ApplicationHandler<Notice> for Host {
                 let _ = window.request_inner_size(size);
             }
             Notice::Finished(Ok(true)) => el.exit(),
-            Notice::Finished(Ok(false)) => panic!("flight GPU queue stalled after cleanup"),
+            Notice::Finished(Ok(false)) => panic!("flight GPU queue stalled at shutdown"),
             Notice::Finished(Err(payload)) => std::panic::resume_unwind(payload),
         }
     }
