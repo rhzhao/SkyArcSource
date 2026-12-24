@@ -3,6 +3,21 @@ struct Globals {
  eye:vec4f, origin:vec4f, sun:vec4f, controls:vec4f, tail:vec4f, flap:vec4f, power:vec4f, gear:vec4f,
  size:vec4f, direction:vec4f, pavement:array<vec4f,3>, flight:vec4f, panel:vec4f, engine:vec4f, seat:vec4f,
  page:vec4f,system:vec4f,tanks:vec4f,pulse:vec4f,aero:vec4f,climate:vec4f,optics:vec4f,atmosphere:vec4f,canopy_origin:vec4f, parallel_field:vec4f,
+ // The aircraft drawn with this frame: shadow layer (0 is the player),
+ // red livery, damage 0..1, half width of its shadow map in metres.
+ craft:vec4f,
+}
+// Every aircraft and falling part of the frame, for shadows and ray hits.
+// gpu/fleet.rs holds the matching layout. Entry 0 is the player.
+struct Craft {
+ p:vec4f,    // world position, half width of the shadow map
+ q:vec4f,    // body rotation
+ info:vec4f, // 0 absent, 1 fighter, 2 airliner / part mask / burner / red
+}
+struct Fleet {
+ head:vec4f,  // entries, airliner tree root
+ roots:vec4f, // tree roots of body, port, starboard, tail
+ crafts:array<Craft,20>,
 }
 @group(0) @binding(0) var<uniform> g:Globals;
 @group(0) @binding(1) var noise_tex:texture_2d<f32>;
@@ -11,11 +26,12 @@ struct Globals {
 @group(0) @binding(4) var letters:texture_2d<f32>;
 @group(0) @binding(5) var grove_atlas:texture_2d<f32>;
 @group(0) @binding(10) var twilight_map:texture_2d<f32>;
-@group(1) @binding(0) var shadow_tex:texture_depth_2d;
+@group(1) @binding(0) var shadow_tex:texture_depth_2d_array;
 @group(1) @binding(1) var shadow_sampler:sampler_comparison;
 @group(1) @binding(2) var sky_volume:texture_2d<f32>;
 @group(1) @binding(3) var district_depth:texture_depth_2d;
 @group(1) @binding(4) var vessel_depth:texture_depth_2d;
+@group(1) @binding(5) var<uniform> fleet:Fleet;
 struct MeshIn{@location(0) p:vec3f,@location(1) n:vec3f,@location(2) c:vec4f,@location(3) part:f32}
 struct Surface{
  @builtin(position) clip:vec4f,@location(0) p:vec3f,@location(1) n:vec3f,

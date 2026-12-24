@@ -1,12 +1,16 @@
 // Primary reflection rays, in metres. Geometry is queried even outside the
 // screen. Aircraft use rigid local-space triangle trees with escape links.
+// flight_hit() takes a slot of the player's tree, tree_hit() any root.
 @group(0) @binding(7) var<storage,read> flightTree:array<vec4f>;
 @group(0) @binding(9) var ridge_mask:texture_2d<f32>;
 struct Bounce { d:f32, rgb:vec3f, weight:f32 }
 fn flight_hit(id:u32,o:vec3f,r:vec3f,sun:vec3f,best:Bounce,anyHit:bool)->Bounce{
+ return tree_hit(u32(flightTree[id].x),id,g.power.z,o,r,sun,best,anyHit);
+}
+fn tree_hit(root:u32,id:u32,heat:f32,o:vec3f,r:vec3f,sun:vec3f,best:Bounce,anyHit:bool)->Bounce{
  var result=best;
  let inv=select(vec3f(-1.),vec3f(1.),r>=vec3f(0.))/max(abs(r),vec3f(1e-8));
- var i=u32(flightTree[id].x);
+ var i=root;
  if i==0u {return best;}
  let end=u32(flightTree[i].w);
  loop {
@@ -48,7 +52,7 @@ fn flight_hit(id:u32,o:vec3f,r:vec3f,sun:vec3f,best:Bounce,anyHit:bool)->Bounce{
        if id==0u{
           let p=o+r*d;
           let radial=max(abs(abs(p.x)-.925),abs(p.y)*2.78);
-          if p.z>6.29 && p.z<6.81 && radial<.66 {color+=vec3f(1.,.237,.046)*(2.15*g.power.z);}
+          if p.z>6.29 && p.z<6.81 && radial<.66 {color+=vec3f(1.,.237,.046)*(2.15*heat);}
        }
        result=Bounce(d,color,1.);
     }
@@ -56,24 +60,55 @@ fn flight_hit(id:u32,o:vec3f,r:vec3f,sun:vec3f,best:Bounce,anyHit:bool)->Bounce{
  return result;
 }
 
+// World to body axes. The player keeps the exact matrix of its own frame.
+fn craft_axes(i:u32)->mat3x3f{
+ if i==0u {return transpose(mat3x3f(g.body[0].xyz,g.body[1].xyz,g.body[2].xyz));}
+ let q=fleet.crafts[i].q;
+ let a=q.xyz*2.;
+ let x=vec3f(1.-a.y*q.y-a.z*q.z,a.x*q.y+a.z*q.w,a.x*q.z-a.y*q.w);
+ let y=vec3f(a.x*q.y-a.z*q.w,1.-a.x*q.x-a.z*q.z,a.y*q.z+a.x*q.w);
+ let z=vec3f(a.x*q.z+a.y*q.w,a.y*q.z-a.x*q.w,1.-a.x*q.x-a.y*q.y);
+ return transpose(mat3x3f(x,y,z));
+}
+// The player, every other aircraft and each falling part.
 fn flying(p:vec3f,r:vec3f,hit:Bounce)->Bounce{
  var best=hit;
- let diff=p-g.origin.xyz;
- let near=diff+r*clamp(-dot(diff,r),0.,best.d);
- if dot(near,near)>=128. {return best;}
- let inv=transpose(mat3x3f(g.body[0].xyz,g.body[1].xyz,g.body[2].xyz));
- // One traversal call site for all rigid groups, to limit shader expansion.
- for(var id=0u;id<3u;id++){
-    var a=inv*diff;var b=inv*r;var l=inv*g.sun.xyz;
-    if id==1u || id==2u {
-       // Invert the pivot used by articulate() on the main view.
-       let joint=aircraft_hinge(id);
-       let angle=-joint.z;
-       a=vec3f(a.x,rotate(a.yz-joint.xy,angle)+joint.xy);
-       b=vec3f(b.x,rotate(b.yz,angle));
-       l=vec3f(l.x,rotate(l.yz,angle));
+ let count=u32(fleet.head.x);
+ for(var i=0u;i<count;i++){
+    let craft=fleet.crafts[i];
+    if craft.info.x<.5 {continue;}
+    let diff=p-craft.p.xyz;
+    let near=diff+r*clamp(-dot(diff,r),0.,best.d);
+    if i==0u && dot(near,near)>=128. {continue;}
+    if i>0u && dot(near,near)>=craft.p.w*craft.p.w {continue;}
+    let inv=craft_axes(i);
+    let liner=craft.info.x>1.5;
+    let mask=u32(craft.info.y);
+    let whole=!liner && mask==15u;
+    let before=best.d;
+    // One traversal call site for all rigid groups, to limit shader expansion.
+    // An intact fighter uses its three hinged groups, a broken one its parts.
+    for(var k=0u;k<4u;k++){
+       var root=0u;
+       if liner {
+          if k==0u {root=u32(fleet.head.y);}
+       }else if whole {
+          if k<3u {root=u32(flightTree[k].x);}
+       }else if ((mask>>k)&1u)==1u {root=u32(fleet.roots[k]);}
+       if root==0u {continue;}
+       var a=inv*diff;var b=inv*r;var l=inv*g.sun.xyz;
+       if i==0u && whole && k>0u {
+          // Invert the pivot used by articulate() on the main view.
+          let joint=aircraft_hinge(k);
+          let angle=-joint.z;
+          a=vec3f(a.x,rotate(a.yz-joint.xy,angle)+joint.xy);
+          b=vec3f(b.x,rotate(b.yz,angle));
+          l=vec3f(l.x,rotate(l.yz,angle));
+       }
+       let id=select(select(0u,k,whole),1u,liner);
+       best=tree_hit(root,id,craft.info.z,a,b,l,best,false);
     }
-    best=flight_hit(id,a,b,l,best,false);
+    if craft.info.w>.5 && best.d<before {best.rgb*=vec3f(.62,.46,.44);}
  }
  return best;
 }

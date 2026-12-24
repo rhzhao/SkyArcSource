@@ -2,7 +2,14 @@
 mod benchmark;
 #[cfg(all(test, target_os = "macos"))]
 mod cloud_bench;
+mod battle_fx;
+#[cfg(all(test, target_os = "macos", not(feature = "survey143")))]
+mod battle_test;
 mod crowns;
+mod effects;
+mod fire_fx;
+mod fleet;
+mod flight_fx;
 mod flight_rays;
 mod stream;
 mod surf;
@@ -32,6 +39,7 @@ const SCENE: &str = concat!(
     include_str!("../shaders/scene.wgsl"),
     include_str!("../shaders/traffic.wgsl"),
     include_str!("../shaders/spray.wgsl"),
+    include_str!("../shaders/battle.wgsl"),
     include_str!("../shaders/deck.wgsl"),
     include_str!("../shaders/facade.wgsl")
 );
@@ -173,6 +181,8 @@ struct Uniforms {
     atmosphere: [f32; 4],
     canopy_origin: [f32; 4],
     parallel_field: [f32; 4],
+    // Shadow layer, red livery, damage and shadow half width. See fleet.rs.
+    craft: [f32; 4],
 }
 pub struct Gpu {
     pub device: w::Device,
@@ -605,7 +615,13 @@ pub struct Renderer {
     test_map_raster: bool,
     crown_cache: crowns::Cache,
     crowns: w::Buffer,
+    // One layer per aircraft. Layer 0 is the player.
     shadow: w::TextureView,
+    shadow_layers: Vec<w::TextureView>,
+    roster: w::Buffer,
+    // Absent on the map, which has no aircraft.
+    fleet: Option<fleet::Fleet>,
+    effects: effects::Effects,
     district: w::TextureView,
     vessel_depth: w::TextureView,
     vessel_pipe: w::RenderPipeline,
@@ -804,6 +820,7 @@ fn weather_target(
     compare: &w::Sampler,
     district: &w::TextureView,
     vessel_depth: &w::TextureView,
+    roster: &w::Buffer,
 ) -> (w::TextureView, w::BindGroup) {
     let weather = view(&attachment(
         d,
@@ -828,6 +845,7 @@ fn weather_target(
             TextureView(&weather),
             TextureView(district),
             TextureView(vessel_depth),
+            roster.as_entire_binding(),
         ],
     );
     (weather, group)
@@ -855,13 +873,13 @@ impl Renderer {
             source: w::ShaderSource::Wgsl(scene_source()),
         });
         let (msaa, depth) = targets(gpu, size, samples);
-        let shadow = view(&attachment(
+        let (shadow, shadow_layers) = fleet::shadow_layers(d, if night_only { 1 } else { 512 });
+        let roster = array(
             d,
-            [if night_only { 1 } else { 512 }; 2],
-            DEPTH,
-            1,
-            w::TextureUsages::TEXTURE_BINDING,
-        ));
+            "Aircraft roster",
+            &[fleet::Roster::zeroed()],
+            w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
+        );
         let uniforms = array(
             d,
             "world frame",
@@ -997,31 +1015,51 @@ impl Renderer {
             &[Uniforms::zeroed()],
             w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
         );
+        let mut fleet = None;
         let vehicles = Model::available(atlas.is_some())
             .iter()
             .map(|&model| {
-                let (jet, proxy) = match model {
-                    Model::Map => (None, Mesh::default()),
+                let mut hangar = None;
+                let (jet, proxy, words) = match model {
+                    Model::Map => {
+                        let none = Mesh::default();
+                        let words = scene_trees.with_vehicle(model, &none);
+                        (None, none, words)
+                    }
                     // The quad shares one mesh across the exterior and proxy passes.
-                    Model::Quad => (None, world::quad::model()),
+                    Model::Quad => {
+                        let quad = world::quad::model();
+                        let words = scene_trees.with_vehicle(model, &quad);
+                        (None, quad, words)
+                    }
                     Model::Jet { arc49 } => {
                         let details = world::outfit_for(arc49);
                         let proxy = world::aircraft_proxy_for(&details, arc49);
+                        let plane = world::aircraft_for(arc49);
+                        let medium = world::medium_aircraft_for(arc49);
+                        let mut words = scene_trees.with_vehicle(model, &proxy);
+                        // Battles are flown with Arc07 only.
+                        if !arc49 {
+                            hangar = Some(fleet::Hangar::new(d, [&plane, &medium, &details, &proxy], &mut words));
+                        }
                         let jet = Jet {
-                            plane: Geometry::upload(d, world::aircraft_for(arc49)),
-                            medium: Geometry::upload(d, world::medium_aircraft_for(arc49)),
+                            plane: Geometry::upload(d, plane),
+                            medium: Geometry::upload(d, medium),
                             outfit: Geometry::upload(d, details),
                             deck: Geometry::upload(d, world::flight_deck_for(arc49)),
                         };
-                        (Some(jet), proxy)
+                        (Some(jet), proxy, words)
                     }
                 };
                 let flight_bvh = array(
                     d,
                     "Aircraft reflection trees",
-                    &scene_trees.with_vehicle(model, &proxy),
+                    &words,
                     w::BufferUsages::STORAGE,
                 );
+                if let Some(hangar) = hangar {
+                    fleet = Some(fleet::Fleet::new(d, hangar, &shared, &blocks, &crowns, &flight_bvh));
+                }
                 let group = |frame| shared.group(d, frame, &blocks, &crowns, &flight_bvh);
                 Vehicle {
                     model,
@@ -1053,14 +1091,23 @@ impl Renderer {
         let sh = group_layout(
             d,
             &[
-                tex(w::TextureSampleType::Depth),
+                w::BindingType::Texture {
+                    sample_type: w::TextureSampleType::Depth,
+                    view_dimension: w::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
                 w::BindingType::Sampler(w::SamplerBindingType::Comparison),
                 tex(w::TextureSampleType::Float { filterable: true }),
                 tex(w::TextureSampleType::Depth),
                 tex(w::TextureSampleType::Depth),
+                w::BindingType::Buffer {
+                    ty: w::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
             ],
         );
-        let (weather, shadow_group) = weather_target(d, size, &sh, &shadow, &compare, &district, &vessel_depth);
+        let (weather, shadow_group) = weather_target(d, size, &sh, &shadow, &compare, &district, &vessel_depth, &roster);
         let general = d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[base, &sh],
@@ -1127,7 +1174,7 @@ impl Renderer {
                             },
                             alpha: w::BlendComponent::OVER,
                         })
-                    } else if fs == "glass_fs" || fs == "windscreen_fs" {
+                    } else if matches!(fs, "glass_fs" | "windscreen_fs" | "battle_fs") {
                         Some(w::BlendState::PREMULTIPLIED_ALPHA_BLENDING)
                     } else if alpha {
                         Some(w::BlendState::ALPHA_BLENDING)
@@ -1251,6 +1298,12 @@ impl Renderer {
         let spray_pipe = pipe("spray_vs", "spray_fs", &trail, true);
         let crest_pipe = pipe("crest_vs", "crest_fs", &strips, true);
         let plume_pipe = pipe("plume_vs", "plume_fs", &[], true);
+        let mirror_effects = make("battle_vs", "battle_fs", &trail, true, 1);
+        let main_effects = if samples == 1 {
+            mirror_effects.clone()
+        } else {
+            pipe("battle_vs", "battle_fs", &trail, true)
+        };
         Self {
             post: crate::post::Post::new(gpu, size),
                     #[cfg(all(target_os = "ios", target_abi = "sim"))]
@@ -1266,6 +1319,10 @@ impl Renderer {
             msaa,
             depth,
             shadow,
+            shadow_layers,
+            roster,
+            fleet,
+            effects: effects::Effects::new(d, main_effects, mirror_effects),
             crowns,
             street,
             avenues,
@@ -1393,6 +1450,7 @@ impl Renderer {
             &self.compare,
             &self.district,
             &self.vessel_depth,
+            &self.roster,
         );
         self.dim = size;
         (self.mirror, self.mirror_depth, self.mirror_group) =
@@ -1521,6 +1579,20 @@ impl Renderer {
         let terrain = self.terrain.borrow();
         let night = settings.time_of_day == TimeOfDay::Night;
         let direct = settings.time_of_day.direct_sun();
+        // One copy of the battle at the drawn instant feeds every pass.
+        let battle = session
+            .filter(|_| model == Model::Jet { arc49: false })
+            .and_then(|v| v.battle.as_ref().map(|b| fleet::present(&b.snap, &s, v.blend)));
+        let hero = battle.as_ref().map_or_else(fleet::Hero::default, fleet::Hero::of);
+        let crafts = battle.as_ref().map_or_else(Vec::new, fleet::gather);
+        let puffs = battle.as_ref().map_or_else(Vec::new, |b| effects::collect(b, s.p + eye));
+        self.effects.upload(&gpu.queue, &puffs);
+        // Part ranges of the player's airframe once something broke off.
+        let broken = self
+            .fleet
+            .as_ref()
+            .filter(|_| hero.mask != fleet::WHOLE)
+            .map(|f| &f.hangar.splits);
         let crown_origin = if !direct || quality == SceneQuality::Economy {
             glam::Vec2::ZERO
         } else {
@@ -1599,12 +1671,12 @@ impl Renderer {
             * Mat4::from_translation(shift)
             * light_basis;
         let direction = s.v.normalize_or_zero();
-        let mist = if session.is_some() && settings.fx && !cabin && !quad {
+        let mist = if session.is_some() && hero.visible && settings.fx && !cabin && !quad {
             *session.unwrap().mist.back().unwrap()
         } else {
             Default::default()
         };
-        let trails = if session.is_some() && settings.fx && !cabin && !quad {
+        let trails = if session.is_some() && hero.visible && settings.fx && !cabin && !quad {
             crate::vapour::segments(session.unwrap(), s)
         } else {
             Vec::new()
@@ -1674,6 +1746,7 @@ impl Renderer {
             flap: [s.flap[0], s.flap[1], s.wheel[0], u8::from(quad) as f32],
             tail: [s.tail[0], s.tail[1], -0.012, 5.52],
             power: visual_power(s.power, f.extra[0] as f32),
+            craft: [0., 0., hero.damage, fleet::JET],
             gear: s.visual_gear(session),
             size: [
                 self.dim[0] as f32,
@@ -1691,9 +1764,36 @@ impl Renderer {
         };
         gpu.queue
             .write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
+        // Shadows and reflection rays read the same poses as the raster passes.
+        let trees = self.fleet.as_ref().map(|f| f.hangar.trees).unwrap_or_default();
+        let player = (!map).then_some((hero, s.p, s.q, u.power[2]));
+        gpu.queue.write_buffer(
+            &self.roster,
+            0,
+            bytemuck::bytes_of(&fleet::Roster::new(player, &crafts, trees)),
+        );
+        let eclipses: Vec<f32> = crafts
+            .iter()
+            .map(|c| {
+                if !direct || quality == SceneQuality::Economy {
+                    0.
+                } else {
+                    world::lighting::eclipse(c.p, sun)
+                }
+            })
+            .collect();
+        if let Some(fleet) = &self.fleet {
+            fleet.upload(&gpu.queue, &u, &crafts, &eclipses, false);
+        }
+        let craft_in_view = |sides: &[glam::Vec4; 4], c: &fleet::Craft| {
+            let center = c.p - s.p;
+            (center - eye).length() <= cutoff + c.extent()
+                && sides.iter().all(|plane| plane.dot(center.extend(1.)) >= -c.extent())
+        };
         let mut history = [[0f32; 12]; 302 + surf::LIMIT];
         let mut count = 0;
-        for f in session.into_iter().flat_map(|v| &v.frames) {
+        // A wreck keeps the last flight state. It must not raise spray for ever.
+        for f in session.filter(|_| hero.visible).into_iter().flat_map(|v| &v.frames) {
             if f.extra[14] <= 0. || f.tick as f32 > s.time * 120. + 0.001 {
                 continue;
             }
@@ -1733,7 +1833,7 @@ impl Renderer {
         // often look entirely away from the sim aircraft. Do not submit
         // its body, glazing or exhaust there. Shadows and reflections retain
         // their own view and the light proxy even when the aircraft is offscreen.
-        let air_visible = session.is_some() && !(quad && settings.camera == 0) && main_planes.iter().all(|a| a.w >= -15.);
+        let air_visible = session.is_some() && hero.visible && !(quad && settings.camera == 0) && main_planes.iter().all(|a| a.w >= -15.);
         let plane = vehicle.jet.as_ref().map_or(proxy, |jet| {
             if eye.length() > 108. || (eye.length() > 37. && self.samples == 1) {
                 &jet.medium
@@ -1799,7 +1899,7 @@ impl Renderer {
             }
         }
         for (is_scene, target, pipe) in [
-            (false, &self.shadow, &self.shade_pipe),
+            (false, &self.shadow_layers[0], &self.shade_pipe),
             (true, &self.district, &self.city[0].depth),
         ] {
             if !direct || (is_scene && (!district_shadows || !changed)) || (!is_scene && map) {
@@ -1816,7 +1916,11 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            if rays && !is_scene {
+            if !is_scene && !hero.visible {
+                continue;
+            }
+            // The ray version only knows the intact airframe.
+            if rays && !is_scene && broken.is_none() {
                 p.set_pipeline(&self.solar_pipe);
                 p.set_bind_group(0, &vehicle.group, &[]);
                 p.draw(0..3, 0..1);
@@ -1836,8 +1940,21 @@ impl Renderer {
                         |ix| p.draw_indexed(ix, 0, 0..1),
                     );
                 }
-            } else {
-                if proxy_end > 0 { proxy.draw(&mut p, 0..proxy_end); }
+            } else if let Some(parts) = broken {
+                parts.proxy.draw(&mut p, proxy, &[fleet::SKIN, fleet::GLASS], hero.mask);
+                if proxy_end > proxy.cut {
+                    parts.proxy.draw(&mut p, proxy, &[fleet::GEAR], hero.mask);
+                }
+            } else if proxy_end > 0 {
+                proxy.draw(&mut p, 0..proxy_end);
+            }
+        }
+        if let Some(fleet) = self.fleet.as_ref().filter(|_| direct) {
+            for (i, c) in crafts.iter().enumerate() {
+                let mut p = fleet::sun_pass(encoder, &self.shadow_layers[i + 1]);
+                p.set_pipeline(&self.shade_pipe);
+                p.set_bind_group(0, fleet.group(i, false), &[]);
+                fleet.draw_proxy(&mut p, proxy, c);
             }
         }
         let mut sea = world::water::visible(
@@ -1853,6 +1970,11 @@ impl Renderer {
             rev.origin[3] = 1.;
             gpu.queue
                 .write_buffer(&self.mirror_buf, 0, bytemuck::bytes_of(&rev));
+            // The night sea reads only this image, never the scene rays.
+            let mirror_crafts = !rays || night;
+            if let Some(fleet) = self.fleet.as_ref().filter(|_| mirror_crafts) {
+                fleet.upload(&gpu.queue, &rev, &crafts, &eclipses, true);
+            }
             let mut r = encoder.begin_render_pass(&w::RenderPassDescriptor {
                 label: Some("planar reflection"),
                 color_attachments: &[Some(w::RenderPassColorAttachment {
@@ -1875,8 +1997,25 @@ impl Renderer {
             r.set_bind_group(1, &self.shadow_group, &[]);
             r.set_pipeline(&self.reflected[0]);
             let reflection_planes = planes(vp * reflect);
-            if !rays && reflection_planes.iter().all(|a| a.w >= -15.) {
-                if proxy_end > 0 { proxy.draw(&mut r, 0..proxy_end); }
+            if mirror_crafts && hero.visible && reflection_planes.iter().all(|a| a.w >= -15.) {
+                if let Some(parts) = broken {
+                    parts.proxy.draw(&mut r, proxy, &[fleet::SKIN, fleet::GLASS], hero.mask);
+                    if proxy_end > proxy.cut {
+                        parts.proxy.draw(&mut r, proxy, &[fleet::GEAR], hero.mask);
+                    }
+                } else if proxy_end > 0 {
+                    proxy.draw(&mut r, 0..proxy_end);
+                }
+            }
+            // By day the ray-traced sea finds every aircraft in flying().
+            if let Some(fleet) = self.fleet.as_ref().filter(|_| mirror_crafts) {
+                for (i, c) in crafts.iter().enumerate() {
+                    if craft_in_view(&reflection_planes, c) {
+                        r.set_bind_group(0, fleet.group(i, true), &[]);
+                        fleet.draw_proxy(&mut r, proxy, c);
+                    }
+                }
+                r.set_bind_group(0, &vehicle.mirror_frame, &[]);
             }
             for page in &self.places {
                 page.bind(&mut r);
@@ -1894,6 +2033,8 @@ impl Renderer {
             }
             r.set_pipeline(&self.reflected[1]);
             r.draw(0..3, 0..1);
+            // Rays never hit smoke or tracers, so both modes mirror them here.
+            self.effects.draw(&mut r, puffs.len(), true);
         }
         let mut p = encoder.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("coast"),
@@ -1927,16 +2068,27 @@ impl Renderer {
         p.set_bind_group(0, &vehicle.group, &[]);
         p.set_bind_group(1, &self.shadow_group, &[]);
         p.set_pipeline(&self.air_pipe);
-        if cabin {
+        if cabin && hero.visible {
             // The internal camera sees the outside airframe beyond the tub.
             let jet = vehicle.jet.as_ref().unwrap();
             let medium = &jet.medium;
-            medium.draw(&mut p, 0..medium.glass_start);
+            if let Some(parts) = broken {
+                parts.medium.draw(&mut p, medium, &[fleet::SKIN], hero.mask);
+            } else {
+                medium.draw(&mut p, 0..medium.glass_start);
+            }
             p.set_pipeline(&self.deck_pipe);
             let deck = &jet.deck;
             deck.draw(&mut p, 0..deck.len)
         } else if air_visible && quad {
             if proxy_end > 0 { proxy.draw(&mut p, 0..proxy_end); }
+        } else if let Some((parts, jet)) = broken.zip(vehicle.jet.as_ref()).filter(|_| air_visible) {
+            let split = if std::ptr::eq(plane, &jet.plane) { &parts.plane } else { &parts.medium };
+            split.draw(&mut p, plane, &[fleet::SKIN], hero.mask);
+            if end > plane.cut {
+                split.draw(&mut p, plane, &[fleet::GEAR], hero.mask);
+            }
+            parts.outfit.draw(&mut p, &jet.outfit, &[fleet::SKIN, fleet::GLASS, fleet::GEAR], hero.mask);
         } else if air_visible {
             plane.draw(&mut p, 0..plane.glass_start);
             if end > plane.cut {
@@ -1945,6 +2097,34 @@ impl Renderer {
             if let Some(jet) = &vehicle.jet {
                 jet.outfit.draw(&mut p, 0..jet.outfit.len);
             }
+        }
+        // Everyone else, on the same depth buffer.
+        let others: Vec<_> = crafts
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| craft_in_view(&main_planes, *c))
+            .map(|(i, c)| (i, c, (c.p - s.p - eye).length()))
+            .collect();
+        // Beyond this the closed proxy covers the same few pixels.
+        const DETAILED: f32 = 1800.;
+        let reduced = |range: f32| range > 108. || (range > 37. && self.samples == 1);
+        if let Some((fleet, jet)) = self.fleet.as_ref().zip(vehicle.jet.as_ref()).filter(|_| !others.is_empty()) {
+            let parts = &fleet.hangar.splits;
+            p.set_pipeline(&self.air_pipe);
+            for &(i, c, range) in &others {
+                p.set_bind_group(0, fleet.group(i, false), &[]);
+                if c.liner || range > DETAILED {
+                    fleet.draw_proxy(&mut p, proxy, c);
+                    continue;
+                }
+                if reduced(range) {
+                    parts.medium.draw(&mut p, &jet.medium, &[fleet::SKIN], c.mask);
+                } else {
+                    parts.plane.draw(&mut p, &jet.plane, &[fleet::SKIN], c.mask);
+                }
+                parts.outfit.draw(&mut p, &jet.outfit, &[fleet::SKIN, fleet::GLASS, fleet::GEAR], c.mask);
+            }
+            p.set_bind_group(0, &vehicle.group, &[]);
         }
         // The simulator counts actual indexed submissions, excluding effects,
         // aircraft, billboards, shadow and mirror work.
@@ -2070,10 +2250,33 @@ impl Renderer {
             p.set_vertex_buffer(0, self.instances.slice(..));
             p.draw(0..6 * 2 * 37, 0..spray_count as u32);
         }
+        if let Some((fleet, jet)) = self.fleet.as_ref().zip(vehicle.jet.as_ref()).filter(|_| !others.is_empty()) {
+            for &(i, c, range) in others.iter().filter(|(_, c, _)| !c.liner) {
+                p.set_bind_group(0, fleet.group(i, false), &[]);
+                if range <= DETAILED {
+                    p.set_pipeline(&self.canopy);
+                    let parts = &fleet.hangar.splits;
+                    let (split, mesh) = if reduced(range) { (&parts.medium, &jet.medium) } else { (&parts.plane, &jet.plane) };
+                    split.draw(&mut p, mesh, &[fleet::GLASS], c.mask);
+                }
+                if c.heat > 0.01 && range < 4000. {
+                    p.set_pipeline(&self.plume_pipe);
+                    p.draw(0..6 * 6 * 2, 0..1);
+                }
+            }
+            p.set_bind_group(0, &vehicle.group, &[]);
+        }
+        // Behind the player's own glazing, in front of the finished world.
+        self.effects.draw(&mut p, puffs.len(), false);
         if !cabin && air_visible {
             p.set_pipeline(if quad { self.rotor.as_ref().unwrap() } else { &self.canopy });
-            let transparent = if quad { plane.cut..plane.len } else { plane.glass_start..plane.cut };
-            plane.draw(&mut p, transparent);
+            if let Some((parts, jet)) = broken.zip(vehicle.jet.as_ref()) {
+                let split = if std::ptr::eq(plane, &jet.plane) { &parts.plane } else { &parts.medium };
+                split.draw(&mut p, plane, &[fleet::GLASS], hero.mask);
+            } else {
+                let transparent = if quad { plane.cut..plane.len } else { plane.glass_start..plane.cut };
+                plane.draw(&mut p, transparent);
+            }
         }
         if air_visible && !quad && !cabin && u.power[2] > 0.001 {
             p.set_pipeline(&self.plume_pipe);
@@ -2096,7 +2299,7 @@ impl Renderer {
                 p.set_scissor_rect(0, 0, self.dim[0], self.dim[1]);
             }
         }
-        if cabin {
+        if cabin && hero.visible {
             p.set_pipeline(&self.windscreen);
             p.draw(0..6 * 56 * 20, 0..1);
             p.set_pipeline(&self.glass_pipe);

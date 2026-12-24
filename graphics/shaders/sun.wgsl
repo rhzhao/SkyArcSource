@@ -53,35 +53,48 @@
 // bilinear comparison. Only distant receivers need the expanding solar disc.
 fn fuselage_sun(p:vec3f,n:vec3f,nl:f32)->f32{
  if no_direct_sun(){return 1.;}
- let pitch=24./f32(textureDimensions(shadow_tex).x);
+ let pitch=2.*g.craft.w/f32(textureDimensions(shadow_tex).x);
  let v=g.light*vec4f(p+n*pitch*(1.14-.55*nl),1.);
  let uv=.5+v.xy*vec2f(.5,-.5);
  let bias=(.061+pitch*.68/max(.099,nl))/2249.99;
- let lit=textureSampleCompareLevel(shadow_tex,shadow_sampler,uv,v.z-bias);
+ let lit=textureSampleCompareLevel(shadow_tex,shadow_sampler,uv,i32(g.craft.x),v.z-bias);
  return smoothstep(.08,.92,lit);
 }
+// Sunlight left at a receiver by every aircraft above it. Each one owns a
+// layer of the depth array, centred on its own position.
 fn flight_sun(local:vec3f)->f32{
  if g.canopy_origin.z>.5 || no_direct_sun(){return 1.;}
+ var lit=1.;
+ let count=u32(fleet.head.x);
+ for(var i=0u;i<count;i++){
+    let craft=fleet.crafts[i];
+    if craft.info.x<.5 {continue;}
+    let offset=select(local+(g.origin.xyz-craft.p.xyz),local,i==0u);
+    lit*=craft_sun(offset,i,craft.p.w);
+ }
+ return lit;
+}
+fn craft_sun(local:vec3f,layer:u32,extent:f32)->f32{
  let sun=g.sun.xyz;
  let depth=-dot(local,sun);
  let radial=local+depth*sun;
- if depth< -12. || depth>2200. || dot(radial,radial)>sq(12.+depth*.00465) {return 1.;}
+ if depth< -extent || depth>2200. || dot(radial,radial)>sq(extent+depth*.00465) {return 1.;}
  let v=g.light*vec4f(local,1.);
- let uv=v.xy*vec2f(.5,-.5)+.5;
+ let uv=v.xy*(12./extent)*vec2f(.5,-.5)+.5;
  // Close to touchdown the shadow is stretched along the sun. Preserve
  // strut detail at the wheels and broaden the filter over the long umbra.
- let landing=select(0.,smoothstep(.90,.995,g.controls.w)*(1.-smoothstep(4.,12.,g.power.w)),g.flap.w<.5);
+ let landing=select(0.,smoothstep(.90,.995,g.controls.w)*(1.-smoothstep(4.,12.,g.power.w)),g.flap.w<.5 && layer==0u);
  let spread=landing*(1.-smoothstep(35.,65.,depth));
  let texel=1./vec2f(textureDimensions(shadow_tex));
- let baseRadius=clamp(depth*.00465/24.,.00093,.135);
+ let baseRadius=clamp(depth*.00465/(2.*extent),.00093,.135);
  let foot=texel*mix(.73,1.42,smoothstep(1.,9.,depth));
- let discRadius=vec2f(clamp(depth*.00465/24.,0.,.135));
+ let discRadius=vec2f(clamp(depth*.00465/(2.*extent),0.,.135));
  let radius=mix(vec2f(baseRadius),max(foot,discRadius),spread);
  let z=v.z-mix(.000037,select(.000037,.000008,texel.y<.001),spread);
  var blocked=0.;
  if g.optics.x<0. {
     if any(abs(uv-.5)>=vec2f(.499)){return 1.;}
-    return mix(textureSampleCompareLevel(shadow_tex,shadow_sampler,uv,z),1.,smoothstep(300.,640.,depth));
+    return mix(textureSampleCompareLevel(shadow_tex,shadow_sampler,uv,layer,z),1.,smoothstep(300.,640.,depth));
  }
  let count=select(5u,9u,depth>65. || spread>0.);
  for(var i=0u;i<count;i++){
@@ -89,7 +102,7 @@ fn flight_sun(local:vec3f)->f32{
           vec2f(.44,.77),vec2f(-.44,-.77),vec2f(-.77,.44),vec2f(.77,-.44));
     let tap=uv+disc[i]*radius;
     if all(abs(tap-.5)<vec2f(.499)){
-       blocked+=1.-textureSampleCompareLevel(shadow_tex,shadow_sampler,tap,z);
+       blocked+=1.-textureSampleCompareLevel(shadow_tex,shadow_sampler,tap,layer,z);
     }
  }
  return 1.-blocked/f32(count)*(1.-smoothstep(640.,2200.,depth));

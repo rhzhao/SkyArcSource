@@ -100,6 +100,25 @@ fn articulate(v:MeshIn)->Surface{
 }
 @vertex fn air_vs(v:MeshIn)->Surface{return articulate(v);}
 @vertex fn shadow_vs(v:MeshIn)->@builtin(position) vec4f{return g.light*vec4f(articulate(v).p,1.);}
+// The player's skin is seen from close up. Everyone else needs the air between.
+fn craft_air(c:vec3f,p:vec3f)->vec3f{
+ if g.craft.x<.5 {return c;}
+ return fog(c,p);
+}
+// Airliner airframe and radar dome (part 40). Paint is linear here.
+fn airliner(s:Surface,n:vec3f,r:vec3f,nv:f32,nl:f32,vis:f32)->vec4f{
+ var base=s.paint.rgb;
+ if g.craft.y>.5 && base.b>base.r*1.4 {base=vec3f(base.b*1.25,base.g*.20,base.r);}
+ if abs(s.paint.w-4.)<.35 {return tonemap(fog(base*2.5,s.p));}
+ let pane=abs(s.paint.w-3.)<.35;
+ let edge=pow(1.-nv,4.);
+ let up=sat(.5+.5*n.y);
+ let sky=mix(vec3f(.032,.081,.103),skyBase(r),smoothstep(-.22,.103,r.y));
+ var c=base*(late_fill()*vec3f(.80,.90,1.)*(.15+.33*up)+sunColor()*nl*vis*1.15);
+ c+=sky*select(.035+.22*edge,.43,pane)+sunColor()*vis*.6*pow(sat(dot(r,g.sun.xyz)),90.);
+ if at_night() {c=base*vec3f(.022,.030,.050)*(.4+.6*up)+skyBase(r)*(.03+.15*edge);}
+ return tonemap(fog(c,s.p));
+}
 fn band(x:f32,w:f32,aa:f32)->f32{return 1.-smoothstep(w,w+aa,abs(fract(x+.5)-.5));}
 fn brdf(n:vec3f,v:vec3f,l:vec3f,rough:f32,f0:vec3f)->vec3f{
  let h=normalize(v+l);let nh=sat(dot(n,h));let nv=max(.001,dot(n,v));let nl=max(.001,dot(n,l));
@@ -152,6 +171,7 @@ fn night_air_reflection(p:vec3f,n:vec3f,r:vec3f,rough:f32)->vec3f {
  }
  let evening=(1.-smoothstep(.16,.58,l.y))*(1.-.74*sat(g.climate.x));
  let r=reflect(-v,n);let nv=sat(dot(n,v));
+ if s.part>=40. {return airliner(s,n,r,nv,nl,vis);}
  if s.part>=20. {
     let base=s.paint.rgb*s.paint.rgb;
     if s.paint.w>2.5 {return tonemap(s.paint.rgb*1.6);}
@@ -213,6 +233,15 @@ fn night_air_reflection(p:vec3f,n:vec3f,r:vec3f,rough:f32)->vec3f {
    }
    c=mix(c,vec3f(.31,.36,.408),chrome);
    c*=1.+.105*(grain-.5)+(.156*bevel-.474*seam-.504*rivets)*detail;
+ }
+ // Red team: gunmetal skin with crimson in place of the orange markings.
+ if g.craft.y>.5 && enamel && !glass {
+   let accent=step(.45,c.r)*step(c.b*2.2,c.r);
+   c=mix(dot(c,vec3f(.3,.5,.2))*vec3f(.47,.45,.42)+.010,vec3f(.62,.018,.014),accent);
+ }
+ if g.craft.z>.01 {
+   let burnt=smoothstep(.62-.45*g.craft.z,.80-.30*g.craft.z,.65*noise3(p*1.1)+.35*noise3(p*4.3));
+   c*=1.-.86*burnt;
  }
  // Vary satin vs polished trim with the actual plate finish. The subtle
  // cool/warm change across adjacent metal panels avoids uniform grey chrome.
@@ -356,7 +385,7 @@ fn night_air_reflection(p:vec3f,n:vec3f,r:vec3f,rough:f32)->vec3f {
  // Do not let the exterior opaque hood/seat intersect the pilot's eyes.
  // Reflections still use the complete aircraft.
  if g.seat.w>.5 && g.origin.w<.5 && (glass || (x<1.12 && z> -5.73 && z< -1.43)) {discard;}
- return tonemap(color);
+ return tonemap(craft_air(color,s.p));
 }
 
 // Draw the outside canopy after the opaque seat and painted skin. Mirror and
@@ -376,7 +405,7 @@ fn night_air_reflection(p:vec3f,n:vec3f,r:vec3f,rough:f32)->vec3f {
     let sheen=vec3f(.042,.052,.069)*exp(-abs(r.y-.18)*32.)*sat(n.y);
     let coat=reflected+sky+sheen+vec3f(.54,.74,1.)*moon;
     let highlight=smoothstep(.027,.41,max(coat.r,max(coat.g,coat.b)));
-    return vec4f(tonemap(coat).rgb,.37+.42*grazing+.18*highlight);
+    return vec4f(tonemap(craft_air(coat,s.p)).rgb,.37+.42*grazing+.18*highlight);
  }
  let land=vec3f(.042,.086,.101);
  let sky=mix(land,skyBase(r),smoothstep(-.12,.09,r.y));
@@ -393,7 +422,7 @@ fn night_air_reflection(p:vec3f,n:vec3f,r:vec3f,rough:f32)->vec3f {
  let cloud=fbm(r.xz*2.8+r.y*4.-marine_drift()*.00038);
  let polish=sky*(.14+.31*grazing+.24*edge)+sunColor()*(haze+.089*smoothstep(.42,.78,cloud)*sat(r.y*4.));
  let sheen=.212+.426*grazing+.284*edge+.293*smoothstep(.82,.999,light);
- return vec4f(tonemap(coat+polish*film+tint*.052*(1.-edge)).rgb,sat(sheen));
+ return vec4f(tonemap(craft_air(coat+polish*film+tint*.052*(1.-edge),s.p)).rgb,sat(sheen));
 }
 
 // Integrate a short angular exposure analytically instead of strobing
